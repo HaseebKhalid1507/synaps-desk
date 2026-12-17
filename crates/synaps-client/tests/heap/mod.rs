@@ -29,6 +29,26 @@ thread_local! {
     static HERE: Cell<isize> = const { Cell::new(0) };
     /// The most [`HERE`] was since [`rise`] began.
     static PEAK: Cell<isize> = const { Cell::new(0) };
+    /// [`rise_strict`]: [`HERE`] counts each block allocated as a system
+    /// allocator holds it ([`cost`]), and a block moved by a reallocation
+    /// as its old and new at once.
+    static STRICT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A block's account word with this bit: allocated strictly ([`STRICT`]).
+const STRICT_BIT: usize = 1 << (usize::BITS - 1);
+
+/// A block of `size` bytes as a system allocator holds it, at most: its
+/// header and its rounding to 16 (glibc: an 8-byte header, 16-byte
+/// granularity, 32 bytes at least; Windows' heaps alike), and from 128 KiB
+/// its own pages (glibc maps one that large).
+pub fn cost(size: usize) -> usize {
+    if size >= 128 << 10 { (size + 16).next_multiple_of(4096) } else { (size + 16).next_multiple_of(16).max(32) }
+}
+
+/// What a block of `size` adds to [`HERE`]: [`cost`] if allocated strictly.
+fn counted(size: usize, strict: bool) -> isize {
+    (if strict { cost(size) } else { size }) as isize
 }
 
 /// A block of `l` and its account before it: the block's alignment (a
@@ -78,10 +98,11 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
         std::process::abort();
     }
     let account = ACCOUNT.get();
-    unsafe { (base as *mut usize).write(account) };
+    let strict = account != 0 && STRICT.get();
+    unsafe { (base as *mut usize).write(if strict { account | STRICT_BIT } else { account }) };
     if account != 0 {
         HELD[account].fetch_add(l.size() as isize, Ordering::Relaxed);
-        HERE.set(HERE.get() + l.size() as isize);
+        HERE.set(HERE.get() + counted(l.size(), strict));
         PEAK.set(PEAK.get().max(HERE.get()));
     }
     unsafe { base.add(room) }
@@ -111,11 +132,12 @@ unsafe impl GlobalAlloc for Counting {
         }
         let (o, room) = outer(l).expect("a block allocated");
         let base = unsafe { p.sub(room) };
-        let account = unsafe { (base as *const usize).read() };
+        let word = unsafe { (base as *const usize).read() };
+        let account = word & !STRICT_BIT;
         if account != 0 {
             HELD[account].fetch_sub(l.size() as isize, Ordering::Relaxed);
         }
-        here_moves(-(l.size() as isize));
+        here_moves(-counted(l.size(), word & STRICT_BIT != 0));
         unsafe { System.dealloc(base, o) };
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
@@ -137,7 +159,8 @@ unsafe impl GlobalAlloc for Counting {
             return std::ptr::null_mut();
         };
         let base = unsafe { p.sub(room) };
-        let account = unsafe { (base as *const usize).read() };
+        let word = unsafe { (base as *const usize).read() };
+        let account = word & !STRICT_BIT;
         let q = unsafe { System.realloc(base, o, grown.size()) };
         if q.is_null() {
             return q;
@@ -150,7 +173,13 @@ unsafe impl GlobalAlloc for Counting {
         if account != 0 {
             HELD[account].fetch_add(size as isize - l.size() as isize, Ordering::Relaxed);
         }
-        here_moves(size as isize - l.size() as isize);
+        if word & STRICT_BIT != 0 {
+            // Strictly: copied, the new block before the old is freed.
+            here_moves(counted(size, true));
+            here_moves(-counted(l.size(), true));
+        } else {
+            here_moves(size as isize - l.size() as isize);
+        }
         unsafe { q.add(room) }
     }
 }
@@ -186,6 +215,17 @@ pub fn rise<T>(f: impl FnOnce() -> T) -> (T, isize) {
     PEAK.set(base);
     let out = f();
     (out, PEAK.get() - base)
+}
+
+/// [`rise`], counted strictly: each block allocated as the system holds
+/// it ([`cost`]), and each reallocation as a copy (its old block and its
+/// new at once). The peak a reservation must cover, metadata and moves
+/// included.
+pub fn rise_strict<T>(f: impl FnOnce() -> T) -> (T, isize) {
+    let was = STRICT.replace(true);
+    let out = rise(f);
+    STRICT.set(was);
+    out
 }
 
 /// The bytes account `a` holds.

@@ -14,16 +14,23 @@
 //!   per-node height bounds, only growing, checked on every append and move
 //!   against [`HTML_DEPTH_MAX`].
 //! - **The gate** forwards a token to the builder only while the arena is
-//!   unpoisoned. Before a start tag it refuses one of more than
-//!   [`HTML_TAG_ATTRS_MAX`] attributes, and debits the attribute comparisons
-//!   a formatting tag costs ([`HTML_CMP_MAX`]). The feed ([`parse`]) checks
-//!   the tokenizer's held tag between pieces ([`PENDING_MAX`],
-//!   [`PENDING_WORK_MAX`]); an error notification never resets them.
+//!   unpoisoned. Characters it holds and forwards as one run, before the
+//!   next other token (and before the tokenizer's CDATA question), so the
+//!   builder's pending table text is an entry a run, not a line; over
+//!   [`HTML_RUNS_MAX`] runs since its last tag or comment, it poisons.
+//!   Before a start tag it refuses one of more than [`HTML_TAG_ATTRS_MAX`]
+//!   attributes, and debits the attribute comparisons a formatting tag
+//!   costs ([`HTML_CMP_MAX`]). The feed ([`parse`]) refuses a NUL, unread
+//!   (binary, as the desk reads text), and checks the tokenizer's held tag
+//!   between pieces ([`PENDING_MAX`], [`PENDING_WORK_MAX`]); an error
+//!   notification never resets them.
+//! - **Memory:** [`reserve`], what a parse may hold, is at most
+//!   [`HTML_TREE_MAX`] for any source it reads.
 
 #![cfg_attr(not(test), expect(dead_code, reason = "option A's slices 2 and 3 read these: the converter and the wiring (DESIGN §7.2)"))]
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use html5ever::tendril::StrTendril;
@@ -42,7 +49,7 @@ pub const HTML_DEPTH_MAX: usize = 128;
 
 /// The most attribute bytes charged: names, values and [`ATTR_COST`] each,
 /// a formatting element's twice (its active-formatting copy), merges too.
-pub const HTML_ATTRS_MAX: usize = 8 << 20;
+pub const HTML_ATTRS_MAX: usize = 2 << 20;
 
 /// The most attributes a start tag forwarded to the builder may have.
 pub const HTML_TAG_ATTRS_MAX: usize = 256;
@@ -50,6 +57,20 @@ pub const HTML_TAG_ATTRS_MAX: usize = 256;
 /// The most attribute-comparison work debited before formatting tags
 /// (DESIGN §7.2 *Work*), set by the timing gate (`scripts/html-survival.py`).
 pub const HTML_CMP_MAX: u64 = 1 << 28;
+
+/// The most runs of text the gate forwards since it last forwarded a tag
+/// or comment: a bound on the builder's pending table text, an entry a run
+/// (a tag or comment flushes it; an error, a NUL character or a doctype
+/// ends a run without flushing it).
+pub const HTML_RUNS_MAX: usize = 16_384;
+
+/// The most nodes an arena makes, its poisoned token's tail included
+/// (DESIGN §7.2): ≤ 2·[`HTML_NODES_MAX`] + 32 + c.
+pub const NODES_ENVELOPE: usize = 2 * HTML_NODES_MAX + 64;
+
+/// The tree phase's admission ceiling, inside the window's work budget
+/// (Shady, #189 implementation round 2): [`reserve`] at [`RENDER_MAX`].
+pub const HTML_TREE_MAX: usize = 48 << 20;
 
 /// Fed a piece of this many bytes at a time (at a character boundary).
 pub const PIECE: usize = 4 << 10;
@@ -89,6 +110,10 @@ pub enum Over {
     Cmp,
     /// A tag held this many attribute starts, or their work.
     Pending(usize),
+    /// This many runs of text since the last tag or comment.
+    Runs(usize),
+    /// A NUL byte: binary, unread (the desk draws no text with one).
+    Nul,
     /// A call RcDom would panic on (no panic here: inert, then this).
     Broken,
 }
@@ -176,6 +201,12 @@ pub struct Arena {
     void: u32,
     empty: QualName,
     pub quirks: QuirksMode,
+    /// The most runs of text the gate forwarded between two tags or
+    /// comments ([`HTML_RUNS_MAX`]).
+    pub runs: usize,
+    /// Tests: text appends made (a run of table text is one).
+    #[cfg(test)]
+    pub(crate) appends: usize,
     /// Tests: after every call, each height bound is checked against the
     /// live heights, and the depth cap against the live depth.
     #[cfg(test)]
@@ -217,7 +248,8 @@ fn charge(a: &Attribute) -> usize {
 impl Arena {
     pub(crate) fn new(keep_all: bool) -> Self {
         let mut a = Arena {
-            nodes: Vec::new(),
+            // The envelope at once: no growth, so no copy (DESIGN §7.2).
+            nodes: Vec::with_capacity(NODES_ENVELOPE),
             charges: Charges::default(),
             cmp: 0,
             over: Cell::new(None),
@@ -225,6 +257,9 @@ impl Arena {
             void: NONE,
             empty: QualName::new(None, ns!(), LocalName::from("")),
             quirks: QuirksMode::NoQuirks,
+            runs: 0,
+            #[cfg(test)]
+            appends: 0,
             #[cfg(test)]
             checked: None,
         };
@@ -403,6 +438,10 @@ impl Arena {
     /// a loop inside one token (`tree_builder/rules.rs:861–885`), an
     /// append per buffered entry, which the gate can't stop.
     fn append_text(&mut self, p: u32, before: u32, t: StrTendril) {
+        #[cfg(test)]
+        {
+            self.appends += 1;
+        }
         if self.over().is_some() {
             return;
         }
@@ -737,12 +776,20 @@ impl TreeSink for Arena {
     }
 }
 
-/// The tokenizer's sink: the tree builder behind a per-token gate.
+/// The tokenizer's sink: the tree builder behind a per-token gate. The
+/// builder is in a cell: the tokenizer's CDATA question (`&self`) forwards
+/// the run held first.
 pub struct Gate {
-    pub tb: TreeBuilder<u32, Arena>,
+    tb: RefCell<TreeBuilder<u32, Arena>>,
     /// A lexical token completed (not an error notification) since this
     /// was last cleared.
     made: bool,
+    /// Characters held since the last other token, with the first's line:
+    /// forwarded as one token, a run.
+    run: RefCell<Option<(StrTendril, u64)>>,
+    /// Runs forwarded since the last tag or comment, and the most.
+    runs: Cell<usize>,
+    most: Cell<usize>,
 }
 
 /// ⌈log₂(n + 1)⌉: n's bit length.
@@ -788,10 +835,59 @@ impl Tracer for Same<'_> {
 }
 
 impl Gate {
+    pub(crate) fn new(arena: Arena, opts: TreeBuilderOpts) -> Self {
+        Gate {
+            tb: RefCell::new(TreeBuilder::new(arena, opts)),
+            made: false,
+            run: RefCell::new(None),
+            runs: Cell::new(0),
+            most: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn arena(&mut self) -> &mut Arena {
+        &mut self.tb.get_mut().sink
+    }
+
+    /// The arena built, with the most runs it was fed between tags.
+    pub(crate) fn into_arena(self) -> Arena {
+        let mut a = self.tb.into_inner().sink;
+        a.runs = self.most.get();
+        a
+    }
+
+    /// Characters, held: onto the run (its buffer extended in place when
+    /// they follow it in the same piece, else copied, doubling), or a run
+    /// begun.
+    fn hold(&mut self, t: StrTendril, line: u64) {
+        match self.run.get_mut() {
+            Some((held, _)) => held.push_tendril(&t),
+            run => *run = Some((t, line)),
+        }
+    }
+
+    /// The run held, forwarded as one character token, unless it is past
+    /// [`HTML_RUNS_MAX`] since the last tag or comment (poisoned instead).
+    /// Characters change no tokenizer state (only tags do), so the
+    /// builder's answer is `Continue`.
+    fn flush(&self) {
+        let Some((text, line)) = self.run.borrow_mut().take() else { return };
+        let mut tb = self.tb.borrow_mut();
+        let runs = self.runs.get() + 1;
+        self.runs.set(runs);
+        self.most.set(self.most.get().max(runs));
+        if runs > HTML_RUNS_MAX {
+            tb.sink.poison(Over::Runs(runs));
+            return;
+        }
+        let _ = tb.process_token(Token::CharacterTokens(text), line);
+    }
+
     /// The comparisons formatting tag `t` may cost, debited before it is
     /// forwarded: false (poisoned) if over [`HTML_CMP_MAX`].
     fn debit(&mut self, t: &Tag) -> bool {
-        let arena = &self.tb.sink;
+        let tb = self.tb.get_mut();
+        let arena = &tb.sink;
         // The listing, before it is made: the document, open elements,
         // active formatting entries (markers too) and three more.
         let mut cmp = arena.cmp.saturating_add(4 + 3 * arena.charges.nodes as u64);
@@ -799,10 +895,10 @@ impl Gate {
             let m = t.attrs.iter().map(|a| a.name.local.len()).max().unwrap_or(0);
             let bytes = t.attrs.iter().map(|a| (a.name.local.len() + a.value.len()) as u64).sum();
             let same = Same { arena, name: &t.name, tag: sort_cost(t.attrs.len(), m), n: t.attrs.len() as u64, bytes, cost: Cell::new(0) };
-            self.tb.trace_handles(&same);
+            tb.trace_handles(&same);
             cmp = cmp.saturating_add(same.cost.get());
         }
-        let arena = &mut self.tb.sink;
+        let arena = &mut tb.sink;
         arena.cmp = cmp;
         if cmp > HTML_CMP_MAX {
             arena.poison(Over::Cmp);
@@ -816,37 +912,59 @@ impl TokenSink for Gate {
     type Handle = u32;
 
     fn process_token(&mut self, token: Token, line_number: u64) -> TokenSinkResult<u32> {
-        if self.tb.sink.over().is_some() {
+        if self.arena().over().is_some() {
             return TokenSinkResult::Continue;
         }
         if !matches!(token, Token::ParseError(_)) {
             self.made = true;
         }
+        // Characters wait for the next other token: every token, an error
+        // too, reaches the builder in the order it was made.
+        let token = match token {
+            Token::CharacterTokens(t) => {
+                self.hold(t, line_number);
+                return TokenSinkResult::Continue;
+            }
+            t => t,
+        };
+        self.flush();
+        if self.arena().over().is_some() {
+            return TokenSinkResult::Continue;
+        }
+        if matches!(token, Token::TagToken(_) | Token::CommentToken(_)) {
+            self.runs.set(0);
+        }
         if let Token::TagToken(t) = &token
             && t.kind == TagKind::StartTag
         {
             if t.attrs.len() > HTML_TAG_ATTRS_MAX {
-                self.tb.sink.poison(Over::TagAttrs(t.attrs.len()));
+                self.arena().poison(Over::TagAttrs(t.attrs.len()));
                 return TokenSinkResult::Continue;
             }
             if formatting(&t.name) && !self.debit(t) {
                 return TokenSinkResult::Continue;
             }
         }
-        self.tb.process_token(token, line_number)
+        self.tb.get_mut().process_token(token, line_number)
     }
 
     /// The builder's end pops its open elements, each a `pop` the arena
     /// ignores (as RcDom does): forwarded while unpoisoned all the same,
-    /// so no other sink's end is ever skipped (no test can tell).
+    /// so no other sink's end is ever skipped (no test can tell). The run
+    /// is gone by now: the tokenizer's end sends its EOF token first.
     fn end(&mut self) {
-        if self.tb.sink.over().is_none() {
-            self.tb.end();
+        let tb = self.tb.get_mut();
+        if tb.sink.over().is_none() {
+            tb.end();
         }
     }
 
+    /// The run held first: characters may make or pop elements (a
+    /// reconstruction, implied elements), and the answer is the builder's
+    /// after them.
     fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
-        self.tb.adjusted_current_node_present_but_not_in_html_namespace()
+        self.flush();
+        self.tb.borrow().adjusted_current_node_present_but_not_in_html_namespace()
     }
 }
 
@@ -883,8 +1001,12 @@ pub(crate) fn parse_into(arena: Arena, text: &str, mut piece: impl FnMut() -> us
         arena.poison(Over::Large(text.len()));
         return arena;
     }
+    if text.as_bytes().contains(&0) {
+        arena.poison(Over::Nul);
+        return arena;
+    }
     let (tok_opts, tb_opts) = opts();
-    let mut tok = Tokenizer::new(Gate { tb: TreeBuilder::new(arena, tb_opts), made: false }, tok_opts);
+    let mut tok = Tokenizer::new(Gate::new(arena, tb_opts), tok_opts);
     let mut queue = BufferQueue::default();
     let (mut pending, mut pending_bytes) = (0usize, 0usize);
     let mut at = 0;
@@ -894,8 +1016,8 @@ pub(crate) fn parse_into(arena: Arena, text: &str, mut piece: impl FnMut() -> us
         tok.sink.made = false;
         queue.push_back(StrTendril::from_slice(p));
         while let TokenizerResult::Script(_) = tok.feed(&mut queue) {}
-        if tok.sink.tb.sink.over().is_some() {
-            return tok.sink.tb.sink;
+        if tok.sink.arena().over().is_some() {
+            return tok.sink.into_arena();
         }
         // A tag held across pieces: what may start its attributes, since
         // a completed token (an error notification completes nothing).
@@ -905,14 +1027,14 @@ pub(crate) fn parse_into(arena: Arena, text: &str, mut piece: impl FnMut() -> us
         pending += starts(p);
         pending_bytes += p.len();
         if pending > PENDING_MAX || pending.saturating_mul(pending_bytes) > PENDING_WORK_MAX {
-            tok.sink.tb.sink.poison(Over::Pending(pending));
-            return tok.sink.tb.sink;
+            tok.sink.arena().poison(Over::Pending(pending));
+            return tok.sink.into_arena();
         }
         at = end;
     }
     while let TokenizerResult::Script(_) = tok.feed(&mut queue) {}
     tok.end();
-    tok.sink.tb.sink
+    tok.sink.into_arena()
 }
 
 /// `text` built into an arena, [`PIECE`] at a time.
@@ -920,46 +1042,98 @@ pub fn parse(text: &str) -> Arena {
     parse_with(text, false, || PIECE)
 }
 
+/// A block's cost beyond its bytes, at most: an allocator's header and
+/// rounding (glibc: an 8-byte header, 16-byte granularity, 32 bytes at
+/// least; Windows' heaps alike). The witness charges each block so
+/// (`heap::cost`).
+pub const ALLOC: usize = 32;
+
+/// A tendril's buffer beyond its bytes: its header (a count and its
+/// capacity) and its rounding to that header's size.
+const TENDRIL: usize = 32;
+
+/// An interned name's entry (string_cache 0.8.9 `dynamic_set::Entry`: its
+/// string's box, hash, count and next), its string a block of its own.
+const ATOM: usize = 40;
+
+/// The builder's and tokenizer's own structures, the queue and the atom
+/// set's buckets (made at the first name interned).
+const BASE: usize = 128 << 10;
+
+/// The decoded bytes of a source of `len` bytes, at most: a NUL refused,
+/// only character references grow what they decode to, the most 6 bytes
+/// from 5 (`&nGt;`, `&nLt;`; every named and numeric reference is tested).
+pub fn decoded(len: usize) -> usize {
+    len + len.div_ceil(5)
+}
+
 /// The heap [`parse`] may hold for a source of `len` bytes (≤
-/// [`RENDER_MAX`]), reserved before it starts (DESIGN §7.2 *Memory*):
-/// - **the arena at the tail envelope:** a poisoned token may still make
-///   ≤ |AFE| + 32 + c elements but no text (a text node is made only once
-///   admitted, and none is kept once poisoned), so ≤
-///   2·[`HTML_NODES_MAX`] + 32 + c nodes in a vector grown by doubling;
-///   attribute records ≤ 3·those charged + 64·[`HTML_TAG_ATTRS_MAX`]
-///   (each clone's two copies), each the larger
-///   of the arena's and the builder's, with a merge target's name set;
-///   their bytes, charged, three times;
-/// - **the builder:** the open elements and the active formatting list,
-///   an entry and its tag per node;
-/// - **the tokenizer:** its held token, ≤ the bytes fed since its last,
-///   decoded to ≤ 3·len in buffers grown by doubling; ≤ [`PENDING_MAX`] +
-///   [`PIECE`] attribute records (a piece of overshoot past the check),
-///   in a vector grown by doubling; the piece queued;
-/// - **pending table text:** ≤ one entry per source byte (a vector grown
-///   by doubling) and its text;
-/// - **text** ≤ 3·len, grown by doubling;
-/// - **a comparison:** two cloned vectors of ≤ [`HTML_TAG_ATTRS_MAX`]
+/// [`RENDER_MAX`]), reserved before it starts (DESIGN §7.2 *Memory*).
+/// Each holder at the most it holds at once: a block [`ALLOC`] more, a
+/// vector that doubles three times its entries (a block twice what it
+/// holds, and its old block while it is copied). c is the attribute
+/// records charged, ≤ [`HTML_ATTRS_MAX`] / [`ATTR_COST`].
+/// - **Nodes:** the arena's vector, made at [`NODES_ENVELOPE`]; each
+///   element boxed, with its attribute vector's block; a text node's
+///   buffer's block (no text node is made once poisoned, so ≤
+///   [`HTML_NODES_MAX`] + 1).
+/// - **Attribute records,** ≤ 3c + 64·[`HTML_TAG_ATTRS_MAX`], at the
+///   larger of the arena's and html5ever's: the arena's and the active
+///   formatting list's copies (each charged: ≤ c), the poisoned tail's
+///   clones (two copies each of the list's, ≤ c/2 of them, and of the
+///   adoption agency's 32), and a merge target's vector doubling (two more
+///   per merged one, merged ones ≤ c less the list's pairs).
+/// - **Merge name sets:** a name per attribute merged or begun with (two
+///   targets, ≤ 256 each), in hash tables at most 7/8 full and doubling,
+///   the old table with the new: 24/7 entries a name.
+/// - **Interned names:** a name of 8 bytes or more that html5ever doesn't
+///   know is an entry and a string, two blocks: one per attribute charged
+///   (≥ [`ATTR_COST`] + 8 bytes each), held ([`PENDING_MAX`] + [`PIECE`])
+///   or element (one per node charged; clones share theirs).
+/// - **Value buffers:** a block each, per attribute charged or held.
+/// - **The builder:** the active formatting list (an entry per formatting
+///   element or marker made: ≤ [`HTML_NODES_MAX`] + 64, the tail's
+///   replacing theirs), each with its tag's attribute vector's block; the
+///   open elements (≤ the list and 2·[`HTML_DEPTH_MAX`] + 64), an id each.
+/// - **The tokenizer's held tag:** ≤ [`PENDING_MAX`] + [`PIECE`]
+///   attributes (a piece's overshoot past the check).
+/// - **Pending table text:** ≤ [`HTML_RUNS_MAX`] entries, a block each.
+/// - **A comparison:** two cloned vectors of ≤ [`HTML_TAG_ATTRS_MAX`]
 ///   attributes and the sort's scratch.
+/// - **The source:** the queue's pieces, a buffer each.
+/// - **Decoded bytes,** D = [`decoded`]: each is in its first buffer (a
+///   token's, a run's, a value's, an interned name), in at most one copy
+///   (a text node's, as text merges into it) and in at most one of the
+///   tokenizer's reused buffers (a tag's or an attribute's name, its
+///   temporary buffer), so 3·D held, in buffers ≤ twice that, and one
+///   buffer's old block while it grows (≤ D): 7·D.
 pub fn reserve(len: usize) -> usize {
-    let nodes = 2 * HTML_NODES_MAX + 64;
-    let node = 2 * size_of::<Node>() + size_of::<Elem>() + 16;
-    let records = 3 * (HTML_ATTRS_MAX / ATTR_COST) + 64 * HTML_TAG_ATTRS_MAX;
-    let record = size_of::<Attr>().max(size_of::<Attribute>()) + size_of::<QualName>() + 16;
-    let arena = nodes * node + records * record + 3 * HTML_ATTRS_MAX;
-    let builder = nodes * (size_of::<Tag>() + 2 * size_of::<u32>() + 16);
-    let tokenizer = 6 * len + 2 * (PENDING_MAX + PIECE) * size_of::<Attribute>() + 2 * PIECE;
-    let table = 2 * len * (size_of::<StrTendril>() + 8) + 6 * len;
-    let text = 6 * len;
+    let c = HTML_ATTRS_MAX / ATTR_COST;
+    let held = PENDING_MAX + PIECE;
+    let afe = HTML_NODES_MAX + 64;
+    let nodes = NODES_ENVELOPE * size_of::<Node>()
+        + ALLOC
+        + NODES_ENVELOPE * (size_of::<Elem>() + 2 * ALLOC)
+        + (HTML_NODES_MAX + 1) * (TENDRIL + ALLOC);
+    let records = (3 * c + 64 * HTML_TAG_ATTRS_MAX) * size_of::<Attr>().max(size_of::<Attribute>());
+    let names = (c + 2 * HTML_TAG_ATTRS_MAX) * (size_of::<QualName>() + 1) * 24 / 7 + 4 * ALLOC;
+    let atoms = (HTML_ATTRS_MAX / (ATTR_COST + 8) + held + HTML_NODES_MAX + 1) * (ATOM + 2 * ALLOC);
+    let values = (c + held) * (TENDRIL + ALLOC);
+    let builder = afe * (3 * (size_of::<Tag>() + 8) + ALLOC) + 3 * (afe + 2 * HTML_DEPTH_MAX + 64) * size_of::<u32>();
+    let tag = 3 * held * size_of::<Attribute>();
+    let table = HTML_RUNS_MAX * (3 * (size_of::<StrTendril>() + 8) + TENDRIL + ALLOC);
     let compare = 4 * HTML_TAG_ATTRS_MAX * size_of::<Attribute>();
-    arena + builder + tokenizer + table + text + compare
+    let source = len + (len / PIECE + 1) * (TENDRIL + ALLOC);
+    let text = 7 * decoded(len);
+    nodes + records + names + atoms + values + builder + tag + table + compare + source + text + BASE
 }
 
 /// `synaps-desktop --html-survival [--piece N] FILE`: `FILE` built into
 /// the counting tree in this build (`panic = "abort"`), fed `N` bytes a
-/// piece (else [`PIECE`]). Prints `tree NODES depth D attrs A made M ms
-/// T` or `source OVER made M ms T` (M: the nodes the arena made) and exits
-/// 0; an error is 2; a crash is the
+/// piece (else [`PIECE`]). Prints `tree NODES depth D attrs A made M runs
+/// R charged C ms T` or `source OVER made M runs R charged C ms T` (M: the
+/// nodes the arena made; R: the most runs between tags; C: the attribute
+/// bytes charged) and exits 0; an error is 2; a crash is the
 /// process's (`scripts/html-survival.py`).
 pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     const USAGE: &str = "usage: synaps-desktop --html-survival [--piece N] FILE";
@@ -995,11 +1169,12 @@ pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     let t = std::time::Instant::now();
     let arena = parse_with(&text, false, || piece);
     let ms = t.elapsed().as_millis();
+    let tail = format!("made {} runs {} charged {} ms {ms}", arena.nodes.len(), arena.runs, arena.charges.attrs);
     match arena.over() {
-        Some(o) => println!("source {o:?} made {} ms {ms}", arena.nodes.len()),
+        Some(o) => println!("source {o:?} {tail}"),
         None => {
             let l = arena.live();
-            println!("tree {} depth {} attrs {} made {} ms {ms}", l.nodes, l.depth, l.attrs, arena.nodes.len());
+            println!("tree {} depth {} attrs {} {tail}", l.nodes, l.depth, l.attrs);
         }
     }
     0

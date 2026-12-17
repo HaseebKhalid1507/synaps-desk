@@ -23,7 +23,10 @@ answer (`tree …` or `source OVER`):
   it). The slowest are reported;
 - **the tail:** the nodes the arena made (`made M`) within the node
   envelope, 2·HTML_NODES_MAX + 64, however the parse ended (a refused
-  table text flush at the depth cap among the shapes).
+  table text flush at the depth cap among the shapes);
+- **runs:** the most runs of text forwarded between two tags or comments
+  (`runs R`) at most HTML_RUNS_MAX + 1 (the one over refused unforwarded),
+  with table text interrupted by errors and doctypes among the shapes.
 """
 
 import pathlib
@@ -35,6 +38,7 @@ RENDER_MAX = 1 << 20
 TAG_ATTRS_MAX = 256
 CEILING_MS = 1000
 NODES_ENVELOPE = 2 * 16384 + 64
+RUNS_MAX = 16384
 PIECES = [4096, 1, 61]
 
 
@@ -90,6 +94,13 @@ def inputs():
         "long-comment": "<!--" + "c" * (RENDER_MAX - 16) + "-->",
         "one-letter-attrs": "<a" + " b" * 12000 + ">",
         "nul-text": mib("\0"),
+        # Table text interrupted without a flush: errors, doctypes; the
+        # cap reached, and runs reset by tags under it.
+        "table-errors": mib("x<1 ", "<table>"),
+        "table-doctypes": mib("x<!doctype a>", "<table>"),
+        "table-errors-tags": mib("x<1 " * 1000 + "<b>", "<table>"),
+        "table-references": mib("&nGt;", "<table>"),
+        "table-one-run": "<table>" + "x" * (RENDER_MAX - 16),
         "words": mib("words and words "),
     }
     # Every reproducer of Shady's #184 review, at about 1 MiB.
@@ -112,7 +123,8 @@ def run(binary, path, piece):
     ok = p.returncode == 0 and (line.startswith("tree ") or line.startswith("source "))
     ms = int(line.rsplit(" ", 1)[1]) if ok else None
     made = int(line.split(" made ", 1)[1].split()[0]) if ok else None
-    return ok, line or p.stderr.strip()[-300:], p.returncode, ms, made
+    runs = int(line.split(" runs ", 1)[1].split()[0]) if ok else None
+    return ok, line or p.stderr.strip()[-300:], p.returncode, ms, made, runs
 
 
 def main():
@@ -132,7 +144,7 @@ def main():
             files.append(f)
         for f in files:
             for piece in PIECES if f.parent != root / "fuzz/markdown/corpus" else [4096, 1]:
-                ok, line, code, ms, made = run(binary, f, piece)
+                ok, line, code, ms, made, runs = run(binary, f, piece)
                 n += 1
                 if not ok:
                     bad.append(f"{f.name} --piece {piece}: exit {code}: {line}")
@@ -142,6 +154,8 @@ def main():
                     bad.append(f"{f.name} --piece {piece}: {ms} ms > {CEILING_MS} ms: {line}")
                 if made > NODES_ENVELOPE:
                     bad.append(f"{f.name} --piece {piece}: made {made} > {NODES_ENVELOPE}: {line}")
+                if runs > RUNS_MAX + 1:
+                    bad.append(f"{f.name} --piece {piece}: runs {runs} > {RUNS_MAX + 1}: {line}")
     times.sort(reverse=True)
     print(f"HTML-SURVIVAL: {n} runs, {len(bad)} bad; the slowest:")
     for ms, name, piece, line in times[:12]:
