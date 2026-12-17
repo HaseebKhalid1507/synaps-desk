@@ -416,9 +416,7 @@ fn image_source(b: &Value, given: Option<&ImageBody>) -> Option<ImageSource> {
     Some(match field("type") {
         Some("base64") => match field("data") {
             Some(d) => {
-                // Red: the reader's bodies not taken yet.
-                let _ = given;
-                let (data, hash) = match None::<&ImageBody> {
+                let (data, hash) = match given.filter(|g| g.is(d)) {
                     Some(g) => (g.data.clone(), g.hash),
                     None => {
                         IMAGE_BYTES.with(|n| n.set(n.get() + d.len() as u64));
@@ -1716,8 +1714,8 @@ impl Transcript {
         self.pending_prompts = a.pending_prompts.clone();
         // The client's reader hashed it (off the UI thread), else here.
         self.mirror = crate::history::HistoryMirror::default();
-        self.mirror.replaced_hashed(messages.all(), None, a.hashed.as_ref());
-        self.given(a.hashed.clone());
+        let taken = self.mirror.replaced_hashed(messages.all(), None, a.hashed.as_ref());
+        self.given(a.hashed.clone().filter(|_| taken));
         self.queued.clone_from(&a.conversation.queued_message);
         self.fold_with_notes(messages, notes, &mut reuse);
         self.given(None);
@@ -1801,17 +1799,16 @@ impl Transcript {
                 if base_len != self.history_len {
                     return Err(TranscriptError::OutOfSync { have: self.history_len, base_len });
                 }
-                // Red: taken whatever the mirror did.
-                self.mirror.append_hashed(messages.all(), hashed.as_ref());
-                self.given(hashed);
+                let taken = self.mirror.append_hashed(messages.all(), hashed.as_ref());
+                self.given(hashed.filter(|_| taken));
                 self.rebuild(|t| t.append_history(messages));
             }
             None => {
                 // The history asked for again: one that still disagrees with
                 // the digest on the hash alone is trusted by its length, as
                 // the client's mirror does.
-                self.mirror.replaced_hashed(messages.all(), self.digest.as_ref(), hashed.as_ref());
-                self.given(hashed);
+                let taken = self.mirror.replaced_hashed(messages.all(), self.digest.as_ref(), hashed.as_ref());
+                self.given(hashed.filter(|_| taken));
                 self.swap_pending = false;
                 self.resyncing = false;
                 self.rebuild(|t| t.replace_history(messages));
@@ -2133,9 +2130,13 @@ impl Transcript {
     /// message being folded: while the fold takes ([`Transcript::lent`]),
     /// moved there from the message once it is folded; else copied.
     fn push_lent(&mut self, kind: ItemKind, s: &str, at: Lent, reuse: &mut Reuse) -> usize {
-        // Red: copied, whatever the fold.
-        let _ = at;
-        self.push(kind, copied(s.to_string()), None, false, reuse)
+        let text = if self.lent.is_some() { String::new() } else { copied(s.to_string()) };
+        let ix = self.push(kind, text, None, false, reuse);
+        let id = self.items[ix].id;
+        if let Some(lent) = self.lent.as_mut() {
+            lent.push((id, at));
+        }
+        ix
     }
 
     /// Message `m`, folded: the strings it lent its rows moved to them.
