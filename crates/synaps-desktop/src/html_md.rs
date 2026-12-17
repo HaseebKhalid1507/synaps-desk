@@ -103,9 +103,13 @@ pub fn convert(a: &Arena) -> Result<String, Refused> {
 /// kind and nesting, a leaf's text as it should read back with its inline
 /// kinds (the round-trip gate's side of the comparison).
 pub(crate) fn convert_with(a: &Arena, model: bool) -> Result<(String, Vec<String>), Refused> {
-    // Red: not written yet.
-    let _ = (a, model);
-    Ok((String::new(), Vec::new()))
+    if let Some(o) = a.over() {
+        return Err(Refused::Over(o));
+    }
+    let mut c = Conv { a, w: Writer::new(model), lead: Line::new(Mode::Flow, model), cell: None, strong: 0, em: 0, link: false, flat: 0 };
+    c.walk(0).and_then(|()| c.end_leaf()).map_err(|Long| Refused::Long)?;
+    let model = c.w.model.take().unwrap_or_default();
+    Ok((c.w.out, model))
 }
 
 // ── what an element is ─────────────────────────────────────────────
