@@ -1,6 +1,8 @@
 //! The work budget ([`super::Work`]): a reservation before a job, given
 //! back after; refused past the cap; one background job at a time, in
-//! order; queued jobs no longer wanted dropped before they start.
+//! order; queued jobs no longer wanted dropped before they start. A guard
+//! given back when dropped, on whatever thread; exchanged at once; the
+//! aggregate never past the cap with guards on many threads.
 
 use super::*;
 
@@ -106,4 +108,74 @@ fn a_waiting_job_asked_again_reserves_the_latest() {
     w.done(&"tones", j);
     w.release(held);
     assert_eq!(w.held(), 0);
+}
+
+/// A guard holds its reservation until it is dropped, on whatever thread
+/// drops it; it is exchanged at once, never past the cap beside what else
+/// is held, and one refused leaves it as it was.
+#[test]
+fn a_guard_is_given_back_when_dropped_wherever_that_is() {
+    let mut w: Work<u32> = Work::with_cap(100);
+    let mut g = w.guard(60).expect("fits");
+    assert_eq!((w.held(), g.bytes()), (60, 60));
+    assert!(w.guard(41).is_none(), "past the cap: refused");
+    assert_eq!((w.refused, w.held()), (1, 60));
+    let other = w.reserve(30).expect("fits beside it");
+    assert!(!g.exchange(71), "past the cap beside the other's 30");
+    assert_eq!((w.held(), g.bytes()), (90, 60), "as it was");
+    assert!(g.exchange(70), "exactly the room");
+    assert_eq!((w.held(), w.peak()), (100, 100));
+    assert!(g.exchange(5), "less always fits");
+    assert_eq!((w.held(), g.bytes()), (35, 5));
+    assert!(w.hold(65, 1).is_none() && w.hold(65, 0).is_some_and(|j| j.bytes() == 65), "a hold, with room for what follows");
+    assert_eq!(w.held(), 100);
+    std::thread::spawn(move || drop(g)).join().expect("dropped there");
+    assert_eq!(w.held(), 95, "given back on the thread that dropped it");
+    w.release(other);
+    assert_eq!(w.held(), 65);
+    let g = w.guard(35).expect("the rest");
+    assert!(w.reserve(1).is_none());
+    drop(g);
+    assert_eq!((w.held(), w.peak()), (65, 100));
+}
+
+/// Guards on many threads at once, each exchanged up and down and dropped
+/// there, while this thread reserves and gives back beside them: what the
+/// budget holds never passes its cap, and once all are dropped nothing is
+/// held.
+#[test]
+fn the_aggregate_holds_with_guards_on_many_threads() {
+    const CAP: usize = 1000;
+    let mut w: Work<u32> = Work::with_cap(CAP);
+    let guards: Vec<Guard> = (0..8).map(|_| w.guard(10).expect("fits")).collect();
+    let workers: Vec<_> = guards
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut g)| {
+            std::thread::spawn(move || {
+                let mut took = 0;
+                for n in 0..20_000usize {
+                    let want = (n * 7919 + i * 104_729) % 400;
+                    if g.exchange(want) {
+                        took += 1;
+                        assert_eq!(g.bytes(), want);
+                    }
+                }
+                drop(g);
+                took
+            })
+        })
+        .collect();
+    let mut mine = 0;
+    for n in 0..20_000usize {
+        if let Some(j) = w.reserve(n % 300) {
+            mine += 1;
+            assert!(w.held() <= CAP);
+            w.release(j);
+        }
+    }
+    let took: usize = workers.into_iter().map(|t| t.join().expect("a worker")).sum();
+    assert!(took > 0 && mine > 0, "{took} exchanges, {mine} reservations");
+    assert!(w.peak() <= CAP, "{} held at once", w.peak());
+    assert_eq!(w.held(), 0, "all given back");
 }

@@ -29,6 +29,24 @@ impl Job {
     }
 }
 
+/// Red (slice 3's tests first): a guard in name only. Never exchanged,
+/// never given back.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct Guard {
+    bytes: usize,
+}
+
+impl Guard {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn exchange(&mut self, _bytes: usize) -> bool {
+        false
+    }
+}
+
 /// The window's work budget and its queue of background jobs, by key
 /// (`K`: what the job is for, so a queued one can be cancelled).
 #[derive(Debug)]
@@ -78,6 +96,21 @@ impl<K: PartialEq + Clone> Work<K> {
         self.held += bytes;
         self.peak = self.peak.max(self.held);
         Some(Job { bytes })
+    }
+
+    /// Red: [`Work::reserve`] as a [`Guard`].
+    pub(crate) fn guard(&mut self, bytes: usize) -> Option<Guard> {
+        self.reserve(bytes).map(|j| Guard { bytes: j.bytes })
+    }
+
+    /// Red: nothing watched.
+    #[cfg(test)]
+    pub(crate) fn watch(&self, _account: usize, _n: usize) {}
+
+    /// Red: nothing seen.
+    #[cfg(test)]
+    pub(crate) fn seen(&self) -> Vec<(isize, usize)> {
+        Vec::new()
     }
 
     /// `bytes` a job's input owns from the moment it's taken (a

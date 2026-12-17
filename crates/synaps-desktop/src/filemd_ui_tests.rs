@@ -20,15 +20,15 @@ use crate::demo::{CWD, SID};
 use crate::filemd::{self, NotRendered};
 use crate::tabs::FileMode;
 
-type Window = (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_client::Event>);
+pub(super) type Window = (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_client::Event>);
 
-fn demo(cx: &mut TestAppContext) -> Window {
+pub(super) fn demo(cx: &mut TestAppContext) -> Window {
     open(cx, SID, 2400.)
 }
 
 /// The session's call `id` of `tool` on `name` (under the demo's folder)
 /// with `input` beside its path, and its result: the path.
-fn call(
+pub(super) fn call(
     cx: &mut TestAppContext,
     view: &Entity<AppView>,
     tool: &str,
@@ -53,7 +53,7 @@ fn call(
 
 /// The session's history gains a read of `name` (`input` beside its path)
 /// and its result `content`: the path.
-fn read(
+pub(super) fn read(
     cx: &mut TestAppContext,
     w: AnyWindowHandle,
     view: &Entity<AppView>,
@@ -79,12 +79,12 @@ fn read(
 }
 
 /// The session writes `text` to `name`: its path.
-fn wrote(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, text: &str) -> String {
+pub(super) fn wrote(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, text: &str) -> String {
     call(cx, view, "write", name, id, json!({"content": text}), "ok")
 }
 
 /// `raw` opened (a left click's tab, or `own`), drawn: its tab's id.
-fn show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, raw: &str, own: bool) -> u64 {
+pub(super) fn show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, raw: &str, own: bool) -> u64 {
     let tab = view.update(cx, |v, cx| {
         assert!(v.open_file(SID, raw, own, None, cx), "the session's files are here");
         v.model.tabs.visible().map(|t| t.id).expect("the file tab")
@@ -95,7 +95,7 @@ fn show(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, raw
 
 /// Until no file tab's job (a plan, a parse, highlighting) is queued or
 /// running.
-fn done(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+pub(super) fn done(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     for _ in 0..40 {
         cx.run_until_parked();
         settle(cx, w, 8);
@@ -111,7 +111,7 @@ fn done(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
 }
 
 /// What the tab on screen says: its mode drawn, its caption, its lines.
-fn words(cx: &mut TestAppContext, view: &Entity<AppView>) -> (FileMode, String, Vec<String>) {
+pub(super) fn words(cx: &mut TestAppContext, view: &Entity<AppView>) -> (FileMode, String, Vec<String>) {
     view.update(cx, |v, _| {
         let t = v.model.tabs.visible().cloned().expect("a tab");
         let w = v.file_words(t.id, t.file.as_ref().expect("a file tab"));
@@ -120,7 +120,7 @@ fn words(cx: &mut TestAppContext, view: &Entity<AppView>) -> (FileMode, String, 
 }
 
 /// Tab `tab`'s rendered view: its source and what it renders.
-fn rendered(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> Option<(String, String)> {
+pub(super) fn rendered(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> Option<(String, String)> {
     view.read_with(cx, |v, cx| {
         let t = v.md_view(tab)?;
         let r = t.read(cx).rendered_text();
@@ -128,7 +128,7 @@ fn rendered(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> Option
     })
 }
 
-fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
+pub(super) fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
     let at = bounds(cx, w, sel.into()).unwrap_or_else(|| panic!("{sel} drawn")).center();
     let mut vcx = VisualTestContext::from_window(w, cx);
     vcx.simulate_click(at, Modifiers::default());
@@ -136,11 +136,11 @@ fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
     settle(cx, w, 8);
 }
 
-fn mode(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> FileMode {
+pub(super) fn mode(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) -> FileMode {
     view.read_with(cx, |v, _| v.model.tabs.iter().find(|t| t.id == tab).and_then(|t| t.file.as_ref()).map(|f| f.mode)).expect("its tab")
 }
 
-const GUIDE: &str = "# Guide\n\nSome **bold** text and a [link](https://example.com).\n\n- one\n- two\n";
+pub(super) const GUIDE: &str = "# Guide\n\nSome **bold** text and a [link](https://example.com).\n\n- one\n- two\n";
 
 /// A complete Markdown file opens Rendered: its view, drawn, renders it
 /// (no `#`, no `**`), and no Source rows are drawn. Source shows its
@@ -397,14 +397,14 @@ fn a_late_plan_lands_on_nothing(cx: &mut TestAppContext) {
 }
 
 /// A frame, the window's jobs not run (no parking).
-fn frame(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+pub(super) fn frame(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     view.update(cx, |_, cx| cx.notify());
     let _ = cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx));
 }
 
 /// Tab `raw` opened (a test draws a window as its update ends), its jobs
 /// run one task at a time, until its view is in `state`.
-fn until(cx: &mut TestAppContext, view: &Entity<AppView>, raw: &str, state: &str) -> u64 {
+pub(super) fn until(cx: &mut TestAppContext, view: &Entity<AppView>, raw: &str, state: &str) -> u64 {
     let tab = view.update(cx, |v, cx| {
         assert!(v.open_file(SID, raw, false, None, cx));
         v.model.tabs.visible().map(|t| t.id).expect("the tab")

@@ -62,6 +62,17 @@ pub(crate) fn markdown(path: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.iter().any(|m| ext.eq_ignore_ascii_case(m)))
 }
 
+/// Red: whether `path` names a file that may be Rendered (Markdown only).
+pub(crate) fn rendered(path: &str) -> bool {
+    markdown(path)
+}
+
+/// Red: what a phase off the UI thread made, and its reservation.
+pub(crate) struct Landed<T> {
+    pub(crate) made: T,
+    pub(crate) guard: crate::work::Guard,
+}
+
 /// The mode a file tab of `path` opens in: a Markdown file's the one last
 /// chosen for one (`chosen`), else Rendered; any other's Source.
 pub(crate) fn mode_for(path: &str, chosen: Option<FileMode>) -> FileMode {
@@ -79,6 +90,9 @@ pub(crate) enum NotRendered {
     Large,
     /// Its plan's: over a cap of the render policy, or safe mode.
     Policy(Why),
+    /// Red: an HTML file's tree or conversion.
+    #[allow(dead_code)]
+    Html(crate::html_md::Refused),
     /// No room for its view, or for its job.
     NoRoom,
 }
@@ -91,6 +105,7 @@ impl NotRendered {
             NotRendered::Excerpt => "not rendered: an excerpt of the file; showing the source".into(),
             NotRendered::Large => format!("not rendered: over {}; showing the source", wirefiles::size(RENDER_MAX)),
             NotRendered::Policy(why) => why.words().unwrap_or_default().into(),
+            NotRendered::Html(r) => crate::filehtml::words(r),
             NotRendered::NoRoom => "not rendered: no room for it with the other open files; showing the source".into(),
         }
     }
