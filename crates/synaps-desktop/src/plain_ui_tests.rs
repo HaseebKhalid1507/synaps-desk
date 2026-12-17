@@ -961,7 +961,9 @@ fn a_wide_part_is_held_the_frame_after_its_drawn_then_no_frame_is_asked(cx: &mut
     let (rows, part) =
         (bounds(cx, w, format!("file-rows {tab}")).expect("its rows"), bounds(cx, w, "file-text 601.2".into()).expect("its part"));
     assert!(part.right() >= rows.left() && part.right() <= rows.right() + px(1.), "{part:?}: its end seen in {rows:?}");
-    assert!(settle(cx, w, 8) < 8, "held: no row asks for a frame again");
+    let frames = settle(cx, w, 8);
+    let asked = view.read_with(cx, |v, _| v.file_views.asked(tab));
+    assert_eq!(asked, None, "held: no row says it's drawn wider again ({frames} frames)");
 }
 
 /// R192-08 at the edge: a part only two columns wider than the measured
@@ -992,7 +994,9 @@ fn a_part_just_wider_than_the_measured_row_is_held_too(cx: &mut TestAppContext) 
     let col = part.size.width / LINE_DRAW_MAX as f32;
     let grew = extent(cx, w, &view, tab) - short;
     assert!(grew > px(1.) && grew < col * 4., "the extent grew {grew:?} (a column {col:?})");
-    assert!(settle(cx, w, 8) < 8, "held: no row asks for a frame again");
+    let frames = settle(cx, w, 8);
+    let asked = view.read_with(cx, |v, _| v.file_views.asked(tab));
+    assert_eq!(asked, None, "held: no row says it's drawn wider again ({frames} frames)");
 }
 
 /// Shady #192 R192-06 with this platform's real text system and its

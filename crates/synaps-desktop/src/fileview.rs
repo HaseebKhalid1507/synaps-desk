@@ -189,6 +189,17 @@ pub(crate) struct FileViews {
     pub(crate) ruler: Option<(usize, usize)>,
 }
 
+#[cfg(test)]
+impl FileViews {
+    /// What a row of tab `tab` said last frame it's drawn as, past what
+    /// its list scrolls across (R192-08), and what the tab's extent holds
+    /// (px): `None`, no row said so.
+    pub(crate) fn asked(&self, tab: u64) -> Option<(f32, f32)> {
+        let (key, w) = self.drew.get(&tab)?.get()?;
+        Some((w, self.wide.of(tab, key)))
+    }
+}
+
 /// Where a row's own layout drew a byte, and how wide it drew the row's
 /// text, once it's prepainted ([`Reveal`]).
 type Seen = Rc<Cell<Option<(Point<Pixels>, Pixels)>>>;
