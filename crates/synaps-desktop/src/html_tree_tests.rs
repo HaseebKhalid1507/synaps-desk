@@ -1031,8 +1031,9 @@ fn a_child_moved_before_a_later_sibling_lands_as_rcdoms_does() {
         a.append(&ad, NodeOrText::AppendNode(h));
         ah.push(h);
     }
-    // `c` before `s`, then `s` before `c` (the other way), then onto itself.
-    for (child, sib) in [(0, 2), (2, 0), (1, 1)] {
+    // `c` before `s`, then `s` before `c` (each earlier: lands after),
+    // `s` before `x` (later: lands before), then onto itself.
+    for (child, sib) in [(0, 2), (2, 0), (2, 1), (1, 1)] {
         dom.append_before_sibling(&dh[sib], NodeOrText::AppendNode(dh[child].clone()));
         a.append_before_sibling(&ah[sib], NodeOrText::AppendNode(ah[child]));
         assert_eq!(dump(&a, true), dump_dom(&dom.dom.document), "{child} before {sib}");
@@ -1130,7 +1131,8 @@ fn the_sinks_quiet_calls_answer_as_rcdoms() {
     assert_eq!(a.charges.nodes, 1);
     let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
     let void = a.get_template_contents(&div);
-    assert!((void as usize) < a.nodes.len() && void != div);
+    let n = &a.nodes[void as usize];
+    assert!(matches!(n.data, Data::Document) && n.parent == NONE && void != 0, "a detached node of its own");
     assert_eq!(a.over(), Some(Over::Broken));
     assert_eq!(parse("<p>x").quirks, QuirksMode::Quirks);
     assert_eq!(parse("<!DOCTYPE html><p>x").quirks, QuirksMode::NoQuirks);
@@ -1144,4 +1146,26 @@ fn the_sinks_quiet_calls_answer_as_rcdoms() {
     let mut a = Arena::new(false);
     a.reparent_children(&0, &99);
     assert_eq!(a.over(), Some(Over::Broken));
+}
+
+/// The feed's caps at their last unit: a source of `RENDER_MAX` bytes is
+/// read, one more isn't; a held tag of `PENDING_MAX` attribute starts is
+/// fed on, one more is refused; a held tag whose starts times its bytes
+/// is exactly `PENDING_WORK_MAX` (2048 × 1 MiB) is fed on, one start more
+/// is refused.
+#[test]
+fn the_feeds_caps_are_exact() {
+    assert_eq!(parse(&"x".repeat(RENDER_MAX)).over(), None);
+    assert_eq!(parse(&"x".repeat(RENDER_MAX + 1)).over(), Some(Over::Large(RENDER_MAX + 1)));
+    assert_eq!(parse(&format!("<a{}", " x".repeat(PENDING_MAX))).over(), None);
+    assert_eq!(parse(&format!("<a{}", " x".repeat(PENDING_MAX + 1))).over(), Some(Over::Pending(PENDING_MAX + 1)));
+    let held = |k: usize| {
+        let head = format!("<a{}=\"", (0..k - 1).map(|i| format!(" x{i:04}")).collect::<String>());
+        format!("{head}{}", "v".repeat(RENDER_MAX - head.len()))
+    };
+    let at = held(2048);
+    assert_eq!((at.len(), starts(&at)), (RENDER_MAX, 2048));
+    assert_eq!(2048 * RENDER_MAX, PENDING_WORK_MAX);
+    assert_eq!(parse(&at).over(), None);
+    assert!(matches!(parse(&held(2049)).over(), Some(Over::Pending(2049))));
 }
