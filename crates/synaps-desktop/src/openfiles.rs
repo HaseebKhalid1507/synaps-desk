@@ -366,6 +366,12 @@ impl OpenFiles {
                     look.version = look.doc.as_ref().and_then(crate::wirefiles::doc_version);
                     look.versions = usize::from(look.version.is_some());
                 }
+                // A message's text (a plain-text row's Open in viewer): the
+                // snapshot kept for it.
+                Target::Text(key) => {
+                    look.version = self.wire.text_version(&file.lineage, key);
+                    look.versions = usize::from(look.version.is_some());
+                }
             }
         } else if now == Now::Replaced {
             look.version = self.held.get(&tab).and_then(|h| h.version.clone());

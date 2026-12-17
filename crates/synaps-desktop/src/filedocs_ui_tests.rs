@@ -88,7 +88,7 @@ fn back(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     settle(cx, w, 8);
 }
 
-fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str, button: MouseButton, modifiers: Modifiers) {
+pub(super) fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str, button: MouseButton, modifiers: Modifiers) {
     let position = bounds(cx, w, sel.into()).unwrap_or_else(|| panic!("{sel} drawn")).center();
     let mut vcx = VisualTestContext::from_window(w, cx);
     vcx.simulate_event(MouseMoveEvent { position, pressed_button: None, modifiers });

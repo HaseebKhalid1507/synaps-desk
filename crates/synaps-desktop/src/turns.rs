@@ -2231,21 +2231,13 @@ impl AppView {
 
     /// A row's Markdown drawn as plain text ([`render_policy::Plan::Text`]):
     /// a line saying why over its text as written (none while its plan is
-    /// made), find's matches lit.
-    fn md_as_text(
-        &self,
-        id: u64,
-        why: render_policy::Why,
-        text: &SharedString,
-        p: &Palette,
-        m: &Metrics,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// made), find's matches lit ([`AppView::plain_text`]).
+    fn md_as_text(&self, id: u64, why: render_policy::Why, row: &RowCache, p: &Palette, m: &Metrics, cx: &mut Context<Self>) -> AnyElement {
         let Some(words) = why.words() else {
             return div()
                 .w_full()
                 .debug_selector(move || format!("md-pending {id}"))
-                .child(self.find_lit(id, crate::find::Slot::Body, text.clone(), p))
+                .child(self.plain_text(id, row, p, m, cx))
                 .into_any_element();
         };
         let line =
@@ -2262,7 +2254,67 @@ impl AppView {
                     )
                 },
             );
-        v_flex().w_full().child(line).child(self.find_lit(id, crate::find::Slot::Body, text.clone(), p)).into_any_element()
+        v_flex().w_full().child(line).child(self.plain_text(id, row, p, m, cx)).into_any_element()
+    }
+
+    /// Row `id`'s text drawn as plain text (its Markdown's while pending or
+    /// refused, a row of the plain rows mode, thinking), find's matches
+    /// lit: whole, or its head ([`crate::plain`]) and a line saying what's
+    /// left out, whose Open in viewer shows all of it in the file tab. Find
+    /// reads all of it: its current match past the head is that line's
+    /// (find scrolls to it, and the tab opens at its line).
+    pub(crate) fn plain_text(&self, id: u64, row: &RowCache, p: &Palette, m: &Metrics, cx: &Context<Self>) -> AnyElement {
+        let Some((head, cut)) = row.head.as_ref() else {
+            return self.find_lit(id, crate::find::Slot::Body, row.text.clone(), p);
+        };
+        let marks = self.find_marks(id, crate::find::Slot::Body);
+        let past = marks.iter().any(|(r, current)| *current && r.end > cut.at);
+        let spot = &self.panes.cur.search.spot;
+        let head = crate::find_view::lit_at(head.clone(), &marks, p, Some(spot));
+        let mut words = crate::plain::words(cut);
+        if past {
+            words.push_str(" · find's match is in them");
+        }
+        let open = self.files_session_of().is_some().then(|| {
+            div()
+                .id(("plain-open", id))
+                .debug_selector(move || format!("plain-open {id}"))
+                .flex_none()
+                .cursor_pointer()
+                .child(mono("Open in viewer", m.meta, p.you))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                    this.open_text(id, own, cx);
+                }))
+                .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    if ev.is_middle_click() {
+                        cx.stop_propagation();
+                        this.open_text(id, true, cx);
+                    }
+                }))
+        });
+        let line = h_flex()
+            .relative()
+            .w_full()
+            .flex_wrap()
+            .gap_x(px(8.))
+            .pt(px(4.))
+            .debug_selector(move || format!("plain-more {id}"))
+            .child(mono(words, m.meta, p.dim))
+            .children(open)
+            // Find's current match past the head: this line is where it is.
+            .when(past, |d| {
+                let spot = spot.clone();
+                d.child(
+                    canvas(move |b, _, _| spot.set(Some((f32::from(b.top()), f32::from(b.bottom())))), |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+            });
+        v_flex().w_full().child(head).child(line).into_any_element()
     }
 
     /// Safe mode's Render again: the marker gone, every row's Markdown
@@ -2314,7 +2366,7 @@ impl AppView {
                 let v = if d.kind == Kind::User { v.style(cx.global::<theme::Scheme>().user_text.clone()) } else { v };
                 self.find_catch(d.id, v)
             }
-            Md::Text(why) => self.md_as_text(d.id, why, &row.text, &p, &m, cx),
+            Md::Text(why) => self.md_as_text(d.id, why, row, &p, &m, cx),
         });
         let block: AnyElement = match d.kind {
             Kind::User => {
@@ -2361,7 +2413,7 @@ impl AppView {
                 let body = div().w_full().min_h(min_h).text_px(m.body).line_height(px(m.body_line)).text_color(p.prose);
                 match md {
                     Some(v) => body.child(v).into_any_element(),
-                    None => body.child(self.find_lit(d.id, crate::find::Slot::Body, row.text.clone(), &p)).into_any_element(),
+                    None => body.child(self.plain_text(d.id, row, &p, &m, cx)).into_any_element(),
                 }
             }
             Kind::Note if item.kind == ItemKind::Output => self.render_output(item, row, &p, &m, cx),
@@ -3183,7 +3235,7 @@ impl AppView {
                     .text_px(m.think)
                     .line_height(px(m.think_line))
                     .text_color(p.think)
-                    .child(self.find_lit(id, crate::find::Slot::Body, row.text.clone(), p))
+                    .child(self.plain_text(id, row, p, m, cx))
                     .into_any_element()
             } else {
                 let failed = matches!(st, Some(ToolStatus::Failed | ToolStatus::Denied));
