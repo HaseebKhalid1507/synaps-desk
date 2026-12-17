@@ -1654,7 +1654,9 @@ impl Transcript {
     }
 
     /// [`Transcript::load_attached`], its rows' text taken out of `a`'s
-    /// history, not copied, as [`Transcript::take_hashed`] takes it.
+    /// history, not copied, as [`Transcript::take_hashed`] takes it: as
+    /// destructive (`a` is no longer the snapshot its `hashed` was made
+    /// from, so is never loaded again).
     pub fn take_attached(&mut self, a: &mut Attached) -> Result<(), TranscriptError> {
         let mut messages = std::mem::take(&mut a.conversation.api_messages);
         let r = self.load(a, Messages::Take(&mut messages));
@@ -1775,6 +1777,12 @@ impl Transcript {
     /// there once its message is folded. What reads `update` after reads
     /// no such text (its tool calls, results, images and documents are
     /// left whole).
+    ///
+    /// Destructive: once taken, `update` is no longer the history `hashed`
+    /// was made from (its text is gone), so neither may be replayed, nor
+    /// paired again ([`Hashed`]'s contract). Take an update once, then
+    /// drop it; a caller that needs the history intact reads it
+    /// ([`Transcript::apply_hashed`]).
     pub fn take_hashed(&mut self, update: &mut HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
         let r = match update {
             HistoryUpdate::Append { base_len, messages } => self.fold_update(Some(*base_len), Messages::Take(messages), hashed),

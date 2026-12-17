@@ -39,6 +39,10 @@ pub(crate) struct RowCache {
     pub(crate) id: u64,
     rev: u64,
     pub(crate) text: SharedString,
+    /// Drawn as plain text, its head and where it ends, when it's longer
+    /// than [`crate::plain`]'s caps (made once a revision: a frame never
+    /// scans the text).
+    pub(crate) head: Option<(SharedString, crate::plain::Cut)>,
     /// Tool rows: the tool's name (lower case, as sent) and its colour
     /// role, the one-line argument, the result's first lines and the diff
     /// of a file tool.
@@ -75,6 +79,18 @@ pub(crate) struct RowCache {
 }
 
 impl RowCache {
+    /// What it keeps, roughly (bytes): its strings (its head too), its
+    /// card's; a row's images' sources are its item's (counted there).
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<RowCache>()
+            + self.text.len()
+            + self.head.as_ref().map_or(0, |h| h.0.len())
+            + self.arg.len()
+            + self.result.len()
+            + self.card.bytes()
+            + self.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
+    }
+
     /// Its item is item `id`.
     pub(crate) fn id_is(&self, id: u64) -> bool {
         self.id == id
@@ -248,18 +264,9 @@ impl TabCache {
                 + i.kept_bytes()
                 + i.images.as_deref().map_or(0, |v| v.iter().map(synaps_client::transcript::ImageBlock::bytes).sum())
         };
-        // A row's images' sources are its item's (counted there).
-        let row = |r: &RowCache| {
-            std::mem::size_of::<RowCache>()
-                + r.text.len()
-                + r.arg.len()
-                + r.result.len()
-                + r.card.bytes()
-                + r.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
-        };
         self.transcript.items().iter().map(item).sum::<usize>()
             + self.transcript.len() * ITEM_OVERHEAD
-            + self.rows.iter().map(row).sum::<usize>()
+            + self.rows.iter().map(RowCache::bytes).sum::<usize>()
             + self.disp.len() * (std::mem::size_of::<Disp>() + 32)
             + self.stats.files.bytes()
             + self.stats.subagents.bytes()
@@ -9625,6 +9632,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         id: item.id,
         rev: item.rev,
         text: SharedString::default(),
+        head: None,
         name: SharedString::default(),
         hue: turns::Hue::Gen,
         arg: SharedString::default(),
@@ -9707,6 +9715,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         }
         _ => r.text = item.text.clone().into(),
     }
+    r.head = crate::plain::cut(&r.text).map(|c| (SharedString::from(&r.text[..c.at]), c));
     r
 }
 

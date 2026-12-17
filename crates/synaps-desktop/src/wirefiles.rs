@@ -65,6 +65,11 @@ pub(crate) const DOCS_MAX: usize = 1024;
 /// ([`crate::work::FILE_WORK_BYTES`]); past either, a document isn't
 /// taken and says no room.
 pub(crate) const DOC_JOBS_MAX: usize = DOCS_MAX;
+/// Messages' texts one lineage keeps for tabs ([`Wire::keep_text`]: a
+/// plain-text row's Open in viewer) at most: past it, the one kept
+/// longest goes (its tab then says it's no longer kept). Their bytes are
+/// the ledger's, as a document's text's.
+pub(crate) const TEXTS_MAX: usize = 64;
 
 /// A read's text is lines (§3.4): a caption's tooltip says so.
 pub(crate) const LINES_NOT_BYTES: &str = "A read sends lines, not bytes: CRLF line endings and a missing final newline don't show.";
@@ -421,6 +426,19 @@ impl SourceStore {
         self.reserved += need;
         self.peak = self.peak.max(self.used());
         if len > self.payload_max { Admission::Excerpt(self.payload_max) } else { Admission::Keep }
+    }
+
+    /// [`SourceStore::admit`] for a text shared, not copied (a message's
+    /// text: its row's own string): no per-payload cap, which bounds what
+    /// is copied (nothing is), only the window's room, all of it charged
+    /// (what it keeps alive once its row goes). `false`: no room.
+    pub(crate) fn admit_shared(&mut self, len: usize) -> bool {
+        if !self.room(len) {
+            return false;
+        }
+        self.reserved += len;
+        self.peak = self.peak.max(self.used());
+        true
     }
 
     /// Room for `need` more bytes, evicting in order if that makes it.
@@ -841,6 +859,10 @@ pub(crate) struct Files {
     live_now: bool,
     /// Its history's documents (P2b), each once: never a path's.
     docs: HashMap<DocKey, Doc>,
+    /// Messages' texts kept for tabs ([`Wire::keep_text`]), each with
+    /// when it was kept (the oldest goes first, [`TEXTS_MAX`]).
+    texts: HashMap<TextKey, Text>,
+    kept_texts: u64,
     /// Documents of the message being folded waiting for their source.
     want: Vec<DocInput>,
 }
@@ -936,6 +958,41 @@ impl DocJobs {
     }
 }
 
+/// A message's text a tab shows (a plain-text row's Open in viewer): the
+/// transcript it was in (the session's, or a worker's view's: its
+/// generation, unique to the view, [`crate::watch::Worker::generation`]),
+/// the row it was, its text's length and hash. The same row with the same
+/// text is the same tab however often it's drawn or opened, whatever
+/// history does to the row after; history correcting its text makes
+/// another. A worker's row is never the session's row of the same id
+/// (Shady #192 R192-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TextKey {
+    pub(crate) worker: Option<u64>,
+    pub(crate) row: u64,
+    pub(crate) len: usize,
+    pub(crate) hash: u64,
+}
+
+impl TextKey {
+    /// Row `row`'s of the session (`worker`: of that worker's view), of
+    /// `text` (read whole: once an open).
+    pub(crate) fn of(worker: Option<u64>, row: u64, text: &str) -> Self {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        TextKey { worker, row, len: text.len(), hash: h.finish() }
+    }
+}
+
+/// A message's text kept for its tab: what the ledger holds of it, its
+/// message's time, and when it was kept.
+#[derive(Clone, Debug)]
+struct Text {
+    text: Held,
+    at: Option<Arc<str>>,
+    kept: u64,
+}
+
 /// A document a lineage's history carried (§3.1 `DocId`, §3.4
 /// `Document`): what it is, and its text if it is text and was kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -974,6 +1031,8 @@ impl Files {
             forgot: 0,
             live_now: false,
             docs: HashMap::new(),
+            texts: HashMap::new(),
+            kept_texts: 0,
             want: Vec::new(),
         }
     }
@@ -1417,6 +1476,9 @@ pub(crate) enum Kind {
     /// An attachment's or a tool result's text document (P2b): its bytes
     /// as received.
     Document,
+    /// A message's text, as its row has it (a plain-text row's Open in
+    /// viewer): never a file's.
+    Message,
 }
 
 /// How much of that source it is.
@@ -2299,21 +2361,24 @@ impl Wire {
         self.queue_docs();
     }
 
-    /// A new index for `lineage`'s session, its last one's documents
-    /// carried when it's the same lineage (each kept, not admitted again
-    /// beside itself: R187-02); another lineage's go with it.
+    /// A new index for `lineage`'s session, its last one's documents and
+    /// messages' texts kept for tabs carried when it's the same lineage
+    /// (each kept, not admitted again beside itself: R187-02); another
+    /// lineage's go with it.
     fn reopen(&mut self, lineage: &Lineage, cwd: &str) {
         let key = lineage.session_key();
-        let carried = match self.files.get_mut(&key) {
-            Some(f) if f.lineage == *lineage => std::mem::take(&mut f.docs),
-            _ => HashMap::new(),
+        let (carried, texts, kept_texts) = match self.files.get_mut(&key) {
+            Some(f) if f.lineage == *lineage => (std::mem::take(&mut f.docs), std::mem::take(&mut f.texts), f.kept_texts),
+            _ => Default::default(),
         };
-        let keep: HashSet<SourceId> = carried.values().filter_map(|d| d.text.id()).collect();
+        let keep: HashSet<SourceId> =
+            carried.values().filter_map(|d| d.text.id()).chain(texts.values().filter_map(|t| t.text.id())).collect();
         // Its jobs' inputs stay: their documents are carried.
         self.close_keeping(&lineage.endpoint, &lineage.session, &keep);
         let f = self.files(lineage, cwd);
         f.docs = carried;
         f.docs.values_mut().for_each(|d| d.seen = false);
+        (f.texts, f.kept_texts) = (texts, kept_texts);
     }
 
     /// Documents' jobs queued since the work queue last heard (and still
@@ -2519,6 +2584,64 @@ impl Wire {
         Some(d)
     }
 
+    /// Row `key.row`'s `text` kept for a tab (its message's time `at`):
+    /// its row's own string, shared, whole whatever its length (nothing is
+    /// copied: [`SourceStore::admit_shared`]), or, with no room for it in
+    /// the window's ledger, not at all, the tab saying so. Kept once: its
+    /// key's again is the same. `false`: no index of `lineage`.
+    pub(crate) fn keep_text(&mut self, lineage: &Lineage, key: TextKey, text: Arc<str>, at: Option<Arc<str>>) -> bool {
+        let Some(f) = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return false };
+        let store = &mut self.store;
+        // Kept already, and still: nothing more (a refusal is asked again).
+        if f.texts.get(&key).and_then(|t| t.text.id()).is_some_and(|id| store.contains(id)) {
+            return true;
+        }
+        let len = text.len();
+        let held = if store.admit_shared(len) { Held::Kept(store.hold(vec![text], lineage)) } else { Held::Refused(Refused::NoRoom, len) };
+        f.kept_texts += 1;
+        if let Some(old) = f.texts.insert(key, Text { text: held, at, kept: f.kept_texts })
+            && let Some(id) = old.text.id()
+        {
+            store.drop_row(id);
+        }
+        // At most [`TEXTS_MAX`]: the one kept longest goes.
+        while f.texts.len() > TEXTS_MAX {
+            let Some(oldest) = f.texts.iter().min_by_key(|(_, t)| t.kept).map(|(k, _)| *k) else { break };
+            if let Some(id) = f.texts.remove(&oldest).and_then(|t| t.text.id()) {
+                store.drop_row(id);
+            }
+        }
+        true
+    }
+
+    /// The version a message's text kept for a tab is ([`Wire::keep_text`]):
+    /// all of it, not kept (no room), or let go of by the ledger.
+    pub(crate) fn text_version(&self, lineage: &Lineage, key: &TextKey) -> Option<Version> {
+        let f = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage)?;
+        let t = f.texts.get(key)?;
+        let content = match t.text {
+            Held::Kept(id) if self.store.contains(id) => Content::Kept(id),
+            Held::Refused(why, len) => Content::NotKept(why, len),
+            _ => Content::Gone,
+        };
+        Some(Version {
+            kind: Kind::Message,
+            completeness: Completeness::Complete,
+            status: Status::Latest,
+            chain: vec![Arc::from(match key.worker {
+                Some(w) => format!("text@w{w}/{}:{}:{:016x}", key.row, key.len, key.hash),
+                None => format!("text@{}:{}:{:016x}", key.row, key.len, key.hash),
+            })],
+            at: t.at.clone(),
+            content,
+            lines: None,
+            len: key.len,
+            confirmed: None,
+            seeds: false,
+            edit: None,
+        })
+    }
+
     /// Documents `lineage`'s index holds (tests).
     #[cfg(test)]
     pub(crate) fn doc_count(&self, lineage: &Lineage) -> usize {
@@ -2625,7 +2748,7 @@ fn hhmm(at: Option<&Arc<str>>, clock: Clock<'_>) -> Option<String> {
 }
 
 /// `1,204`.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -2734,6 +2857,8 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
                 parts.push(format!("sent {t}"));
             }
         }
+        // `message text · 14:00`.
+        Kind::Message => parts.push("message text".into()),
     }
     if v.completeness == Completeness::Excerpt {
         parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));

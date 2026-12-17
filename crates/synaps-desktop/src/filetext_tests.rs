@@ -96,6 +96,144 @@ fn a_reads_head_and_tail_have_the_gap_between_them() {
     assert_eq!((l.lines(), l.last_number(), l.row_of_line(9), l.row_of_line(4)), (3, 9, Some(3), None));
 }
 
+/// Shady #192 R192-03: a whole text's lines, each whole (a CR before its
+/// LF the line's), and whether a line end ends its last: LF, CRLF, blank
+/// lines at its end, its last unended. Joined, and that line end: all of
+/// it, byte for byte. A read's lines don't say.
+#[test]
+fn a_whole_texts_lines_and_its_last_line_end() {
+    for (t, want, ended) in [
+        ("a\nb\n", vec!["a", "b"], true),
+        ("a\r\nb\r\n", vec!["a\r", "b\r"], true),
+        ("a\n\n\n", vec!["a", "", ""], true),
+        ("a\r\n\r\n\r\n", vec!["a\r", "\r", "\r"], true),
+        ("a\nb", vec!["a", "b"], false),
+        ("a\r\n\r\nb", vec!["a\r", "\r", "b"], false),
+    ] {
+        let l = Layout::whole(t);
+        let got: Vec<&str> = (1..=l.lines()).map(|n| l.line(t, n).expect("its line")).collect();
+        assert_eq!(got, want, "{t:?}");
+        assert_eq!((l.terminated(t, l.lines()), l.terminated(t, l.lines() - 1)), (ended, false), "{t:?}");
+        assert_eq!(format!("{}{}", got.join("\n"), if ended { "\n" } else { "" }), t, "{t:?}: all of it");
+        assert_eq!(l.line(t, l.lines() + 1), None);
+    }
+    assert_eq!((Layout::whole("").line("", 1), Layout::whole("").terminated("", 1)), (None, false));
+    let (text, span) = numbered(1, &["a", "b"]);
+    let read = Layout::read(&text, &ReadLines { spans: vec![span], total: Some(2), gap: None, stopped: false, cut: false });
+    assert_eq!((read.line(&text, 2), read.terminated(&text, 2)), (Some("b"), false), "a read's: its line, no word of its end");
+}
+
+/// Shady #192 R192-01: a message's text's lines longer than
+/// [`LINE_DRAW_MAX`] chars are drawn whole, in parts, a row each: at most
+/// that many chars a part, all of it in order; a line's rows found from
+/// it, and a byte's (and its row's text before it); the widest a part. A
+/// file's text: a row a line, as §7.1 draws it.
+#[test]
+fn a_texts_long_lines_are_drawn_in_parts() {
+    let long = "x".repeat(2 * LINE_DRAW_MAX + 5);
+    let wide = "é".repeat(LINE_DRAW_MAX + 1);
+    let text = format!("ab\n{long}\ncd\n{wide}\nef");
+    let l = Layout::whole_parted(&text);
+    assert_eq!((l.lines(), l.rows(), l.parted(), l.span()), (5, 8, true, Some((1, 5))));
+    assert_eq!(
+        rows(&l, &text),
+        [
+            Row::Line { n: 1, text: "ab" },
+            Row::Line { n: 2, text: &long[..LINE_DRAW_MAX] },
+            Row::More { n: 2, part: 1, text: &long[LINE_DRAW_MAX..2 * LINE_DRAW_MAX] },
+            Row::More { n: 2, part: 2, text: &long[2 * LINE_DRAW_MAX..] },
+            Row::Line { n: 3, text: "cd" },
+            Row::Line { n: 4, text: &wide[..2 * LINE_DRAW_MAX] },
+            Row::More { n: 4, part: 1, text: "é" },
+            Row::Line { n: 5, text: "ef" },
+        ]
+    );
+    assert_eq!(l.row(&text, 8), None);
+    assert_eq!((1..=6).map(|n| l.row_of_line(n)).collect::<Vec<_>>(), [Some(0), Some(1), Some(4), Some(5), Some(7), None]);
+    assert_eq!(l.row_at(&text, 1, 1), Some((0, "a")));
+    assert_eq!(l.row_at(&text, 2, 0), Some((1, "")));
+    assert_eq!(l.row_at(&text, 2, LINE_DRAW_MAX - 1), Some((1, &long[..LINE_DRAW_MAX - 1])));
+    assert_eq!(l.row_at(&text, 2, LINE_DRAW_MAX), Some((2, "")), "a part's first byte: its");
+    assert_eq!(l.row_at(&text, 2, LINE_DRAW_MAX + 7), Some((2, &long[..7])));
+    assert_eq!(l.row_at(&text, 2, long.len()), Some((3, &long[..5])), "its end: its last part's");
+    assert_eq!(l.row_at(&text, 2, 10 * long.len()), Some((3, &long[..5])), "past it: the same");
+    assert_eq!(l.row_at(&text, 4, 2 * LINE_DRAW_MAX + 1), Some((6, "")), "inside a char: from its start");
+    assert_eq!(l.row_at(&text, 5, 2), Some((7, "ef")));
+    assert_eq!(l.row_at(&text, 6, 0), None);
+    assert_eq!((l.line(&text, 2), l.line(&text, 4)), (Some(long.as_str()), Some(wide.as_str())), "whole, for a copy");
+    assert_eq!(l.widest(), (2 * LINE_DRAW_MAX, 5), "a part's: the é line's first");
+    // A file's: a row a line.
+    let f = Layout::whole(&text);
+    assert_eq!((f.rows(), f.parted(), f.row(&text, 1)), (5, false, Some(Row::Line { n: 2, text: &long })));
+    assert_eq!(f.row_at(&text, 2, 7), Some((1, &long[..7])));
+    // Not longer: no parts (more bytes than the cap, not more chars).
+    let short = "é".repeat(LINE_DRAW_MAX);
+    let s = Layout::whole_parted(&short);
+    assert_eq!((s.rows(), s.parted(), s.row(&short, 0)), (1, false, Some(Row::Line { n: 1, text: &short })));
+}
+
+/// A part ends where a grapheme cluster starts: a letter and its mark are
+/// never apart, an emoji's sequence never split; one longer than
+/// [`crate::plain::GRAPHEME_BACK`] bytes, at a character (never stuck).
+#[test]
+fn a_part_never_splits_a_grapheme() {
+    let xs = "x".repeat(LINE_DRAW_MAX - 1);
+    let t = format!("{xs}e\u{301}tail");
+    let l = Layout::whole_parted(&t);
+    assert_eq!(rows(&l, &t), [Row::Line { n: 1, text: &xs }, Row::More { n: 1, part: 1, text: "e\u{301}tail" }]);
+    let t = format!("{xs}👩\u{200d}💻👩\u{200d}💻");
+    let l = Layout::whole_parted(&t);
+    assert_eq!(rows(&l, &t), [Row::Line { n: 1, text: &xs }, Row::More { n: 1, part: 1, text: "👩\u{200d}💻👩\u{200d}💻" }]);
+    // 5,000 marks on one letter: parts of a character each LINE_DRAW_MAX.
+    let t = format!("a{}", "\u{301}".repeat(5000));
+    let l = Layout::whole_parted(&t);
+    let parts: Vec<&str> = (0..l.rows())
+        .map(|ix| match l.row(&t, ix) {
+            Some(Row::Line { text, .. } | Row::More { text, .. }) => text,
+            r => panic!("{r:?}"),
+        })
+        .collect();
+    assert_eq!((parts.len(), parts.concat()), (3, t.clone()));
+    assert!(parts.iter().all(|p| p.chars().count() <= LINE_DRAW_MAX));
+}
+
+/// What a parted layout holds is never above its estimate, its parts'
+/// share (what it holds past a file's layout of the text) never above
+/// the estimate's: the most parted lines (each just over the cap: within
+/// 5% of it), the most parts (one line, the shortest parts: clusters cut
+/// back), wide chars.
+#[test]
+fn a_parted_layout_holds_at_most_its_estimate() {
+    let just_over = format!("{}\n", "x".repeat(LINE_DRAW_MAX + 1)).repeat(400);
+    let one = "y".repeat(8 << 20);
+    let backed: String = std::iter::repeat_n(format!("{}e\u{301}", "x".repeat(LINE_DRAW_MAX - 1)), 300).collect();
+    let wide = "é".repeat(1 << 20);
+    for (name, t) in [("just over", &just_over), ("one line", &one), ("backed", &backed), ("wide", &wide)] {
+        let l = Layout::whole_parted(t);
+        assert!(l.parted(), "{name}");
+        assert!(Layout::estimate_parted(t.len()) >= l.bytes(), "{name}: {} < {}", Layout::estimate_parted(t.len()), l.bytes());
+        let (held, room) = (l.bytes() - Layout::whole(t).bytes(), Layout::estimate_parted(t.len()) - Layout::estimate(t.len()));
+        assert!(held <= room, "{name}: its parts {held} > {room}");
+        if name == "just over" {
+            assert!(room <= held + held / 20, "{name}: {room} for {held}");
+        }
+        let rows = l.rows();
+        // Its bounds counted: 4 bytes a part at least.
+        assert!(held >= 4 * (rows - t.matches('\n').count()), "{name}: {held} for {rows} rows");
+        assert_eq!(
+            (0..rows)
+                .filter_map(|ix| match l.row(t, ix) {
+                    Some(Row::Line { text, .. } | Row::More { text, .. }) => Some(text.len()),
+                    _ => None,
+                })
+                .sum::<usize>()
+                + t.matches('\n').count(),
+            t.len(),
+            "{name}: all of it"
+        );
+    }
+}
+
 #[test]
 fn a_range_has_what_it_didnt_read_around_it() {
     let (text, s) = numbered(40, &["forty", "forty-one"]);

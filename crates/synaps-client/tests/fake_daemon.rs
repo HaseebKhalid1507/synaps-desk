@@ -486,6 +486,105 @@ async fn the_reader_hands_over_what_it_hashed() {
     client.shutdown().unwrap();
 }
 
+/// Shady #191, finding 3: a read's image corrected under the same call
+/// id, of the same length and with the same ends (only its inside differs,
+/// which [`synaps_client::history::ImageBody::is`] doesn't compare),
+/// through the reader's handover: an attach carrying it, a history update
+/// correcting it, a resync's replacement correcting it again. Each time the
+/// row's image is the body handed over with the messages it was made from,
+/// shared (none copied or hashed by the fold), never the one before; once
+/// retired, the image it was is the last one seen.
+#[tokio::test]
+async fn an_image_corrected_inside_under_the_same_call_is_the_new_one() {
+    use synaps_client::transcript::{ImageSource, Transcript, image_bytes_here, image_hash};
+    // Three bodies, one length, the same first and last 64 bytes.
+    let body = |c: &str| format!("{}{}{}", "A".repeat(64), c.repeat(400), "Z".repeat(64));
+    let (a, b, c) = (body("m"), body("n"), body("o"));
+    let image = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+    let history = |second: Value| {
+        vec![
+            json!({"role": "user", "content": "look"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "r", "name": "read", "input": {"path": "/w/shot.png"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r", "content": [
+                {"type": "text", "text": "Image: /w/shot.png (800x600, image/png, 12 KB)"}, second]}]}),
+        ]
+    };
+    // The row's image: its body and hash, and whether it's the one handed
+    // over (the same shared data) with nothing copied or hashed here.
+    let shown = |t: &Transcript, given: Option<&Hashed>| {
+        let row = t.items().iter().find(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == "r")).expect("the call's row");
+        match &row.images.as_deref().expect("its images")[0].source {
+            ImageSource::Base64 { data, hash, .. } => {
+                let handed = given.and_then(|h| h.images.get(ImagePlace { message: 2, block: 0, part: Some(1) }, data));
+                (data.to_string(), *hash, handed.is_some_and(|h| Arc::ptr_eq(&h.data, data)))
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut fake = Fake::start("inside").await;
+    let (client, events) = fake.client();
+    client.attach(SID, AttachMode::Mirror).unwrap();
+    let mut conn = fake.next_attach().await;
+    // The attach carries A.
+    let mut frame = attached_frame(2);
+    frame["conversation"]["api_messages"] = json!(history(image(&a)));
+    frame["conversation"]["messages_len"] = json!(3);
+    conn.send(frame).await;
+    let mut attached = wait(&events, "attached", |e| match e {
+        Event::Attached { attached, .. } => Some(attached.clone()),
+        _ => None,
+    })
+    .await;
+    let given = attached.hashed.clone();
+    let mut t = Transcript::new();
+    let copied = image_bytes_here();
+    t.take_attached(&mut attached).unwrap();
+    assert_eq!(shown(&t, given.as_ref()), (a.clone(), image_hash(&a), true), "A, handed over");
+    assert_eq!(image_bytes_here(), copied, "none copied here");
+    // History corrects it to B, and a resync's replacement to C: each a
+    // replacement whose body is the new one's.
+    conn.event(10, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": history(image(&b))}}))
+        .await;
+    let (mut update, hashed) = wait(&events, "the correction", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(update, HistoryUpdate::Replace { .. }), "a corrected prefix: {update:?}");
+    t.take_hashed(&mut update, hashed.clone()).unwrap();
+    assert_eq!(shown(&t, hashed.as_ref()), (b.clone(), image_hash(&b), true), "B, not A");
+    assert_eq!(image_bytes_here(), copied, "none copied here");
+    conn.event(11, json!({"ev": "resumed", "id": 7, "old_id": SID, "new_id": "r", "via": null, "clamp_notice": null})).await;
+    let q = conn.recv_cmd().await;
+    assert_eq!(q["query"]["query"], "messages");
+    let id = q["id"].as_u64().unwrap();
+    conn.event(12, json!({"ev": "query_result", "id": id, "value": history(image(&c))})).await;
+    let (mut update, hashed) = wait(&events, "the resync", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(update, HistoryUpdate::Replace { .. }), "{update:?}");
+    t.take_hashed(&mut update, hashed.clone()).unwrap();
+    assert_eq!(shown(&t, hashed.as_ref()), (c.clone(), image_hash(&c), true), "C, not B");
+    assert_eq!(image_bytes_here(), copied, "none copied here");
+    // Retired: the image that went was C.
+    let retired = json!({"type": "text", "text": "[Image omitted from this request by history retention. Re-read the file if needed.]"});
+    conn.event(13, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": history(retired)}})).await;
+    let (mut update, hashed) = wait(&events, "the retirement", |e| match e {
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
+        _ => None,
+    })
+    .await;
+    t.take_hashed(&mut update, hashed).unwrap();
+    let row = t.items().iter().find(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == "r")).expect("the call's row");
+    match &row.images.as_deref().expect("its images")[0].source {
+        ImageSource::Gone { was, .. } => assert_eq!(*was, Some(image_hash(&c)), "the last seen"),
+        other => panic!("{other:?}"),
+    }
+    client.shutdown().unwrap();
+}
+
 /// H1: `/resume` sends only a digest. The client re-queries `Messages`
 /// with an id below the reserved range and turns the result into a
 /// `Replace`; an append-shaped `MessageHistory` crosses as its suffix only;

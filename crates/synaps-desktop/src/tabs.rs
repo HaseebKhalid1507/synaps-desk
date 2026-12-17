@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use synaps_client::protocol::SessionMeta;
 use synaps_client::transcript::docs::DocKey;
 
-use crate::wirefiles::{Lineage, PathKey};
+use crate::wirefiles::{Lineage, PathKey, TextKey};
 
 /// Tabs Ctrl+Shift+T can bring back (closed ones, newest last).
 pub const CLOSED_MAX: usize = 10;
@@ -166,13 +166,15 @@ pub enum FileMode {
     Rendered,
 }
 
-/// What a file tab is of (DESIGN §6): a path of its lineage's index, or a
-/// document its history carried (P2b). A document is never matched to a
-/// path: its title is a name.
+/// What a file tab is of (DESIGN §6): a path of its lineage's index, a
+/// document its history carried (P2b), or a message's text (a plain-text
+/// row too long to draw whole, [`crate::plain`]). A document or a text is
+/// never matched to a path: its title is a name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Path(PathKey),
     Doc(DocKey),
+    Text(TextKey),
 }
 
 /// What a file tab shows (DESIGN §6): a path of a session's history, or a
@@ -194,6 +196,11 @@ pub struct FileTab {
     pub own: bool,
     /// The line it opens at (a range read's first), until it's shown.
     pub anchor: Option<u64>,
+    /// With its anchor, the byte of that line it opens at (from the line's
+    /// start): a message's text's tab opens at what its row left out, or
+    /// at find's match, far into a long line (its part, scrolled across to
+    /// it, R192-01).
+    pub col: Option<usize>,
     /// Its lines selected (whole lines, first and last): the tab's while
     /// it's open; not what the tab is (never compared).
     pub sel: Option<(u64, u64)>,
@@ -209,7 +216,7 @@ impl FileTab {
     pub fn path(&self) -> Option<&PathKey> {
         match &self.target {
             Target::Path(k) => Some(k),
-            Target::Doc(_) => None,
+            Target::Doc(_) | Target::Text(_) => None,
         }
     }
 
@@ -217,7 +224,7 @@ impl FileTab {
     pub fn doc(&self) -> Option<DocKey> {
         match self.target {
             Target::Doc(k) => Some(k),
-            Target::Path(_) => None,
+            Target::Path(_) | Target::Text(_) => None,
         }
     }
 }
@@ -235,6 +242,7 @@ impl std::fmt::Debug for FileTab {
         match &self.target {
             Target::Path(k) => write!(f, "FileTab({} {} {:?} own={})", self.lineage.session, k.as_str(), self.mode, self.own),
             Target::Doc(k) => write!(f, "FileTab({} doc {}#{} {:?} own={})", self.lineage.session, k.message, k.block, self.mode, self.own),
+            Target::Text(k) => write!(f, "FileTab({} text {}:{} {:?} own={})", self.lineage.session, k.row, k.len, self.mode, self.own),
         }
     }
 }
@@ -544,13 +552,17 @@ impl Tabs {
         if let Some(ix) = at {
             let t = &mut self.tabs[ix];
             let same = t.file.as_ref().is_some_and(|f| f.same(&file));
-            let anchor = file.anchor;
+            let (anchor, sel, col) = (file.anchor, file.sel, file.col);
             if !same {
                 t.file = Some(file);
                 t.label = label.to_string();
                 self.changed();
             } else if let (Some(f), Some(n)) = (t.file.as_mut(), anchor) {
                 f.anchor = Some(n);
+                f.col = col;
+                if sel.is_some() {
+                    f.sel = sel;
+                }
             }
             return self.focus(ix) || !same || anchor.is_some();
         }
@@ -2653,6 +2665,7 @@ mod tests {
             mode: FileMode::Source,
             own,
             anchor: None,
+            col: None,
             sel: None,
         }
     }
