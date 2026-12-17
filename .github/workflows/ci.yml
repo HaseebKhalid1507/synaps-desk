@@ -64,6 +64,18 @@ jobs:
       # serde_json without `preserve_order` (its maps sort their keys).
       - name: Test synaps-client on its own (fixtures, named-pipe derivation on Windows)
         run: cargo test -p synaps-client --locked
+      # The vendored Markdown parser's own unit tests (vendor/markdown/
+      # PATCHES.md): its table-pipe decode against upstream's loop, and
+      # linear in time. Not a member, so its own workspace, its versions
+      # pinned by ours (the lockfile copied, then pruned); release, as it
+      # ships. Linux only: the same on every platform.
+      - name: Test the vendored Markdown parser on its own (release)
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          cp Cargo.lock vendor/markdown/Cargo.lock
+          cargo test --manifest-path vendor/markdown/Cargo.toml --release --lib -- --nocapture --test-threads=1 2>&1 | tee vendored.log
+          grep -E "^(TIME|test result)" vendored.log >> "$GITHUB_STEP_SUMMARY" || true
 
   # The workspace as it ships, on both platforms (the client's fixtures in
   # the desktop's build, #28), and the split-on-tests lane, Linux only: the

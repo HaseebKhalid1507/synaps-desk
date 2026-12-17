@@ -1055,6 +1055,30 @@ fn on_exit_code_indented(context: &mut CompileContext) -> Result<(), message::Me
     Ok(())
 }
 
+/// Decode escaped pipes (`\|` to `|`) in code or math text in a GFM table.
+fn unescape_pipes(value: String) -> String {
+    let mut bytes = value.as_bytes().to_vec();
+    let mut index = 0;
+    let mut len = bytes.len();
+    let mut replace = false;
+
+    while index < len {
+        if index + 1 < len && bytes[index] == b'\\' && bytes[index + 1] == b'|' {
+            replace = true;
+            bytes.remove(index);
+            len -= 1;
+        }
+
+        index += 1;
+    }
+
+    if replace {
+        str::from_utf8(&bytes).unwrap().into()
+    } else {
+        value
+    }
+}
+
 /// Handle [`Exit`][Kind::Exit]:{[`CodeText`][Name::CodeText],[`MathText`][Name::MathText]}.
 fn on_exit_raw_text(context: &mut CompileContext) -> Result<(), message::Message> {
     let mut value = context.resume().to_string();
@@ -1063,24 +1087,7 @@ fn on_exit_raw_text(context: &mut CompileContext) -> Result<(), message::Message
     // If we are in a GFM table, we need to decode escaped pipes.
     // This is a rather weird GFM feature.
     if context.gfm_table_inside {
-        let mut bytes = value.as_bytes().to_vec();
-        let mut index = 0;
-        let mut len = bytes.len();
-        let mut replace = false;
-
-        while index < len {
-            if index + 1 < len && bytes[index] == b'\\' && bytes[index + 1] == b'|' {
-                replace = true;
-                bytes.remove(index);
-                len -= 1;
-            }
-
-            index += 1;
-        }
-
-        if replace {
-            value = str::from_utf8(&bytes).unwrap().into();
-        }
+        value = unescape_pipes(value);
     }
 
     let value_bytes = value.as_bytes();
@@ -1827,4 +1834,168 @@ fn serialize_abbreviated_tag(tag: &JsxTag) -> String {
         if tag.close { "/" } else { "" },
         if let Some(name) = &tag.name { name } else { "" },
     )
+}
+
+/// synaps-desk (`PATCHES.md`, fix 5): `unescape_pipes` against upstream
+/// 1.0.0's loop, and its time.
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::{to_mdast, ParseOptions};
+    use core::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    /// Upstream 1.0.0's loop as it was in `on_exit_raw_text`: the oracle.
+    fn upstream(value: String) -> String {
+        let mut value = value;
+        let mut bytes = value.as_bytes().to_vec();
+        let mut index = 0;
+        let mut len = bytes.len();
+        let mut replace = false;
+
+        while index < len {
+            if index + 1 < len && bytes[index] == b'\\' && bytes[index + 1] == b'|' {
+                replace = true;
+                bytes.remove(index);
+                len -= 1;
+            }
+
+            index += 1;
+        }
+
+        if replace {
+            value = str::from_utf8(&bytes).unwrap().into();
+        }
+        value
+    }
+
+    fn same(text: &str) {
+        let (got, want) = (unescape_pipes(text.into()), upstream(text.into()));
+        assert_eq!(got, want, "{:?}", text);
+    }
+
+    /// The edges: escaped backslashes, pipes at either end, runs, lone
+    /// backslashes, line endings and multibyte neighbours.
+    #[test]
+    fn unescape_pipes_is_upstreams_on_the_edges() {
+        let edges = [
+            "", "\\", "|", "\\|", "\\\\|", "\\\\\\|", "\\|\\|", "|\\|", "\\||", "\\|x",
+            "x\\|", "\\| ", " \\|", " \\| ", "|\\", "x\\", "\\x|", "\\ |", "\\\n|",
+            "\\\t|", "\\\\", "a\\b|c", "\\|é", "é\\|", "é\\|é", "日本\\|語", "😀\\|😀",
+            "\\é", "é\\", "\\😀|", "\\|\\\\|\\\\\\|",
+        ];
+        for text in edges {
+            same(text);
+        }
+        assert_eq!(unescape_pipes("a\\|b\\\\|c".into()), "a|b\\|c");
+    }
+
+    /// Every text of up to 7 characters over `\`, `|`, `a` and `é`.
+    #[test]
+    fn unescape_pipes_is_upstreams_on_every_short_text() {
+        let mut texts = vec![String::new()];
+        let mut n = 1;
+        same("");
+        for _ in 0..7 {
+            let mut next = Vec::new();
+            for text in &texts {
+                for c in ['\\', '|', 'a', 'é'] {
+                    let mut t = text.clone();
+                    t.push(c);
+                    same(&t);
+                    next.push(t);
+                    n += 1;
+                }
+            }
+            texts = next;
+        }
+        assert_eq!(n, 21_845);
+    }
+
+    /// 20,000 texts of up to 64 pieces, pseudo-random.
+    #[test]
+    fn unescape_pipes_is_upstreams_on_random_texts() {
+        let pieces = ["\\", "|", " ", "a", "é", "日", "😀", "\\|", "\\\\", "\n"];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..next() % 65 {
+                text.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            same(&text);
+        }
+    }
+
+    /// The first inline code's value in `md`'s tree (GFM).
+    fn code(md: &str) -> String {
+        fn find(node: &Node) -> Option<String> {
+            if let Node::InlineCode(code) = node {
+                return Some(code.value.clone());
+            }
+            node.children()?.iter().find_map(find)
+        }
+        find(&to_mdast(md, &ParseOptions::gfm()).unwrap()).unwrap()
+    }
+
+    /// Through the parser: decoded in a table cell, before the padding is
+    /// trimmed; left alone outside a table.
+    #[test]
+    fn a_table_cells_code_has_its_pipes_decoded() {
+        assert_eq!(code("| a |\n| - |\n| `x\\|y` |"), "x|y");
+        assert_eq!(code("| a |\n| - |\n| ` \\| ` |"), "|");
+        assert_eq!(code("| a |\n| - |\n| `é\\|\\|😀` |"), "é||😀");
+        assert_eq!(code("`x\\|y`"), "x\\|y");
+    }
+
+    /// The fastest of `runs` runs of `f`.
+    fn fastest(runs: usize, mut f: impl FnMut()) -> Duration {
+        (0..runs)
+            .map(|_| {
+                let at = Instant::now();
+                f();
+                at.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// 32 KiB and 1 MiB (the desk's `RENDER_MAX`) of `\|` pairs.
+    const SMALL: usize = 32 * 1024;
+    const LARGE: usize = 1024 * 1024;
+
+    /// Linear, generously: 32 times the text in at most 4 x 32 times the
+    /// time. Upstream's loop, quadratic, takes about 1,024 times as long.
+    fn linear(what: &str, small: Duration, large: Duration) {
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+        std::eprintln!("TIME {}: {:?} at 32 KiB, {:?} at 1 MiB, x{:.1}", what, small, large, ratio);
+        assert!(ratio <= 4.0 * (LARGE / SMALL) as f64, "{}: x{:.1} for 32 x the text", what, ratio);
+    }
+
+    #[test]
+    fn unescape_pipes_takes_linear_time() {
+        let (small, large) = ("\\|".repeat(SMALL / 2), "\\|".repeat(LARGE / 2));
+        assert_eq!(unescape_pipes(large.clone()).len(), LARGE / 2);
+        let s = fastest(7, || drop(black_box(unescape_pipes(black_box(small.clone())))));
+        let l = fastest(3, || drop(black_box(unescape_pipes(black_box(large.clone())))));
+        linear("unescape_pipes", s, l);
+    }
+
+    /// Spike's input: one table cell of code that is all `\|` pairs.
+    #[test]
+    fn a_table_cell_of_escaped_pipes_parses_in_linear_time() {
+        let cell = |n: usize| std::format!("| a |\n| - |\n| `{}` |\n", "\\|".repeat(n / 2));
+        let (small, large) = (cell(SMALL), cell(LARGE));
+        assert_eq!(code(&large).len(), LARGE / 2);
+        let s = fastest(5, || drop(black_box(to_mdast(black_box(&small), &ParseOptions::gfm()))));
+        let l = fastest(2, || drop(black_box(to_mdast(black_box(&large), &ParseOptions::gfm()))));
+        linear("to_mdast", s, l);
+    }
 }
