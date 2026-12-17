@@ -796,11 +796,19 @@ impl TokenSink for Gate {
         if self.tb.sink.over().is_some() {
             return TokenSinkResult::Continue;
         }
-        self.made = true;
+        if !matches!(token, Token::ParseError(_)) {
+            self.made = true;
+        }
         if let Token::TagToken(t) = &token
             && t.kind == TagKind::StartTag
         {
-            let _ = (HTML_TAG_ATTRS_MAX, formatting(&t.name));
+            if t.attrs.len() > HTML_TAG_ATTRS_MAX {
+                self.tb.sink.poison(Over::TagAttrs(t.attrs.len()));
+                return TokenSinkResult::Continue;
+            }
+            if formatting(&t.name) && !self.debit(t) {
+                return TokenSinkResult::Continue;
+            }
         }
         self.tb.process_token(token, line_number)
     }
@@ -809,6 +817,10 @@ impl TokenSink for Gate {
         if self.tb.sink.over().is_none() {
             self.tb.end();
         }
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.tb.adjusted_current_node_present_but_not_in_html_namespace()
     }
 }
 
