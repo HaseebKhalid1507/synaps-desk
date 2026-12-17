@@ -521,8 +521,9 @@ fn a_copy_changed_since_it_was_written_frees_what_it_holds_now() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// Copies that can't all be counted (an instance's folder unreadable) are
-/// no room, never none.
+/// Copies that can't all be counted are no room, never none: an
+/// instance's folder that can't be listed (0000), or whose copies can be
+/// listed but not measured (0400: names, no `lstat`).
 #[cfg(unix)]
 #[test]
 fn copies_that_cant_be_counted_leave_no_room() {
@@ -530,13 +531,17 @@ fn copies_that_cant_be_counted_leave_no_room() {
     let d = dir("uncounted");
     let root = d.join("open");
     let mut a = Temps::new(&root).unwrap().with_max(1000);
-    let b = Temps::new(&root).unwrap();
-    fs::set_permissions(b.dir(), fs::Permissions::from_mode(0o000)).unwrap();
-    let got = a.copy("a.txt", Type::Text, b"x", SystemTime::now());
-    let counted = used(&root);
-    fs::set_permissions(b.dir(), fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(got, Err(Refused::Io(_))), "{got:?}");
-    assert!(counted.is_err(), "{counted:?}");
+    let mut b = Temps::new(&root).unwrap();
+    b.copy("b.txt", Type::Text, b"b", SystemTime::now()).unwrap();
+    for mode in [0o000, 0o400] {
+        fs::set_permissions(b.dir(), fs::Permissions::from_mode(mode)).unwrap();
+        let got = a.copy("a.txt", Type::Text, b"x", SystemTime::now());
+        let counted = used(&root);
+        fs::set_permissions(b.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(got, Err(Refused::Io(_))), "{mode:o}: {got:?}");
+        assert!(counted.is_err(), "{mode:o}: {counted:?}");
+    }
+    assert_eq!(used(&root).unwrap(), 1);
     drop((a, b));
     let _ = fs::remove_dir_all(&d);
 }

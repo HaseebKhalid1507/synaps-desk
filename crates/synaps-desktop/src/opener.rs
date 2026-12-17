@@ -19,9 +19,13 @@
 //!   `CREATE_NEW` and the DACL), its name sanitised, random and the
 //!   desk's suffix. All instances' copies stay under [`TEMP_MAX`]: past
 //!   it, the instance deletes its own oldest past [`TEMP_MIN_AGE`], else
-//!   refuses.
-//! - [`sweep`]: at launch, other instances' directories with no live lock
-//!   and over [`SWEEP_AGE`] old lose the desk's own files, then go.
+//!   refuses. Each copy is one transaction across instances: under the
+//!   root's admission lock ([`ADMIT`], every instance's), what's on disk
+//!   is measured afresh (after each deletion too), room made, and the
+//!   copy written whole before the next instance may measure.
+//! - [`sweep`]: at an instance's first open, other instances' directories
+//!   with no live lock and over [`SWEEP_AGE`] old lose the desk's own
+//!   files, then go; under the admission lock too.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -47,6 +51,9 @@ pub(crate) const LOCAL_CHECK_MAX: u64 = 64 << 20;
 const NAME_MAX: usize = 64;
 /// An instance's lock file, in its directory.
 const LOCK: &str = "instance.lock";
+/// The root's admission lock: held by an instance from measuring what all
+/// copies hold to its copy written (or a sweep's deletions).
+const ADMIT: &str = "admit.lock";
 /// An instance directory's name: this, the pid, 8 hex digits.
 const DIR_PREFIX: &str = "i-";
 
@@ -116,9 +123,9 @@ impl Type {
 pub(crate) fn action(name: &str, local: bool) -> (&'static str, Option<String>) {
     if matches!(extension(name).as_deref(), Some("html" | "htm")) {
         let more = if local { HTML_LOCAL } else { HTML_WIRE };
-        ("Open active HTML in browser", Some(format!("{HTML_WARNING} {more}")))
+        ("Open in browser…", Some(format!("{HTML_WARNING} {more}")))
     } else {
-        ("Open with default app", None)
+        ("Open outside", None)
     }
 }
 
@@ -282,7 +289,6 @@ fn read_most(r: impl Read, max: u64) -> Result<Vec<u8>, Refused> {
 }
 
 /// `path` opened to read, never through a link at its end.
-#[cfg_attr(not(test), expect(dead_code, reason = "P2e: a local original's open in place (DESIGN §7.8), its policy gated here"))]
 fn open_no_link(path: &Path) -> io::Result<File> {
     let mut o = fs::OpenOptions::new();
     o.read(true);
@@ -385,7 +391,27 @@ pub(crate) fn check_private_dir(path: &Path) -> io::Result<()> {
             return Err(io::Error::other(format!("{} is open to others", path.display())));
         }
     }
+    // Its owner and DACL, through a handle to it.
+    #[cfg(windows)]
+    crate::recall::win::check_private_dir(path)?;
     Ok(())
+}
+
+/// `path`, a regular file (no link), opened and locked (waiting for the
+/// lock). Made private if missing.
+fn locked(path: &Path) -> io::Result<File> {
+    let f = match open_no_link(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match crate::recall::create_private(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_no_link(path)?,
+            r => r?,
+        },
+        r => r?,
+    };
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!("{} isn't a file", path.display())));
+    }
+    f.lock()?;
+    Ok(f)
 }
 
 /// The folder for all instances: made if missing (private), then checked.
@@ -400,11 +426,10 @@ fn private_root(root: &Path) -> io::Result<()> {
     check_private_dir(root)
 }
 
-/// One copy: where, how long, when.
+/// One copy: where, when.
 #[derive(Debug)]
 struct Copy {
     path: PathBuf,
-    len: u64,
     at: SystemTime,
 }
 
@@ -465,6 +490,8 @@ impl Temps {
         now: SystemTime,
         r: &mut dyn FnMut() -> u32,
     ) -> Result<PathBuf, Refused> {
+        // Measure, make room and write as one, across instances.
+        let _admitting = locked(&self.root.join(ADMIT))?;
         self.admit(bytes.len() as u64, now)?;
         check_private_dir(&self.dir)?;
         for _ in 0..16 {
@@ -479,63 +506,73 @@ impl Temps {
                 let _ = fs::remove_file(&path);
                 return Err(e.into());
             }
-            self.copies.push(Copy { path: path.clone(), len: bytes.len() as u64, at: now });
+            self.copies.push(Copy { path: path.clone(), at: now });
             return Ok(path);
         }
         Err(Refused::Io("no fresh name".into()))
     }
 
-    /// Room for `len` more under its most, [`TEMP_MAX`] (all instances' copies):
-    /// made by deleting this instance's oldest copies past
-    /// [`TEMP_MIN_AGE`], or refused.
+    /// Room for `len` more under its most, [`TEMP_MAX`] (all instances'
+    /// copies, as on disk now): made by deleting this instance's oldest
+    /// copies past [`TEMP_MIN_AGE`], measured afresh after each (a copy
+    /// changed since it was written frees what it holds now), or refused.
+    /// Under the admission lock.
     fn admit(&mut self, len: u64, now: SystemTime) -> Result<(), Refused> {
-        let mut used = used(&self.root).unwrap_or(0);
-        if used + len <= self.max {
-            return Ok(());
-        }
+        let mut held = used(&self.root)?;
         self.copies.sort_by_key(|c| c.at);
         let mut i = 0;
-        while used + len > self.max && i < self.copies.len() {
-            let c = &self.copies[i];
+        while held + len > self.max {
+            let Some(c) = self.copies.get(i) else { return Err(Refused::NoRoom) };
             let old = now.duration_since(c.at).is_ok_and(|age| age >= TEMP_MIN_AGE);
             if old && fs::remove_file(&c.path).is_ok() {
-                used = used.saturating_sub(c.len);
                 self.copies.remove(i);
+                held = used(&self.root)?;
             } else {
                 i += 1;
             }
         }
-        if used + len <= self.max { Ok(()) } else { Err(Refused::NoRoom) }
+        Ok(())
     }
 }
 
+/// The entries of `dir` whose names `keep` takes, each with its own
+/// metadata (no link followed). One gone as it's read (deleted outside
+/// the lock) is passed over; any other failure is the answer's, never an
+/// empty folder.
+fn entries(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if !keep(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        match fs::symlink_metadata(e.path()) {
+            Ok(m) => out.push((e.path(), m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 /// The instance directories under `root` (no links).
-fn instances(root: &Path) -> Vec<(PathBuf, fs::Metadata)> {
-    let Ok(rd) = fs::read_dir(root) else { return Vec::new() };
-    rd.flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(DIR_PREFIX))
-        .filter_map(|e| {
-            let m = fs::symlink_metadata(e.path()).ok()?;
-            m.file_type().is_dir().then(|| (e.path(), m))
-        })
-        .collect()
+fn instances(root: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
+    Ok(entries(root, |n| n.starts_with(DIR_PREFIX))?.into_iter().filter(|(_, m)| m.file_type().is_dir()).collect())
 }
 
 /// The copies in `dir` (regular files of [`ours`]): each path and length.
-fn copies_in(dir: &Path) -> Vec<(PathBuf, u64)> {
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    rd.flatten()
-        .filter(|e| ours(&e.file_name().to_string_lossy()))
-        .filter_map(|e| {
-            let m = fs::symlink_metadata(e.path()).ok()?;
-            m.file_type().is_file().then(|| (e.path(), m.len()))
-        })
-        .collect()
+fn copies_in(dir: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    Ok(entries(dir, ours)?.into_iter().filter(|(_, m)| m.file_type().is_file()).map(|(p, m)| (p, m.len())).collect())
 }
 
-/// What all instances' copies under `root` hold on disk.
+/// What all instances' copies under `root` hold on disk now; an error if
+/// any of it can't be read.
 pub(crate) fn used(root: &Path) -> io::Result<u64> {
-    Ok(instances(root).iter().flat_map(|(d, _)| copies_in(d)).map(|(_, len)| len).sum())
+    let mut sum = 0;
+    for (d, _) in instances(root)? {
+        sum += copies_in(&d)?.iter().map(|(_, len)| len).sum::<u64>();
+    }
+    Ok(sum)
 }
 
 /// What a sweep did.
@@ -545,12 +582,15 @@ pub(crate) struct Swept {
     pub(crate) files: usize,
 }
 
-/// At launch (`own`: this instance's, if made): other instances'
+/// At an instance's first open (`own`: its folder): other instances'
 /// directories under `root` with no live lock and older than
-/// [`SWEEP_AGE`] lose their copies and lock, then go if empty.
+/// [`SWEEP_AGE`] lose their copies and lock, then go if empty. Under the
+/// admission lock; each folder's lock (a regular file, never a link) held
+/// while its copies go.
 pub(crate) fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> Swept {
     let mut swept = Swept::default();
-    for (dir, meta) in instances(root) {
+    let Ok(_admitting) = locked(&root.join(ADMIT)) else { return swept };
+    for (dir, meta) in instances(root).unwrap_or_default() {
         if own == Some(dir.as_path()) {
             continue;
         }
@@ -559,17 +599,15 @@ pub(crate) fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> Swept {
             continue;
         }
         let lock = dir.join(LOCK);
-        match fs::OpenOptions::new().read(true).write(true).open(&lock) {
-            Ok(f) => match f.try_lock() {
-                Ok(()) => drop(f),
-                Err(_) => continue,
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => continue,
-        }
-        for (path, _) in copies_in(&dir) {
+        let held = match open_no_link(&lock) {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) && f.try_lock().is_ok() => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            _ => continue,
+        };
+        for (path, _) in copies_in(&dir).unwrap_or_default() {
             swept.files += usize::from(fs::remove_file(path).is_ok());
         }
+        drop(held);
         let _ = fs::remove_file(&lock);
         swept.dirs += usize::from(fs::remove_dir(&dir).is_ok());
     }
@@ -584,6 +622,8 @@ pub(crate) struct Opener {
     pub(crate) root: Option<PathBuf>,
     pub(crate) temps: Arc<Mutex<Option<Temps>>>,
     pub(crate) said: HashMap<u64, String>,
+    /// The tab whose active HTML open waits on its warning's consent.
+    pub(crate) asking: Option<u64>,
     /// Tests: what would have been handed to the system, in order.
     #[cfg(test)]
     pub(crate) launched: Vec<PathBuf>,
@@ -595,6 +635,7 @@ impl Default for Opener {
             root: if cfg!(test) { None } else { root() },
             temps: Arc::default(),
             said: HashMap::new(),
+            asking: None,
             #[cfg(test)]
             launched: Vec::new(),
         }

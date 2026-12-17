@@ -13,11 +13,17 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT as FILE_OBJECT,
 };
-use windows_sys::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE as ALLOWED_ACE, ACE_HEADER, ACL as WIN_ACL, DACL_SECURITY_INFORMATION as DACL_INFO, EqualSid as equal_sid,
+    GetAce as get_ace, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID as WIN_PSID, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -37,8 +43,9 @@ pub(crate) unsafe fn take(s: *mut u16) -> String {
     out
 }
 
-/// The current user's SID (`S-1-5-21-…`), from the process's token.
-fn user_sid() -> io::Result<String> {
+/// The process's token's user (`TOKEN_USER`, its SID within), in u64s:
+/// its alignment.
+fn token_user() -> io::Result<Vec<u64>> {
     unsafe {
         let mut token: HANDLE = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -46,7 +53,6 @@ fn user_sid() -> io::Result<String> {
         }
         let mut len = 0u32;
         GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-        // u64s: TOKEN_USER's alignment.
         let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
         let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
         let err = io::Error::last_os_error();
@@ -54,13 +60,92 @@ fn user_sid() -> io::Result<String> {
         if ok == 0 {
             return Err(err);
         }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut s: *mut u16 = null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+        Ok(buf)
+    }
+}
+
+/// The SID in a [`token_user`] buffer.
+fn sid_in(user: &[u64]) -> WIN_PSID {
+    unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid }
+}
+
+/// The current user's SID (`S-1-5-21-…`), from the process's token.
+fn user_sid() -> io::Result<String> {
+    let user = token_user()?;
+    let mut s: *mut u16 = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid_in(&user), &mut s) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { take(s) })
+}
+
+/// The folder at `path`, checked through one handle to it: a folder, not
+/// a reparse point (a link or junction); owned by this user, or by the
+/// administrators (who own what an elevated process makes); and its DACL
+/// allowing no one else: each allowing entry, inherited or not, is this
+/// user's (denying ones are kept). A null DACL allows everyone.
+pub(crate) fn check_private_dir(path: &Path) -> io::Result<()> {
+    let other = |why: &str| Err(io::Error::other(format!("{} {why}", path.display())));
+    let name = wide(path.as_os_str());
+    let h = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // Closed when dropped.
+    let f = unsafe { std::fs::File::from_raw_handle(h) };
+    let meta = f.metadata()?;
+    use std::os::windows::fs::MetadataExt as _;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return other("isn't a folder");
+    }
+    let (mut owner, mut dacl, mut sd): (WIN_PSID, *mut WIN_ACL, PSECURITY_DESCRIPTOR) = (null_mut(), null_mut(), null_mut());
+    let e = unsafe {
+        GetSecurityInfo(h, FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_INFO, &mut owner, null_mut(), &mut dacl, null_mut(), &mut sd)
+    };
+    if e != 0 {
+        return Err(io::Error::from_raw_os_error(e as i32));
+    }
+    let _sd = Descriptor(sd);
+    let user = token_user()?;
+    let me = sid_in(&user);
+    // BUILTIN\Administrators, S-1-5-32-544: revision 1, 2 sub-authorities,
+    // authority 5 (NT), 32 and 544, as a SID's bytes.
+    let mut admins: [u32; 4] = [u32::from_le_bytes([1, 2, 0, 0]), u32::from_le_bytes([0, 0, 0, 5]), 32, 544];
+    if owner.is_null() || unsafe { equal_sid(owner, me) == 0 && equal_sid(owner, admins.as_mut_ptr().cast()) == 0 } {
+        return other("isn't this user's");
+    }
+    if dacl.is_null() {
+        return other("is open to everyone");
+    }
+    for i in 0..u32::from(unsafe { (*dacl).AceCount }) {
+        let mut ace: *mut core::ffi::c_void = null_mut();
+        if unsafe { get_ace(dacl, i, &mut ace) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(take(s))
+        match unsafe { (*(ace as *const ACE_HEADER)).AceType } {
+            // ACCESS_ALLOWED_ACE_TYPE: this user's only.
+            0 => {
+                let sid = unsafe { &(*(ace as *const ALLOWED_ACE)).SidStart } as *const u32 as WIN_PSID;
+                if unsafe { equal_sid(sid, me) } == 0 {
+                    return other("is open to others");
+                }
+            }
+            // ACCESS_DENIED_ACE_TYPE.
+            1 => {}
+            _ => return other("has an entry the desk doesn't read"),
+        }
     }
+    Ok(())
 }
 
 /// The file's security descriptor, as SDDL: a protected DACL (`P`), one
