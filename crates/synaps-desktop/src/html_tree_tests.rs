@@ -1090,3 +1090,17 @@ fn the_comparison_cap_is_exact() {
         assert_eq!(g.tb.sink.over().is_none(), ok);
     }
 }
+
+/// The reservation is its stated envelope, pinned (64-bit layouts): 66 B
+/// a source byte (the held token's 6, pending table text's 2·24 + 6, text's
+/// 6) over 77,339,136 B (the arena at the tail envelope, the builder's
+/// lists, the tokenizer's records, a comparison). The witnesses above show
+/// the peak under it; this shows it is the sum §7.2 states, not a larger
+/// or smaller one.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_reservation_is_its_stated_envelope() {
+    assert_eq!(reserve(0), 77_339_136);
+    assert_eq!(reserve(PIECE), 77_339_136 + 66 * PIECE);
+    assert_eq!(reserve(RENDER_MAX), 77_339_136 + 66 * RENDER_MAX);
+}
