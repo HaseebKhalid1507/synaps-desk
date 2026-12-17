@@ -338,7 +338,7 @@ impl Layout {
     /// parts, a row each (a message's text: Shady #192 R192-01). Never
     /// highlighted ([`Layout::parted`]).
     pub(crate) fn whole_parted(text: &str) -> Self {
-        Layout::whole_as(text, false)
+        Layout::whole_as(text, true)
     }
 
     fn whole_as(text: &str, parted: bool) -> Self {

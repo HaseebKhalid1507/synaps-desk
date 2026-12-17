@@ -63,7 +63,8 @@ pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
     // The line ends in reach: up to the byte cap (one there ends a head
     // of whole lines exactly that long, a CRLF's LF too).
     let b = text.as_bytes();
-    let reach = &b[..len.min(bytes + 1)];
+    let crlf = usize::from(b.get(bytes) == Some(&b'\r'));
+    let reach = &b[..len.min(bytes + 1 + crlf)];
     let mut ends = reach.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i);
     let (mut n, mut last) = (0, None);
     let by_lines = loop {
@@ -78,15 +79,17 @@ pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
     // half the cap; else cut in a line, at a character.
     let at = by_lines.or(last.filter(|&i| 2 * i >= bytes));
     let cut = match at {
-        Some(at) => {
-            let after = &text[at + 1..];
+        Some(lf) => {
+            let after = &text[lf + 1..];
             if after.is_empty() {
                 return None;
             }
+            // A CRLF left out whole.
+            let at = lf - usize::from(lf > 0 && b[lf - 1] == b'\r');
             Cut { at, mid: false, more: lines_in(after), rest: len - at }
         }
         None => {
-            let at = (0..=bytes).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+            let at = grapheme_floor(text, 0, text.floor_char_boundary(bytes));
             Cut { at, mid: true, more: lines_in(&text[at..]).saturating_sub(1), rest: len - at }
         }
     };
@@ -100,8 +103,14 @@ pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
 /// What decides a cluster's start is the few characters around it: the
 /// text looked at is those bytes before and a character after.
 pub(crate) fn grapheme_floor(s: &str, after: usize, at: usize) -> usize {
-    let _ = (s, after);
-    at
+    if at <= after || at >= s.len() {
+        return at;
+    }
+    let from = s.floor_char_boundary(at.saturating_sub(GRAPHEME_BACK).max(after));
+    let to = s.ceil_char_boundary(at + 4);
+    let rel = at - from;
+    let start = s[from..to].grapheme_indices(true).map(|(i, _)| i).take_while(|&i| i <= rel).last().unwrap_or(0);
+    if start == 0 { at } else { from + start }
 }
 
 /// Lines in `s`, as [`str::lines`] counts them.
