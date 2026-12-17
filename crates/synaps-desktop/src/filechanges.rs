@@ -480,7 +480,8 @@ impl AppView {
     /// A FILES row's file (§5): Source if it has content, else Changes.
     pub(crate) fn open_listed(&mut self, session: &str, raw: &str, own: bool, cx: &mut Context<Self>) -> bool {
         let Some((mut tab, label)) = self.file_tab_for(session, raw, own, None) else { return false };
-        let walk = self.model.open_files.walk(&tab.lineage, &tab.key);
+        let Some(key) = tab.path().cloned() else { return false };
+        let walk = self.model.open_files.walk(&tab.lineage, &key);
         if !walk.newest().is_some_and(|v| matches!(v.content, Content::Kept(_) | Content::Empty)) {
             tab.mode = FileMode::Changes;
         }
@@ -568,7 +569,9 @@ impl AppView {
         let cwd = self.model.open_files.cwd(&f.lineage.session).unwrap_or_default();
         let heads: Vec<SharedString> = walk.entries.iter().map(|e| changes::header(e, clock).into()).collect();
         // First what's held, to know where each entry's rows are.
-        let keys: Vec<Option<Extra>> = walk.entries.iter().map(|e| self.body_key(e, &f.key)).collect();
+        // A document's tab has no path, and no calls on one.
+        let path = f.path().cloned();
+        let keys: Vec<Option<Extra>> = walk.entries.iter().map(|e| path.as_ref().and_then(|k| self.body_key(e, k))).collect();
         // Bodies of entries no longer its path's (its lineage replaced, their
         // text let go of) go at the frame's end.
         self.file_views.changes.bodies_of(tab, &keys.iter().flatten().copied().collect());
@@ -599,7 +602,7 @@ impl AppView {
         };
         let mut asked = false;
         for k in on {
-            let (e, Some(x)) = (&walk.entries[k], keys[k]) else { continue };
+            let (e, Some(x), Some(key)) = (&walk.entries[k], keys[k], path.clone()) else { continue };
             self.file_views.changes.draws(tab, x);
             if self.model.open_files.views.extra(x).is_some() {
                 continue;
@@ -608,7 +611,7 @@ impl AppView {
             let input = e.input.id().and_then(|id| store.get(id)).map_or(0, |p| p.iter().map(|t| t.len()).sum::<usize>());
             let prev = e.prev.filter(|w| store.contains(w.source)).map_or(0, |w| w.len());
             let (est, scratch) = changes::asks(e.tool, input, prev);
-            let making = Making::Body { tool: e.tool, len: e.input.whole_len(input), cwd: cwd.clone(), key: f.key.clone() };
+            let making = Making::Body { tool: e.tool, len: e.input.whole_len(input), cwd: cwd.clone(), key };
             self.ask_make(x, est, scratch, making);
             asked = true;
         }
@@ -632,7 +635,8 @@ impl AppView {
     pub(crate) fn changes_text(&mut self) -> Vec<String> {
         let Some(t) = self.model.tabs.visible().cloned() else { return Vec::new() };
         let Some(f) = t.file else { return Vec::new() };
-        let walk = self.model.open_files.walk(&f.lineage, &f.key);
+        let Some(key) = f.path().cloned() else { return Vec::new() };
+        let walk = self.model.open_files.walk(&f.lineage, &key);
         let rows = self.changes_rows(t.id, &f, walk, Some(0..0), &crate::fileview::clock);
         (0..rows.len()).filter_map(|ix| rows.text(ix)).collect()
     }

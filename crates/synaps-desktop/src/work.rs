@@ -80,6 +80,20 @@ impl<K: PartialEq + Clone> Work<K> {
         Some(Job { bytes })
     }
 
+    /// `bytes` a job's input owns from the moment it's taken (a
+    /// document's source out of its event, R187-06), charged till the job
+    /// ends: taken only with room beside it for `then` more (the scratch
+    /// it reserves as it starts). `None`: refused, nothing charged.
+    pub(crate) fn hold(&mut self, bytes: usize, then: usize) -> Option<Job> {
+        if bytes.saturating_add(then) > self.cap - self.held {
+            self.refused += 1;
+            return None;
+        }
+        self.held += bytes;
+        self.peak = self.peak.max(self.held);
+        Some(Job { bytes })
+    }
+
     /// A job ended: its scratch given back.
     pub(crate) fn release(&mut self, job: Job) {
         self.held -= job.bytes;
@@ -129,8 +143,7 @@ impl<K: PartialEq + Clone> Work<K> {
         self.queue.retain(|(k, _)| wanted(k));
     }
 
-    /// Jobs waiting (tests).
-    #[cfg(test)]
+    /// Jobs waiting.
     pub(crate) fn queued(&self) -> usize {
         self.queue.len()
     }

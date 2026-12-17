@@ -29,9 +29,9 @@ use serde_json::Value;
 use synaps_client::history::HistoryUpdate;
 use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
 
-use crate::tabs::FileTab;
+use crate::tabs::{FileTab, Target};
 use crate::viewcache::ViewCache;
-use crate::wirefiles::{Attempt, Content, FileView, Held as Payload, Lineage, PathKey, Sighting, SourceId, Version, Wire};
+use crate::wirefiles::{Attempt, Content, Doc, FileView, Held as Payload, Lineage, PathKey, Sighting, SourceId, Version, Wire};
 
 /// Go To's FILES rows at most (§5): the newest sightings first, one row a
 /// path. Every row is a query's to match, none drawn past the palette's
@@ -55,7 +55,7 @@ struct Session {
 struct Held {
     /// The file it was of: another (a tab given another path) keeps
     /// nothing of this one's.
-    of: (Lineage, PathKey),
+    of: (Lineage, Target),
     source: Option<SourceId>,
     shown: bool,
     version: Option<Version>,
@@ -99,6 +99,8 @@ pub(crate) struct Look {
     /// Its path's walk (its lineage current; else empty): Changes lists
     /// its entries.
     pub(crate) walk: Arc<FileView>,
+    /// A document's tab: the document (its lineage current, and held).
+    pub(crate) doc: Option<Doc>,
 }
 
 #[derive(Debug)]
@@ -225,13 +227,13 @@ impl OpenFiles {
 
     /// An attach: its snapshot is the session's whole history (and the
     /// turn in flight), folded anew.
-    pub(crate) fn attached(&mut self, a: &Attached) {
-        let session = a.meta.id.as_str();
+    pub(crate) fn attached(&mut self, a: &mut Attached) {
+        let session = a.meta.id.clone();
         if let Some(id) = header_id(&a.conversation.header) {
-            self.conversations.insert(session.into(), id);
+            self.conversations.insert(session.as_str().into(), id);
         }
         let cwd = a.meta.cwd.clone().map(Arc::from);
-        let lineage = self.lineage_for(session, cwd);
+        let lineage = self.lineage_for(&session, cwd);
         self.wire.attach(&lineage, a);
         self.wire_gen += 1;
     }
@@ -265,7 +267,10 @@ impl OpenFiles {
     /// folded (one with a gap folds nothing: a resync's replace follows);
     /// a replace folds the whole history anew, in a new lineage if the
     /// conversation is another.
-    pub(crate) fn history(&mut self, session: &str, update: &HistoryUpdate) {
+    ///
+    /// A text document's source is taken out of `update` for its job
+    /// (R187-01): whatever reads it reads it first.
+    pub(crate) fn history(&mut self, session: &str, update: &mut HistoryUpdate) {
         match update {
             HistoryUpdate::Append { base_len, messages } => {
                 let Some(lineage) = self.lineage(session) else { return };
@@ -275,13 +280,12 @@ impl OpenFiles {
                     return;
                 }
                 let cwd = self.sessions[session].cwd.clone();
-                self.wire.history(&lineage, &cwd, &messages[from..]);
+                self.wire.fold(&lineage, &cwd, &mut messages[from..]);
             }
             HistoryUpdate::Replace { messages } => {
                 let lineage = self.lineage_for(session, None);
                 let cwd = self.sessions[session].cwd.clone();
-                self.wire.closed(&lineage.endpoint, &lineage.session);
-                self.wire.history(&lineage, &cwd, messages);
+                self.wire.replace(&lineage, &cwd, messages);
             }
             // A kind of update this desk doesn't know: nothing folded.
             _ => return,
@@ -335,21 +339,34 @@ impl OpenFiles {
         // when its lineage is replaced, to mark a change from) isn't this
         // one's.
         if let Some(h) = self.held.get_mut(&tab)
-            && (h.of.0 != file.lineage || h.of.1 != file.key)
+            && (h.of.0 != file.lineage || h.of.1 != file.target)
         {
-            (h.of, h.version, h.change) = ((file.lineage.clone(), file.key.clone()), None, None);
+            (h.of, h.version, h.change) = ((file.lineage.clone(), file.target.clone()), None, None);
         }
         let now = self.now(&file.lineage);
-        let mut look = Look { now, version: None, attempt: None, versions: 0, change: None, changing: false, walk: Arc::default() };
+        let mut look =
+            Look { now, version: None, attempt: None, versions: 0, change: None, changing: false, walk: Arc::default(), doc: None };
         if now == Now::Current {
-            let fv = self.versions(&file.lineage, &file.key);
-            look.versions = fv.versions.len();
-            look.version = fv.newest().cloned();
-            look.changing = fv.changing;
-            if look.version.is_none() {
-                look.attempt = fv.attempts.last().cloned();
+            match &file.target {
+                Target::Path(key) => {
+                    let fv = self.versions(&file.lineage, key);
+                    look.versions = fv.versions.len();
+                    look.version = fv.newest().cloned();
+                    look.changing = fv.changing;
+                    if look.version.is_none() {
+                        look.attempt = fv.attempts.last().cloned();
+                    }
+                    look.walk = fv;
+                }
+                // A document (P2b): found by its key, never by a path; a
+                // text one's version is its text, any other has none (a
+                // PDF never reaches a text view).
+                Target::Doc(key) => {
+                    look.doc = self.wire.doc(&file.lineage, key);
+                    look.version = look.doc.as_ref().and_then(crate::wirefiles::doc_version);
+                    look.versions = usize::from(look.version.is_some());
+                }
             }
-            look.walk = fv;
         } else if now == Now::Replaced {
             look.version = self.held.get(&tab).and_then(|h| h.version.clone());
         }
@@ -383,7 +400,7 @@ impl OpenFiles {
     /// show when its lineage is replaced.
     fn hold(&mut self, tab: u64, file: &FileTab, source: Option<SourceId>, shown: bool, version: Option<Version>) {
         let store = &mut self.wire.store;
-        let of = (file.lineage.clone(), file.key.clone());
+        let of = (file.lineage.clone(), file.target.clone());
         let h = self.held.entry(tab).or_insert(Held { of, source: None, shown: false, version: None, change: None });
         if h.source != source {
             if let Some(old) = h.source {

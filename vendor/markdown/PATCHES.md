@@ -85,8 +85,8 @@ panic:
   upstream's loop gave on the edges (escaped backslashes, `\|` at either
   end, runs, line endings, multibyte neighbours), on every text of up to
   7 characters over `\`, `|`, `a` and `é`, and on 20,000 pseudo-random
-  texts; a table cell's code is decoded through the parser, and code
-  outside a table is not. Two timing tests require 32 times the text
+  texts; a table cell's code and inline math are decoded through the
+  parser, and outside a table neither is. Two timing tests require 32 times the text
   (32 KiB to 1 MiB of `\|` pairs) to take at most 128 times as long, the
   function alone and Spike's input through `to_mdast`; upstream's loop
   fails both.

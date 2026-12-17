@@ -30,14 +30,15 @@ use serde_json::Value;
 use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
 use synaps_client::transcript::ToolOutcome;
 use synaps_client::transcript::capture::{
-    self, Admission, Admit, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
+    self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
 };
+use synaps_client::transcript::docs::{self, DocChip, DocKey, DocKind, Read};
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
 use crate::diff::{self, Hunk};
 use crate::shell;
 use crate::viewcache::FileJob;
-use crate::work::Work;
+use crate::work::{Job, Work};
 
 // ── the ledger's contracts ────────────────────────────────────────────
 
@@ -54,6 +55,16 @@ pub(crate) const FILE_PAYLOAD_MAX: usize = 8 << 20;
 /// Path keys one lineage's index holds; past it, it forgets them all and
 /// learns again (`images::NOTES_MAX` style).
 pub(crate) const PATHS_MAX: usize = 4096;
+/// Documents one lineage's index holds at most (P2b: attachments, tool
+/// results' documents; what each is, a text document's text in the
+/// ledger). Past it, the oldest goes (its chip then opens to [`EVICTED`]).
+pub(crate) const DOCS_MAX: usize = 1024;
+/// Documents' inputs (their sources, taken from their events) queued or
+/// running at once in a window, across its sessions (R187-06): one
+/// lineage's [`DOCS_MAX`]. Their bytes are the work budget's
+/// ([`crate::work::FILE_WORK_BYTES`]); past either, a document isn't
+/// taken and says no room.
+pub(crate) const DOC_JOBS_MAX: usize = DOCS_MAX;
 
 /// A read's text is lines (§3.4): a caption's tooltip says so.
 pub(crate) const LINES_NOT_BYTES: &str = "A read sends lines, not bytes: CRLF line endings and a missing final newline don't show.";
@@ -285,6 +296,9 @@ pub(crate) struct SourceStore {
     /// Bytes held, and admitted but not yet held.
     held: usize,
     reserved: usize,
+    /// Admitted for documents' jobs (R187-01), held when each lands: a
+    /// fold's settling doesn't let them go.
+    waiting: usize,
     next: u64,
     /// Sessions shown in a pane: their rows are live, others' cached.
     shown_sessions: HashSet<(Arc<str>, Arc<str>)>,
@@ -308,6 +322,7 @@ impl SourceStore {
             sources: HashMap::new(),
             held: 0,
             reserved: 0,
+            waiting: 0,
             next: 1,
             shown_sessions: HashSet::new(),
             peak: 0,
@@ -325,12 +340,46 @@ impl SourceStore {
 
     /// Bytes held (reservations included).
     pub(crate) fn used(&self) -> usize {
-        self.held + self.reserved
+        self.held + self.reserved + self.waiting
+    }
+
+    /// `need` bytes just admitted wait for a document's job, past this
+    /// fold's settling ([`SourceStore::landed`] gives them back).
+    pub(crate) fn wait(&mut self, need: usize) {
+        self.reserved -= need;
+        self.waiting += need;
+    }
+
+    /// A document's job landed (or won't): its `need` bytes given back, and
+    /// its text, if any, held in their place.
+    pub(crate) fn landed(&mut self, need: usize, text: Option<Arc<str>>, owner: &Lineage) -> Option<SourceId> {
+        self.waiting -= need;
+        let t = text?;
+        self.reserved += t.len();
+        Some(self.hold(vec![t], owner))
+    }
+
+    /// What's kept of a payload of `len` bytes it admits: all of it, or
+    /// an excerpt of its max.
+    pub(crate) fn kept_of(&self, len: usize) -> usize {
+        len.min(self.payload_max)
+    }
+
+    /// Bytes waiting for documents' jobs (tests).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting
     }
 
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
         self.peak
+    }
+
+    /// Jobs that borrowed source `id`, while it's kept (tests).
+    #[cfg(test)]
+    pub(crate) fn borrowed(&self, id: SourceId) -> Option<u32> {
+        self.sources.get(&id).map(|s| s.jobs)
     }
 
     /// Bytes held by orphans (sources no row holds).
@@ -441,9 +490,11 @@ impl SourceStore {
         self.trim_orphans();
     }
 
-    /// Every row of `owner`'s lineage let go (closed, replaced).
-    pub(crate) fn drop_rows(&mut self, owner: &Lineage) {
-        let ids: Vec<SourceId> = self.sources.iter().filter(|(_, s)| &s.owner == owner && s.rows).map(|(id, _)| *id).collect();
+    /// Every row of `owner`'s lineage let go (closed, replaced), but
+    /// `keep`'s (documents carried to its next index, R187-02).
+    pub(crate) fn drop_rows(&mut self, owner: &Lineage, keep: &HashSet<SourceId>) {
+        let ids: Vec<SourceId> =
+            self.sources.iter().filter(|(id, s)| &s.owner == owner && s.rows && !keep.contains(id)).map(|(id, _)| *id).collect();
         for id in ids {
             self.drop_row(id);
         }
@@ -788,6 +839,117 @@ pub(crate) struct Files {
     forgot: u32,
     /// Folding a live event (its calls are heard live).
     live_now: bool,
+    /// Its history's documents (P2b), each once: never a path's.
+    docs: HashMap<DocKey, Doc>,
+    /// Documents of the message being folded waiting for their source.
+    want: Vec<DocInput>,
+}
+
+/// A text document's job (R187-01): its source, taken from its message
+/// (no copy), read once off the UI thread ([`docs::read`]).
+pub(crate) struct DocInput {
+    /// Its job's ([`DocJobs`]); its document's while it's the one asked.
+    pub(crate) id: u64,
+    pub(crate) lineage: Lineage,
+    pub(crate) key: DocKey,
+    /// Its chip as this fold made it.
+    pub(crate) chip: DocChip,
+    pub(crate) src: String,
+    pub(crate) base64: bool,
+    /// Bytes of its text to keep (0: only checked).
+    pub(crate) keep: usize,
+    /// Bytes the ledger holds for it while it reads ([`SourceStore::wait`]).
+    pub(crate) need: usize,
+    /// Its old text's hash, when a document folded again is checked
+    /// before its old text is shown as its own (R187-02).
+    pub(crate) expect: Option<u64>,
+    /// The old text it's checked against, borrowed from the ledger till
+    /// it lands: never evicted meanwhile (R187-05).
+    pub(crate) lease: Option<SourceId>,
+    /// Its source's bytes, charged to the work budget from the moment it
+    /// was taken from its event till its job ends (R187-06).
+    pub(crate) charge: Option<Job>,
+    /// The job it replaced, still running as it was queued: that one's
+    /// `need` is this one's when it lands (R187-04).
+    pub(crate) after: Option<u64>,
+}
+
+impl DocInput {
+    /// Its job ended (landed, refused, replaced, dropped): what it held
+    /// given back, once.
+    fn end(self, store: &mut SourceStore, work: &mut Work<FileJob>) {
+        store.waiting -= self.need;
+        if let Some(c) = self.charge {
+            work.release(c);
+        }
+        if let Some(id) = self.lease {
+            store.give_back(id);
+        }
+    }
+}
+
+impl std::fmt::Debug for DocInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DocInput({:?}, {} B)", self.key, self.src.len())
+    }
+}
+
+/// Documents' jobs waiting to start, by id.
+#[derive(Debug, Default)]
+pub(crate) struct DocJobs {
+    next: u64,
+    inputs: HashMap<u64, DocInput>,
+    /// Queued since the work queue last heard: each with its scratch.
+    fresh: Vec<(u64, usize)>,
+}
+
+impl DocJobs {
+    fn push(&mut self, mut input: DocInput) -> u64 {
+        self.next += 1;
+        input.id = self.next;
+        // Its scratch: the bytes it decodes before they're held.
+        let scratch = if input.base64 { input.keep } else { 0 };
+        self.fresh.push((self.next, scratch));
+        self.inputs.insert(self.next, input);
+        self.next
+    }
+
+    /// Inputs queued (tests).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.inputs.len()
+    }
+
+    /// Bytes its queued inputs' sources own (tests).
+    #[cfg(test)]
+    pub(crate) fn input_bytes(&self) -> usize {
+        self.inputs.values().map(|i| i.src.capacity()).sum()
+    }
+}
+
+/// A document a lineage's history carried (§3.1 `DocId`, §3.4
+/// `Document`): what it is, and its text if it is text and was kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Doc {
+    pub(crate) chip: DocChip,
+    pub(crate) text: Held,
+    /// Its message's time.
+    pub(crate) at: Option<Arc<str>>,
+    /// Its job, while it's read (R187-01).
+    pub(crate) job: Option<u64>,
+    /// Its whole source's hash, once read ([`Read::sum`]).
+    pub(crate) sum: Option<u64>,
+    /// Folded (again, after its lineage's history was replaced): one
+    /// carried and not folded again goes ([`Files::sweep`]).
+    pub(crate) seen: bool,
+}
+
+impl Doc {
+    /// Being read, nothing of it held yet: a row says `…`, its tab that
+    /// it's being read.
+    pub(crate) fn reading(&self) -> bool {
+        self.job.is_some() && self.text.id().is_none()
+    }
 }
 
 impl Files {
@@ -802,19 +964,84 @@ impl Files {
             projections: HashMap::new(),
             forgot: 0,
             live_now: false,
+            docs: HashMap::new(),
+            want: Vec::new(),
         }
     }
 
     /// History messages appended, one at a time: what one admitted is
-    /// held (and so evictable) before the next is asked for.
-    pub(crate) fn history(&mut self, messages: &[Value], store: &mut SourceStore) {
+    /// held (and so evictable) before the next is asked for. A text
+    /// document admitted waits for its job: its source taken from its
+    /// message, nothing of it read here (R187-01).
+    pub(crate) fn history(&mut self, messages: &mut [Value], store: &mut SourceStore, jobs: &mut DocJobs, work: &mut Work<FileJob>) {
         for m in messages {
-            let events = self.fold.history(std::slice::from_ref(m), &mut Admitter(store));
+            let events = self.fold.history(std::slice::from_ref(&*m), &mut Admitter(store));
             for e in events {
                 self.take(e, store);
             }
+            if !self.want.is_empty() {
+                let content = m.get_mut("content").and_then(Value::as_array_mut);
+                let mut srcs = content.map(|b| docs::take_sources(b.as_mut_slice())).unwrap_or_default();
+                for w in std::mem::take(&mut self.want) {
+                    let src = srcs.get_mut(w.key.block as usize).map(std::mem::take).unwrap_or_default();
+                    self.queue_doc(w, src, store, jobs, work);
+                }
+            }
             store.settle();
         }
+    }
+
+    /// A document's input, its source `src` out of its event: its job
+    /// queued, the only one that may land as its document's (R187-04). The
+    /// one it replaces goes now if it waits (what it held for the text is
+    /// this one's), or lands replaced if it runs. Its source is charged to
+    /// the work budget till its job ends (R187-06): with no room, it isn't
+    /// taken, and its document says so.
+    fn queue_doc(&mut self, mut w: DocInput, src: String, store: &mut SourceStore, jobs: &mut DocJobs, work: &mut Work<FileJob>) {
+        let Some(d) = self.docs.get_mut(&w.key) else {
+            // Let go of as it was folded (past its max).
+            w.end(store, work);
+            return;
+        };
+        if let Some(j) = d.job.take() {
+            match jobs.inputs.remove(&j) {
+                Some(mut old) => {
+                    w.need += std::mem::take(&mut old.need);
+                    w.after = old.after;
+                    old.end(store, work);
+                }
+                None => w.after = Some(j),
+            }
+        }
+        let scratch = if w.base64 { w.keep } else { 0 };
+        let charge = if jobs.inputs.len() < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
+        let Some(charge) = charge else {
+            // Its old text can't be checked against it: not its own.
+            if w.expect.is_some()
+                && let Some(id) = d.text.id()
+            {
+                store.drop_row(id);
+            }
+            (d.chip, d.sum) = (w.chip.clone(), None);
+            d.text = Held::Refused(Refused::NoRoom, d.chip.len);
+            w.end(store, work);
+            return;
+        };
+        (w.src, w.charge) = (src, Some(charge));
+        d.job = Some(jobs.push(w));
+    }
+
+    /// Its history replaced: documents carried from its last index and not
+    /// folded again go.
+    pub(crate) fn sweep(&mut self, store: &mut SourceStore) {
+        self.docs.retain(|_, d| {
+            if !d.seen
+                && let Some(id) = d.text.id()
+            {
+                store.drop_row(id);
+            }
+            d.seen
+        });
     }
 
     /// A live event (`ts`: its envelope's).
@@ -834,8 +1061,9 @@ impl Files {
     }
 
     /// An attach: its history, then its replay of the turn in flight.
-    pub(crate) fn attach(&mut self, a: &Attached, store: &mut SourceStore) {
-        self.history(&a.conversation.api_messages, store);
+    pub(crate) fn attach(&mut self, a: &mut Attached, store: &mut SourceStore, jobs: &mut DocJobs, work: &mut Work<FileJob>) {
+        self.history(&mut a.conversation.api_messages, store, jobs, work);
+        self.sweep(store);
         self.fold.set_replaying(true);
         for env in &a.replay {
             if let Ok(SessionEvent::Stream { event: StreamEvent::Llm(ev) }) = env.decode() {
@@ -1016,7 +1244,91 @@ impl Files {
                 c.res = Some(Res { outcome: r.outcome, ran: r.ran, live: r.live, view, text, said: r.said, binary: r.binary, at: r.at });
             }
             FileEvent::Dropped { call } => self.remove(&call, store),
+            FileEvent::Doc(d) => self.doc(d, store),
         }
+    }
+
+    /// A document the history carried: held once by its key, the oldest
+    /// let go past [`DOCS_MAX`]. One carried from this lineage's last index
+    /// (its history replaced) keeps what it holds, never admitted again
+    /// beside itself (R187-02): its text is checked against this source
+    /// ([`DocInput::expect`]) before it's taken for this one's. A text one
+    /// is admitted by its length, here, and read by its job.
+    fn doc(&mut self, d: DocCapture, store: &mut SourceStore) {
+        let key = d.chip.key;
+        let base64 = !d.chip.checked;
+        if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
+            // What the ledger still holds of it: an id it remembers may
+            // have been let go of (R187-05).
+            let check = old.sum.zip(old.text.id().filter(|&id| store.contains(id)));
+            if old.job.is_some() || check.is_some() {
+                old.seen = true;
+                // Read: checked again, this input against its text, leased
+                // till the check lands. Being read: this input read in its
+                // place, never the older (R187-04).
+                let (expect, lease, keep) = match check {
+                    Some((sum, id)) => (Some(sum), store.borrow(id).map(|_| id), 0),
+                    None => (None, None, store.kept_of(d.chip.len)),
+                };
+                let lineage = self.lineage.clone();
+                self.want.push(DocInput {
+                    id: 0,
+                    lineage,
+                    key,
+                    chip: d.chip,
+                    src: String::new(),
+                    base64,
+                    keep,
+                    need: 0,
+                    expect,
+                    lease,
+                    charge: None,
+                    after: None,
+                });
+                return;
+            }
+        }
+        let mut doc = Doc { chip: d.chip, text: Held::None, at: d.at, job: None, sum: None, seen: true };
+        if doc.chip.kind == DocKind::Text && doc.chip.unread.is_none() {
+            let len = doc.chip.len;
+            match store.admit(len, Prov::Document) {
+                Admission::Refuse(why) => doc.text = Held::Refused(why, len),
+                ok => {
+                    let keep = if let Admission::Excerpt(max) = ok { max.min(len) } else { len };
+                    store.wait(keep);
+                    let chip = doc.chip.clone();
+                    self.want.push(DocInput {
+                        id: 0,
+                        lineage: self.lineage.clone(),
+                        key,
+                        chip,
+                        src: String::new(),
+                        base64,
+                        keep,
+                        need: keep,
+                        expect: None,
+                        lease: None,
+                        charge: None,
+                        after: None,
+                    });
+                }
+            }
+        }
+        if let Some(old) = self.docs.insert(key, doc).and_then(|o| o.text.id()) {
+            store.drop_row(old);
+        }
+        while self.docs.len() > DOCS_MAX {
+            let Some(oldest) = self.docs.keys().min().copied() else { break };
+            if let Some(id) = self.docs.remove(&oldest).and_then(|o| o.text.id()) {
+                store.drop_row(id);
+            }
+        }
+    }
+
+    /// Documents held (tests).
+    #[cfg(test)]
+    pub(crate) fn doc_count(&self) -> usize {
+        self.docs.len()
     }
 
     fn insert(&mut self, key: Arc<str>, call: Call, store: &mut SourceStore) {
@@ -1073,9 +1385,9 @@ impl Files {
         }
     }
 
-    /// Its rows let go of everything (closed, replaced).
-    pub(crate) fn close(self, store: &mut SourceStore) {
-        store.drop_rows(&self.lineage);
+    /// Its rows let go of everything (closed, replaced), but `keep`'s.
+    pub(crate) fn close(self, store: &mut SourceStore, keep: &HashSet<SourceId>) {
+        store.drop_rows(&self.lineage, keep);
     }
 }
 
@@ -1093,6 +1405,9 @@ pub(crate) enum Kind {
     ReadSnapshot,
     WritePayload,
     EditProjection,
+    /// An attachment's or a tool result's text document (P2b): its bytes
+    /// as received.
+    Document,
 }
 
 /// How much of that source it is.
@@ -1905,6 +2220,8 @@ pub(crate) struct Wire {
     files: HashMap<(Arc<str>, Arc<str>), Files>,
     /// What sessions no longer indexed changed ([`Gone`]).
     gone: Gone,
+    /// Documents' jobs waiting to start (R187-01).
+    pub(crate) doc_jobs: DocJobs,
 }
 
 /// A tab's hold on a version: the lineage it came from, the path, the
@@ -1939,16 +2256,203 @@ impl Wire {
         let key = lineage.session_key();
         if self.files.get(&key).is_some_and(|f| f.lineage != *lineage) {
             let old = self.files.remove(&key).expect("present");
-            old.close(&mut self.store);
+            old.close(&mut self.store, &HashSet::new());
+            self.drop_doc_inputs();
         }
         self.files.entry(key).or_insert_with(|| Files::new(lineage.clone(), cwd))
     }
 
+    /// Tests: [`Wire::fold`] of a copy.
+    #[cfg(test)]
     pub(crate) fn history(&mut self, lineage: &Lineage, cwd: &str, messages: &[Value]) {
+        self.fold(lineage, cwd, &mut messages.to_vec());
+    }
+
+    /// History messages appended to `lineage`'s index; its text
+    /// documents' sources taken for their jobs (R187-01).
+    pub(crate) fn fold(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value]) {
         let key = lineage.session_key();
         self.files(lineage, cwd);
         let f = self.files.get_mut(&key).expect("made");
-        f.history(messages, &mut self.store);
+        f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
+        self.drop_doc_inputs();
+        self.queue_docs();
+    }
+
+    /// `lineage`'s history replaced (a resync, a reload): folded anew, its
+    /// documents carried (R187-02).
+    pub(crate) fn replace(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value]) {
+        self.reopen(lineage, cwd);
+        let f = self.files.get_mut(&lineage.session_key()).expect("made");
+        f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
+        f.sweep(&mut self.store);
+        self.drop_doc_inputs();
+        self.queue_docs();
+    }
+
+    /// A new index for `lineage`'s session, its last one's documents
+    /// carried when it's the same lineage (each kept, not admitted again
+    /// beside itself: R187-02); another lineage's go with it.
+    fn reopen(&mut self, lineage: &Lineage, cwd: &str) {
+        let key = lineage.session_key();
+        let carried = match self.files.get_mut(&key) {
+            Some(f) if f.lineage == *lineage => std::mem::take(&mut f.docs),
+            _ => HashMap::new(),
+        };
+        let keep: HashSet<SourceId> = carried.values().filter_map(|d| d.text.id()).collect();
+        // Its jobs' inputs stay: their documents are carried.
+        self.close_keeping(&lineage.endpoint, &lineage.session, &keep);
+        let f = self.files(lineage, cwd);
+        f.docs = carried;
+        f.docs.values_mut().for_each(|d| d.seen = false);
+    }
+
+    /// Documents' jobs queued since the work queue last heard (and still
+    /// wanted): queued.
+    fn queue_docs(&mut self) {
+        for (id, scratch) in self.doc_jobs.fresh.drain(..) {
+            if self.doc_jobs.inputs.contains_key(&id) {
+                self.work.queue(FileJob::Doc(id), scratch);
+            }
+        }
+    }
+
+    /// Jobs not started whose documents went (their index closed or
+    /// replaced, past [`DOCS_MAX`]) or were replaced: dropped, what each
+    /// held given back, their turns in the queue with them.
+    fn drop_doc_inputs(&mut self) {
+        let files = &self.files;
+        let gone: Vec<u64> = self
+            .doc_jobs
+            .inputs
+            .iter()
+            .filter(|(id, i)| {
+                let f = files.get(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage);
+                !f.and_then(|f| f.docs.get(&i.key)).is_some_and(|d| d.job == Some(**id))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            if let Some(i) = self.doc_jobs.inputs.remove(&id) {
+                i.end(&mut self.store, &mut self.work);
+            }
+        }
+        let inputs = &self.doc_jobs.inputs;
+        self.work.cancel(|k| !matches!(k, FileJob::Doc(id) if !inputs.contains_key(id)));
+    }
+
+    /// Document job `id`'s input, as it starts; `None`: no longer wanted.
+    pub(crate) fn doc_input(&mut self, id: u64) -> Option<DocInput> {
+        self.doc_jobs.inputs.remove(&id)
+    }
+
+    /// Document job `id` refused by the work budget: not read, said so.
+    pub(crate) fn doc_refused(&mut self, id: u64) {
+        let Some(i) = self.doc_jobs.inputs.remove(&id) else { return };
+        let r = Read { len: i.chip.len, unread: None, text: true, sum: 0, kept: None };
+        self.doc_landed(i, r, None, Some(Refused::NoRoom));
+    }
+
+    /// A document's job landed (`back`: its source, when what was folded
+    /// again isn't what was held): what it read is its document's, what it
+    /// held given back. One replaced (R187-04) or no longer here changes
+    /// nothing: what it held for its text is the newest input's, if that
+    /// one replaced it running, else given back.
+    pub(crate) fn doc_landed(&mut self, mut i: DocInput, r: Read, back: Option<String>, refused: Option<Refused>) {
+        let found = self.files.get_mut(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage).and_then(|f| f.docs.get_mut(&i.key));
+        let Some(d) = found.filter(|d| d.job == Some(i.id)) else {
+            let next = self.doc_jobs.inputs.values_mut().find(|n| n.after == Some(i.id));
+            if let Some(n) = next {
+                n.need += std::mem::take(&mut i.need);
+            }
+            i.end(&mut self.store, &mut self.work);
+            return;
+        };
+        d.job = None;
+        if let Some(id) = i.lease.take() {
+            self.store.give_back(id);
+        }
+        if let Some(sum) = i.expect {
+            if r.sum == sum && refused.is_none() {
+                i.end(&mut self.store, &mut self.work);
+                return;
+            }
+            // Another document in its place, or not checked: its old text
+            // isn't this one's.
+            if let Some(id) = d.text.id() {
+                self.store.drop_row(id);
+            }
+            (d.text, d.chip, d.sum) = (Held::None, i.chip.clone(), None);
+            let len = d.chip.len;
+            let admitted = match (refused, back) {
+                (Some(why), _) => Err(why),
+                (None, Some(src)) => match self.store.admit(len, Prov::Document) {
+                    Admission::Refuse(why) => Err(why),
+                    ok => Ok((src, if let Admission::Excerpt(max) = ok { max.min(len) } else { len })),
+                },
+                (None, None) => Err(Refused::NoRoom),
+            };
+            match admitted {
+                Err(why) => {
+                    d.text = Held::Refused(why, len);
+                    i.end(&mut self.store, &mut self.work);
+                }
+                // Read anew: its source (still charged) its own job's.
+                Ok((src, keep)) => {
+                    self.store.wait(keep);
+                    let input = DocInput { src, keep, need: keep, expect: None, ..i };
+                    d.job = Some(self.doc_jobs.push(input));
+                    self.queue_docs();
+                }
+            }
+            return;
+        }
+        if let Some(why) = refused {
+            d.text = Held::Refused(why, d.chip.len);
+            i.end(&mut self.store, &mut self.work);
+            return;
+        }
+        let len = r.len;
+        d.chip.checked = true;
+        (d.chip.len, d.chip.unread, d.sum) = (len, r.unread, Some(r.sum));
+        if !r.text {
+            d.chip.kind = DocKind::Other;
+        }
+        let kept = r.kept.filter(|_| r.text);
+        let short = kept.as_ref().is_some_and(|t| t.len() < len);
+        d.text = match self.store.landed(std::mem::take(&mut i.need), kept, &i.lineage) {
+            Some(id) if short => Held::Excerpt(id, len),
+            Some(id) => Held::Kept(id),
+            None => Held::None,
+        };
+        i.end(&mut self.store, &mut self.work);
+    }
+
+    /// Documents' jobs waiting or running (tests: run them).
+    #[cfg(test)]
+    pub(crate) fn run_doc_jobs(&mut self) -> usize {
+        let mut n = 0;
+        while let Some(next) = self.work.next() {
+            let (job, budget) = match next {
+                Ok(j) => j,
+                Err(FileJob::Doc(id)) => {
+                    self.doc_refused(id);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let FileJob::Doc(id) = job else {
+                self.work.done(&job, budget);
+                continue;
+            };
+            if let Some(i) = self.doc_input(id) {
+                let (i, r, back) = read_doc(i);
+                self.doc_landed(i, r, back, None);
+                n += 1;
+            }
+            self.work.done(&job, budget);
+        }
+        n
     }
 
     pub(crate) fn event(&mut self, lineage: &Lineage, cwd: &str, ev: &SessionEvent, ts: &str) {
@@ -1960,13 +2464,14 @@ impl Wire {
 
     /// An attach: its snapshot is the whole history, so a re-attach (a
     /// reload) folds it anew, never on top of what was folded.
-    pub(crate) fn attach(&mut self, lineage: &Lineage, a: &Attached) {
+    pub(crate) fn attach(&mut self, lineage: &Lineage, a: &mut Attached) {
         let key = lineage.session_key();
         let cwd = a.meta.cwd.clone().unwrap_or_default();
-        self.closed(&lineage.endpoint, &lineage.session);
-        self.files(lineage, &cwd);
+        self.reopen(lineage, &cwd);
         let f = self.files.get_mut(&key).expect("made");
-        f.attach(a, &mut self.store);
+        f.attach(a, &mut self.store, &mut self.doc_jobs, &mut self.work);
+        self.drop_doc_inputs();
+        self.queue_docs();
     }
 
     /// Every index's path keys with their newest sightings ([`Sighting`]).
@@ -1983,6 +2488,24 @@ impl Wire {
         self.files.get(&lineage.session_key()).is_some_and(|f| f.lineage == *lineage && f.has(key))
     }
 
+    /// Document `key` of `lineage`'s history, if it's here and held: never
+    /// found by a path.
+    pub(crate) fn doc(&self, lineage: &Lineage, key: &DocKey) -> Option<Doc> {
+        let f = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage)?;
+        let mut d = f.docs.get(key)?.clone();
+        // What the ledger let go of is gone.
+        if d.text.id().is_some_and(|id| !self.store.contains(id)) {
+            d.text = Held::None;
+        }
+        Some(d)
+    }
+
+    /// Documents `lineage`'s index holds (tests).
+    #[cfg(test)]
+    pub(crate) fn doc_count(&self, lineage: &Lineage) -> usize {
+        self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map_or(0, Files::doc_count)
+    }
+
     /// History messages `lineage`'s index has folded, if it's here.
     pub(crate) fn folded(&self, lineage: &Lineage) -> Option<u64> {
         self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map(|f| f.fold.folded())
@@ -1991,11 +2514,17 @@ impl Wire {
     /// A session closed (or its history about to be replaced): its rows
     /// let go, when it changed what kept ([`Gone`]).
     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
+        self.close_keeping(endpoint, session, &HashSet::new());
+        self.drop_doc_inputs();
+    }
+
+    /// [`Wire::closed`], `keep`'s sources still held (carried documents').
+    fn close_keeping(&mut self, endpoint: &Arc<str>, session: &Arc<str>, keep: &HashSet<SourceId>) {
         if let Some(f) = self.files.remove(&(endpoint.clone(), session.clone())) {
             for (key, t) in f.changes() {
                 self.gone.add(endpoint, session, key, t);
             }
-            f.close(&mut self.store);
+            f.close(&mut self.store, keep);
         }
     }
 
@@ -2108,6 +2637,48 @@ pub(crate) fn spans(l: &ReadLines) -> String {
         .join(", ")
 }
 
+/// A document job's work, off the UI thread: its source read once
+/// ([`docs::read`]); handed back when what was folded again isn't what
+/// was held, to be read for its own.
+pub(crate) fn read_doc(mut i: DocInput) -> (DocInput, Read, Option<String>) {
+    let keep = i.expect.is_none().then_some(i.keep);
+    let r = docs::read(&i.src, i.base64, keep);
+    // Its source goes here, off the UI thread, unless it's read again.
+    let src = std::mem::take(&mut i.src);
+    let back = i.expect.filter(|&sum| sum != r.sum).map(|_| src);
+    (i, r, back)
+}
+
+/// A text document's version (§3.4 `Document`): complete as received,
+/// latest (nothing on the wire changes a document), its text if kept.
+/// `None` for any other kind: a PDF never reaches a text view.
+pub(crate) fn doc_version(d: &Doc) -> Option<Version> {
+    if d.chip.kind != DocKind::Text || d.reading() {
+        return None;
+    }
+    let (completeness, content) = match d.text {
+        Held::Kept(id) => (Completeness::Complete, Content::Kept(id)),
+        Held::Excerpt(id, _) => (Completeness::Excerpt, Content::Kept(id)),
+        Held::Refused(why, len) => (Completeness::Complete, Content::NotKept(why, len)),
+        // Let go of by the ledger.
+        Held::None => (Completeness::Complete, Content::Gone),
+    };
+    let k = d.chip.key;
+    Some(Version {
+        kind: Kind::Document,
+        completeness,
+        status: Status::Latest,
+        chain: vec![Arc::from(format!("doc@{}#{}:{:016x}", k.message, k.block, k.hash))],
+        at: d.at.clone(),
+        content,
+        lines: None,
+        len: d.chip.len,
+        confirmed: None,
+        seeds: false,
+        edit: None,
+    })
+}
+
 /// A version's caption (§3.4): what it is, never "current" or "on disk".
 pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -2137,11 +2708,18 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
             parts.push("reconstructed from tool inputs".into());
             parts.push("disk state unverified".into());
         }
+        // `attachment · sent 14:00`: its message's time.
+        Kind::Document => {
+            parts.push("attachment".into());
+            if let Some(t) = hhmm(v.at.as_ref(), clock) {
+                parts.push(format!("sent {t}"));
+            }
+        }
     }
     if v.completeness == Completeness::Excerpt {
         parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));
     }
-    if let Some(t) = hhmm(v.at.as_ref(), clock) {
+    if let Some(t) = hhmm(v.at.as_ref(), clock).filter(|_| v.kind != Kind::Document) {
         parts.push(t);
     }
     if let Some(t) = hhmm(v.confirmed.as_ref(), clock) {

@@ -54,14 +54,16 @@ pub(crate) enum FileJob {
     Prepare(ViewKey),
     Tones(ViewKey, u64),
     Make(Extra),
+    /// A text document's one read ([`crate::wirefiles::DocInput`]).
+    Doc(u64),
 }
 
 impl FileJob {
-    /// The view it's for (none: an extra's).
+    /// The view it's for (none: an extra's, a document's).
     pub(crate) fn view(&self) -> Option<ViewKey> {
         match self {
             FileJob::Prepare(k) | FileJob::Tones(k, _) => Some(*k),
-            FileJob::Make(_) => None,
+            FileJob::Make(_) | FileJob::Doc(_) => None,
         }
     }
 }

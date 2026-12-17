@@ -67,6 +67,9 @@ use crate::protocol::*;
 /// File tools' payloads, captured before any preview cuts them, each
 /// admitted by the desk's ledger before it is copied (synaps-desk open files).
 pub mod capture;
+/// Documents (attachments, tool results' `document` blocks): chips, and a
+/// text document's text admitted before it's copied (synaps-desk P2b).
+pub mod docs;
 /// A `read`'s result as the history holds it, parsed strictly.
 pub mod reads;
 
@@ -534,6 +537,10 @@ pub struct Item {
     /// message's, from the history. A live call has none until its round's
     /// history lands (the live result is a text preview). Part of `rev`.
     pub images: Option<Arc<[ImageBlock]>>,
+    /// The documents it shows as chips (synaps-desk P2b, [`docs`]): a user
+    /// message's attachments, a call's result's, from the history. No
+    /// bytes: what each is. Part of `rev`.
+    pub docs: Option<Arc<[docs::DocChip]>>,
 }
 
 impl Item {
@@ -1334,6 +1341,7 @@ impl Transcript {
                 seq: [0; 2],
                 fate: None,
                 images: None,
+                docs: None,
             },
         );
         self.mark(ix);
@@ -1543,6 +1551,7 @@ impl Transcript {
                 && o.card == it.card
                 && o.blocks == it.blocks
                 && o.images == it.images
+                && o.docs == it.docs
             {
                 it.rev = o.rev;
             }
@@ -2203,6 +2212,11 @@ impl Transcript {
                     })
                     .flatten()
                     .map(|i| self.remember_images(i));
+                // Its documents, each a chip: a user message's own on its
+                // row, a result's on its call's.
+                let chips = docs::chips(blocks, self.fold_at as u64);
+                let own: Vec<docs::DocChip> = chips.iter().filter(|c| c.call.is_none()).cloned().collect();
+                let own = (role == "user" && !own.is_empty()).then(|| Arc::<[docs::DocChip]>::from(own));
                 let mut text = String::new();
                 let flush = |this: &mut Self, text: &mut String, reuse: &mut Reuse| {
                     if !text.trim().is_empty() {
@@ -2272,6 +2286,8 @@ impl Transcript {
                                     images => images,
                                 };
                                 self.items[ix].images = images.map(|i| self.remember_images(i));
+                                let theirs: Vec<docs::DocChip> = chips.iter().filter(|c| c.call.as_deref() == Some(id)).cloned().collect();
+                                self.items[ix].docs = (!theirs.is_empty()).then(|| theirs.into());
                                 self.touch(ix);
                             }
                         }
@@ -2279,13 +2295,15 @@ impl Transcript {
                     }
                 }
                 flush(self, &mut text, reuse);
-                if let Some(images) = images {
-                    // Its last row, else a row of its own (an image alone).
+                if images.is_some() || own.is_some() {
+                    // Its last row, else a row of its own (an image or a
+                    // document alone).
                     let ix = match self.items[first..].iter().rposition(|i| i.kind == ItemKind::User) {
                         Some(at) => first + at,
                         None => self.push(ItemKind::User, String::new(), None, false, reuse),
                     };
-                    self.items[ix].images = Some(images);
+                    self.items[ix].images = images;
+                    self.items[ix].docs = own;
                 }
             }
             _ => {}

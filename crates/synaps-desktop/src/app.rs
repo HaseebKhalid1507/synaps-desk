@@ -67,6 +67,8 @@ pub(crate) struct RowCache {
     pub(crate) event: Option<Arc<crate::events::EventView>>,
     /// The images it shows ([`crate::images::slots`]).
     pub(crate) images: Option<Arc<[crate::images::Slot]>>,
+    /// The documents it shows as chips (P2b: [`crate::fileview`]).
+    pub(crate) docs: Option<Arc<[synaps_client::transcript::docs::DocChip]>>,
     /// A file tool's first path, as its call spelled it, and the line a
     /// read started at: its target opens it ([`crate::fileview`]).
     pub(crate) file: Option<(Arc<str>, Option<u64>)>,
@@ -3627,6 +3629,10 @@ impl AppView {
         self.arm_card_tick(cx);
         // Open cards across sessions: the rail, the tabs, the OS (D3).
         self.sync_presence(cx);
+        // Documents the batch carried: read off the UI thread (R187-01).
+        if self.model.open_files.wire.work.queued() > 0 {
+            self.file_pump(cx);
+        }
         // An idle daemon's poll changes nothing: no frame, unless
         // the rail's ages have a new minute to show.
         if self.model.view_dirty || self.rail.minute() != crate::chrome::now_secs() / 60 {
@@ -9633,6 +9639,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         started: None,
         event: None,
         images: None,
+        docs: item.docs.clone(),
         file: None,
     };
     r.retime(item);

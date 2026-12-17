@@ -213,7 +213,7 @@ fn orphans_stay_within_the_keep_cap_and_a_late_job_brings_nothing_back() {
     let plain = s.hold(vec!["0123456789".into()], &owner);
     let job = s.borrow(ids[3]).unwrap();
     s.settle();
-    s.drop_rows(&owner);
+    s.drop_rows(&owner, &HashSet::new());
     assert!(!s.contains(plain));
     // Opened this run: orphans, the oldest let go past 25 bytes; the
     // borrowed one is charged until its job lets go.
@@ -246,7 +246,7 @@ fn closing_one_lineage_lets_go_of_its_rows_only() {
     s.settle();
     assert_eq!(s.orphans(), 10);
     assert!(s.contains(orphan), "at the cap is within it");
-    s.drop_rows(&a);
+    s.drop_rows(&a, &HashSet::new());
     assert!(!s.contains(mine));
     assert!(s.contains(theirs) && s.contains(orphan));
     assert_eq!(s.used(), 20);
@@ -956,12 +956,12 @@ fn an_attach_and_its_replay_consume_each_call_once() {
     let l = lineage("s1", 0);
     let mut wire = Wire::default();
     let a = attached(&history, &replay);
-    wire.attach(&l, &a);
+    wire.attach(&l, &mut a.clone());
     assert_eq!(wire.store.used(), 114, "w1 once, r1's text once, w2 once");
     let r = wire.view(&l, "/w/b").versions[0].clone();
     assert_eq!((text(&wire, &r), &r.status), ("1\tb\n".to_string(), &Status::Latest));
     // A reload: the same snapshot folds anew, nothing twice.
-    wire.attach(&l, &a);
+    wire.attach(&l, &mut a.clone());
     assert_eq!(wire.store.used(), 114);
     assert_eq!(wire.files.values().next().unwrap().call_count(), 3);
     // w2's result, then its history copy: one call.
@@ -1539,7 +1539,7 @@ fn a_live_events_time_never_proves_its_call_ran_after_another_sessions_change() 
         let mut wire = Wire::default();
         wire.history(&b, CWD, &b_write);
         if attach {
-            wire.attach(&a, &attached(&[prompt(0)], &forwarded));
+            wire.attach(&a, &mut attached(&[prompt(0)], &forwarded));
         } else {
             wire.history(&a, CWD, &[prompt(0)]);
             for e in &forwarded {
@@ -1821,7 +1821,7 @@ fn the_ledger_holds_its_caps() {
     let l = lineage("s1", 0);
     let mut wire = Wire::default();
     let before = crate::heap::here();
-    let ((), rise) = crate::heap::rise(|| wire.history(&l, CWD, &history));
+    let ((), rise) = crate::heap::rise(|| wire.fold(&l, CWD, &mut history));
     let held = crate::heap::here() - before;
     let used = wire.store.used();
     assert!(used <= FILE_SOURCE_BYTES && wire.store.peak() <= FILE_SOURCE_BYTES, "{used}");

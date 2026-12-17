@@ -402,8 +402,8 @@ fn a_late_diff_lands_on_nothing(cx: &mut TestAppContext) {
     let running = view.read_with(cx, |v, _| matches!(v.file_views.running, Some((crate::viewcache::FileJob::Make(_), _))));
     assert!(running, "its diff under way");
     view.update(cx, |v, cx| {
-        let replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
-        v.model.open_files.history(SID, &replace);
+        let mut replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
+        v.model.open_files.history(SID, &mut replace);
         cx.notify();
     });
     done(cx, w, &view);
@@ -477,7 +477,7 @@ fn a_reads_caption_counts_its_lines_once(cx: &mut TestAppContext) {
             ];
             let of = &mut v.model.open_files;
             let base_len = of.wire.folded(&of.lineage(SID).expect("its lineage")).expect("folded") as usize;
-            of.history(SID, &synaps_client::HistoryUpdate::Append { base_len, messages });
+            of.history(SID, &mut synaps_client::HistoryUpdate::Append { base_len, messages });
             cx.notify();
         });
         opened(cx, w, &view, &raw);
@@ -695,8 +695,8 @@ fn a_waiting_body_whose_text_went_is_never_made(cx: &mut TestAppContext) {
     });
     assert!(running && queued >= 1, "one under way, {queued} waiting");
     view.update(cx, |v, cx| {
-        let replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
-        v.model.open_files.history(SID, &replace);
+        let mut replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
+        v.model.open_files.history(SID, &mut replace);
         cx.notify();
     });
     done(cx, w, &view);
@@ -720,7 +720,7 @@ fn historied(cx: &mut TestAppContext, view: &Entity<AppView>, id: &str, tool: &s
         ];
         let of = &mut v.model.open_files;
         let base_len = of.wire.folded(&of.lineage(SID).expect("its lineage")).expect("folded") as usize;
-        of.history(SID, &synaps_client::HistoryUpdate::Append { base_len, messages });
+        of.history(SID, &mut synaps_client::HistoryUpdate::Append { base_len, messages });
         cx.notify();
     });
 }

@@ -36,10 +36,11 @@ use crate::filetext::{self, Layout, Row, Tone};
 use crate::fonts::{self, TextPx as _};
 use crate::opener;
 use crate::openfiles::{Look, Now};
-use crate::tabs::{FileMode, FileTab, Kind};
+use crate::tabs::{FileMode, FileTab, Kind, Target};
 use crate::theme::{Metrics, Palette};
 use crate::viewcache::{self, FileJob, Hl, Tones, ViewKey};
-use crate::wirefiles::{self, Attempt, Content, FileView, Held, PathKey};
+use crate::wirefiles::{self, Attempt, Content, Doc, FileView, Held, PathKey};
+use synaps_client::transcript::docs::{DocChip, DocKind, Unread};
 
 /// What a tab whose lineage was replaced says (§3.6), with its time.
 pub(crate) const REPLACED: &str = "older snapshot from before the conversation was replaced";
@@ -47,6 +48,61 @@ pub(crate) const REPLACED: &str = "older snapshot from before the conversation w
 pub(crate) const VIEW_REFUSED: &str = "not shown: too large with the other open files' views";
 /// An empty file.
 pub(crate) const EMPTY: &str = "an empty file";
+/// A document being read (R187-01): its card until its text is here.
+pub(crate) const DOC_READING: &str = "being read: its text shows once it's read";
+/// A PDF's info card (P2b, §7.8): why there's no preview.
+pub(crate) const NO_PDF_PREVIEW: &str = "no preview until PDF support";
+/// Any other document's (not text, not a PDF).
+pub(crate) const NO_DOC_PREVIEW: &str = "no preview: this desk shows text documents, and PDFs once it supports them";
+/// A document whose bytes weren't read: why (its chip's size is unknown).
+pub(crate) fn unread_line(u: Unread) -> String {
+    match u {
+        Unread::OverMax(n) => format!(
+            "not read: {} of base64, over {}",
+            wirefiles::size(n),
+            wirefiles::size(synaps_client::transcript::docs::DOC_ENCODED_MAX)
+        ),
+        Unread::BadBase64 => "not read: its data isn't valid base64".into(),
+        Unread::NoData => "not read: the history holds no data for it".into(),
+    }
+}
+
+/// A document's info card's facts (§7.8): its kind (by its bytes; the
+/// media type it said, never trusted, beside "document"), its size (or why
+/// it's unknown), and why there's no preview.
+pub(crate) fn card_facts(d: &Doc) -> (String, String, &'static str) {
+    let kind = match d.chip.kind {
+        DocKind::Pdf => "PDF (its bytes start %PDF-)".to_string(),
+        DocKind::Text => "text".to_string(),
+        DocKind::Other if d.chip.media.is_empty() => "document".to_string(),
+        DocKind::Other => format!("document ({})", d.chip.media),
+    };
+    let size = match d.chip.unread {
+        Some(u) => unread_line(u),
+        None => wirefiles::size(d.chip.len),
+    };
+    if d.reading() {
+        return (kind, "…".into(), DOC_READING);
+    }
+    let why = if d.chip.kind == DocKind::Pdf { NO_PDF_PREVIEW } else { NO_DOC_PREVIEW };
+    (kind, size, why)
+}
+
+/// A row's chip's id, under its row's (R187-03): the row's, then its
+/// index, never packed together, so no two chips share one.
+pub(crate) fn chip_ids(item: u64, n: usize) -> (ElementId, ElementId) {
+    (("doc-chips", item).into(), ("doc-chip", n as u64).into())
+}
+
+/// A document chip's words: its name, its size, its kind; `…` while its
+/// job reads it (R187-01).
+pub(crate) fn chip_words(c: &DocChip, reading: bool) -> String {
+    if reading {
+        return format!("{} · …", shown(c.name()));
+    }
+    let size = if c.unread.is_some() { "size unknown".to_string() } else { wirefiles::size(c.len) };
+    format!("{} · {size} · {}", shown(c.name()), c.kind.word())
+}
 
 /// What a file tab says ([`AppView::file_words`]).
 pub(crate) struct FileWords {
@@ -276,7 +332,135 @@ impl AppView {
             name => name,
         });
         let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen);
-        Some((FileTab { lineage, key, raw: raw.into(), mode, own, anchor, sel: None }, label))
+        Some((FileTab { lineage, target: Target::Path(key), raw: raw.into(), mode, own, anchor, sel: None }, label))
+    }
+
+    /// Document `chip` of session `session`'s history (an attachment, a
+    /// tool result's: P2b) in the file tab, or (`own`) a tab of its own.
+    /// Found by its key, never by a path. `false`: its session's files
+    /// aren't here.
+    pub(crate) fn open_doc(&mut self, session: &str, chip: &DocChip, own: bool, cx: &mut Context<Self>) -> bool {
+        let Some(lineage) = self.model.open_files.lineage(session) else { return false };
+        let raw: Arc<str> = chip.name().into();
+        let mode = crate::filemd::mode_for(&raw, self.file_views.md.chosen);
+        let label = shown(&raw);
+        let tab = FileTab { lineage, target: Target::Doc(chip.key), raw, mode, own, anchor: None, sel: None };
+        if self.model.tabs.open_file(tab, &label) {
+            self.model.rail_gen += 1;
+            self.reconcile(None);
+        }
+        cx.notify();
+        true
+    }
+
+    /// A row's documents as chips (P2b, §5): name, size and kind, under
+    /// its words as its images sit. A click opens one in the file tab,
+    /// Ctrl/Cmd or a middle click in a tab of its own.
+    pub(crate) fn doc_chips(&self, docs: &Arc<[DocChip]>, item: u64, p: &Palette, m: &Metrics, cx: &Context<Self>) -> Stateful<Div> {
+        let session = self.files_session();
+        let of = &self.model.open_files;
+        let lineage = session.as_deref().and_then(|s| of.lineage(s));
+        // Each chip's id under its row's (R187-03): never two alike, however
+        // many a row has.
+        let mut out = h_flex().id(chip_ids(item, 0).0).w_full().flex_wrap().gap(px(8.)).pt(px(6.));
+        for (n, c) in docs.iter().enumerate() {
+            // What its job read, once it has (its kind, its size).
+            let held = lineage.as_ref().and_then(|l| of.wire.doc(l, &c.key));
+            let words = match &held {
+                Some(d) => chip_words(&d.chip, d.reading()),
+                None => chip_words(c, false),
+            };
+            let sel = format!("doc-chip {item} {n}");
+            let chip = mono(words, m.meta, p.dim)
+                .id(chip_ids(item, n).1)
+                .flex_none()
+                .px(px(8.))
+                .py(px(2.))
+                .bg(p.raised)
+                .border_1()
+                .border_color(p.hair)
+                .debug_selector(move || sel.clone());
+            let chip = match session.clone() {
+                Some(s) => {
+                    let (a, b, s2) = (c.clone(), c.clone(), s.clone());
+                    chip.cursor_pointer()
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                            this.open_doc(&s, &a, own, cx);
+                        }))
+                        .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            if ev.is_middle_click() {
+                                cx.stop_propagation();
+                                this.open_doc(&s2, &b, true, cx);
+                            }
+                        }))
+                }
+                None => chip,
+            };
+            out = out.child(chip);
+        }
+        out
+    }
+
+    /// A document with no text view (P2b, §7.8): its info card. Its name,
+    /// size and kind (sniffed from its bytes, never its media type), why
+    /// there's no preview, and Copy name. A PDF never reaches a text view.
+    fn render_doc_card(&self, f: &FileTab, d: &Doc, p: &Palette, m: &Metrics) -> AnyElement {
+        let sent = d.at.as_deref().and_then(clock).map(|t| format!(" · sent {t}")).unwrap_or_default();
+        let (kind, size, why) = card_facts(d);
+        let fact = |label: &'static str, value: String| {
+            h_flex()
+                .gap(px(12.))
+                .child(mono(label, m.meta, p.dim).w(px(48.)).flex_none())
+                .child(mono(shown(&value), m.meta, p.ink).debug_selector(move || format!("doc-card {label}")))
+        };
+        let name = f.raw.to_string();
+        let copy = mono("Copy name", m.meta, p.dim)
+            .id("doc-copy-name")
+            .flex_none()
+            .cursor_pointer()
+            .debug_selector(|| "doc-copy-name".into())
+            .on_click(move |_: &ClickEvent, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(name.clone())));
+        // The opener (#185) joins Copy name here for a PDF once its bytes
+        // are a source the ledger holds (a bytes class, not yet): a text
+        // document's tab already has Open outside, its kept text the file.
+        let caption = h_flex()
+            .h(px(m.mono_line + 16.))
+            .flex_none()
+            .w_full()
+            .px(px(16.))
+            .gap(px(12.))
+            .items_center()
+            .bg(p.chrome)
+            .border_b_1()
+            .border_color(p.hair)
+            .debug_selector(|| "file-caption".into())
+            .child(mono(shown(&f.raw), m.meta, p.ink).flex_none().debug_selector(|| "file-name".into()))
+            .child(
+                mono(format!("attachment{sent}"), m.meta, p.dim)
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .debug_selector(|| "file-says".into()),
+            )
+            .child(copy);
+        v_flex()
+            .size_full()
+            .bg(p.code)
+            .debug_selector(|| "doc-card".into())
+            .child(caption)
+            .child(
+                v_flex()
+                    .p(px(16.))
+                    .gap(px(6.))
+                    .child(fact("name", f.raw.to_string()))
+                    .child(fact("size", size))
+                    .child(fact("kind", kind))
+                    .child(mono(why, m.meta, p.dim).pt(px(6.)).debug_selector(|| "doc-card why".into())),
+            )
+            .into_any_element()
     }
 
     /// Path key `key` of session `session`'s index (Go To's FILES, §5) in
@@ -456,6 +640,8 @@ impl AppView {
             FileJob::Prepare(k) => views.hl(*k).is_some(),
             FileJob::Tones(k, _) => views.prepared(*k).is_some(),
             FileJob::Make(x) => views.pending(*x),
+            // A document's: until it starts (one gone is dropped then).
+            FileJob::Doc(_) => true,
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
@@ -467,6 +653,38 @@ impl AppView {
             stop.store(true, Ordering::Relaxed);
         }
         self.md_frame(&tabs, cx);
+    }
+
+    /// A text document's one read (R187-01), off the UI thread: its source
+    /// taken from its message, its admitted bytes held for it until it
+    /// lands; `false`: no longer wanted (the next may start).
+    fn start_doc(&mut self, id: u64, budget: crate::work::Job, cx: &Context<Self>) -> bool {
+        let of = &mut self.model.open_files;
+        let job = FileJob::Doc(id);
+        let Some(input) = of.wire.doc_input(id) else {
+            of.wire.work.done(&job, budget);
+            return false;
+        };
+        self.file_views.running = Some((job, Arc::new(AtomicBool::new(false))));
+        self.file_views.started += 1;
+        cx.spawn(async move |this, cx| {
+            let ex = cx.background_executor().clone();
+            let (input, read, back) = crate::app::off_ui(ex, move || crate::wirefiles::read_doc(input)).await;
+            let _ = this.update(cx, |v, cx| {
+                let of = &mut v.model.open_files;
+                of.wire.work.done(&job, budget);
+                of.wire.doc_landed(input, read, back, None);
+                of.wire_gen += 1;
+                v.file_views.running = None;
+                v.file_pump(cx);
+                if !v.files_busy() {
+                    v.decode_ended(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     /// Start the next highlighting job, if none runs: its text borrowed
@@ -484,6 +702,11 @@ impl AppView {
             let Some(next) = of.wire.work.next() else { return };
             let (job, budget) = match next {
                 Ok(j) => j,
+                Err(FileJob::Doc(id)) => {
+                    // No room in the work budget: not read, and it says so.
+                    of.wire.doc_refused(id);
+                    continue;
+                }
                 Err(FileJob::Make(x)) => {
                     // No room in the work budget: not made, and it says so.
                     of.views.no_room_extra(x);
@@ -508,13 +731,19 @@ impl AppView {
                     }
                     continue;
                 }
+                FileJob::Doc(id) => {
+                    if self.start_doc(id, budget, cx) {
+                        return;
+                    }
+                    continue;
+                }
             };
             let layout = of.views.held_layout(key);
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
                 FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
-                FileJob::Make(_) => None,
+                FileJob::Make(_) | FileJob::Doc(_) => None,
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {
@@ -599,6 +828,8 @@ impl AppView {
                 }
             }
             (Now::Current, None, Some((_, a))) => lines.extend(wirefiles::attempt_line(a, &f.raw)),
+            // A document no longer held: never "not on the wire".
+            (Now::Current, None, None) if f.doc().is_some() => lines.push(wirefiles::EVICTED.into()),
             (Now::Current, None, None) => lines.push(wirefiles::NOT_ON_WIRE.into()),
         }
         // Rendered, showing its Source: why.
@@ -653,7 +884,7 @@ impl AppView {
             }
             lines.extend(opener::caveat(v));
             let (words, warning) = opener::action(&f.raw, false);
-            let doc = opener::Doc { lineage: f.lineage.clone(), key: f.key.clone(), chain: v.chain.clone(), content: v.content };
+            let doc = opener::Doc { lineage: f.lineage.clone(), target: f.target.clone(), chain: v.chain.clone(), content: v.content };
             Some((words, warning, doc))
         });
         lines.extend(self.file_views.opener.said.get(&tab).cloned());
@@ -676,6 +907,14 @@ impl AppView {
         let Some((tab, f)) = self.model.tabs.visible().and_then(|x| Some((x.id, x.file.clone()?))) else {
             return div().into_any_element();
         };
+        // A document that isn't text (a PDF): its info card, never a text
+        // view (P2b).
+        if matches!(f.target, Target::Doc(_)) {
+            let look = self.model.open_files.look(tab, &f, true);
+            if let Some(d) = look.doc.as_ref().filter(|d| d.chip.kind != DocKind::Text) {
+                return self.render_doc_card(&f, d, p, m);
+            }
+        }
         // What it draws now is what it keeps (§9.1).
         self.file_views.changes.begin(tab);
         let FileWords { says, lines, body, raw_ok, marks, walk, shows, open } = self.file_words(tab, &f);
@@ -765,12 +1004,16 @@ impl AppView {
                     cx.notify();
                 }))
         };
-        let path = f.key.as_str().to_string();
-        let copy_path = mono("Copy path", m.meta, p.dim)
-            .id("file-copy-path")
+        // A document has a name, never a path.
+        let (words, sel, path) = match f.path() {
+            Some(k) => ("Copy path", "file-copy-path", k.as_str().to_string()),
+            None => ("Copy name", "doc-copy-name", f.raw.to_string()),
+        };
+        let copy_path = mono(words, m.meta, p.dim)
+            .id(sel)
             .flex_none()
             .cursor_pointer()
-            .debug_selector(|| "file-copy-path".into())
+            .debug_selector(move || sel.into())
             .on_click(move |_: &ClickEvent, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())));
         // Its external open (§7.8): at once, or (HTML) its warning first,
         // in a row of its own under the caption.
@@ -790,6 +1033,7 @@ impl AppView {
                     cx.notify();
                 }))
         });
+        let doc = f.doc().is_some();
         // Its last change's marks: a chip to the next, and Mark seen.
         let marks = marks.map(|d| self.marks_chip(tab, &d, p, m, cx));
         let copy_lines = f.sel.map(|_| {
@@ -842,7 +1086,7 @@ impl AppView {
             .when(crate::filemd::markdown(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
-            .child(mode(FileMode::Changes, "Changes"))
+            .when(!doc, |d| d.child(mode(FileMode::Changes, "Changes")))
             .children(copy_lines)
             .children(open)
             .child(copy_path)
@@ -864,7 +1108,7 @@ impl AppView {
                     // asked for (whichever tab asked) and this tab still
                     // shows it.
                     let asked = this.file_views.opener.asking.take();
-                    if go && asked.is_some_and(|(_, d)| d == doc) && this.open_doc(tab).as_ref() == Some(&doc) {
+                    if go && asked.is_some_and(|(_, d)| d == doc) && this.outside_doc(tab).as_ref() == Some(&doc) {
                         this.file_open_external(tab, cx);
                     }
                     cx.notify();
@@ -892,10 +1136,10 @@ impl AppView {
     }
 
     /// The document tab `tab` would open outside now ([`opener::Doc`]).
-    fn open_doc(&mut self, tab: u64) -> Option<opener::Doc> {
+    fn outside_doc(&mut self, tab: u64) -> Option<opener::Doc> {
         let f = self.file_tab_mut(tab).map(|f| f.clone())?;
         let v = self.model.open_files.look(tab, &f, true).version?;
-        Some(opener::Doc { lineage: f.lineage, key: f.key, chain: v.chain, content: v.content })
+        Some(opener::Doc { lineage: f.lineage, target: f.target, chain: v.chain, content: v.content })
     }
 
     /// Tab `tab`'s file opened outside the desk (§7.8): its bytes, if they
