@@ -934,6 +934,20 @@ impl AppView {
         })
     }
 
+    /// Tests: the phase of file tab `tab`'s job, if one runs for it.
+    #[cfg(test)]
+    pub(crate) fn md_phase(&self, tab: u64) -> Option<&'static str> {
+        let r = self.file_views.md.running.as_ref().filter(|r| r.tab == tab)?;
+        Some(match r.phase {
+            Phase::Convert => "convert",
+            Phase::Assess => "assess",
+            Phase::Plan => "plan",
+            Phase::Planned => "planned",
+            Phase::Parse => "parse",
+            Phase::Drain => "drain",
+        })
+    }
+
     /// Tests: the view key of file tab `tab`'s rendered view's source.
     #[cfg(test)]
     pub(crate) fn md_key(&self, tab: u64) -> Option<ViewKey> {

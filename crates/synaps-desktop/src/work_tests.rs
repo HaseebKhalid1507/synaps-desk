@@ -139,6 +139,19 @@ fn a_guard_is_given_back_when_dropped_wherever_that_is() {
     assert_eq!((w.held(), w.peak()), (65, 100));
 }
 
+/// The tests' watch keeps at most the changes it was given room for (it
+/// never grows, so it allocates nothing while it watches).
+#[test]
+fn the_watch_keeps_at_most_what_it_has_room_for() {
+    let mut w: Work<u32> = Work::with_cap(100);
+    w.watch(0, 2);
+    for _ in 0..3 {
+        let j = w.reserve(10).expect("fits");
+        w.release(j);
+    }
+    assert_eq!(w.seen(), [(0, 10), (0, 0)], "the first two changes");
+}
+
 /// Guards on many threads at once, each exchanged up and down and dropped
 /// there, while this thread reserves and gives back beside them: what the
 /// budget holds never passes its cap, and once all are dropped nothing is

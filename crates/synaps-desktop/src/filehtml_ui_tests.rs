@@ -150,14 +150,14 @@ fn each_phase_is_reserved_before_it_runs_and_the_turn_held_throughout(cx: &mut T
     let raw = wrote(cx, &view, "docs/page.html", "p1", PAGE);
     let tab = until(cx, &view, &raw, "converting");
     let md = page_md().len();
-    let mut seen: Vec<(Option<&'static str>, usize)> = Vec::new();
+    let mut seen: Vec<(Option<&'static str>, Option<&'static str>, usize)> = Vec::new();
     for _ in 0..400 {
-        let state = view.read_with(cx, |v, _| v.md_state(tab));
+        let (state, phase) = view.read_with(cx, |v, _| (v.md_state(tab), v.md_phase(tab)));
         let (held, peak, busy) = work(cx, &view);
         assert!(peak <= FILE_WORK_BYTES);
         assert_eq!(busy, state != Some("ready"), "its turn held until its view's parse lands ({state:?})");
-        if seen.last() != Some(&(state, held)) {
-            seen.push((state, held));
+        if seen.last() != Some(&(state, phase, held)) {
+            seen.push((state, phase, held));
         }
         if state == Some("ready") {
             break;
@@ -166,13 +166,17 @@ fn each_phase_is_reserved_before_it_runs_and_the_turn_held_throughout(cx: &mut T
             frame(cx, w, &view);
         }
     }
-    let at = |s: &str, held: usize| seen.iter().position(|&(t, h)| t == Some(s) && h == held);
-    let one = at("converting", filehtml::scratch(PAGE.len(), false)).unwrap_or_else(|| panic!("the tree and conversion's: {seen:?}"));
-    let kept = at("converting", filehtml::kept(md)).unwrap_or_else(|| panic!("its tree dead, its Markdown's: {seen:?}"));
-    let two = at("planning", filehtml::assessment(md)).unwrap_or_else(|| panic!("its assessment's: {seen:?}"));
-    assert!(one < kept && kept < two, "in order: {seen:?}");
-    assert!(seen[two..].iter().any(|&(s, h)| s == Some("parsing") && h > 0), "its plan's, while its view parses: {seen:?}");
-    assert_eq!(seen.last(), Some(&(Some("ready"), 0)), "then nothing");
+    let at = |p: &str, held: Option<usize>| seen.iter().position(|&(_, q, h)| q == Some(p) && held.is_none_or(|n| n == h));
+    let one = at("convert", Some(filehtml::scratch(PAGE.len(), false))).unwrap_or_else(|| panic!("the tree and conversion's: {seen:?}"));
+    let kept = at("convert", Some(filehtml::kept(md))).unwrap_or_else(|| panic!("its tree dead, its Markdown's: {seen:?}"));
+    let two = at("assess", Some(filehtml::assessment(md))).unwrap_or_else(|| panic!("its assessment's: {seen:?}"));
+    let three = at("plan", None).unwrap_or_else(|| panic!("its plan's: {seen:?}"));
+    let parse = at("parse", None).unwrap_or_else(|| panic!("its view's parse: {seen:?}"));
+    assert!(one < kept && kept < two && two < three && three < parse, "in order: {seen:?}");
+    let plan = seen[three].2;
+    assert!(plan > filehtml::assessment(md), "its plan's, more than its assessment's: {seen:?}");
+    assert!(seen[three..=parse].iter().all(|&(_, _, h)| h == plan), "held until its parse lands: {seen:?}");
+    assert_eq!(seen.last(), Some(&(Some("ready"), None, 0)), "then nothing");
     assert_eq!(rendered(cx, &view, tab).map(|r| r.0), Some(page_md()));
 }
 
