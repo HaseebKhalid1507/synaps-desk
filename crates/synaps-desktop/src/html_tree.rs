@@ -249,7 +249,7 @@ impl Arena {
     pub(crate) fn new(keep_all: bool) -> Self {
         let mut a = Arena {
             // The envelope at once: no growth, so no copy (DESIGN §7.2).
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(NODES_ENVELOPE),
             charges: Charges::default(),
             cmp: 0,
             over: Cell::new(None),
@@ -920,6 +920,13 @@ impl TokenSink for Gate {
         }
         // Characters wait for the next other token: every token, an error
         // too, reaches the builder in the order it was made.
+        let token = match token {
+            Token::CharacterTokens(t) => {
+                self.hold(t, line_number);
+                return TokenSinkResult::Continue;
+            }
+            t => t,
+        };
         self.flush();
         if self.arena().over().is_some() {
             return TokenSinkResult::Continue;
@@ -992,6 +999,10 @@ pub(crate) fn parse_with(text: &str, keep_all: bool, piece: impl FnMut() -> usiz
 pub(crate) fn parse_into(arena: Arena, text: &str, mut piece: impl FnMut() -> usize) -> Arena {
     if text.len() > RENDER_MAX {
         arena.poison(Over::Large(text.len()));
+        return arena;
+    }
+    if text.as_bytes().contains(&0) {
+        arena.poison(Over::Nul);
         return arena;
     }
     let (tok_opts, tb_opts) = opts();
