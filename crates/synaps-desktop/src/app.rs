@@ -50,7 +50,9 @@ pub(crate) struct RowCache {
     pub(crate) hue: turns::Hue,
     pub(crate) arg: SharedString,
     pub(crate) result: SharedString,
-    pub(crate) result_more: usize,
+    /// What the well leaves out of its call's output: after its first
+    /// [`RESULT_LINES`] lines, or where the client cut it ([`crate::plain::well`]).
+    pub(crate) result_cut: Option<crate::plain::Cut>,
     pub(crate) preview: Option<Arc<Preview>>,
     /// A file tool's committed counts (the ledger's: `None` until it
     /// succeeded), and as shown.
@@ -9637,7 +9639,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         hue: turns::Hue::Gen,
         arg: SharedString::default(),
         result: SharedString::default(),
-        result_more: 0,
+        result_cut: None,
         preview: None,
         delta: None,
         counts: turns::Counts::default(),
@@ -9679,9 +9681,8 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
                     None => one_line(&t.input, 200).into(),
                 },
             };
-            let lines: Vec<&str> = t.result.lines().collect();
-            r.result_more = lines.len().saturating_sub(RESULT_LINES);
-            r.result = lines.iter().take(RESULT_LINES).copied().collect::<Vec<_>>().join("\n").into();
+            let (shown, cut) = crate::plain::well(&t.result, t.whole, RESULT_LINES);
+            (r.result, r.result_cut) = (shown.into(), cut);
             r.card = turns::Card::of(t, r.preview.as_deref(), &r.arg, input.as_ref());
             // A card's close (synaps-cards design §2.3): the card it
             // closed, by its question, not by an id.

@@ -3629,6 +3629,7 @@ fn well(
     let pad = (6. * m.r).round();
     let more_el = |t: SharedString| div().px(px(inset)).pt(px(2.)).font_family(fonts::SANS).text_px(m.meta).text_color(p.dim_o).child(t);
     let more = |n: usize| more_el(format!("{n} more lines").into());
+    let left_out = |c: &crate::plain::Cut| more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}"));
     // Find's: the call's input, on top while it holds the current match.
     let col = col.children(find.input.take());
     match (&row.preview, &row.card.numbered) {
@@ -3713,7 +3714,7 @@ fn well(
                     .whitespace_normal()
                     .text_color(if failed { p.err_o } else { p.res })
                     .children(lines)
-                    .when(row.result_more > 0, |d| d.child(more(row.result_more))),
+                    .when_some(row.result_cut.as_ref(), |d, c| d.child(left_out(c))),
             )
         }
         _ => col.child(
@@ -3723,7 +3724,7 @@ fn well(
                 .whitespace_normal()
                 .text_color(if failed { p.err_o } else { p.res })
                 .child(find.out(row.result.clone(), None))
-                .when(row.result_more > 0, |d| d.child(more(row.result_more))),
+                .when_some(row.result_cut.as_ref(), |d, c| d.child(left_out(c))),
         ),
     }
 }
@@ -4326,6 +4327,7 @@ mod tests {
             input: input.into(),
             result: result.into(),
             tail: String::new(),
+            whole: None,
             status: Some(ToolStatus::Done),
             started: 0,
         };

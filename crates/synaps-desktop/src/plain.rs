@@ -15,6 +15,7 @@
 //! final line end past the byte cap (one or two bytes) is drawn with the
 //! rest: it hides nothing.
 
+use synaps_client::transcript::Whole;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Bytes of a plain-text row drawn at most: its head ends at a line's end
@@ -113,6 +114,19 @@ pub(crate) fn grapheme_floor(s: &str, after: usize, at: usize) -> usize {
 }
 
 /// Lines in `s`, as [`str::lines`] counts them.
+/// A tool's well: the first `lines` lines of its output as its row holds
+/// it (`result`), joined by LF (a line's CR left out, as `str::lines`
+/// does), and what the output has after them (`None`: nothing). The client
+/// keeps a result's first 4 KiB, then `…`, with the whole's size
+/// (`whole`): what's left out is the whole's, never the kept part's alone,
+/// and a line cut where the kept part ends goes on (its `…` left out of
+/// the line: the well's last line says so).
+pub(crate) fn well(result: &str, _: Option<Whole>, lines: usize) -> (String, Option<Cut>) {
+    let all: Vec<&str> = result.lines().collect();
+    let more = all.len().saturating_sub(lines);
+    (all[..all.len().min(lines)].join("\n"), (more > 0).then_some(Cut { at: 0, mid: false, more, rest: 0 }))
+}
+
 fn lines_in(s: &str) -> usize {
     let ends = s.bytes().filter(|&c| c == b'\n').count();
     ends + usize::from(!s.is_empty() && !s.ends_with('\n'))
@@ -142,6 +156,54 @@ pub(crate) fn words(c: &Cut) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the client keeps of a result: its first `n` bytes (at a
+    /// character) and `…`, with the whole's size, if it's longer.
+    fn kept(s: &str, n: usize) -> (String, Option<Whole>) {
+        if s.len() <= n { (s.to_string(), None) } else { (format!("{}…", &s[..s.floor_char_boundary(n)]), Some(Whole::of(s))) }
+    }
+
+    fn shown(s: &str, n: usize, lines: usize) -> (String, Option<(bool, usize, usize)>) {
+        let (r, w) = kept(s, n);
+        let (t, c) = well(&r, w, lines);
+        (t, c.map(|c| (c.mid, c.more, c.rest)))
+    }
+
+    /// A well: its first lines, joined by LF (CRLF's CR left out); what
+    /// the whole output has after them, never what the client kept of it
+    /// alone: cut in a line where the kept part ends, that line goes on
+    /// (its `…`, or a CR before an LF perhaps, never drawn); cut at a line's
+    /// end, the lines after. All of it shown, nothing (an output's own `…`
+    /// kept).
+    #[test]
+    fn a_wells_first_lines_and_what_the_whole_output_has_after_them() {
+        assert_eq!(shown("a\nb\n", 64, 12), ("a\nb".into(), None));
+        assert_eq!(shown("", 64, 12), (String::new(), None));
+        assert_eq!(shown("and so on…", 64, 12), ("and so on…".into(), None));
+        // More lines than shown, all kept: the rest counted in it.
+        let t = "1\r\n2\r\n3\r\n4\r\n";
+        assert_eq!(shown(t, 64, 2), ("1\n2".into(), Some((false, 2, t.len() - 4))));
+        // Kept in part, past the lines shown: the whole's lines and bytes.
+        let t = "1\n2\n3\n".to_string() + &"x".repeat(100) + "\nlast\n";
+        assert_eq!(shown(&t, 20, 2), ("1\n2".into(), Some((false, 3, t.len() - 3))));
+        // Cut in a line, in the lines shown: it goes on, then the rest.
+        let t = "a\n".to_string() + &"y".repeat(100) + "\nz\n";
+        let (r, w) = kept(&t, 40);
+        let (text, cut) = well(&r, w, 12);
+        assert_eq!((text.as_str(), cut), (&t[..40], Some(Cut { at: 40, mid: true, more: 1, rest: t.len() - 40 })));
+        // One line: it goes on.
+        let t = "q".repeat(100);
+        assert_eq!(shown(&t, 40, 12), ("q".repeat(40), Some((true, 0, 60))));
+        // Cut at a line's end: the lines after.
+        let t = "y".repeat(39) + "\nmore\nand more";
+        assert_eq!(shown(&t, 40, 12), ("y".repeat(39), Some((false, 2, t.len() - 39))));
+        // Cut between a CR and its LF: the CR isn't drawn.
+        let t = "y".repeat(39) + "\r\nz\n";
+        assert_eq!(shown(&t, 40, 12), ("y".repeat(39), Some((true, 1, t.len() - 39))));
+        // At a character: its bytes counted from where the kept part ends.
+        let t = "é".repeat(30);
+        assert_eq!(shown(&t, 41, 12), ("é".repeat(20), Some((true, 0, 20))));
+    }
 
     fn head(text: &str, bytes: usize, lines: usize) -> Option<(&str, bool, usize, usize)> {
         cut_at(text, bytes, lines).map(|c| (&text[..c.at], c.mid, c.more, c.rest))

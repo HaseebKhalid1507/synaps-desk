@@ -535,12 +535,48 @@ pub struct ToolCall {
     /// row says what the whole result held from it (a read's last line, a
     /// note the engine ends with), not from the preview's slice.
     pub tail: String,
+    /// The whole result's size when `result` holds less of it ([`preview`]
+    /// cut it, or a live call's deltas went past [`PREVIEW_MAX`]: `result`
+    /// then ends `…`), so a row can say what it leaves out; `None`:
+    /// `result` is all of it.
+    pub whole: Option<Whole>,
     pub status: Option<ToolStatus>,
     /// Its place among the calls this transcript heard start
     /// (`ToolStarted`, 1 for the first; 0: none heard). The rail's NOW
     /// names the earliest-started call still running (synaps-cards
     /// `docs/blocks.md` §4), so parallel calls never trade the label.
     pub started: u64,
+}
+
+/// A tool result's size, for what a row says its text leaves out: its
+/// bytes and its lines (as `str::lines` counts them: a last line without
+/// its LF is one, and CRLF one end).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Whole {
+    pub bytes: usize,
+    pub lines: usize,
+    /// It ends inside a line (not at an LF): what comes next goes on in it.
+    open: bool,
+}
+
+impl Whole {
+    pub fn of(s: &str) -> Self {
+        let mut w = Self::default();
+        w.add(s);
+        w
+    }
+
+    /// `s` more of it (a live call's delta).
+    fn add(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let ends = s.bytes().filter(|&b| b == b'\n').count();
+        let open = !s.ends_with('\n');
+        self.lines = self.lines - usize::from(self.open) + ends + usize::from(open);
+        self.bytes += s.len();
+        self.open = open;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2477,6 +2513,7 @@ impl Transcript {
                                 input: preview(&compact(b.get("input").unwrap_or(&Value::Null))),
                                 result: String::new(),
                                 tail: String::new(),
+                                whole: None,
                                 status: Some(ToolStatus::Running),
                                 started: 0,
                             };
@@ -2497,6 +2534,7 @@ impl Transcript {
                                     t.status = Some(outcome.status());
                                     t.result = preview(&result);
                                     t.tail = tail(&result);
+                                    t.whole = whole(&result);
                                 }
                                 let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
                                 let message = self.fold_at;
@@ -2975,10 +3013,8 @@ impl Transcript {
                         self.note_past_gate(tool_id);
                     }
                     if let Some(ix) = self.tool_mut(tool_id) {
-                        if let Some(t) = self.items[ix].tool.as_mut()
-                            && t.result.len() < PREVIEW_MAX
-                        {
-                            t.result.push_str(delta);
+                        if let Some(t) = self.items[ix].tool.as_mut() {
+                            stream_into(t, delta);
                         }
                         self.touch(ix);
                     }
@@ -2993,6 +3029,7 @@ impl Transcript {
                         if let Some(t) = self.items[ix].tool.as_mut() {
                             t.result = preview(result);
                             t.tail = tail(result);
+                            t.whole = whole(result);
                             t.status = Some(outcome.status());
                         }
                         self.items[ix].streaming = false;
@@ -3142,6 +3179,23 @@ fn preview(s: &str) -> String {
     format!("{}…", &s[..end])
 }
 
+/// A result's size when [`preview`] cuts it (`None`: it holds all of it).
+fn whole(_: &str) -> Option<Whole> {
+    None
+}
+
+/// A live call's `delta` onto its row's result: whole while that stays
+/// within [`PREVIEW_MAX`]; past it, cut there (at a character) and marked
+/// `…`, as [`preview`] cuts a landed one, taking nothing more but counting
+/// what comes in `whole`. Whatever the deltas, the result is `preview` of
+/// all of them (one 8 MiB delta was held, and drawn, whole until the call
+/// ended).
+fn stream_into(t: &mut ToolCall, delta: &str) {
+    if t.result.len() < PREVIEW_MAX {
+        t.result.push_str(delta);
+    }
+}
+
 /// The end of a result [`preview`] cuts: its last whole lines in at most
 /// `TAIL_MAX` bytes (the line the window starts in is left out).
 fn tail(s: &str) -> String {
@@ -3193,6 +3247,77 @@ mod outcome_tests {
         assert!(t.len() <= TAIL_MAX && t.ends_with("600\tline 600\n\n... (64 more lines)"), "{t}");
         assert!(t.split('\n').next().is_some_and(|l| l.split_once('\t').is_some_and(|(n, l)| l == format!("line {n}"))), "{t}");
         assert_eq!(tail(&"x".repeat(9000)), "", "no whole line: nothing");
+    }
+
+    /// A result's size: its bytes, and its lines as `str::lines` counts
+    /// them (an unended last line one, CRLF one end), whole or a piece at a
+    /// time, split anywhere.
+    #[test]
+    fn a_results_whole_is_its_bytes_and_lines() {
+        for s in ["", "a", "a\n", "a\nb", "a\n\nb\n", "\n", "\n\n", "a\r\nb\r\n", "a\r\nb", "é\n😀"] {
+            assert_eq!((Whole::of(s).bytes, Whole::of(s).lines), (s.len(), s.lines().count()), "{s:?}");
+            let at = || (0..=s.len()).filter(|&i| s.is_char_boundary(i));
+            for i in at() {
+                for j in at().filter(|&j| j >= i) {
+                    let mut w = Whole::of(&s[..i]);
+                    w.add(&s[i..j]);
+                    w.add(&s[j..]);
+                    assert_eq!(w, Whole::of(s), "{s:?} split at {i} and {j}");
+                }
+            }
+        }
+    }
+
+    /// A live call's output streaming in is held as its preview whatever
+    /// its deltas (one of 8 MiB; many across the bound; a character across
+    /// it; exactly the bound, then more or nothing), its whole counted. Its
+    /// landed result replaces both. A history's result: its preview, its
+    /// whole when cut.
+    #[test]
+    fn a_streaming_result_is_held_as_its_preview() {
+        let ev = |v: Value| crate::protocol::decode_event(&v).unwrap();
+        let big = "x".repeat(8 << 20);
+        let lines: String = (0..1500).map(|n| format!("line {n}\n")).collect();
+        let bound = "y".repeat(PREVIEW_MAX);
+        let across = format!("{}😀 and on", "z".repeat(PREVIEW_MAX - 2));
+        let cases: Vec<Vec<&str>> = vec![
+            vec![&big],
+            lines.split_inclusive('\n').collect(),
+            vec!["a\r", "\nb", &big, "", "c\n"],
+            vec![&across],
+            vec![&bound],
+            vec![&bound, "", "more"],
+            vec!["short\n", "and done"],
+        ];
+        for (k, deltas) in cases.iter().enumerate() {
+            let mut t = Transcript::new();
+            let id = format!("t{k}");
+            t.apply(&ev(
+                json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": id, "input": {}}}),
+            ));
+            let mut all = String::new();
+            for d in deltas {
+                t.apply(&ev(json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result_delta", "tool_id": id, "delta": d}})));
+                all.push_str(d);
+                let call = t.items().iter().rev().find_map(|i| i.tool.as_ref()).unwrap();
+                assert!(call.result == preview(&all), "case {k}: {} bytes held of {}", call.result.len(), all.len());
+                assert_eq!(call.whole, (all.len() > PREVIEW_MAX).then(|| Whole::of(&all)), "case {k}");
+            }
+            let landed = format!("{all}\n[exit 0]");
+            t.apply(&ev(json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": id, "result": landed}})));
+            let call = t.items().iter().rev().find_map(|i| i.tool.as_ref()).unwrap();
+            assert!(call.result == preview(&landed), "case {k}: landed");
+            assert_eq!(call.whole, whole(&landed), "case {k}: landed");
+            assert_eq!(call.whole.is_some(), landed.len() > PREVIEW_MAX, "case {k}: landed");
+        }
+        // A history's.
+        let mut t = Transcript::new();
+        let call = |id: &str| json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {}}]});
+        let result =
+            |id: &str, text: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]});
+        t.apply_history(&[call("a"), result("a", &lines), call("b"), result("b", "a\nb\n")]);
+        let wholes: Vec<_> = t.items().iter().filter_map(|i| i.tool.as_ref().map(|t| t.whole)).collect();
+        assert_eq!(wholes, [Some(Whole { bytes: lines.len(), lines: 1500, open: false }), None]);
     }
 
     /// The engine's own result texts (agent-engine origin/dev): none of them
