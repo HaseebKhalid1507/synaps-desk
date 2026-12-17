@@ -3281,7 +3281,7 @@ mod outcome_tests {
     /// its deltas (one of 8 MiB; many across the bound; a character across
     /// it; exactly the bound, then more or nothing), its whole counted. Its
     /// landed result replaces both. A history's result: its preview, its
-    /// whole when cut.
+    /// whole when cut (exactly the bound is all of it).
     #[test]
     fn a_streaming_result_is_held_as_its_preview() {
         let ev = |v: Value| crate::protocol::decode_event(&v).unwrap();
@@ -3324,9 +3324,9 @@ mod outcome_tests {
         let call = |id: &str| json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {}}]});
         let result =
             |id: &str, text: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]});
-        t.apply_history(&[call("a"), result("a", &lines), call("b"), result("b", "a\nb\n")]);
+        t.apply_history(&[call("a"), result("a", &lines), call("b"), result("b", "a\nb\n"), call("c"), result("c", &bound)]);
         let wholes: Vec<_> = t.items().iter().filter_map(|i| i.tool.as_ref().map(|t| t.whole)).collect();
-        assert_eq!(wholes, [Some(Whole { bytes: lines.len(), lines: 1500, open: false }), None]);
+        assert_eq!(wholes, [Some(Whole { bytes: lines.len(), lines: 1500, open: false }), None, None], "exactly the bound: all of it");
     }
 
     /// The engine's own result texts (agent-engine origin/dev): none of them
