@@ -181,6 +181,15 @@ pub(crate) fn shown(s: &str) -> String {
     cards_spec::ui_sanitize(s, cards_spec::Lines::Single)
 }
 
+/// `s`'s width (px) as a file row draws it ([`filetext::styled`]) at
+/// `size`: each char's advance in the mono face (one it lacks: its
+/// fallback's, near enough to put it in view).
+fn drawn_width(s: &str, size: f32, cx: &App) -> f32 {
+    let ts = cx.text_system();
+    let id = ts.resolve_font(&font(fonts::MONO));
+    filetext::styled(s, &[]).text.chars().map(|c| ts.advance(id, px(size), c).map_or(size * 0.6, |a| f32::from(a.width))).sum()
+}
+
 /// The line `s` ends on (1-based): its line ends, and one.
 fn lines_to(s: &str) -> u64 {
     s.bytes().filter(|&c| c == b'\n').count() as u64 + 1
@@ -232,6 +241,26 @@ impl Rows {
     }
 
     fn row(&self, ix: usize, view: &WeakEntity<AppView>) -> AnyElement {
+        let dim = self.colors[1];
+        let base = h_flex().h(px(self.row_h)).w_full().flex_none().font_family(fonts::MONO).text_px(self.size).whitespace_nowrap();
+        match self.layout.row(&self.text, ix) {
+            Some(Row::Line { n, text }) => self.line(ix, n, 0, text, view, base),
+            Some(Row::More { n, part, text }) => self.line(ix, n, part, text, view, base),
+            Some(Row::Gap(g)) => {
+                let first = g.first;
+                base.debug_selector(move || format!("file-gap {first}"))
+                    .child(div().w(px(3.)).flex_none())
+                    .child(div().flex_none().w(px(self.gutter)).pr(px(12.)).flex().justify_end().text_color(dim).child("⋯"))
+                    .child(self.ruled(ix, div().flex_none().text_color(dim).child(g.words())))
+                    .into_any_element()
+            }
+            None => base.into_any_element(),
+        }
+    }
+
+    /// Row `ix`: line `n`'s part `part` (0: the line, numbered; after it,
+    /// a parted line's next, its number not said again), `text`.
+    fn line(&self, ix: usize, n: u64, part: usize, text: &str, view: &WeakEntity<AppView>, base: Div) -> AnyElement {
         let [fg, dim, sel_bg, kw, string, num, com, warn] = self.colors;
         let (marked, cut) = self.marked(ix);
         let [rest, washed, bar] = self.mark;
@@ -243,68 +272,56 @@ impl Rows {
             Tone::Comment => com,
             Tone::Control => warn,
         };
-        let base = h_flex().h(px(self.row_h)).w_full().flex_none().font_family(fonts::MONO).text_px(self.size).whitespace_nowrap();
-        match self.layout.row(&self.text, ix) {
-            Some(Row::Line { n, text }) => {
-                let d = filetext::styled(text, viewcache::row_tones(self.tones.as_ref(), ix));
-                let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> =
-                    d.toned().map(|(r, t)| (r.clone(), HighlightStyle { color: Some(tone_ink(*t)), ..Default::default() })).collect();
-                let selected = self.sel.is_some_and(|(a, b)| (a..=b).contains(&n));
-                let (tab, view) = (self.tab, view.clone());
-                base.when(marked && !selected, |d| d.bg(crate::motion::mix(rest, washed, self.wash)))
-                    .when(selected, |d| d.bg(sel_bg))
-                    .when(cut, |d| d.border_t_1().border_color(bar))
-                    .debug_selector(move || format!("file-line {n}"))
-                    .child(
-                        div()
-                            .w(px(3.))
-                            .h_full()
-                            .flex_none()
-                            .when(marked, |d| d.bg(bar).debug_selector(move || format!("file-mark {n}")))
-                            .when(cut, |d| d.debug_selector(move || format!("file-cut {n}"))),
-                    )
-                    .child(
-                        div()
-                            .id(("file-gutter", n))
-                            .flex_none()
-                            .w(px(self.gutter))
-                            .pr(px(12.))
-                            .flex()
-                            .justify_end()
-                            .text_color(dim)
-                            .cursor_pointer()
-                            .debug_selector(move || format!("file-gutter {n}"))
-                            .on_click(move |ev: &ClickEvent, _, cx: &mut App| {
-                                let extend = ev.modifiers().shift;
-                                let _ = view.update(cx, |v, cx| {
-                                    v.select_line(tab, n, extend);
-                                    cx.notify();
-                                });
-                            })
-                            .child(n.to_string()),
-                    )
-                    .child(
-                        self.ruled(
-                            ix,
-                            div()
-                                .flex_none()
-                                .text_color(fg)
-                                .debug_selector(move || format!("file-text {n}"))
-                                .child(StyledText::new(d.text).with_highlights(runs)),
-                        ),
-                    )
-                    .into_any_element()
-            }
-            Some(Row::Gap(g)) => {
-                let first = g.first;
-                base.debug_selector(move || format!("file-gap {first}"))
-                    .child(div().w(px(3.)).flex_none())
-                    .child(div().flex_none().w(px(self.gutter)).pr(px(12.)).flex().justify_end().text_color(dim).child("⋯"))
-                    .child(self.ruled(ix, div().flex_none().text_color(dim).child(g.words())))
-                    .into_any_element()
-            }
-            None => base.into_any_element(),
-        }
+        let d = filetext::styled(text, viewcache::row_tones(self.tones.as_ref(), ix));
+        let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+            d.toned().map(|(r, t)| (r.clone(), HighlightStyle { color: Some(tone_ink(*t)), ..Default::default() })).collect();
+        let selected = self.sel.is_some_and(|(a, b)| (a..=b).contains(&n));
+        let (tab, view) = (self.tab, view.clone());
+        // A part's selectors name its line and part (`3.2`).
+        let at = move || if part == 0 { n.to_string() } else { format!("{n}.{part}") };
+        base.when(marked && !selected, |d| d.bg(crate::motion::mix(rest, washed, self.wash)))
+            .when(selected, |d| d.bg(sel_bg))
+            .when(cut, |d| d.border_t_1().border_color(bar))
+            .debug_selector(move || format!("file-line {}", at()))
+            .child(
+                div()
+                    .w(px(3.))
+                    .h_full()
+                    .flex_none()
+                    .when(marked, |d| d.bg(bar).debug_selector(move || format!("file-mark {}", at())))
+                    .when(cut, |d| d.debug_selector(move || format!("file-cut {}", at()))),
+            )
+            .child(
+                div()
+                    .id(("file-gutter", ix))
+                    .flex_none()
+                    .w(px(self.gutter))
+                    .pr(px(12.))
+                    .flex()
+                    .justify_end()
+                    .text_color(dim)
+                    .cursor_pointer()
+                    .debug_selector(move || format!("file-gutter {}", at()))
+                    .on_click(move |ev: &ClickEvent, _, cx: &mut App| {
+                        let extend = ev.modifiers().shift;
+                        let _ = view.update(cx, |v, cx| {
+                            v.select_line(tab, n, extend);
+                            cx.notify();
+                        });
+                    })
+                    .when(part == 0, |d| d.child(n.to_string())),
+            )
+            .child(
+                self.ruled(
+                    ix,
+                    div()
+                        .flex_none()
+                        .text_color(fg)
+                        .debug_selector(move || format!("file-text {}", at()))
+                        .child(StyledText::new(d.text).with_highlights(runs)),
+                ),
+            )
+            .into_any_element()
     }
 }
 
@@ -337,7 +354,7 @@ impl AppView {
             name => name,
         });
         let mode = crate::filemd::mode_for(raw, self.file_views.md.chosen);
-        Some((FileTab { lineage, target: Target::Path(key), raw: raw.into(), mode, own, anchor, sel: None }, label))
+        Some((FileTab { lineage, target: Target::Path(key), raw: raw.into(), mode, own, anchor, col: None, sel: None }, label))
     }
 
     /// Document `chip` of session `session`'s history (an attachment, a
@@ -349,7 +366,7 @@ impl AppView {
         let raw: Arc<str> = chip.name().into();
         let mode = crate::filemd::mode_for(&raw, self.file_views.md.chosen);
         let label = shown(&raw);
-        let tab = FileTab { lineage, target: Target::Doc(chip.key), raw, mode, own, anchor: None, sel: None };
+        let tab = FileTab { lineage, target: Target::Doc(chip.key), raw, mode, own, anchor: None, col: None, sel: None };
         if self.model.tabs.open_file(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -359,42 +376,50 @@ impl AppView {
     }
 
     /// Row `id`'s text in the file tab (`own`: a tab of its own): a row
-    /// drawn as plain text, too long to draw whole ([`crate::plain`]). Its
-    /// text kept as it is now ([`wirefiles::Wire::keep_text`]), the tab
-    /// opens at the first line the row left out, or at find's current
-    /// match there, that line selected. `false`: no such row, or no index
-    /// of its session.
+    /// drawn as plain text, too long to draw whole ([`crate::plain`]), of
+    /// the session on screen or of the worker its pane shows. Its text kept
+    /// as it is now ([`wirefiles::Wire::keep_text`]), the tab opens at what
+    /// the row left out (the first line, or where in its line the head
+    /// stopped), or at find's current match there, its line selected.
+    /// `false`: no such row, or no index of its session.
     pub(crate) fn open_text(&mut self, id: u64, own: bool, cx: &mut Context<Self>) -> bool {
+        // A worker's view's rows are its own (their ids its transcript's):
+        // its texts are kept apart from the session's by the view's
+        // generation (R192-02).
+        let worker = None;
         let Some(lineage) = self.files_session_of().and_then(|s| self.model.open_files.lineage(s)) else { return false };
         let Some(row) = self.panes.cur.rows.iter().find(|r| r.id_is(id)) else { return false };
         let Some((_, cut)) = row.head.as_ref() else { return false };
         let text: Arc<str> = row.text.clone().into();
-        // Its first line left out (1-based), or find's current match's
-        // line past the head, selected.
-        let head = &text[..cut.at];
+        // Where it opens: find's current match past the head (its line
+        // selected), else the first byte left out: in the head's last line
+        // (cut in it), or the next line's start.
         let marks = self.find_marks(id, crate::find::Slot::Body);
         let past = crate::plain::current_past(&marks, cut).filter(|r| text.is_char_boundary(r.start.min(text.len())));
-        let (line, sel) = match past {
-            Some(r) => {
-                let n = lines_to(&text[..r.start.min(text.len())]);
-                (n, Some((n, n)))
-            }
-            None => (lines_to(head) + u64::from(!cut.mid), None),
+        let (at, select) = match past {
+            Some(r) => (r.start.min(text.len()), true),
+            None if cut.mid => (cut.at, false),
+            None => (text[cut.at..].find('\n').map_or(text.len(), |i| cut.at + i + 1), false),
         };
+        let before = &text[..at];
+        let line = lines_to(before);
+        let col = at - before.rfind('\n').map_or(0, |i| i + 1);
+        let sel = select.then_some((line, line));
         let items = self.model.lives[self.panes.cur.live].shown().items();
         let item = items.iter().find(|i| i.id == id);
-        let at = item.and_then(|i| i.at.clone());
+        let when = item.and_then(|i| i.at.clone());
         let raw: Arc<str> = match item.map(|i| i.kind) {
             Some(synaps_client::transcript::ItemKind::User) => "your message".into(),
             Some(synaps_client::transcript::ItemKind::Thinking) => "thinking".into(),
             _ => "reply".into(),
         };
-        let key = wirefiles::TextKey::of(id, &text);
-        if !self.model.open_files.wire.keep_text(&lineage, key, text, at) {
+        let key = wirefiles::TextKey::of(worker, id, &text);
+        if !self.model.open_files.wire.keep_text(&lineage, key, text, when) {
             return false;
         }
         let label = shown(&raw);
-        let tab = FileTab { lineage, target: Target::Text(key), raw, mode: FileMode::Source, own, anchor: Some(line), sel };
+        let col = (col > 0).then_some(col);
+        let tab = FileTab { lineage, target: Target::Text(key), raw, mode: FileMode::Source, own, anchor: Some(line), col, sel };
         if self.model.tabs.open_file(tab, &label) {
             self.model.rail_gen += 1;
             self.reconcile(None);
@@ -545,6 +570,13 @@ impl AppView {
         self.file_views.running.is_some() || self.file_views.md.busy()
     }
 
+    /// Whether the focused pane's plain-text rows open their texts in the
+    /// viewer ([`AppView::open_text`]): a session attached, its own rows or
+    /// a worker's view's.
+    pub(crate) fn texts_open(&self) -> bool {
+        self.model.lives[self.panes.cur.live].active.is_some()
+    }
+
     /// The session the focused pane shows its own calls of (not a
     /// worker's: its files are P4's).
     pub(crate) fn files_session(&self) -> Option<String> {
@@ -595,7 +627,11 @@ impl AppView {
         }
     }
 
-    /// The selected lines of the file tab on screen, as text, if any.
+    /// The selected lines of the file tab on screen, as text, if any: each
+    /// whole (a parted line's every part), as its text has them (a CR
+    /// before a line's LF is the line's). Its last line a whole text's, the
+    /// line end after it too: every line selected is all of the text, byte
+    /// for byte (Shady #192 R192-03).
     pub(crate) fn file_selection(&mut self) -> Option<String> {
         let t = self.model.tabs.visible()?;
         let (tab, f) = (t.id, t.file.clone()?);
@@ -661,8 +697,13 @@ impl AppView {
         let of = &mut self.model.open_files;
         let text = of.wire.store.get(id)?.first()?.clone();
         let key = ViewKey { source: id, raw };
-        let layout = of.views.layout(key, Layout::estimate(text.len()), || match lines {
+        // A message's text: its long lines in parts (all of it readable,
+        // R192-01). A file's: as §7.1 draws them.
+        let parted = matches!(f.target, Target::Text(_));
+        let estimate = if parted { Layout::estimate_parted(text.len()) } else { Layout::estimate(text.len()) };
+        let layout = of.views.layout(key, estimate, || match lines {
             Some(l) => Layout::read(&text, l),
+            None if parted => Layout::whole_parted(&text),
             None => Layout::whole(&text),
         })?;
         Some((key, text, layout))
@@ -900,7 +941,8 @@ impl AppView {
                 }
             }
             (Now::Current, None, Some((_, a))) => lines.extend(wirefiles::attempt_line(a, &f.raw)),
-            // A document no longer held: never "not on the wire".
+            // A document or a message's text no longer held: never "not on
+            // the wire" (R192-04).
             (Now::Current, None, None) if f.doc().is_some() => lines.push(wirefiles::EVICTED.into()),
             (Now::Current, None, None) => lines.push(wirefiles::NOT_ON_WIRE.into()),
         }
@@ -1296,13 +1338,24 @@ impl AppView {
         let row_h = m.mono_line;
         let rows = layout.rows();
         let scroll = self.file_views.scroll.entry(tab).or_default().clone();
-        // Its anchor, once: the line it opened at, at the top.
-        if let Some(n) = f.anchor
-            && let Some(ix) = layout.row_of_line(n)
-        {
-            scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
-            if let Some(t) = self.file_tab_mut(tab) {
-                t.anchor = None;
+        let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
+        let gutter = (digits * m.mono * 0.62).ceil() + 24.;
+        // Its anchor, once: the line it opened at, at the top. A byte of it
+        // (a text's): the row it's drawn on (its part's) at the top, and
+        // the view scrolled across to put it a third of the way in.
+        if let Some(n) = f.anchor {
+            let at = f.col.and_then(|c| layout.row_at(&text, n, c));
+            if let Some(ix) = at.map(|(ix, _)| ix).or_else(|| layout.row_of_line(n)) {
+                scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
+                if let Some((_, before)) = at {
+                    let x = (3. + gutter + drawn_width(before, m.mono, cx) - room.0 / 3.).max(0.);
+                    let state = scroll.0.borrow();
+                    state.base_handle.set_offset(point(px(-x), state.base_handle.offset().y));
+                }
+                if let Some(t) = self.file_tab_mut(tab) {
+                    t.anchor = None;
+                    t.col = None;
+                }
             }
         }
         // Its last change: its top line held where the change moved it
@@ -1314,10 +1367,11 @@ impl AppView {
                 scroll.scroll_to_item_strict(to, ScrollStrategy::Top);
             }
         }
-        // Highlighting: asked for once (Source, up to its cap, not binary).
+        // Highlighting: asked for once (Source, up to its cap, not binary,
+        // a row a line: not parted).
         let of = &mut self.model.open_files;
         if matches!(of.views.hl(key), Some(Hl::Unasked)) {
-            if key.raw || layout.binary || text.len() > filetext::HL_MAX {
+            if key.raw || layout.binary || layout.parted() || text.len() > filetext::HL_MAX {
                 of.views.plain(key);
             } else if let Some(lang) = filetext::language(&f.raw, &text, &layout) {
                 if of.views.pend(key, filetext::Prepared::estimate(layout.lines(), layout.run_count())) {
@@ -1352,8 +1406,6 @@ impl AppView {
             return mono(filetext::BINARY, m.meta, p.dim).px(px(16.)).py(px(8.)).into_any_element();
         }
         let widest = layout.widest();
-        let digits = layout.last_number().max(1).to_string().len().max(3) as f32;
-        let gutter = (digits * m.mono * 0.62).ceil() + 24.;
         // Its last change's marks, and their wash (Source).
         let now = self.file_views.changes.marks(tab).cloned().filter(|_| shows == FileMode::Source).unwrap_or_default();
         let wash = match (&now.diff, now.of) {

@@ -5,7 +5,10 @@
 //! the head is that line's; Open in viewer shows all of it in the file tab,
 //! the same tab however often it's drawn or opened and whatever history
 //! does after, a correction another; the tab's Ctrl+A and Ctrl+C copy all
-//! of it.
+//! of it, byte for byte. Shady #192: one enormous line's rest is drawn in
+//! the tab in parts, opened where the row stopped or at find's match (in
+//! view, across too); a worker's view's rows open theirs, never the
+//! session's; a text the desk let go of says so.
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, ListOffset, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
 use serde_json::{Value, json};
@@ -18,6 +21,7 @@ use super::images_ui_tests::{bounds, open};
 use super::settle;
 use crate::app::AppView;
 use crate::demo::IMAGES;
+use crate::filetext::{LINE_DRAW_MAX, Layout, Row};
 use crate::openfiles::Now;
 use crate::plain::{HEAD_BYTES, HEAD_LINES};
 use crate::tabs::{FileTab, Target};
@@ -33,6 +37,18 @@ fn big(n: usize) -> String {
     while out.len() < n {
         use std::fmt::Write as _;
         let _ = writeln!(out, "{i:08} lorem ipsum dolor");
+        i += 1;
+    }
+    out
+}
+
+/// One line of `n` bytes of distinct words (`w0000042 `).
+fn one_line(n: usize) -> String {
+    let mut out = String::with_capacity(n + 16);
+    let mut i = 0u64;
+    while out.len() < n {
+        use std::fmt::Write as _;
+        let _ = write!(out, "w{i:07} ");
         i += 1;
     }
     out
@@ -115,6 +131,42 @@ fn shown_text(cx: &mut TestAppContext, view: &Entity<AppView>) -> (VersionKind, 
         let Content::Kept(id) = version.content else { panic!("{:?}: not kept", version.content) };
         (version.kind, v.model.open_files.wire.store.get(id).expect("held").concat())
     })
+}
+
+/// Find's bar opened, `q` its query.
+fn find(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, q: &str) {
+    super::keys_tests::press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
+    cx.update_window(w, |_, window, cx| {
+        let i = view.read(cx).panes.cur.search.input.clone().expect("the bar's field");
+        i.update(cx, |i, cx| i.select_all(window, cx));
+    })
+    .expect("the window");
+    VisualTestContext::from_window(w, cx).simulate_input(q);
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// The tab on screen's text and layout, as it draws them.
+fn drawn(cx: &mut TestAppContext, view: &Entity<AppView>) -> (std::sync::Arc<str>, std::sync::Arc<Layout>) {
+    view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().expect("a tab");
+        let (_, text, layout) = v.file_words(t.id, &t.file.expect("a file tab")).body.expect("drawn");
+        (text, layout)
+    })
+}
+
+/// Line `n`'s part `p` (`chars` long, ASCII) is drawn in the tab's rows,
+/// in view down; and its char `c` in view across, with a few after it.
+fn in_view(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, (n, p): (u64, usize), chars: usize, c: usize) {
+    let at = if p == 0 { n.to_string() } else { format!("{n}.{p}") };
+    let text = bounds(cx, w, format!("file-text {at}")).unwrap_or_else(|| panic!("line {at} drawn"));
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let rows = bounds(cx, w, format!("file-rows {tab}")).expect("its rows");
+    // (A row's top rounded to the half pixel.)
+    assert!(text.top() >= rows.top() - px(1.) && text.bottom() <= rows.bottom(), "line {at}: {text:?} in {rows:?} down");
+    let advance = f32::from(text.size.width) / chars as f32;
+    let x = text.left() + px(advance * c as f32);
+    assert!(x >= rows.left() && x + px(8. * advance) <= rows.right(), "line {at}'s char {c} at {x:?}: in {rows:?} across");
 }
 
 fn click(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
@@ -274,15 +326,7 @@ fn find_reads_all_of_it_and_a_match_past_the_head_opens_at_its_line(cx: &mut Tes
     let (w, view, _e) = window(cx, said_thrice(&text), 2400.);
     let id = row(cx, &view, ItemKind::User);
     from_top(cx, w, &view);
-    super::keys_tests::press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
-    cx.update_window(w, |_, window, cx| {
-        let i = view.read(cx).panes.cur.search.input.clone().expect("the bar's field");
-        i.update(cx, |i, cx| i.select_all(window, cx));
-    })
-    .expect("the window");
-    VisualTestContext::from_window(w, cx).simulate_input("needle");
-    cx.run_until_parked();
-    settle(cx, w, 8);
+    find(cx, w, &view, "needle");
     let found = |cx: &mut TestAppContext| {
         view.read_with(cx, |v, _| (v.panes.cur.search.hits.total, v.panes.cur.search.cur.map(|m| (m.id, m.start as usize))))
     };
@@ -331,30 +375,47 @@ fn find_reads_all_of_it_and_a_match_past_the_head_opens_at_its_line(cx: &mut Tes
     assert!(bounds(cx, w, "file-line 100001".into()).is_some(), "and shown");
 }
 
-/// The tab's Ctrl/Cmd+A selects every line; Ctrl/Cmd+C copies all of it.
-#[gpui_kit::test]
-fn the_tabs_select_all_and_copy_take_all_of_it(cx: &mut TestAppContext) {
-    let text = big(2 << 20);
-    let (w, view, _e) = window(cx, history(&text), tall());
-    let id = row(cx, &view, ItemKind::User);
-    open_row(cx, w, &view, id);
+/// The tab on screen's Ctrl/Cmd+A, then Ctrl/Cmd+C: what's selected, and
+/// what's copied.
+fn select_all_copy(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> (Option<(u64, u64)>, String) {
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
     cx.run_until_parked();
     let mac = cfg!(target_os = "macos");
-    let sel = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref()?.sel));
-    // Not with Alt or Shift too.
-    for keys in [["cmd-alt-a", "ctrl-alt-a"], ["cmd-shift-a", "ctrl-shift-a"]] {
-        VisualTestContext::from_window(w, cx).simulate_keystrokes(keys[usize::from(!mac)]);
-        assert_eq!(sel(cx), None, "{keys:?}");
-    }
-    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
-    cx.run_until_parked();
     VisualTestContext::from_window(w, cx).simulate_keystrokes(if mac { "cmd-a" } else { "ctrl-a" });
-    assert_eq!(sel(cx), Some((1, text.lines().count() as u64)));
+    let sel = view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref()?.sel));
     VisualTestContext::from_window(w, cx).simulate_keystrokes(if mac { "cmd-c" } else { "ctrl-c" });
-    let copied = cx.read_from_clipboard().and_then(|c| c.text()).expect("copied");
-    assert_eq!(copied.len() + 1, text.len());
-    assert!(copied + "\n" == text, "all of it, its lines");
+    (sel, cx.read_from_clipboard().and_then(|c| c.text()).expect("copied"))
+}
+
+/// The tab's Ctrl/Cmd+A selects every line; Ctrl/Cmd+C copies all of it,
+/// byte for byte (Shady #192 R192-03): LF lines, CRLF lines with blank
+/// lines at the end, a last line unended.
+#[gpui_kit::test]
+fn the_tabs_select_all_and_copy_take_all_of_it(cx: &mut TestAppContext) {
+    // (Each over the Markdown's cap: drawn as plain text.)
+    let crlf = format!("{}\r\n\r\n", big(2 << 20).replace('\n', "\r\n"));
+    let unended = format!("{}the last line, unended", big(2 << 20));
+    for (k, text) in [big(2 << 20), crlf, unended].into_iter().enumerate() {
+        let (w, view, _e) = window(cx, history(&text), tall());
+        let id = row(cx, &view, ItemKind::User);
+        let whole = view.read_with(cx, |v, _| v.panes.cur.rows.iter().find(|r| r.id_is(id)).map(|r| r.text.to_string())).expect("its row");
+        assert_eq!(whole.matches("\r\n").count(), text.matches("\r\n").count(), "text {k}: its CRs kept");
+        open_row(cx, w, &view, id);
+        if k == 0 {
+            // Not with Alt or Shift too.
+            cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
+            cx.run_until_parked();
+            let mac = cfg!(target_os = "macos");
+            let sel = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref()?.sel));
+            for keys in [["cmd-alt-a", "ctrl-alt-a"], ["cmd-shift-a", "ctrl-shift-a"]] {
+                VisualTestContext::from_window(w, cx).simulate_keystrokes(keys[usize::from(!mac)]);
+                assert_eq!(sel(cx), None, "{keys:?}");
+            }
+        }
+        let (sel, copied) = select_all_copy(cx, w, &view);
+        assert_eq!(sel, Some((1, whole.split('\n').count() as u64 - u64::from(whole.ends_with('\n')))), "text {k}: every line");
+        assert!(copied == whole, "text {k}: {} bytes copied of {}", copied.len(), whole.len());
+    }
 }
 
 /// A tab left keeps its rows' heads, counted ([`crate::app::TabCache::bytes`]):
@@ -421,4 +482,204 @@ fn a_rows_bytes_are_its_parts(cx: &mut TestAppContext) {
     for (k, (bytes, parts)) in sums.iter().enumerate() {
         assert_eq!(bytes, parts, "row {k}");
     }
+}
+
+/// Shady #192 R192-01: a row of one enormous line opens its rest in the
+/// tab, drawn in parts of at most [`LINE_DRAW_MAX`] chars, a row each, all
+/// of it: at the part holding the first byte the row left out (past its
+/// head and past the line's first part), in view down and across. Select
+/// all and copy: all of it.
+#[gpui_kit::test]
+fn a_long_lines_rest_is_drawn_in_parts_from_where_its_row_stopped(cx: &mut TestAppContext) {
+    let text = one_line(2 << 20);
+    // (Its head, one line, wraps: tall enough to show its last line.)
+    let (w, view, _e) = window(cx, history(&text), tall());
+    let id = row(cx, &view, ItemKind::User);
+    let h = head(cx, &view, id).expect("cut").len();
+    assert!(h > LINE_DRAW_MAX && h <= HEAD_BYTES, "{h}: cut in its line");
+    open_row(cx, w, &view, id);
+    settle(cx, w, 8);
+    let tabs = files(cx, &view);
+    assert_eq!((tabs.len(), tabs[0].anchor, tabs[0].col, tabs[0].sel), (1, None, None, None), "its anchor spent; nothing selected");
+    let (shown, layout) = drawn(cx, &view);
+    assert!(*shown == *text, "all of it");
+    let parts: Vec<&str> = (0..layout.rows())
+        .map(|ix| match layout.row(&shown, ix) {
+            Some(Row::Line { n: 1, text }) if ix == 0 => text,
+            Some(Row::More { n: 1, part, text }) if part == ix => text,
+            r => panic!("row {ix}: {r:?}"),
+        })
+        .collect();
+    assert_eq!(parts.len(), text.len().div_ceil(LINE_DRAW_MAX), "ASCII: a part each {LINE_DRAW_MAX} chars");
+    assert!(parts.concat() == text && parts.iter().all(|p| p.len() <= LINE_DRAW_MAX), "all of it, in parts");
+    // The first byte left out: its part, and that byte in it, in view.
+    let p = h / LINE_DRAW_MAX;
+    in_view(cx, w, &view, (1, p), LINE_DRAW_MAX, h % LINE_DRAW_MAX);
+    let (sel, copied) = select_all_copy(cx, w, &view);
+    assert_eq!(sel, Some((1, 1)));
+    assert!(copied == text, "{} bytes copied of {}", copied.len(), text.len());
+}
+
+/// Shady #192 R192-01: find's current match far into one enormous line
+/// (past the row's head, past the tab's first part): Open in viewer opens
+/// at its line, selected, the part holding it at the top and the view
+/// across at it: the match is in view.
+#[gpui_kit::test]
+fn find_opens_a_long_lines_part_holding_its_match_in_view(cx: &mut TestAppContext) {
+    // Word 140,166: 1,494 bytes into its part (scrolled across to).
+    let text = one_line(2 << 20).replacen("w0140166 ", "needle66 ", 1);
+    let at = text.find("needle").expect("its match");
+    assert_eq!(at % LINE_DRAW_MAX, 1494);
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    let cur = view.read_with(cx, |v, _| (v.panes.cur.search.hits.total, v.panes.cur.search.cur.map(|m| (m.id, m.start as usize))));
+    assert_eq!(cur, (1, Some((id, at))), "found, past the head");
+    click(cx, w, &format!("plain-open {id}"));
+    settle(cx, w, 8);
+    let tabs = files(cx, &view);
+    assert_eq!((tabs.len(), tabs[0].sel), (1, Some((1, 1))), "its line selected");
+    let p = at / LINE_DRAW_MAX;
+    assert!(p > 1);
+    in_view(cx, w, &view, (1, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
+    // Its row's text there is the match's.
+    let (shown, layout) = drawn(cx, &view);
+    assert!(matches!(layout.row(&shown, p), Some(Row::More { n: 1, part, text }) if part == p && text.contains("needle66")));
+}
+
+/// Worker `sa_2` (`sleeper`) watched in the pane, its page of `events`
+/// landed: its view's generation.
+fn watched(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, events: Value) -> u64 {
+    view.update(cx, |v, cx| {
+        let live = v.panes.cur.live;
+        let now = std::time::Instant::now();
+        let watch = &mut v.model.lives[live].watch;
+        watch.open(&crate::watch::Candidate::of(2, "sleeper"), None, now);
+        let _ = watch.take_poll(now);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let (seq, sid) = attachment(cx, view);
+    let page = json!({"handle_id": "sa_2", "subagent_id": 2, "agent_name": "sleeper", "status": "running", "steerable": true,
+        "next_seq": 3, "more": false, "events": events});
+    view.update(cx, |v, cx| {
+        let reply = synaps_client::WatchReply::Page(Box::new(serde_json::from_value(page).expect("a page")));
+        v.apply_batch(vec![Event::SubagentWatch { attach_seq: seq, session_id: sid, handle_id: "sa_2".into(), since: 0, reply }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.read_with(cx, |v, _| {
+        let watch = &v.model.lives[v.panes.cur.live].watch;
+        assert_eq!(watch.focus(), Some("sa_2"), "watched");
+        watch.generation_of("sa_2").expect("its view")
+    })
+}
+
+/// Shady #192 R192-02: a worker's view's long reply draws Open in viewer
+/// too, and opens the worker's text, keyed by its view (never the
+/// session's row of that id, whose text stays its own); find's match past
+/// its head opens at its line. In the worker's own tab: the same view, the
+/// same text.
+#[gpui_kit::test]
+fn a_workers_long_rows_open_in_the_viewer_as_its_own(cx: &mut TestAppContext) {
+    let mine = big(2 << 20);
+    let (w, view, _e) = window(cx, history(&mine), tall());
+    // A running worker's last reply streams: it grows into view as it
+    // comes (motion). Static here: all of it laid out at once.
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        v.plain_rows = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let session_row = row(cx, &view, ItemKind::User);
+    view.update(cx, |v, cx| assert!(v.open_text(session_row, true, cx)));
+    let session_key = key(&files(cx, &view)[0]);
+    assert_eq!(session_key.worker, None);
+    let to_session = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| {
+            let ix = v.model.tabs.iter().position(|t| t.kind == crate::tabs::Kind::Session).expect("the session's tab");
+            v.focus_tab(ix);
+            cx.notify();
+        });
+        settle(cx, w, 8);
+    };
+    to_session(cx);
+    // The worker's reply: long, `needle` far past its head.
+    let theirs = big(1 << 20).replacen("00030000 lorem", "00030000 needle", 1);
+    let generation = watched(cx, w, &view, json!([{"kind": "text", "text": theirs}]));
+    let id = row(cx, &view, ItemKind::Assistant);
+    assert!(head(cx, &view, id).is_some(), "its head");
+    from_top(cx, w, &view);
+    let open = bounds(cx, w, format!("plain-open {id}")).expect("Open in viewer drawn");
+    let vb = view.read_with(cx, |v, _| v.panes.cur.list.viewport_bounds());
+    assert!(open.top() >= vb.top() && open.bottom() <= vb.bottom(), "{open:?} in view {vb:?}");
+    click(cx, w, &format!("plain-open {id}"));
+    let tabs = files(cx, &view);
+    assert_eq!(tabs.len(), 2, "the session's, and the reusable tab");
+    let k = tabs.iter().map(key).find(|k| k.worker.is_some()).expect("the worker's");
+    assert_eq!((k.worker, k.row, k.len), (Some(generation), id, theirs.len()));
+    assert_ne!(k, session_key);
+    assert!(shown_text(cx, &view).1 == theirs, "the worker's text");
+    // The session's tab's text: its own still.
+    let session_tab =
+        view.read_with(cx, |v, _| v.model.tabs.iter().find(|t| t.file.as_ref().is_some_and(|f| f.own)).map(|t| t.id)).expect("its tab");
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == session_tab).expect("its tab");
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(shown_text(cx, &view).1 == mine, "the session's text");
+    // Find in the worker's view: its match past the head.
+    to_session(cx);
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    let cur = view.read_with(cx, |v, _| v.panes.cur.search.cur.map(|m| (m.id, m.start as usize)));
+    assert_eq!(cur, Some((id, theirs.find("needle").expect("it"))), "the worker's row's match");
+    click(cx, w, &format!("plain-open {id}"));
+    let reusable = |cx: &mut TestAppContext| files(cx, &view).into_iter().find(|t| !t.own).expect("the reusable tab");
+    assert_eq!((key(&reusable(cx)), reusable(cx).sel), (k, Some((30_001, 30_001))), "its line selected");
+    // The worker in its own tab: the same view, the same text.
+    to_session(cx);
+    view.update(cx, |v, cx| v.open_worker_tab(&crate::wtabs::Who::new(2, "sleeper", None), cx));
+    settle(cx, w, 8);
+    let in_tab = view.read_with(cx, |v, _| {
+        let watch = &v.model.lives[v.panes.cur.live].watch;
+        (v.model.tabs.visible().map(|t| t.kind), watch.in_tab(), watch.generation_of("sa_2"))
+    });
+    assert_eq!(in_tab, (Some(crate::tabs::Kind::Worker), true, Some(generation)));
+    open_row(cx, w, &view, id);
+    assert_eq!(key(&reusable(cx)), k, "the same text, the same tab");
+}
+
+/// Shady #192 R192-04: a message's text the index let go of (past
+/// [`crate::wirefiles::TEXTS_MAX`] kept after it) says the desk no longer
+/// keeps it, never that it isn't on the wire.
+#[gpui_kit::test]
+fn a_text_let_go_of_says_it_is_no_longer_kept(cx: &mut TestAppContext) {
+    let text = big(64 << 10);
+    let (w, view, _e) = window(cx, history(&text), tall());
+    let id = row(cx, &view, ItemKind::User);
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    let words = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().expect("a tab");
+            v.file_words(t.id, &t.file.expect("a file tab")).lines
+        })
+    };
+    assert!(!words(cx).iter().any(|l| l == crate::wirefiles::EVICTED), "{:?}", words(cx));
+    view.update(cx, |v, _| {
+        let lineage = v.model.tabs.visible().and_then(|t| t.file.as_ref()).map(|f| f.lineage.clone()).expect("its lineage");
+        for i in 0..crate::wirefiles::TEXTS_MAX as u64 {
+            let t: std::sync::Arc<str> = format!("another text {i}").into();
+            assert!(v.model.open_files.wire.keep_text(&lineage, TextKey::of(None, 1000 + i, &t), t, None));
+        }
+    });
+    settle(cx, w, 8);
+    let lines = words(cx);
+    assert!(lines.iter().any(|l| l == crate::wirefiles::EVICTED), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == crate::wirefiles::NOT_ON_WIRE), "{lines:?}");
 }

@@ -959,22 +959,28 @@ impl DocJobs {
 }
 
 /// A message's text a tab shows (a plain-text row's Open in viewer): the
-/// row it was, its text's length and hash. The same row with the same text
-/// is the same tab however often it's drawn or opened, whatever history
-/// does to the row after; history correcting its text makes another.
+/// transcript it was in (the session's, or a worker's view's: its
+/// generation, unique to the view, [`crate::watch::Worker::generation`]),
+/// the row it was, its text's length and hash. The same row with the same
+/// text is the same tab however often it's drawn or opened, whatever
+/// history does to the row after; history correcting its text makes
+/// another. A worker's row is never the session's row of the same id
+/// (Shady #192 R192-02).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TextKey {
+    pub(crate) worker: Option<u64>,
     pub(crate) row: u64,
     pub(crate) len: usize,
     pub(crate) hash: u64,
 }
 
 impl TextKey {
-    /// Row `row`'s, of `text` (read whole: once an open).
-    pub(crate) fn of(row: u64, text: &str) -> Self {
+    /// Row `row`'s of the session (`worker`: of that worker's view), of
+    /// `text` (read whole: once an open).
+    pub(crate) fn of(worker: Option<u64>, row: u64, text: &str) -> Self {
         let mut h = DefaultHasher::new();
         text.hash(&mut h);
-        TextKey { row, len: text.len(), hash: h.finish() }
+        TextKey { worker, row, len: text.len(), hash: h.finish() }
     }
 }
 
@@ -2622,7 +2628,10 @@ impl Wire {
             kind: Kind::Message,
             completeness: Completeness::Complete,
             status: Status::Latest,
-            chain: vec![Arc::from(format!("text@{}:{}:{:016x}", key.row, key.len, key.hash))],
+            chain: vec![Arc::from(match key.worker {
+                Some(w) => format!("text@w{w}/{}:{}:{:016x}", key.row, key.len, key.hash),
+                None => format!("text@{}:{}:{:016x}", key.row, key.len, key.hash),
+            })],
             at: t.at.clone(),
             content,
             lines: None,

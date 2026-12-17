@@ -196,6 +196,11 @@ pub struct FileTab {
     pub own: bool,
     /// The line it opens at (a range read's first), until it's shown.
     pub anchor: Option<u64>,
+    /// With its anchor, the byte of that line it opens at (from the line's
+    /// start): a message's text's tab opens at what its row left out, or
+    /// at find's match, far into a long line (its part, scrolled across to
+    /// it, R192-01).
+    pub col: Option<usize>,
     /// Its lines selected (whole lines, first and last): the tab's while
     /// it's open; not what the tab is (never compared).
     pub sel: Option<(u64, u64)>,
@@ -547,13 +552,14 @@ impl Tabs {
         if let Some(ix) = at {
             let t = &mut self.tabs[ix];
             let same = t.file.as_ref().is_some_and(|f| f.same(&file));
-            let (anchor, sel) = (file.anchor, file.sel);
+            let (anchor, sel, col) = (file.anchor, file.sel, file.col);
             if !same {
                 t.file = Some(file);
                 t.label = label.to_string();
                 self.changed();
             } else if let (Some(f), Some(n)) = (t.file.as_mut(), anchor) {
                 f.anchor = Some(n);
+                f.col = col;
                 if sel.is_some() {
                     f.sel = sel;
                 }
@@ -2659,6 +2665,7 @@ mod tests {
             mode: FileMode::Source,
             own,
             anchor: None,
+            col: None,
             sel: None,
         }
     }
