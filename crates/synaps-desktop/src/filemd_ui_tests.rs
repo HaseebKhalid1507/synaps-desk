@@ -1255,3 +1255,83 @@ fn the_open_fits_720_px(cx: &mut TestAppContext) {
 fn the_open_fits_720_px_at_the_largest_text(cx: &mut TestAppContext) {
     the_open_fits(cx, 720., *crate::theme::TEXT_STEPS.last().unwrap());
 }
+
+/// An open asked for is its document's: the reused tab (a left click's)
+/// showing another file drops it, so does a newer version of its own, and
+/// going back doesn't bring it back. Nothing is opened.
+#[gpui_kit::test]
+fn an_open_asked_for_stays_with_its_document(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let root = copies("asked");
+    view.update(cx, |v, _| v.file_views.opener.root = Some(root.clone()));
+    let page = wrote(cx, &view, "docs/page.html", "h1", "<p>one</p>\n");
+    let other = wrote(cx, &view, "docs/other.html", "h2", "<p>two</p>\n");
+    let tab = show(cx, w, &view, &page, false);
+    done(cx, w, &view);
+    click(cx, w, "file-open Open in browser…");
+    assert!(has(cx, w, "file-open-confirm".into()), "asked");
+    assert_eq!(show(cx, w, &view, &other, false), tab, "the left click's tab, reused");
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "not carried to another file");
+    show(cx, w, &view, &page, false);
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "dropped, not kept for its return");
+    click(cx, w, "file-open Open in browser…");
+    assert!(has(cx, w, "file-open-confirm".into()), "asked again");
+    wrote(cx, &view, "docs/page.html", "h3", "<p>three</p>\n");
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "a newer version: dropped");
+    assert!(view.read_with(cx, |v, _| v.file_views.opener.launched.is_empty()), "nothing opened");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// History's copy of the write `id` of `raw` (its bytes `text`): the
+/// same, or a correction of it. Drawn again if `notify` (else the frame
+/// before stays on screen, as between a change and the next frame).
+fn historied(cx: &mut TestAppContext, view: &Entity<AppView>, id: &str, raw: &str, text: &str, notify: bool) {
+    view.update(cx, |v, cx| {
+        let input = json!({"path": raw, "content": text});
+        let messages = vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "write", "input": input}], "_synaps_at": "2026-12-12T14:32:00Z"}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}], "_synaps_at": "2026-12-12T14:32:00Z"}),
+        ];
+        let of = &mut v.model.open_files;
+        let base_len = of.wire.folded(&of.lineage(SID).expect("its lineage")).expect("folded") as usize;
+        of.history(SID, &synaps_client::HistoryUpdate::Append { base_len, messages });
+        if notify {
+            cx.notify();
+        }
+    });
+}
+
+/// Shady #188: consent is for the bytes shown. History correcting the
+/// write a tab shows (the same call, other bytes) drops the open asked
+/// for: a click on its Open from the frame before opens nothing, and the
+/// next frame no longer asks. Asked again, it opens the corrected bytes.
+#[gpui_kit::test]
+fn a_correction_of_the_bytes_drops_the_open_asked_for(cx: &mut TestAppContext) {
+    let (w, view, _e) = demo(cx);
+    let root = copies("corrected");
+    view.update(cx, |v, _| v.file_views.opener.root = Some(root.clone()));
+    let page = wrote(cx, &view, "docs/page.html", "h1", "<p>one</p>\n");
+    show(cx, w, &view, &page, false);
+    done(cx, w, &view);
+    click(cx, w, "file-open Open in browser…");
+    assert!(has(cx, w, "file-open-confirm".into()), "asked");
+    // Corrected; its Open clicked on the frame before, still on screen.
+    let go = bounds(cx, w, "file-open-go".into()).expect("its Open").center();
+    historied(cx, &view, "h1", &page, "<p>corrected</p>\n", false);
+    VisualTestContext::from_window(w, cx).simulate_click(go, Modifiers::default());
+    cx.run_until_parked();
+    let launched = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.file_views.opener.launched.clone());
+    assert!(launched(cx).is_empty(), "not the bytes consented to");
+    view.update(cx, |_, cx| cx.notify());
+    done(cx, w, &view);
+    assert!(!has(cx, w, "file-open-confirm".into()), "no longer asks");
+    click(cx, w, "file-open Open in browser…");
+    click(cx, w, "file-open-go");
+    let opened = launched(cx);
+    assert_eq!(opened.len(), 1);
+    assert_eq!(std::fs::read_to_string(&opened[0]).unwrap(), "<p>corrected</p>\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
