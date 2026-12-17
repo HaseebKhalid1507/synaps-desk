@@ -3180,8 +3180,8 @@ fn preview(s: &str) -> String {
 }
 
 /// A result's size when [`preview`] cuts it (`None`: it holds all of it).
-fn whole(_: &str) -> Option<Whole> {
-    None
+fn whole(s: &str) -> Option<Whole> {
+    (s.len() > PREVIEW_MAX).then(|| Whole::of(s))
 }
 
 /// A live call's `delta` onto its row's result: whole while that stays
@@ -3191,8 +3191,17 @@ fn whole(_: &str) -> Option<Whole> {
 /// all of them (one 8 MiB delta was held, and drawn, whole until the call
 /// ended).
 fn stream_into(t: &mut ToolCall, delta: &str) {
-    if t.result.len() < PREVIEW_MAX {
-        t.result.push_str(delta);
+    match &mut t.whole {
+        Some(w) => w.add(delta),
+        None if t.result.len() + delta.len() <= PREVIEW_MAX => t.result.push_str(delta),
+        None => {
+            let mut w = Whole::of(&t.result);
+            w.add(delta);
+            let end = delta.floor_char_boundary(PREVIEW_MAX - t.result.len());
+            t.result.push_str(&delta[..end]);
+            t.result.push('…');
+            t.whole = Some(w);
+        }
     }
 }
 

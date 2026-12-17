@@ -121,10 +121,30 @@ pub(crate) fn grapheme_floor(s: &str, after: usize, at: usize) -> usize {
 /// (`whole`): what's left out is the whole's, never the kept part's alone,
 /// and a line cut where the kept part ends goes on (its `…` left out of
 /// the line: the well's last line says so).
-pub(crate) fn well(result: &str, _: Option<Whole>, lines: usize) -> (String, Option<Cut>) {
-    let all: Vec<&str> = result.lines().collect();
-    let more = all.len().saturating_sub(lines);
-    (all[..all.len().min(lines)].join("\n"), (more > 0).then_some(Cut { at: 0, mid: false, more, rest: 0 }))
+pub(crate) fn well(result: &str, whole: Option<Whole>, lines: usize) -> (String, Option<Cut>) {
+    let text = if whole.is_some() { result.strip_suffix('…').unwrap_or(result) } else { result };
+    let (mut shown, mut n, mut at, mut next) = (String::new(), 0, 0, 0);
+    for l in text.split_inclusive('\n').take(lines) {
+        let body = l.strip_suffix('\n').map_or(l, |b| b.strip_suffix('\r').unwrap_or(b));
+        if n > 0 {
+            shown.push('\n');
+        }
+        shown.push_str(body);
+        (n, at, next) = (n + 1, next + body.len(), next + l.len());
+    }
+    let ended = next < text.len() || text.ends_with('\n');
+    let (bytes, total) = match whole {
+        Some(w) => (w.bytes, w.lines),
+        None if next < text.len() => (text.len(), lines_in(text)),
+        None => return (shown, None),
+    };
+    // Cut inside a line (where the kept part ends): a CR there, its LF
+    // perhaps next, isn't drawn.
+    if !ended && shown.ends_with('\r') {
+        shown.pop();
+        at -= 1;
+    }
+    (shown, Some(Cut { at, mid: !ended, more: total.saturating_sub(n), rest: bytes.saturating_sub(at) }))
 }
 
 fn lines_in(s: &str) -> usize {
