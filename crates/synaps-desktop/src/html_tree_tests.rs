@@ -220,6 +220,10 @@ fn dump(a: &Arena, all: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(0u32, 0usize)];
     while let Some((id, d)) = stack.pop() {
+        if out.len() > a.nodes.len() {
+            out.push("a node met twice: a cycle".into());
+            break;
+        }
         out.push(format!(
             "{d} {}",
             match &a.nodes[id as usize].data {

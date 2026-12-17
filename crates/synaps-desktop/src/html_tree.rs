@@ -431,7 +431,8 @@ impl Arena {
         self.void
     }
 
-    /// Children of `id`, in order, then its template contents.
+    /// Children of `id`, in order, then its template contents (defensive:
+    /// no more than there are nodes, as links make no cycle).
     pub(crate) fn children(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         let mut at = self.nodes[id as usize].first;
         let contents = self.element(id).map_or(NONE, |e| e.contents);
@@ -444,6 +445,7 @@ impl Arena {
             Some(c)
         })
         .chain((contents != NONE).then_some(contents))
+        .take(self.nodes.len())
     }
 
     /// The tree reachable from the document, walked once.
@@ -482,6 +484,11 @@ impl Arena {
         let mut stack: Vec<u32> =
             (0..n as u32).filter(|&i| self.nodes[i as usize].parent == NONE && self.nodes[i as usize].owner == NONE).collect();
         while let Some(id) = stack.pop() {
+            if order.len() > 2 * n {
+                bad.push("a node met twice: a cycle".into());
+                self.checked = Some(bad);
+                return;
+            }
             order.push(id);
             stack.extend(self.children(id));
         }
