@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""The HTML reader's counting tree in the release profile (file-viewer
-DESIGN §7.2, option A's gates).
+"""The HTML reader's counting tree and converter in the release profile
+(file-viewer DESIGN §7.2, option A's gates).
 
 The desk ships with `panic = "abort"`: a panic ends it, and unit tests
 (which unwind) prove nothing about that. This runs the shipped binary's own
 entry (`synaps-desktop --html-survival [--piece N] FILE`: html5ever's
-tokenizer and tree builder into the counting arena, behind the gate) on
-every input, each in a child process, and requires a clean exit and an
-answer (`tree …` or `source OVER`):
+tokenizer and tree builder into the counting arena, behind the gate, then
+the tree converted to Markdown, both on the smallest stack a parse runs
+on) on every input, each in a child process, and requires a clean exit
+and an answer (`tree … md W` or `source OVER`):
 
 - **no panics:** the corpus (`fuzz/markdown/corpus`, read as HTML), the
   hostile shapes and every reproducer of Shady's #184 review, at about
@@ -26,7 +27,11 @@ answer (`tree …` or `source OVER`):
   table text flush at the depth cap among the shapes);
 - **runs:** the most runs of text forwarded between two tags or comments
   (`runs R`) at most HTML_RUNS_MAX + 1 (the one over refused unforwarded),
-  with table text interrupted by errors and doctypes among the shapes.
+  with table text interrupted by errors and doctypes among the shapes;
+- **the conversion:** every tree within its caps converted (`md W`, its
+  bytes, or `md Long`), under CEILING_MS too (`md_ms`), tables nested
+  through captions to the depth cap and side by side to the node cap
+  among the shapes (Shady, #194 R1).
 """
 
 import pathlib
@@ -102,6 +107,14 @@ def inputs():
         "table-references": mib("&nGt;", "<table>"),
         "table-one-run": "<table>" + "x" * (RENDER_MAX - 16),
         "words": mib("words and words "),
+        # Tables nested through captions (a caption takes a table as its
+        # content): to the depth cap, with rows and cells around them, and
+        # side by side to the node cap.
+        "captions-deep": "<table><caption>" * 61 + "x",
+        "captions-rows-deep": "<table><tr><td>a</td></tr><caption>" * 40 + "x",
+        "captions-cells-deep": "<table><caption><table><tr><td>" * 25 + "x",
+        "captions-wide": ("<table><caption>" * 60 + "x" + "</caption></table>" * 60) * 134,
+        "code-at-the-bound": "<p><code>" + "`" * (((512 << 10) - 5) // 3) + "</code>",
     }
     # Every reproducer of Shady's #184 review, at about 1 MiB.
     for p in ["<xmp><!--</xmp>", "<iframe><!--</iframe>", "<noembed><!--</noembed>", "<noframes><!--</noframes>",
@@ -121,10 +134,13 @@ def run(binary, path, piece):
     p = subprocess.run([binary, "--html-survival", "--piece", str(piece), str(path)], capture_output=True, text=True, timeout=600)
     line = p.stdout.strip()
     ok = p.returncode == 0 and (line.startswith("tree ") or line.startswith("source "))
-    ms = int(line.rsplit(" ", 1)[1]) if ok else None
+    if ok and line.startswith("tree "):
+        ok = " md " in line and " md_ms " in line
+    ms = int(line.split(" ms ", 1)[1].split()[0]) if ok else None
+    md_ms = int(line.rsplit(" md_ms ", 1)[1].split()[0]) if ok and line.startswith("tree ") else 0
     made = int(line.split(" made ", 1)[1].split()[0]) if ok else None
     runs = int(line.split(" runs ", 1)[1].split()[0]) if ok else None
-    return ok, line or p.stderr.strip()[-300:], p.returncode, ms, made, runs
+    return ok, line or p.stderr.strip()[-300:], p.returncode, ms, md_ms, made, runs
 
 
 def main():
@@ -134,7 +150,7 @@ def main():
     binary = sys.argv[1]
     root = pathlib.Path(__file__).resolve().parent.parent
     corpus = sorted((root / "fuzz/markdown/corpus").iterdir())
-    bad, times, n = [], [], 0
+    bad, times, conversions, n = [], [], [], 0
     with tempfile.TemporaryDirectory() as tmp:
         files = list(corpus)
         for name, text in inputs().items():
@@ -144,21 +160,29 @@ def main():
             files.append(f)
         for f in files:
             for piece in PIECES if f.parent != root / "fuzz/markdown/corpus" else [4096, 1]:
-                ok, line, code, ms, made, runs = run(binary, f, piece)
+                ok, line, code, ms, md_ms, made, runs = run(binary, f, piece)
                 n += 1
                 if not ok:
                     bad.append(f"{f.name} --piece {piece}: exit {code}: {line}")
                     continue
                 times.append((ms, f.name, piece, line))
+                if line.startswith("tree "):
+                    conversions.append((md_ms, f.name, piece, line))
                 if ms > CEILING_MS:
                     bad.append(f"{f.name} --piece {piece}: {ms} ms > {CEILING_MS} ms: {line}")
+                if md_ms > CEILING_MS:
+                    bad.append(f"{f.name} --piece {piece}: converted in {md_ms} ms > {CEILING_MS} ms: {line}")
                 if made > NODES_ENVELOPE:
                     bad.append(f"{f.name} --piece {piece}: made {made} > {NODES_ENVELOPE}: {line}")
                 if runs > RUNS_MAX + 1:
                     bad.append(f"{f.name} --piece {piece}: runs {runs} > {RUNS_MAX + 1}: {line}")
     times.sort(reverse=True)
-    print(f"HTML-SURVIVAL: {n} runs, {len(bad)} bad; the slowest:")
+    conversions.sort(reverse=True)
+    print(f"HTML-SURVIVAL: {n} runs, {len(conversions)} converted, {len(bad)} bad; the slowest:")
     for ms, name, piece, line in times[:12]:
+        print(f"  {ms:6} ms  {name} --piece {piece}: {line}")
+    print("the slowest conversions:")
+    for ms, name, piece, line in conversions[:8]:
         print(f"  {ms:6} ms  {name} --piece {piece}: {line}")
     for b in bad:
         print("BAD", b)

@@ -110,6 +110,7 @@ mod handback_view;
 #[cfg(test)]
 #[path = "../../synaps-client/tests/heap/mod.rs"]
 mod heap;
+mod html_md;
 mod html_tree;
 mod images;
 mod lease;
