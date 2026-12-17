@@ -1936,6 +1936,33 @@ mod tests {
         find(&to_mdast(md, &ParseOptions::gfm()).unwrap()).unwrap()
     }
 
+    /// The first inline math's value in `md`'s tree (GFM and math, as the
+    /// desk parses).
+    fn math(md: &str) -> String {
+        fn find(node: &Node) -> Option<String> {
+            if let Node::InlineMath(math) = node {
+                return Some(math.value.clone());
+            }
+            node.children()?.iter().find_map(find)
+        }
+        let options = ParseOptions {
+            constructs: crate::Constructs { math_text: true, ..crate::Constructs::gfm() },
+            ..ParseOptions::gfm()
+        };
+        find(&to_mdast(md, &options).unwrap()).unwrap()
+    }
+
+    /// Inline math through the parser (Shady, #186): decoded in a table
+    /// cell as code is, before the padding is trimmed; left alone outside
+    /// a table.
+    #[test]
+    fn a_table_cells_math_has_its_pipes_decoded() {
+        assert_eq!(math("| a |\n| - |\n| $x\\|y$ |"), "x|y");
+        assert_eq!(math("| a |\n| - |\n| $$ \\| $$ |"), "|");
+        assert_eq!(math("| a |\n| - |\n| $é\\|😀$ |"), "é|😀");
+        assert_eq!(math("$x\\|y$"), "x\\|y");
+    }
+
     /// Through the parser: decoded in a table cell, before the padding is
     /// trimmed; left alone outside a table.
     #[test]
