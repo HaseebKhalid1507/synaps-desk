@@ -164,6 +164,11 @@ pub(crate) struct FileViews {
     pub(crate) opener: crate::opener::Opener,
     /// Each text tab's byte brought into view (its anchor's column).
     pub(crate) reveal: HashMap<u64, Reveal>,
+    /// Each tab's extent across: the widest part a byte brought into view
+    /// was shaped or drawn (its text's, px), for the view it showed; the
+    /// list scrolls across at least that (Shady #192 round 3), as long as
+    /// the tab shows that view.
+    wide: Extents,
     /// A byte's first placement across (px), put here instead: one put
     /// wrong, for the tests of its check.
     #[cfg(test)]
@@ -181,14 +186,34 @@ pub(crate) struct FileViews {
     pub(crate) ruler: Option<(usize, usize)>,
 }
 
-/// Where a row's own layout drew a byte, once it's prepainted ([`Reveal`]).
-type Seen = Rc<Cell<Option<Point<Pixels>>>>;
+/// Where a row's own layout drew a byte, and how wide it drew the row's
+/// text, once it's prepainted ([`Reveal`]).
+type Seen = Rc<Cell<Option<(Point<Pixels>, Pixels)>>>;
+
+/// Each tab's extent across ([`FileViews::wide`]): px, and the view it's
+/// of.
+#[derive(Default)]
+struct Extents(HashMap<u64, (ViewKey, f32)>);
+
+impl Extents {
+    /// Tab `tab`'s, showing view `key` (0: none held).
+    fn of(&self, tab: u64, key: ViewKey) -> f32 {
+        self.0.get(&tab).filter(|w| w.0 == key).map_or(0., |w| w.1)
+    }
+
+    /// Tab `tab`'s (showing `key`) held at least `w` px. Whether it grew.
+    fn hold(&mut self, tab: u64, key: ViewKey, w: f32) -> bool {
+        let was = self.of(tab, key);
+        self.0.insert(tab, (key, was.max(w)));
+        w > was
+    }
+}
 
 /// A text tab's byte brought into view (its anchor's column, Shady #192
 /// R192-06): line `from.0`'s byte `from.1`, on row `ix`, byte `at` of the
 /// row as it draws it ([`filetext::styled`]'s); where the row's own layout
 /// drew it (each frame it's drawn, once it's prepainted: [`Rows::line`]);
-/// the frames it was put right in; whether it's done.
+/// its tries ([`REVEAL_TRIES`]); whether it's done.
 pub(crate) struct Reveal {
     from: (u64, usize),
     ix: usize,
@@ -218,12 +243,13 @@ pub(crate) fn shown(s: &str) -> String {
 }
 
 /// Where byte `at` of row text `s` is drawn, px from the row's text's
-/// start: `s` as its row draws it ([`filetext::styled`], the mono face at
-/// `size`), shaped by the window's text system, its fallback fonts and all
-/// (Shady #192 R192-06: never a sum of the mono face's advances, which a
-/// CJK or emoji glyph isn't drawn in). A row is at most
-/// [`filetext::LINE_DRAW_MAX`] chars: a part's, bounded.
-fn shaped_x(s: &str, at: usize, size: f32, window: &Window) -> f32 {
+/// start, and how wide it's drawn: `s` as its row draws it
+/// ([`filetext::styled`], the mono face at `size`), shaped by the window's
+/// text system, its fallback fonts and all (Shady #192 R192-06: never a
+/// sum of the mono face's advances, which a CJK or emoji glyph isn't drawn
+/// in). A row is at most [`filetext::LINE_DRAW_MAX`] chars: a part's,
+/// bounded.
+fn shaped(s: &str, at: usize, size: f32, window: &Window) -> (f32, f32) {
     let d = filetext::styled(s, &[]).text;
     let ix = filetext::styled(&s[..at], &[]).text.len();
     let run = TextRun {
@@ -234,11 +260,14 @@ fn shaped_x(s: &str, at: usize, size: f32, window: &Window) -> f32 {
         underline: None,
         strikethrough: None,
     };
-    f32::from(window.text_system().shape_line(d.into(), px(size), &[run], None).x_for_index(ix))
+    let line = window.text_system().shape_line(d.into(), px(size), &[run], None);
+    (f32::from(line.x_for_index(ix)), f32::from(line.width))
 }
 
-/// The frames a byte brought into view is checked and put right in before
-/// its anchor is let go of anyway (a row never drawn: a pane too small).
+/// The tries a byte brought into view is checked and put right in before
+/// its anchor is let go of anyway: frames its row wasn't drawn in, or was
+/// out of view with all of it in the extent already (a pane too small to
+/// show it).
 const REVEAL_TRIES: u8 = 4;
 
 /// The line `s` ends on (1-based): its line ends, and one.
@@ -266,8 +295,11 @@ struct Rows {
     colors: [Hsla; 8],
     tab: u64,
     /// The row the list measures its width from, and a ruler for it: at
-    /// least as wide as any row draws ([`Layout::widest`], R178-07).
+    /// least as wide as any row draws ([`Layout::widest`], R178-07)...
     ruler: (usize, SharedString),
+    /// ...and as its tab's extent (px, its text's: [`FileViews::wide`], a
+    /// part drawn wider than its columns say, Shady #192 round 3).
+    wide: f32,
     /// Its last change's marks (rows), and its wash now (1 → 0).
     marks: Option<Arc<Diff>>,
     wash: f32,
@@ -285,7 +317,8 @@ impl Rows {
         if ix != self.ruler.0 {
             return text.into_any_element();
         }
-        let ruler = div().h(px(0.)).overflow_hidden().text_color(gpui_kit::transparent_black()).child(self.ruler.1.clone());
+        let ruler =
+            div().h(px(0.)).min_w(px(self.wide)).overflow_hidden().text_color(gpui_kit::transparent_black()).child(self.ruler.1.clone());
         v_flex().flex_none().child(text).child(ruler).into_any_element()
     }
 
@@ -372,7 +405,12 @@ impl Rows {
             )
             .child(self.ruled(ix, div().flex_none().text_color(fg).debug_selector(move || format!("file-text {}", at())).child(styled)))
             .when_some(seen, |d, (at, seen, drawn)| {
-                d.child(canvas(move |_, _, _| seen.set(drawn.position_for_index(at)), |_, _, _, _| {}).absolute().size_0())
+                // (Its text drawn from 0 to its end: how wide.)
+                let drew = move || {
+                    let x = |i| drawn.position_for_index(i);
+                    Some((x(at)?, x(drawn.len())?.x - x(0)?.x))
+                };
+                d.child(canvas(move |_, _, _| seen.set(drew()), |_, _, _, _| {}).absolute().size_0())
             })
             .into_any_element()
     }
@@ -627,21 +665,32 @@ impl AppView {
     /// Tab `tab`'s byte placed ([`Reveal`]): where its row as drawn put it
     /// (last frame's), in its list's bounds: its row's middle (rows `row_h`
     /// high; its text's line, centred in it, can be taller) and its start?
-    /// Done if so, or after [`REVEAL_TRIES`] frames; else its row at the top
-    /// again, a third of the way in from where it was drawn, checked again
-    /// next frame.
-    fn reveal_check(&mut self, tab: u64, scroll: &UniformListScrollHandle, row_h: f32, window: &Window) -> bool {
-        let Some(r) = self.file_views.reveal.get_mut(&tab) else { return true };
+    /// Done if so. Drawn out of view: its row as drawn held in the tab's
+    /// extent (showing `key`: the list scrolls across all of it, never
+    /// clamped short of it, Shady #192 round 3), its row at the top again,
+    /// a third of the way in from where it was drawn, checked again next
+    /// frame. A frame that widened the extent isn't a try: let go of after
+    /// [`REVEAL_TRIES`] tries, frames it wasn't drawn in or was with
+    /// nothing left to hold (a pane too small to show it).
+    fn reveal_check(&mut self, tab: u64, key: ViewKey, scroll: &UniformListScrollHandle, row_h: f32, window: &Window) -> bool {
+        let fv = &mut self.file_views;
+        let Some(r) = fv.reveal.get_mut(&tab) else { return true };
         let b = scroll.0.borrow().base_handle.bounds();
         let seen = r.seen.take();
-        let down = seen.is_some_and(|p| (b.top()..b.bottom()).contains(&(p.y + px(row_h / 2.))));
-        let across = seen.is_some_and(|p| (b.left()..b.right()).contains(&p.x));
-        if (down && across) || r.tries >= REVEAL_TRIES {
+        let down = seen.is_some_and(|(p, _)| (b.top()..b.bottom()).contains(&(p.y + px(row_h / 2.))));
+        let across = seen.is_some_and(|(p, _)| (b.left()..b.right()).contains(&p.x));
+        if down && across {
             r.done = true;
             return true;
         }
-        r.tries += 1;
-        if let Some(p) = seen {
+        if !seen.is_some_and(|(_, w)| fv.wide.hold(tab, key, f32::from(w))) {
+            if r.tries >= REVEAL_TRIES {
+                r.done = true;
+                return true;
+            }
+            r.tries += 1;
+        }
+        if let Some((p, _)) = seen {
             scroll.scroll_to_item_strict(r.ix, ScrollStrategy::Top);
             let state = scroll.0.borrow();
             let off = state.base_handle.offset();
@@ -658,7 +707,7 @@ impl AppView {
     pub(crate) fn revealed(&self, tab: u64) -> Option<(Point<Pixels>, Bounds<Pixels>, u8)> {
         let r = self.file_views.reveal.get(&tab)?;
         let b = self.file_views.scroll.get(&tab)?.0.borrow().base_handle.bounds();
-        Some((r.seen.get()?, b, r.tries))
+        Some((r.seen.get()?.0, b, r.tries))
     }
 
     /// The session the focused pane shows its own calls of (not a
@@ -829,6 +878,7 @@ impl AppView {
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         fv.reveal.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
+        fv.wide.0.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         // Changes' bodies and marks' diffs no open tab draws go, and those
         // of sources let go of (§9.1's after-close).
         fv.changes.frame(&tabs, &mut of.views, &of.wire.store);
@@ -1441,7 +1491,7 @@ impl AppView {
             let placed = self.file_views.reveal.get(&tab).is_some_and(|r| !r.done && r.from == from);
             let mut done = false;
             if placed && at.is_some() {
-                done = self.reveal_check(tab, &scroll, row_h, window);
+                done = self.reveal_check(tab, key, &scroll, row_h, window);
             } else if let Some(ix) = at.map(|(ix, _)| ix).or_else(|| layout.row_of_line(n)) {
                 scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
                 let part = |ix| match layout.row(&text, ix) {
@@ -1450,9 +1500,15 @@ impl AppView {
                 };
                 match at.and_then(|(ix, before)| Some((ix, before, part(ix)?))) {
                     Some((ix, before, part)) => {
-                        let x = 3. + gutter + shaped_x(part, before.len(), m.mono, window) - room.0 / 3.;
+                        let (x, w) = shaped(part, before.len(), m.mono, window);
+                        let x = 3. + gutter + x - room.0 / 3.;
                         #[cfg(test)]
                         let x = self.file_views.misplace.unwrap_or(x);
+                        // All of its part in the extent: never clamped short
+                        // of it (Shady #192 round 3).
+                        #[cfg(test)]
+                        let w = if self.file_views.unheld { 0. } else { w };
+                        self.file_views.wide.hold(tab, key, w);
                         let state = scroll.0.borrow();
                         state.base_handle.set_offset(point(px(-x.max(0.)), state.base_handle.offset().y));
                         let r =
@@ -1535,6 +1591,7 @@ impl AppView {
             colors: [p.code_fg, p.dim, p.sel, p.kw, p.string, p.num, p.com, p.warn],
             tab,
             ruler: (widest.1, "0".repeat(widest.0).into()),
+            wide: self.file_views.wide.of(tab, key),
             marks: now.diff,
             wash,
             mark: [p.add_bg, crate::motion::mix(p.add_bg, p.ok_o, 0.45), p.ok_o],
