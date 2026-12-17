@@ -137,6 +137,7 @@ mod palette;
 mod palettes;
 mod pane;
 mod phosphor;
+mod plain;
 mod presence;
 mod presentation;
 mod rail;

@@ -2247,3 +2247,95 @@ fn a_path_matched_in_place_is_its_key() {
         }
     }
 }
+
+// ── messages' texts kept for tabs (a plain-text row's Open in viewer) ──
+
+/// A message's text kept for its tab: its row's own string, shared (no
+/// copy), charged to the ledger; its key's again: the same, nothing more;
+/// a `message text` version, never a file's.
+#[test]
+fn a_message_text_is_kept_once_shared_and_charged() {
+    let (mut wire, l) = wired(&[]);
+    let text: Arc<str> = Arc::from("one\ntwo\n");
+    let key = TextKey::of(7, &text);
+    assert_eq!((key.row, key.len), (7, 8));
+    assert_eq!(key, TextKey::of(7, "one\ntwo\n"), "its text's, not its string's");
+    assert_ne!(key, TextKey::of(7, "one\ntwO\n"), "another text");
+    assert_ne!(key, TextKey::of(8, "one\ntwo\n"), "another row");
+    let before = wire.store.used();
+    assert!(wire.keep_text(&l, key, text.clone(), Some("2026-12-12T14:00:00Z".into())));
+    assert_eq!(wire.store.used(), before + 8);
+    let v = wire.text_version(&l, &key).expect("kept");
+    assert_eq!((v.kind, v.completeness, v.status.clone(), v.len), (Kind::Message, Completeness::Complete, Status::Latest, 8));
+    let Content::Kept(id) = v.content else { panic!("{:?}", v.content) };
+    assert!(Arc::ptr_eq(&wire.store.get(id).unwrap()[0], &text), "shared, not copied");
+    assert_eq!(caption_of(&v), "message text · 14:00", "its message's time");
+    assert_eq!(crate::opener::wire(&v), Err(crate::opener::Refused::NotTheFile), "no file to open outside");
+    // Again: nothing more held, the same source.
+    assert!(wire.keep_text(&l, key, text.clone(), None));
+    assert_eq!(wire.store.used(), before + 8);
+    assert_eq!(wire.text_version(&l, &key).map(|v| v.content), Some(Content::Kept(id)));
+    // Another lineage's index: none.
+    assert!(!wire.keep_text(&lineage("s2", 0), key, text, None));
+    assert_eq!(wire.text_version(&lineage("s2", 0), &key), None);
+}
+
+/// Over [`FILE_PAYLOAD_MAX`] (a cap on what's copied): whole, shared, all
+/// of it charged; no room beside what's on screen: not kept, said, and
+/// asked again next time.
+#[test]
+fn a_message_text_is_kept_whole_whatever_its_length_and_one_with_no_room_is_said() {
+    let l = lineage("s1", 0);
+    let mut wire = Wire { store: SourceStore::with_caps(100, 50, 20), ..Wire::default() };
+    wire.history(&l, CWD, &[]);
+    let long: Arc<str> = Arc::from("0123456789\n0123456789\n0123456789\n");
+    let key = TextKey::of(1, &long);
+    assert!(wire.keep_text(&l, key, long.clone(), None));
+    let v = wire.text_version(&l, &key).unwrap();
+    assert_eq!((v.completeness, v.len, text(&wire, &v)), (Completeness::Complete, 33, long.to_string()), "all of it");
+    let Content::Kept(id) = v.content else { panic!("{:?}", v.content) };
+    assert!(Arc::ptr_eq(&wire.store.get(id).unwrap()[0], &long), "shared");
+    assert_eq!(wire.store.used(), 33, "charged whole");
+    // No room beside what's on screen: not kept, said; asked again (and
+    // kept) once there's room.
+    let mut wire = Wire { store: SourceStore::with_caps(100, 50, 20), ..Wire::default() };
+    wire.history(&l, CWD, &[]);
+    let big = wire.store.hold(vec![Arc::from("x".repeat(90))], &l);
+    assert!(wire.store.open(big, true));
+    let other: Arc<str> = Arc::from("a".repeat(15));
+    let k2 = TextKey::of(2, &other);
+    assert!(wire.keep_text(&l, k2, other.clone(), None));
+    assert_eq!(wire.text_version(&l, &k2).map(|v| v.content), Some(Content::NotKept(Refused::NoRoom, 15)));
+    wire.store.close(big, true);
+    wire.store.drop_row(big);
+    assert!(wire.keep_text(&l, k2, other, None));
+    assert!(matches!(wire.text_version(&l, &k2).map(|v| v.content), Some(Content::Kept(_))));
+}
+
+/// At most [`TEXTS_MAX`] a lineage: the one kept longest goes, its bytes
+/// with it. A history replaced in the same lineage carries them (each
+/// still kept, not admitted again); another lineage doesn't.
+#[test]
+fn texts_kept_are_capped_and_carried_through_their_lineages_replace() {
+    let (mut wire, l) = wired(&[]);
+    let texts: Vec<Arc<str>> = (0..=TEXTS_MAX).map(|i| Arc::from(format!("text {i}"))).collect();
+    let keys: Vec<TextKey> = texts.iter().enumerate().map(|(i, t)| TextKey::of(i as u64, t)).collect();
+    for (k, t) in keys.iter().zip(&texts) {
+        assert!(wire.keep_text(&l, *k, t.clone(), None));
+    }
+    assert_eq!(wire.text_version(&l, &keys[0]), None, "the oldest went");
+    let held: usize = texts[1..].iter().map(|t| t.len()).sum();
+    assert_eq!(wire.store.used(), held, "its bytes too");
+    for k in &keys[1..] {
+        assert!(matches!(wire.text_version(&l, k).map(|v| v.content), Some(Content::Kept(_))));
+    }
+    // Its history replaced, the same lineage: carried, nothing admitted.
+    wire.replace(&l, CWD, &mut []);
+    assert_eq!(wire.store.used(), held);
+    let Some(Content::Kept(id)) = wire.text_version(&l, &keys[1]).map(|v| v.content) else { panic!("carried") };
+    assert!(wire.store.contains(id));
+    // Another lineage: none of them.
+    let next = lineage("s1", 1);
+    wire.replace(&next, CWD, &mut []);
+    assert_eq!(wire.text_version(&next, &keys[1]), None);
+}

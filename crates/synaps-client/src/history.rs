@@ -67,6 +67,25 @@ thread_local! {
 /// image's body, copied and hashed: 3 ms for 8 MiB). All of it or none: a
 /// handover the mirror refuses (fed onto another hash, of another length)
 /// is worked out here whole.
+///
+/// # Its contract: made from the messages it goes with
+///
+/// A `Hashed` is the producer's word, trusted in process, not checked
+/// against the messages it's handed over with (Shady #191, finding 1). It
+/// must be made from exactly those messages, unchanged since: the reader
+/// makes one from each update it emits (`Hashed::of` on an attach's
+/// history or a resync's replacement, [`ImageBodies::of`] on an append's
+/// messages at their place in the history), and the two travel together
+/// (`Event::History`'s `update` and `hashed`, `Attached`'s history and
+/// `hashed`). Nothing downstream proves the pairing: the mirror takes its
+/// hash when `onto` and `len` fit its own (the prefix it was fed onto, the
+/// length it makes), never reading the messages; the fold takes the image
+/// body at a block's place when [`ImageBody::is`] passes, which compares
+/// its length and its ends only. Paired with other messages (a body from a
+/// cache keyed by call, another update's, messages changed after it was
+/// made), its hash and its bodies are taken as theirs: a stale image under
+/// a correct conversation hash. Never make one from anything but the
+/// messages it goes with, never change those after, and never reuse one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hashed {
     /// The history's length after it.
@@ -106,8 +125,12 @@ pub struct ImageBody {
 }
 
 impl ImageBody {
-    /// Whether this is `data`'s body: its length, and its ends (the
-    /// first and last [`IMAGE_ENDS`] bytes), are `data`'s.
+    /// Whether this may be `data`'s body: its length, and its ends (the
+    /// first and last [`IMAGE_ENDS`] bytes), are `data`'s. A sanity check
+    /// against a body at the wrong place, not equality: a body of the same
+    /// length that differs only between its ends passes. That it is
+    /// `data`'s is [`Hashed`]'s contract (made from the messages `data` is
+    /// in), which a full comparison here would only spend the UI thread on.
     pub fn is(&self, data: &str) -> bool {
         let (a, b) = (self.data.as_bytes(), data.as_bytes());
         let n = IMAGE_ENDS.min(a.len());
@@ -160,7 +183,9 @@ impl ImageBodies {
         Self((!out.is_empty()).then(|| Arc::new(out)))
     }
 
-    /// The body at `place`, if it is `data`'s ([`ImageBody::is`]).
+    /// The body at `place`, if it passes [`ImageBody::is`] against `data`
+    /// (its length and ends): `data`'s by [`Hashed`]'s contract, not by
+    /// this check.
     pub fn get(&self, place: ImagePlace, data: &str) -> Option<&ImageBody> {
         self.0.as_ref()?.get(&place).filter(|b| b.is(data))
     }
@@ -549,10 +574,12 @@ mod tests {
         assert_eq!(generations_here() - before, 1);
     }
 
-    /// An image's body is a block's when its length and its ends are the
-    /// block's data's: one that differs at either end, or in length, is
-    /// another's (a body that differs only inside, past both ends, isn't
-    /// told apart: the place and the mirror's hash say it's this one).
+    /// An image's body passes as a block's when its length and its ends
+    /// are the block's data's: one that differs at either end, or in
+    /// length, is another's. A body that differs only inside, past both
+    /// ends, passes: the check is a sanity check, not equality; that the
+    /// body is the block's is the handover's contract ([`Hashed`]), not
+    /// something the consumer checks.
     #[test]
     fn an_image_body_is_the_data_it_was_read_from() {
         let data: String = (0..200u8).map(|i| char::from(b'A' + i % 26)).collect();
