@@ -555,8 +555,24 @@ fn find_opens_a_long_lines_part_holding_its_match_in_view(cx: &mut TestAppContex
     // (its part shaped: R192-06).
     let (shown, layout) = drawn(cx, &view);
     assert!(matches!(layout.row(&shown, p), Some(Row::More { n: 1, part, text }) if part == p && text.contains("needle66")));
+    // Where its part's own layout drew it: on that part's row (its text's
+    // top), placed right the first time.
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
-    assert_eq!(view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2)), Some(0), "never put right");
+    let (seen, _, tries) = view.read_with(cx, |v, _| v.revealed(tab)).expect("drawn");
+    let on = bounds(cx, w, format!("file-text 1.{p}")).expect("its part");
+    assert!((seen.y - on.top()).abs() < px(1.) && seen.x > on.left(), "{seen:?} on {on:?}");
+    assert_eq!(tries, 0, "never put right");
+    // Scrolled away, opened at it again: back at it (placed again, never
+    // taken as seen where it was).
+    view.update(cx, |v, cx| {
+        v.file_views.scroll[&tab].0.borrow().base_handle.set_offset(gpui_kit::point(px(0.), px(0.)));
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, format!("file-text 1.{p}")).is_none(), "scrolled away");
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    in_view(cx, w, &view, (1, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
 }
 
 /// Worker `sa_2` (`sleeper`) watched in the pane, its page of `events`
@@ -740,8 +756,9 @@ fn a_parted_text_is_never_highlighted(cx: &mut TestAppContext) {
 }
 
 /// Shady #192 R192-06: a byte's first placement across is checked where
-/// its row drew it, and put right (here put 5,000 px wrong on purpose);
-/// its anchor is let go of only once it's in view.
+/// its row drew it, and put right (here put wrong on purpose: at its
+/// line's start, the match 11,000 px on); its anchor is let go of only
+/// once it's in view.
 #[gpui_kit::test]
 fn a_match_placed_wrong_is_put_right_once_its_row_is_drawn(cx: &mut TestAppContext) {
     let text = one_line(2 << 20).replacen("w0140166 ", "needle66 ", 1);
@@ -750,7 +767,7 @@ fn a_match_placed_wrong_is_put_right_once_its_row_is_drawn(cx: &mut TestAppConte
     let id = row(cx, &view, ItemKind::User);
     from_top(cx, w, &view);
     find(cx, w, &view, "needle");
-    view.update(cx, |v, _| v.file_views.skew = 5000.);
+    view.update(cx, |v, _| v.file_views.misplace = Some(0.));
     click(cx, w, &format!("plain-open {id}"));
     settle(cx, w, 8);
     let tabs = files(cx, &view);
@@ -759,6 +776,33 @@ fn a_match_placed_wrong_is_put_right_once_its_row_is_drawn(cx: &mut TestAppConte
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
     let tries = view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2));
     assert_eq!(tries, Some(1), "put right once drawn, then seen in view");
+}
+
+/// Shady #192 R192-06: a match in a text's last part, its row as low as
+/// the list goes (scrolled to the top as far as it can: at its bottom), is
+/// in view as placed, never put right.
+#[gpui_kit::test]
+fn a_match_in_a_texts_last_row_is_in_view_as_placed(cx: &mut TestAppContext) {
+    let text = format!("{}needle", one_line(300_000));
+    let at = text.find("needle").expect("its match");
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    let p = at / LINE_DRAW_MAX;
+    let (shown, layout) = drawn(cx, &view);
+    assert_eq!(layout.rows(), p + 1, "its last part");
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let rows = bounds(cx, w, format!("file-rows {tab}")).expect("its rows");
+    let last = bounds(cx, w, format!("file-text 1.{p}")).expect("its part");
+    assert!((last.bottom() - rows.bottom()).abs() < px(20.), "{last:?} at the bottom of {rows:?}");
+    let (seen, b, tries) = view.read_with(cx, |v, _| v.revealed(tab)).expect("drawn");
+    assert!(b.contains(&seen) && tries == 0, "{seen:?} in {b:?}, put right {tries} times");
+    let tabs = files(cx, &view);
+    assert_eq!((tabs[0].anchor, tabs[0].col), (None, None));
+    assert!(layout.row(&shown, p).is_some_and(|r| matches!(r, Row::More { text, .. } if text.ends_with("needle"))));
 }
 
 /// Shady #192 R192-06 with this platform's real text system and its
