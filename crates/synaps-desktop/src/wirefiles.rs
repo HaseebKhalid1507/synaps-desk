@@ -2192,7 +2192,11 @@ impl Wire {
     /// carried when it's the same lineage (each kept, not admitted again
     /// beside itself: R187-02); another lineage's go with it.
     fn reopen(&mut self, lineage: &Lineage, cwd: &str) {
-        let carried: HashMap<DocKey, Doc> = HashMap::new();
+        let key = lineage.session_key();
+        let carried = match self.files.get_mut(&key) {
+            Some(f) if f.lineage == *lineage => std::mem::take(&mut f.docs),
+            _ => HashMap::new(),
+        };
         let keep: HashSet<SourceId> = carried.values().filter_map(|d| d.text.id()).collect();
         // Its jobs' inputs stay: their documents are carried.
         self.close_keeping(&lineage.endpoint, &lineage.session, &keep);

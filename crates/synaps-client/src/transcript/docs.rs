@@ -314,9 +314,9 @@ pub fn chip(b: &Value, message: u64, block: u32, call: Option<&str>) -> DocChip 
         }
         // Its first 12 characters (whole groups: its length is a multiple
         // of 4) are its first 8 bytes.
-        "base64" => decode(data, usize::MAX, |got| {
-            let room = HEAD.saturating_sub(head.len());
-            head.extend(got.iter().take(room));
+        "base64" => decoded_len(data).and_then(|n| {
+            let first = data.get(..data.len().min(12)).ok_or(Unread::BadBase64)?;
+            decode(first, HEAD, |got| head.extend_from_slice(got)).map(|_| n)
         }),
         _ => Err(Unread::NoData),
     };

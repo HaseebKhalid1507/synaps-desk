@@ -91,7 +91,7 @@ pub(crate) fn card_facts(d: &Doc) -> (String, String, &'static str) {
 /// A row's chip's id, under its row's (R187-03): the row's, then its
 /// index, never packed together, so no two chips share one.
 pub(crate) fn chip_ids(item: u64, n: usize) -> (ElementId, ElementId) {
-    ("doc-chips".into(), ("doc-chip", (item << 8) | n as u64).into())
+    (("doc-chips", item).into(), ("doc-chip", n as u64).into())
 }
 
 /// A document chip's words: its name, its size, its kind; `…` while its
