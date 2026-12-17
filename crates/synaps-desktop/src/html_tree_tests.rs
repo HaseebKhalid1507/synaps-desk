@@ -926,6 +926,8 @@ fn the_parse_holds_within_its_reservation() {
         ("adoption at the cap +3", format!("<br><br><br>{}{}", "<a><b><p></a>".repeat(5460), "x")),
         ("table text", mib("x\n", "<table>")),
         ("table newlines", mib("\n", "<table>")),
+        ("depth, then table newlines", mib("\n", &deep_table(Tail::Appended))),
+        ("depth, then fostered table text", mib("x\n", &deep_table(Tail::Fostered))),
         ("text", mib("words and words ", "")),
         ("a long value", format!("<a b=\"{}\">", "v".repeat(RENDER_MAX - 16))),
         ("a long comment", format!("<!--{}-->", "c".repeat(RENDER_MAX - 16))),
@@ -1168,4 +1170,73 @@ fn the_feeds_caps_are_exact() {
     assert_eq!(2048 * RENDER_MAX, PENDING_WORK_MAX);
     assert_eq!(parse(&at).over(), None);
     assert!(matches!(parse(&held(2049)).over(), Some(Over::Pending(2049))));
+}
+
+/// Where a table text flush is refused at the depth cap: its text appended
+/// to a table at level 128, or fostered into an `a` reconstructed before
+/// one (its parent at 127), the `a` at 128.
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    Appended,
+    Fostered,
+}
+
+fn deep_table(t: Tail) -> String {
+    match t {
+        // `html` and `body`, 125 `div`s (3–127), the table at 128.
+        Tail::Appended => format!("{}<table>", "<div>".repeat(HTML_DEPTH_MAX - 3)),
+        // `p` at 127, its `a` at 128 closed with it (still listed), a
+        // `div` at 127, the table at 128.
+        Tail::Fostered => format!("{}<p><a></p><div><table>", "<div>".repeat(HTML_DEPTH_MAX - 4)),
+    }
+}
+
+/// A text append the depth cap refuses makes no node (admitted before
+/// it is made), and once poisoned no text is kept: no node, appended or
+/// before a sibling, and no growth of one there.
+#[test]
+fn refused_and_poisoned_text_is_not_kept() {
+    let div = || QualName::new(None, ns!(html), local_name!("div"));
+    let mut a = Arena::new(false);
+    let (top, mut at) = (a.create_element(div(), vec![], ElementFlags::default()), 0);
+    a.append(&0, NodeOrText::AppendNode(top));
+    a.append(&top, NodeOrText::AppendText(StrTendril::from_slice("t")));
+    for _ in 0..HTML_DEPTH_MAX {
+        let e = a.create_element(div(), vec![], ElementFlags::default());
+        a.append(&at, NodeOrText::AppendNode(e));
+        at = e;
+    }
+    // `top` and the chain's first are both at 1; the chain ends at 128.
+    assert_eq!((a.over(), a.live().depth), (None, HTML_DEPTH_MAX));
+    let (made, text) = (a.nodes.len(), a.charges);
+    a.append(&at, NodeOrText::AppendText(StrTendril::from_slice("x")));
+    assert_eq!((a.over(), a.nodes.len(), a.charges), (Some(Over::Depth), made, text), "refused: none made");
+    // Poisoned: under `top` (onto its text), before the chain's first,
+    // at the top of the chain.
+    let first = a.nodes[0].last;
+    a.append(&top, NodeOrText::AppendText(StrTendril::from_slice("y")));
+    a.append_before_sibling(&first, NodeOrText::AppendText(StrTendril::from_slice("z")));
+    a.append(&first, NodeOrText::AppendText(StrTendril::from_slice("w")));
+    assert_eq!((a.nodes.len(), a.charges), (made, text), "poisoned: none kept");
+    assert!(matches!(&a.nodes[a.nodes[top as usize].first as usize].data, Data::Text(t) if &**t == "t"));
+}
+
+/// The poisoned token's tail keeps no text (Shady, #189's implementation
+/// round 1): a table text flush is a loop inside one token, an append per
+/// buffered entry, which the gate can't stop. Refused at the depth cap,
+/// a megabyte of entries (one a line) leaves what one entry leaves, fed
+/// as the desk feeds it, and within the node envelope.
+#[test]
+fn a_refused_table_text_flush_keeps_nothing() {
+    for (t, unit) in [(Tail::Appended, "\n"), (Tail::Fostered, "x\n")] {
+        let head = deep_table(t);
+        let one = parse(&format!("{head}{unit}"));
+        let text = format!("{head}{}", unit.repeat((RENDER_MAX - head.len()) / unit.len()));
+        let all = parse(&text);
+        assert_eq!(one.over(), Some(Over::Depth), "{t:?}");
+        assert_eq!((all.over(), all.nodes.len(), all.charges), (one.over(), one.nodes.len(), one.charges), "{t:?}");
+        assert!(all.nodes.len() < 2 * HTML_NODES_MAX + 64, "{t:?}: {}", all.nodes.len());
+        // RcDom's tree passes the cap too.
+        assert!(shape(&oracle(&format!("{head}{unit}"), Feed::Whole).dom.document).depth > HTML_DEPTH_MAX, "{t:?}");
+    }
 }

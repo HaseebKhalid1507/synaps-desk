@@ -952,8 +952,9 @@ pub fn reserve(len: usize) -> usize {
 
 /// `synaps-desktop --html-survival [--piece N] FILE`: `FILE` built into
 /// the counting tree in this build (`panic = "abort"`), fed `N` bytes a
-/// piece (else [`PIECE`]). Prints `tree NODES depth D attrs A ms T` or
-/// `source OVER ms T` and exits 0; an error is 2; a crash is the
+/// piece (else [`PIECE`]). Prints `tree NODES depth D attrs A made M ms
+/// T` or `source OVER made M ms T` (M: the nodes the arena made) and exits
+/// 0; an error is 2; a crash is the
 /// process's (`scripts/html-survival.py`).
 pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     const USAGE: &str = "usage: synaps-desktop --html-survival [--piece N] FILE";
@@ -990,10 +991,10 @@ pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     let arena = parse_with(&text, false, || piece);
     let ms = t.elapsed().as_millis();
     match arena.over() {
-        Some(o) => println!("source {o:?} ms {ms}"),
+        Some(o) => println!("source {o:?} made {} ms {ms}", arena.nodes.len()),
         None => {
             let l = arena.live();
-            println!("tree {} depth {} attrs {} ms {ms}", l.nodes, l.depth, l.attrs);
+            println!("tree {} depth {} attrs {} made {} ms {ms}", l.nodes, l.depth, l.attrs, arena.nodes.len());
         }
     }
     0

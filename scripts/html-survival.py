@@ -20,7 +20,10 @@ answer (`tree …` or `source OVER`):
   formatting lists from cells, captions and `object`s under formatting
   tags, fosters, templates), fed at several piece sizes, each under
   CEILING_MS of wall clock (the parse's own time, as the binary measures
-  it). The slowest are reported.
+  it). The slowest are reported;
+- **the tail:** the nodes the arena made (`made M`) within the node
+  envelope, 2·HTML_NODES_MAX + 64, however the parse ended (a refused
+  table text flush at the depth cap among the shapes).
 """
 
 import pathlib
@@ -31,6 +34,7 @@ import tempfile
 RENDER_MAX = 1 << 20
 TAG_ATTRS_MAX = 256
 CEILING_MS = 1000
+NODES_ENVELOPE = 2 * 16384 + 64
 PIECES = [4096, 1, 61]
 
 
@@ -78,6 +82,10 @@ def inputs():
         "nested-divs": mib("<div>"),
         "div-span": mib("<div></span>"),
         "table-text": mib("x\n", "<table>"),
+        # A table text flush refused at the depth cap: appended to a table
+        # at level 128, or fostered into an `a` reconstructed at 128.
+        "depth-table-newlines": mib("\n", divs(125) + "<table>"),
+        "depth-table-fostered": mib("x\n", divs(124) + "<p><a></p><div><table>"),
         "long-value": '<a b="' + "v" * (RENDER_MAX - 16) + '">',
         "long-comment": "<!--" + "c" * (RENDER_MAX - 16) + "-->",
         "one-letter-attrs": "<a" + " b" * 12000 + ">",
@@ -103,7 +111,8 @@ def run(binary, path, piece):
     line = p.stdout.strip()
     ok = p.returncode == 0 and (line.startswith("tree ") or line.startswith("source "))
     ms = int(line.rsplit(" ", 1)[1]) if ok else None
-    return ok, line or p.stderr.strip()[-300:], p.returncode, ms
+    made = int(line.split(" made ", 1)[1].split()[0]) if ok else None
+    return ok, line or p.stderr.strip()[-300:], p.returncode, ms, made
 
 
 def main():
@@ -123,7 +132,7 @@ def main():
             files.append(f)
         for f in files:
             for piece in PIECES if f.parent != root / "fuzz/markdown/corpus" else [4096, 1]:
-                ok, line, code, ms = run(binary, f, piece)
+                ok, line, code, ms, made = run(binary, f, piece)
                 n += 1
                 if not ok:
                     bad.append(f"{f.name} --piece {piece}: exit {code}: {line}")
@@ -131,6 +140,8 @@ def main():
                 times.append((ms, f.name, piece, line))
                 if ms > CEILING_MS:
                     bad.append(f"{f.name} --piece {piece}: {ms} ms > {CEILING_MS} ms: {line}")
+                if made > NODES_ENVELOPE:
+                    bad.append(f"{f.name} --piece {piece}: made {made} > {NODES_ENVELOPE}: {line}")
     times.sort(reverse=True)
     print(f"HTML-SURVIVAL: {n} runs, {len(bad)} bad; the slowest:")
     for ms, name, piece, line in times[:12]:
