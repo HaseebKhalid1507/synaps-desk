@@ -95,7 +95,7 @@ pub const ATTR_COST: usize = 64;
 pub const SORT_K: u64 = 4;
 
 /// No node.
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// The cap a source is over: why it shows as Source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
