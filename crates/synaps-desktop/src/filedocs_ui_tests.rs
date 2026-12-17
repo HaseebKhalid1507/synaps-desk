@@ -369,8 +369,9 @@ fn the_ui_thread_decodes_no_document(cx: &mut TestAppContext) {
     };
     assert_eq!(words(cx, 3).as_deref(), Some("t3.txt · …"), "the last still waits its turn");
     settle(cx, w, 2);
+    // Each job on a thread of its own (debug: a few seconds for 8 MiB).
     let mut landed = false;
-    for _ in 0..500 {
+    for _ in 0..6000 {
         cx.run_until_parked();
         if view.read_with(cx, |v, _| v.model.open_files.wire.work.queued() == 0 && !v.files_busy()) {
             landed = true;

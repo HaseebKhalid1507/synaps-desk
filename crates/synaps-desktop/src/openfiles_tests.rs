@@ -1024,3 +1024,91 @@ fn open_documents_keep_their_text_across_a_resync_at_a_full_ledger() {
     assert!(matches!(v.content, Content::NotKept(..)), "no room beside the others on screen: {:?}", v.content);
     assert_eq!(o.wire.doc(&l, &keys[0]).unwrap().text, ids[0], "the others as they were");
 }
+
+/// Round 1's survivors: another conversation in the session carries no
+/// document (its own lineage, read anew), and a job its index let go of
+/// is dropped before it starts, its bytes given back.
+#[test]
+fn another_conversation_carries_no_document() {
+    let h = attachments();
+    let len = "one\ntwo\n".len();
+    let mut o = OpenFiles::default();
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    assert_eq!(o.wire.store.waiting(), len);
+    o.attached(&mut attached("s", "c2", &h, &[]));
+    assert_eq!(o.wire.store.waiting(), len, "the first's job dropped, its bytes given back; the second's waits");
+    assert_eq!(o.wire.run_doc_jobs(), 1);
+    let t2 = doc_tab(&o, "s", 0);
+    let kept = o.wire.doc(&t2.lineage, &t2.doc().unwrap()).unwrap().text;
+    assert!(kept.id().is_some());
+    o.attached(&mut attached("s", "c3", &h, &[]));
+    let t3 = doc_tab(&o, "s", 0);
+    assert_ne!(t2.lineage, t3.lineage);
+    assert_eq!(o.wire.store.waiting(), len, "admitted anew, never carried");
+    assert_eq!(o.wire.run_doc_jobs(), 1);
+    let d = o.wire.doc(&t3.lineage, &t3.doc().unwrap()).unwrap();
+    assert!(d.text.id().is_some() && d.text != kept, "its own source");
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, len));
+}
+
+/// Round 1's survivors: a document changed in its place, with room, is
+/// checked, then read anew: its new text, nothing left waiting.
+#[test]
+fn a_changed_document_is_read_anew_with_room() {
+    const N: usize = 10 << 10;
+    let texts = vec![format!("0{}", "x".repeat(N - 1))];
+    let h = text_docs(&texts, false);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    o.wire.run_doc_jobs();
+    let l = o.lineage("s").unwrap();
+    let old = o.wire.doc(&l, &keys[0]).unwrap().text;
+    let changed = vec![format!("0{}y{}", "x".repeat(N / 2), "x".repeat(N / 2 - 2))];
+    let h2 = text_docs(&changed, false);
+    assert_eq!(doc_keys(&h2), keys, "the same key");
+    o.history("s", &mut HistoryUpdate::Replace { messages: h2 });
+    assert_eq!(o.wire.run_doc_jobs(), 2, "checked, then read anew");
+    let d = o.wire.doc(&l, &keys[0]).unwrap();
+    assert_ne!(d.text, old);
+    let v = crate::wirefiles::doc_version(&d).unwrap();
+    assert_eq!(text(&o, &v), changed[0]);
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, N));
+}
+
+/// Round 1's survivors: a job the work budget refuses never starts: its
+/// document says no room, its bytes given back.
+#[test]
+fn a_document_the_work_budget_refuses_says_so() {
+    use crate::wirefiles::Held;
+    use synaps_client::transcript::capture::Refused;
+    let h = text_docs(&["ab\n".repeat(100)], true);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    o.wire.work = crate::work::Work::with_cap(16);
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    assert_eq!(o.wire.store.waiting(), 300);
+    assert_eq!(o.wire.run_doc_jobs(), 0, "refused, never started");
+    let d = o.wire.doc(&o.lineage("s").unwrap(), &keys[0]).unwrap();
+    assert_eq!((d.text, d.reading()), (Held::Refused(Refused::NoRoom, 300), false));
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, 0));
+}
+
+/// Round 1's survivors: past the payload max, its job keeps an excerpt
+/// (its lines up to the max), said so.
+#[test]
+fn a_document_past_the_payload_max_is_an_excerpt() {
+    use crate::wirefiles::{Completeness, Held};
+    let h = text_docs(&["line\n".repeat(10)], true);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    o.wire.store = crate::wirefiles::SourceStore::with_caps(1 << 20, 0, 16);
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    assert_eq!(o.wire.store.waiting(), 16, "its excerpt's bytes");
+    o.wire.run_doc_jobs();
+    let d = o.wire.doc(&o.lineage("s").unwrap(), &keys[0]).unwrap();
+    assert!(matches!(d.text, Held::Excerpt(_, 50)), "{:?}", d.text);
+    let v = crate::wirefiles::doc_version(&d).unwrap();
+    assert_eq!((v.completeness, text(&o, &v)), (Completeness::Excerpt, "line\nline\nline\n".to_string()));
+    assert_eq!(o.wire.store.waiting(), 0);
+}
