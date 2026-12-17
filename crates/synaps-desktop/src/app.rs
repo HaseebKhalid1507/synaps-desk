@@ -3629,6 +3629,10 @@ impl AppView {
         self.arm_card_tick(cx);
         // Open cards across sessions: the rail, the tabs, the OS (D3).
         self.sync_presence(cx);
+        // Documents the batch carried: read off the UI thread (R187-01).
+        if self.model.open_files.wire.work.queued() > 0 {
+            self.file_pump(cx);
+        }
         // An idle daemon's poll changes nothing: no frame, unless
         // the rail's ages have a new minute to show.
         if self.model.view_dirty || self.rail.minute() != crate::chrome::now_secs() / 60 {

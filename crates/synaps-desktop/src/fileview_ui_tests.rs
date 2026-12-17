@@ -938,8 +938,8 @@ fn a_tabs_words_are_its_versions_exactly(cx: &mut TestAppContext) {
     assert!(!raw_says.ends_with(" lines"), "Raw counts no lines: {raw_says}");
     // Its history replaced by a summary: its read gone with its calls.
     view.update(cx, |v, _| {
-        let replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
-        v.model.open_files.history(SID, &replace);
+        let mut replace = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] };
+        v.model.open_files.history(SID, &mut replace);
     });
     let (_, replaced) = words(cx, &view);
     assert_eq!(replaced, [crate::wirefiles::NOT_ON_WIRE]);

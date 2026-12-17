@@ -143,6 +143,8 @@ fn a_chip_opens_its_document_and_ctrl_or_middle_a_tab_of_its_own(cx: &mut TestAp
     assert!(says(cx, &view).starts_with("attachment · sent "), "{}", says(cx, &view));
     assert!(bounds(cx, w, "file-line 1".into()).is_some(), "its text's first line");
     assert!(bounds(cx, w, "doc-card".into()).is_none());
+    // Its text is the file: the opener's Open outside (#185).
+    assert!(bounds(cx, w, "file-open Open outside".into()).is_some(), "a text document opens outside");
     // A click on another: the same tab, now that one.
     back(cx, w, &view);
     press(cx, w, &format!("doc-chip {tool} 0"), MouseButton::Left, Modifiers::none());
@@ -167,6 +169,7 @@ fn a_pdf_gets_the_info_card_never_a_text_view(cx: &mut TestAppContext) {
     press(cx, w, &format!("doc-chip {user} 1"), MouseButton::Left, Modifiers::none());
     assert_eq!(tabs(cx, &view), [("spec.pdf".to_string(), true, false)]);
     assert!(bounds(cx, w, "doc-card".into()).is_some(), "its info card");
+    assert!(bounds(cx, w, "file-open Open outside".into()).is_none(), "a PDF's bytes aren't kept: no open yet");
     assert!(bounds(cx, w, "doc-card why".into()).is_some());
     assert!(bounds(cx, w, "file-line 1".into()).is_none(), "no text view");
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap());
@@ -202,8 +205,9 @@ fn a_cards_and_a_chips_words() {
         len,
         unread,
         call: None,
+        checked: true,
     };
-    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None };
+    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None, job: None, sum: None, seen: true };
     assert_eq!(
         card_facts(&doc(chip(DocKind::Pdf, "application/pdf", 3 << 20, None))),
         ("PDF (its bytes start %PDF-)".to_string(), "3 MiB".to_string(), NO_PDF_PREVIEW)
@@ -217,8 +221,13 @@ fn a_cards_and_a_chips_words() {
     assert_eq!(unread_line(Unread::BadBase64), "not read: its data isn't valid base64");
     assert_eq!(unread_line(Unread::NoData), "not read: the history holds no data for it");
     assert_eq!(unread_line(Unread::OverMax(DOC_ENCODED_MAX + 4)), "not read: 20.0 MiB of base64, over 20 MiB");
-    assert_eq!(chip_words(&chip(DocKind::Pdf, "", 1536, None)), "a.pdf · 1 KiB · PDF");
-    assert_eq!(chip_words(&chip(DocKind::Other, "", 0, Some(Unread::NoData))), "a.pdf · size unknown · document");
+    assert_eq!(chip_words(&chip(DocKind::Pdf, "", 1536, None), false), "a.pdf · 1 KiB · PDF");
+    assert_eq!(chip_words(&chip(DocKind::Other, "", 0, Some(Unread::NoData)), false), "a.pdf · size unknown · document");
+    // Being read (R187-01): its name, and `…` till its job lands.
+    assert_eq!(chip_words(&chip(DocKind::Text, "text/plain", 9, None), true), "a.pdf · …");
+    let reading = Doc { job: Some(1), ..doc(chip(DocKind::Text, "text/plain", 9, None)) };
+    assert_eq!(card_facts(&reading), ("text".to_string(), "…".to_string(), crate::fileview::DOC_READING));
+    assert_eq!(crate::wirefiles::doc_version(&reading), None, "no text view till it's read");
 }
 
 #[gpui_kit::test]
@@ -256,4 +265,135 @@ fn a_documents_tab_names_it_and_says_when_its_gone(cx: &mut TestAppContext) {
         v.file_words(t.id, &f).lines
     });
     assert_eq!(lines, [crate::wirefiles::EVICTED.to_string()]);
+}
+
+/// `n` documents in one user message (after `prefix` assistant messages):
+/// tiny PDFs, `d{i}.pdf`.
+fn many(prefix: usize, n: usize) -> Vec<Value> {
+    let pdf = b64(b"%PDF-1.7\n%%EOF\n");
+    let mut h: Vec<Value> =
+        (0..prefix).map(|_| json!({"role": "assistant", "_synaps_at": "2026-12-12T13:59:00Z", "content": "hi"})).collect();
+    let content: Vec<Value> = (0..n)
+        .map(|i| json!({"type": "document", "title": format!("d{i}.pdf"), "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}))
+        .collect();
+    h.push(json!({"role": "user", "_synaps_at": "2026-12-12T14:00:00Z", "content": content}));
+    h
+}
+
+/// R187-03: every chip's id is its own, at the most a lineage holds
+/// (`DOCS_MAX` in a row) and across rows: never two alike.
+#[test]
+fn every_chips_id_is_its_own() {
+    use crate::wirefiles::DOCS_MAX;
+    let mut seen = std::collections::HashSet::new();
+    for item in 0..4u64 {
+        for n in 0..DOCS_MAX {
+            assert!(seen.insert(crate::fileview::chip_ids(item, n)), "row {item}'s chip {n}");
+        }
+    }
+}
+
+/// R187-03: across 255/256 in an odd row (its chips' ids once packed their
+/// index in 8 bits beside the row's), real clicks: a click, Ctrl/Cmd and a
+/// middle click each open their own document (each drawn on screen: the
+/// row's first chips are above it).
+#[gpui_kit::test]
+fn every_chip_of_a_row_is_its_own_past_256(cx: &mut TestAppContext) {
+    let n = 300;
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let (seq, sid) = attachment(cx, &view);
+    let mut user = 0;
+    for prefix in 0..2 {
+        view.update(cx, |v, cx| {
+            let update = synaps_client::HistoryUpdate::Replace { messages: many(prefix, n) };
+            v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update }], cx);
+        });
+        cx.run_until_parked();
+        settle(cx, w, 8);
+        user = chip_rows(cx, &view)[0].0;
+        if user % 2 == 1 {
+            break;
+        }
+    }
+    assert_eq!((user % 2, chip_rows(cx, &view)[0].1.len()), (1, n), "an odd row");
+    for c in [n - 1, 256, 255] {
+        press(cx, w, &format!("doc-chip {user} {c}"), MouseButton::Left, Modifiers::none());
+        assert_eq!(tabs(cx, &view), [(format!("d{c}.pdf"), true, false)], "chip {c}");
+        back(cx, w, &view);
+    }
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    press(cx, w, &format!("doc-chip {user} 256"), MouseButton::Left, ctrl);
+    back(cx, w, &view);
+    press(cx, w, &format!("doc-chip {user} 254"), MouseButton::Middle, Modifiers::none());
+    let t = tabs(cx, &view);
+    assert_eq!(&t[1..], [("d256.pdf".to_string(), true, true), ("d254.pdf".to_string(), true, true)]);
+}
+
+/// R187-01: a history of maximum-size base64 text documents, applied as
+/// the window applies it: the UI thread decodes no more than their chips'
+/// first bytes, their chips say `…`, and their jobs (on threads of their
+/// own) read each once; then their text shows.
+#[gpui_kit::test]
+fn the_ui_thread_decodes_no_document(cx: &mut TestAppContext) {
+    use synaps_client::transcript::docs::decoded_here;
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let (seq, sid) = attachment(cx, &view);
+    let texts: Vec<String> = (0..4).map(|i| format!("{i}\n").repeat(4 << 20)).collect();
+    let content: Vec<Value> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| json!({"type": "document", "title": format!("t{i}.txt"), "source": {"type": "base64", "media_type": "text/plain", "data": b64(t.as_bytes())}}))
+        .collect();
+    let messages = vec![json!({"role": "user", "_synaps_at": "2026-12-12T14:00:00Z", "content": content})];
+    cx.executor().allow_parking();
+    crate::app::jobs_on_threads(true);
+    let before = decoded_here();
+    let t0 = std::time::Instant::now();
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    println!("MEASURE apply_batch of 4 x 8 MiB base64 text documents: {:?}", t0.elapsed());
+    // Each consumer's chip (the transcript's, the index's): its first 12
+    // characters; the one read is its job's.
+    let heads = 2 * 4 * 9;
+    assert!(decoded_here() - before <= heads, "their chips' first bytes: {}", decoded_here() - before);
+    let user = chip_rows(cx, &view)[0].0;
+    let words = |cx: &mut TestAppContext, n: usize| {
+        view.update(cx, |v, _| {
+            let d = v.model.lives[v.panes.cur.live].transcript.items().iter().find(|i| i.id == user).and_then(|i| i.docs.clone()).unwrap();
+            let of = &v.model.open_files;
+            let l = of.lineage(&v.files_session().unwrap()).unwrap();
+            of.wire.doc(&l, &d[n].key).map(|d| crate::fileview::chip_words(&d.chip, d.reading()))
+        })
+    };
+    assert_eq!(words(cx, 3).as_deref(), Some("t3.txt · …"), "the last still waits its turn");
+    settle(cx, w, 2);
+    let mut landed = false;
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if view.read_with(cx, |v, _| v.model.open_files.wire.work.queued() == 0 && !v.files_busy()) {
+            landed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::app::jobs_on_threads(false);
+    assert!(landed, "every job landed");
+    assert!(decoded_here() - before <= heads, "still none on the UI thread: {}", decoded_here() - before);
+    settle(cx, w, 8);
+    for n in 0..4 {
+        assert_eq!(words(cx, n), Some(format!("t{n}.txt · 8 MiB · text")));
+        assert!(bounds(cx, w, format!("doc-chip {user} {n}")).is_some());
+    }
+    // Its text, kept whole.
+    let kept = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        let l = of.lineage(&v.files_session().unwrap()).unwrap();
+        let d = v.model.lives[v.panes.cur.live].transcript.items().iter().find(|i| i.id == user).and_then(|i| i.docs.clone()).unwrap();
+        let doc = of.wire.doc(&l, &d[2].key).unwrap();
+        let held = doc.text.id().unwrap();
+        of.wire.store.get(held).map(|p| p.iter().map(|t| t.len()).sum::<usize>())
+    });
+    assert_eq!(kept, Some(8 << 20));
 }

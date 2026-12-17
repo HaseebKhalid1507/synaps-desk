@@ -1,8 +1,9 @@
 //! Documents on the wire (synaps-desk open files, P2b; DESIGN §3.1, §3.2,
 //! §5): a chip for every document block, a user message's and a tool
-//! result's; a PDF told by its bytes and never kept as text; base64
-//! bounded before it's decoded and counted as it is; a text document
-//! admitted before it's copied; each document folded once.
+//! result's, made without reading its bytes (Shady #187 R187-01); a PDF
+//! told by its bytes and never kept as text; base64 bounded before it's
+//! decoded and counted as it is; a text document read once, by its job;
+//! each document folded once.
 
 mod heap;
 
@@ -10,8 +11,8 @@ use serde_json::{Value, json};
 use synaps_client::HistoryUpdate;
 use synaps_client::protocol::{SessionEvent, StreamEvent, decode_event};
 use synaps_client::transcript::Transcript;
-use synaps_client::transcript::capture::{Admission, Admit, FileEvent, FileFold, Payload, Provenance, Refused};
-use synaps_client::transcript::docs::{self, DOC_ENCODED_MAX, DOC_TITLE_MAX, DocChip, DocKind, Unread};
+use synaps_client::transcript::capture::{Admission, Admit, FileEvent, FileFold, Provenance};
+use synaps_client::transcript::docs::{self, DOC_ENCODED_MAX, DOC_TITLE_MAX, DocChip, DocKind, Read, Unread};
 
 /// Admits as told, recording each ask.
 #[derive(Default)]
@@ -88,6 +89,15 @@ fn base64_is_read_strictly_and_counted_as_its_decoded() {
     }
     assert_eq!(decoded("aGk=", usize::MAX), (Ok(2), b"hi".to_vec()));
     assert_eq!(decoded("aGVsbG8=", usize::MAX), (Ok(5), b"hello".to_vec()));
+    // Its decoded length from its length and padding: what decoding counts.
+    for len in 1..70 {
+        let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        assert_eq!(docs::decoded_len(&b64(&bytes)), Ok(len), "{len} bytes");
+    }
+    for (bad, why) in [("", Unread::NoData), ("aGVsbG8", Unread::BadBase64), ("a===", Unread::BadBase64)] {
+        assert_eq!(docs::decoded_len(bad), Err(why), "{bad:?}");
+    }
+    assert_eq!(docs::decoded_len(&"A".repeat(DOC_ENCODED_MAX + 4)), Err(Unread::OverMax(DOC_ENCODED_MAX + 4)));
 }
 
 #[test]
@@ -116,8 +126,18 @@ fn a_documents_kind_is_its_bytes_never_its_media_type() {
     assert_eq!(kind(&b64_doc("application/pdf", b"hello")), DocKind::Other);
     assert_eq!(kind(&text_doc("a.txt", "hello")), DocKind::Text);
     assert_eq!(kind(&b64_doc("text/plain", "héllo ✓\n".as_bytes())), DocKind::Text);
-    assert_eq!(kind(&b64_doc("text/plain", b"\xff\xfe")), DocKind::Other, "not UTF-8");
-    assert_eq!(kind(&b64_doc("text/plain", b"ok \xc3")), DocKind::Other, "a cut character");
+    // Base64 said to be text: text once its job has read it (unchecked
+    // till then); not UTF-8, it isn't.
+    let check = |bytes: &[u8]| {
+        let b = b64_doc("text/plain", bytes);
+        let c = docs::chip(&b, 0, 0, None);
+        (c.kind, c.checked, docs::read(&b64(bytes), true, None).text)
+    };
+    assert_eq!(check("héllo ✓\n".as_bytes()), (DocKind::Text, false, true));
+    assert_eq!(check(b"\xff\xfe"), (DocKind::Text, false, false), "not UTF-8");
+    assert_eq!(check(b"ok \xc3"), (DocKind::Text, false, false), "a cut character");
+    assert!(docs::chip(&text_doc("a.txt", "x"), 0, 0, None).checked, "a JSON string is UTF-8");
+    assert!(docs::chip(&pdf("a.pdf"), 0, 0, None).checked, "a PDF by its first bytes");
     assert_eq!(kind(&b64_doc("text/markdown", b"# hi")), DocKind::Other);
     let url = json!({"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}});
     assert_eq!((kind(&url), docs::chip(&url, 0, 0, None).unread), (DocKind::Other, Some(Unread::NoData)));
@@ -142,6 +162,9 @@ fn a_text_over_its_max_is_never_read() {
 fn a_title_is_a_name_cleaned() {
     let c = docs::chip(&text_doc("re\u{202e}port\u{0007}.txt", "x"), 0, 0, None);
     assert_eq!(&*c.title, "report.txt");
+    // Read as far as 4 × its max in bytes: past 300 controls, its name.
+    let c = docs::chip(&text_doc(&format!("{}report.txt", "\u{7}".repeat(300)), "x"), 0, 0, None);
+    assert_eq!(&*c.title, "report.txt");
     let long = docs::chip(&text_doc(&"n".repeat(1000), "x"), 0, 0, None);
     assert_eq!(long.title.chars().count(), DOC_TITLE_MAX);
     let none = docs::chip(&json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}), 0, 0, None);
@@ -161,68 +184,123 @@ fn a_messages_documents_are_its_own_and_its_results_in_order() {
     let got: Vec<(u64, u32, &str, Option<&str>)> =
         chips.iter().map(|c| (c.key.message, c.key.block, c.name(), c.call.as_deref())).collect();
     assert_eq!(got, [(7, 0, "a.pdf", None), (7, 1, "b.txt", Some("t1")), (7, 2, "c.txt", None)]);
-    // Its key's hash is its source's: another text is another document.
+    // Its key's hash is its source's ends: another text is another document.
     assert_ne!(docs::chip(&text_doc("c.txt", "c"), 7, 2, None).key, docs::chip(&text_doc("c.txt", "d"), 7, 2, None).key);
+    assert_ne!(docs::chip(&text_doc("c.txt", "c"), 7, 2, None).key, docs::chip(&text_doc("d.txt", "c"), 7, 2, None).key);
+    // Past its ends, the same print; its whole source's hash tells them apart.
+    let (a, b) = (format!("{}a{}", "x".repeat(9000), "y".repeat(9000)), format!("{}b{}", "x".repeat(9000), "y".repeat(9000)));
+    assert_eq!(docs::fingerprint(&text_doc("c.txt", &a)), docs::fingerprint(&text_doc("c.txt", &b)));
+    assert_ne!(docs::read(&a, false, None).sum, docs::read(&b, false, None).sum);
+    let (a64, b64s) = (b64(a.as_bytes()), b64(b.as_bytes()));
+    assert_eq!(docs::fingerprint(&b64_doc("text/plain", a.as_bytes())), docs::fingerprint(&b64_doc("text/plain", b.as_bytes())));
+    assert_ne!(docs::read(&a64, true, None).sum, docs::read(&b64s, true, None).sum);
+    assert_eq!(docs::read(&a64, true, None).sum, docs::read(&a64, true, Some(4)).sum, "kept or not, the same sum");
 }
 
+/// A key's print and a read's sum, exactly: each step of their mixing
+/// counts. A title and a media type are printed as far as 4 × their max.
 #[test]
-fn a_text_document_is_admitted_before_its_copied() {
+fn a_print_and_a_sum_are_exactly_theirs() {
+    assert_eq!(docs::fingerprint(&text_doc("notes.txt", "one\ntwo\nthree\n")), 0x2ea3_51ca_963f_d8e3);
+    assert_eq!(docs::read(&b64(b"hello world"), true, None).sum, 0xda59_4d7b_0824_9713);
+    let titled = |t: &str| json!({"type": "document", "title": t, "source": {"type": "text", "media_type": "text/plain", "data": "x"}});
+    assert_ne!(docs::fingerprint(&titled(&format!("{}a", "n".repeat(280)))), docs::fingerprint(&titled(&format!("{}b", "n".repeat(280)))));
+    let typed = |m: &str| json!({"type": "document", "title": "t", "source": {"type": "text", "media_type": m, "data": "x"}});
+    assert_ne!(docs::fingerprint(&typed(&format!("{}a", "m".repeat(80)))), docs::fingerprint(&typed(&format!("{}b", "m".repeat(80)))));
+    // At its max, base64 is read.
+    assert_eq!(docs::decoded_len(&"A".repeat(DOC_ENCODED_MAX)), Ok(DOC_ENCODED_MAX / 4 * 3));
+}
+
+/// Each document's source taken from its message, in its chips' order,
+/// left empty: handed to its job, never copied.
+#[test]
+fn a_messages_sources_are_taken_in_its_chips_order() {
+    let mut blocks = vec![
+        text_doc("a.txt", "aa"),
+        json!({"type": "tool_result", "tool_use_id": "t1", "content": [text_doc("b.txt", "bb"), {"type": "text", "text": "r"}]}),
+        json!({"type": "document", "source": {"type": "url", "url": "https://example.com"}}),
+        pdf("c.pdf"),
+    ];
+    let names: Vec<String> = docs::chips(&blocks, 0).iter().map(|c| c.name().to_string()).collect();
+    let got = docs::take_sources(&mut blocks);
+    assert_eq!(names.len(), got.len());
+    assert_eq!(&got[..2], ["aa", "bb"]);
+    assert_eq!((got[2].as_str(), got[3].len()), ("", b64(&pdf_bytes()).len()));
+    assert_eq!(blocks[0]["source"]["data"], "", "taken: left empty");
+    assert_eq!(blocks[1]["content"][0]["source"]["data"], "");
+}
+
+/// A text document's one read: kept as far as asked (all of it, or its
+/// lines up to a cut), or only checked.
+#[test]
+fn a_text_document_is_read_once_kept_as_far_as_asked() {
     heap::mine();
     let text = "line\n".repeat(800_000);
-    let b = text_doc("big.txt", &text);
-    let chip = docs::chip(&b, 0, 0, None);
-    let mut ledger = Ledger { answer: Some(Admission::Refuse(Refused::NoRoom)), ..Default::default() };
-    let (p, rise) = heap::rise(|| docs::payload(&b, &chip, &mut ledger));
-    assert_eq!(ledger.asked, [(text.len(), Provenance::Document)]);
-    assert_eq!(p, Payload::Refused { len: text.len(), why: Refused::NoRoom });
-    assert!(rise < 64 << 10, "refused, nothing copied: rose {rise} bytes");
-    let mut ledger = Ledger { answer: Some(Admission::Excerpt(12)), ..Default::default() };
-    assert_eq!(docs::payload(&b, &chip, &mut ledger), Payload::Excerpt { text: "line\nline\n".into(), len: text.len() });
-    let mut ledger = Ledger::default();
-    assert_eq!(docs::payload(&b, &chip, &mut ledger), Payload::Kept(text.as_str().into()));
+    let r = docs::read(&text, false, None);
+    assert_eq!((r.len, r.text, r.kept.is_none()), (text.len(), true, true), "only checked");
+    assert_eq!(docs::read(&text, false, Some(12)).kept.as_deref(), Some("line\nline\n"));
+    assert_eq!(docs::read(&text, false, Some(text.len())).kept.as_deref(), Some(text.as_str()));
+    let (r, rise): (Read, isize) = heap::rise(|| docs::read(&text, false, None));
+    assert!(r.kept.is_none() && rise < 64 << 10, "checked, nothing copied: rose {rise} bytes");
+    // Empty: kept, and empty.
+    assert_eq!(docs::read("", false, Some(0)).kept.as_deref(), Some(""));
 }
 
 #[test]
-fn base64_text_is_admitted_by_its_decoded_length_before_its_decoded() {
+fn base64_text_is_read_once_and_decoded_no_further_than_kept() {
     heap::mine();
     let text = "ab\ncd\nef";
-    let b = b64_doc("text/plain", text.as_bytes());
-    let chip = docs::chip(&b, 0, 0, None);
-    assert_eq!(chip.kind, DocKind::Text);
-    let mut ledger = Ledger { answer: Some(Admission::Excerpt(4)), ..Default::default() };
-    assert_eq!(docs::payload(&b, &chip, &mut ledger), Payload::Excerpt { text: "ab\n".into(), len: 8 });
-    assert_eq!(ledger.asked, [(8, Provenance::Document)]);
-    let mut ledger = Ledger::default();
-    assert_eq!(docs::payload(&b, &chip, &mut ledger), Payload::Kept(text.into()));
-    // Refused: not a byte of it decoded.
-    let big = "x".repeat(3 << 20);
-    let b = b64_doc("text/plain", big.as_bytes());
-    let chip = docs::chip(&b, 0, 0, None);
-    let mut ledger = Ledger { answer: Some(Admission::Refuse(Refused::OverMax)), ..Default::default() };
-    let (p, rise) = heap::rise(|| docs::payload(&b, &chip, &mut ledger));
-    assert_eq!(p, Payload::Refused { len: big.len(), why: Refused::OverMax });
-    assert!(rise < 64 << 10, "rose {rise} bytes");
-    // An excerpt decodes no more than it was allowed.
-    let mut ledger = Ledger { answer: Some(Admission::Excerpt(1 << 20)), ..Default::default() };
-    let (p, rise) = heap::rise(|| docs::payload(&b, &chip, &mut ledger));
-    assert!(matches!(&p, Payload::Excerpt { text, len } if text.len() == 1 << 20 && *len == big.len()), "{:?}", p.len());
-    assert!(rise < (2 << 20) + (64 << 10), "decoded at most what it was allowed: rose {rise} bytes");
+    let e = b64(text.as_bytes());
+    assert_eq!(docs::read(&e, true, Some(4)).kept.as_deref(), Some("ab\n"));
+    let r = docs::read(&e, true, Some(8));
+    assert_eq!((r.len, r.unread, r.text, r.kept.as_deref()), (8, None, true, Some(text)));
+    // Cut mid-character: up to its last whole one, then its line.
+    assert_eq!(docs::read(&b64("aé".as_bytes()), true, Some(2)).kept.as_deref(), Some("a"));
+    // Not base64: unread, nothing kept.
+    let r = docs::read("aGVs bG8=", true, Some(9));
+    assert_eq!((r.len, r.unread, r.kept), (0, Some(Unread::BadBase64), None));
+    // Not UTF-8: not text, nothing kept.
+    let r = docs::read(&b64(b"ok \xff"), true, Some(4));
+    assert_eq!((r.len, r.text, r.kept), (4, false, None));
+    // An excerpt decodes no more than it keeps.
+    let big = b64("x".repeat(3 << 20).as_bytes());
+    let (r, rise): (Read, isize) = heap::rise(|| docs::read(&big, true, Some(1 << 20)));
+    assert!(r.kept.as_ref().is_some_and(|t| t.len() == 1 << 20) && r.len == 3 << 20, "{}", r.len);
+    assert!(rise < (2 << 20) + (64 << 10), "decoded at most what it kept: rose {rise} bytes");
+    let (r, rise): (Read, isize) = heap::rise(|| docs::read(&big, true, None));
+    assert!(r.kept.is_none() && r.text && rise < 64 << 10, "only checked: rose {rise} bytes");
 }
 
+/// A chip reads no more than its first bytes, whatever its size: on the
+/// UI thread, nothing is decoded (R187-01).
 #[test]
-fn a_pdfs_bytes_are_never_kept_nor_asked_for() {
+fn a_chip_reads_no_more_than_its_first_bytes() {
     heap::mine();
-    let b = pdf("a.pdf");
-    let chip = docs::chip(&b, 0, 0, None);
-    let mut ledger = Ledger::default();
-    assert_eq!(docs::payload(&b, &chip, &mut ledger), Payload::None);
-    assert!(ledger.asked.is_empty(), "nothing asked: nothing kept");
-    // Its chip read it copying nothing but its head.
     let big: Vec<u8> = pdf_bytes().into_iter().cycle().take(8 << 20).collect();
     let b = b64_doc("application/pdf", &big);
+    let before = docs::decoded_here();
     let (c, rise): (DocChip, isize) = heap::rise(|| docs::chip(&b, 0, 0, None));
-    assert_eq!((c.kind, c.len), (DocKind::Pdf, 8 << 20));
+    assert_eq!((c.kind, c.len, c.checked), (DocKind::Pdf, 8 << 20, true));
     assert!(rise < 64 << 10, "rose {rise} bytes");
+    let text = b64_doc("text/plain", "x".repeat(8 << 20).as_bytes());
+    let c = docs::chip(&text, 0, 0, None);
+    assert_eq!((c.kind, c.len, c.checked), (DocKind::Text, 8 << 20, false));
+    assert_eq!(docs::decoded_here() - before, 18, "two chips' first 12 characters, 9 bytes each");
+    // The transcript's fold of four at their most: nothing decoded but
+    // their first bytes.
+    let content: Vec<Value> = (0..4).map(|i| b64_doc("text/plain", format!("{i}\n").repeat(4 << 20).as_bytes())).collect();
+    let h = vec![msg("user", Value::Array(content))];
+    let before = docs::decoded_here();
+    let t = std::time::Instant::now();
+    let mut tr = Transcript::new();
+    tr.apply_history(&h);
+    println!("MEASURE transcript fold of 4 x 8 MiB base64 text: {:?}", t.elapsed());
+    assert_eq!(docs::decoded_here() - before, 4 * 9);
+    // Its whole read decodes it all, once.
+    let before = docs::decoded_here();
+    let src = b64("x".repeat(8 << 20).as_bytes());
+    assert_eq!(docs::read(&src, true, None).len, 8 << 20);
+    assert_eq!(docs::decoded_here() - before, 8 << 20);
 }
 
 fn msg(role: &str, content: Value) -> Value {
@@ -262,9 +340,10 @@ fn each_document_is_folded_once_from_the_history() {
         _ => None,
     });
     let text = text.unwrap();
-    assert_eq!((&text.payload, text.at.as_deref()), (&Payload::Kept("one\ntwo\n".into()), Some("2026-12-12T14:00:00Z")));
-    // Only the text documents asked for room.
-    assert_eq!(ledger.asked, [(8, Provenance::Document), (1, Provenance::Document)]);
+    assert_eq!((text.chip.len, text.at.as_deref()), (8, Some("2026-12-12T14:00:00Z")));
+    // Nothing admitted here: a text document is the desk's to admit, and
+    // its job's to read.
+    assert!(ledger.asked.is_empty(), "{:?}", ledger.asked);
     // The next round folds only what's new.
     let more = vec![msg("user", json!("thanks"))];
     assert!(doc_events(&fold.history(&more, &mut ledger)).is_empty());

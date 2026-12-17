@@ -227,13 +227,13 @@ impl OpenFiles {
 
     /// An attach: its snapshot is the session's whole history (and the
     /// turn in flight), folded anew.
-    pub(crate) fn attached(&mut self, a: &Attached) {
-        let session = a.meta.id.as_str();
+    pub(crate) fn attached(&mut self, a: &mut Attached) {
+        let session = a.meta.id.clone();
         if let Some(id) = header_id(&a.conversation.header) {
-            self.conversations.insert(session.into(), id);
+            self.conversations.insert(session.as_str().into(), id);
         }
         let cwd = a.meta.cwd.clone().map(Arc::from);
-        let lineage = self.lineage_for(session, cwd);
+        let lineage = self.lineage_for(&session, cwd);
         self.wire.attach(&lineage, a);
         self.wire_gen += 1;
     }
@@ -267,7 +267,10 @@ impl OpenFiles {
     /// folded (one with a gap folds nothing: a resync's replace follows);
     /// a replace folds the whole history anew, in a new lineage if the
     /// conversation is another.
-    pub(crate) fn history(&mut self, session: &str, update: &HistoryUpdate) {
+    ///
+    /// A text document's source is taken out of `update` for its job
+    /// (R187-01): whatever reads it reads it first.
+    pub(crate) fn history(&mut self, session: &str, update: &mut HistoryUpdate) {
         match update {
             HistoryUpdate::Append { base_len, messages } => {
                 let Some(lineage) = self.lineage(session) else { return };
@@ -277,13 +280,12 @@ impl OpenFiles {
                     return;
                 }
                 let cwd = self.sessions[session].cwd.clone();
-                self.wire.history(&lineage, &cwd, &messages[from..]);
+                self.wire.fold(&lineage, &cwd, &mut messages[from..]);
             }
             HistoryUpdate::Replace { messages } => {
                 let lineage = self.lineage_for(session, None);
                 let cwd = self.sessions[session].cwd.clone();
-                self.wire.closed(&lineage.endpoint, &lineage.session);
-                self.wire.history(&lineage, &cwd, messages);
+                self.wire.replace(&lineage, &cwd, messages);
             }
             // A kind of update this desk doesn't know: nothing folded.
             _ => return,

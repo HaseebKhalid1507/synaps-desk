@@ -1998,7 +1998,7 @@ impl Model {
             Event::CwdFallback { attach_seq, missing, .. } if self.lives[lid].current(attach_seq) => {
                 self.named.notice = Some(format!("Folder {missing} is gone on {}; resumed in ~.", self.named.daemon));
             }
-            Event::Attached { attach_seq, attached, mode, .. } if self.lives[lid].current(attach_seq) => {
+            Event::Attached { attach_seq, mut attached, mode, .. } if self.lives[lid].current(attach_seq) => {
                 let resumed = self.named.resuming.take_if(|r| r.attach_seq == attach_seq);
                 if let Some(r) = &resumed {
                     // The daemon's resolver took a chain of that name, or
@@ -2109,13 +2109,14 @@ impl Model {
                 if let Err(e) = self.lives[lid].transcript.load_attached(&attached) {
                     self.lives[lid].last_error = Some(e.to_string());
                 }
-                self.open_files.attached(&attached);
                 // A card's answer out when the link dropped (or the tab was
                 // left) may be lost: its memo checks it on this view.
                 let now = std::time::Instant::now();
                 self.memos.on(&attached.meta.id, cards_spec::memo::Event::Attached, now);
                 self.memos.observe(&attached.meta.id, &self.lives[lid].transcript, now);
                 self.lives[lid].stats.on_attached(&attached);
+                // Last: its documents' sources go to their jobs (R187-01).
+                self.open_files.attached(&mut attached);
                 effects.push(Effect::ListSessions);
             }
             Event::Reattaching { attach_seq, .. } if self.lives[lid].current(attach_seq) => self.lives[lid].reattaching = true,
@@ -2193,8 +2194,7 @@ impl Model {
                     l.answered.retain(|(_, id)| pending.iter().any(|p| p.id == *id));
                 }
             }
-            Event::History { attach_seq, session_id, update, .. } if self.lives[lid].current(attach_seq) => {
-                self.open_files.history(&session_id, &update);
+            Event::History { attach_seq, session_id, mut update, .. } if self.lives[lid].current(attach_seq) => {
                 if self.lives[lid].transcript.apply_update(&update).is_err() {
                     effects.push(Effect::Resync(attach_seq));
                 } else {
@@ -2203,6 +2203,8 @@ impl Model {
                         self.memos.observe(&a.session_id, &self.lives[lid].transcript, std::time::Instant::now());
                     }
                 }
+                // Last: its documents' sources go to their jobs (R187-01).
+                self.open_files.history(&session_id, &mut update);
             }
             Event::Detached { attach_seq, reason, .. } if self.lives[lid].current(attach_seq) => {
                 self.saw_active(lid);

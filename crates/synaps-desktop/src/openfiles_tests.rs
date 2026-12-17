@@ -72,7 +72,7 @@ fn text(o: &OpenFiles, v: &Version) -> String {
 fn an_attach_and_its_appends_are_folded_once() {
     let mut o = OpenFiles::default();
     let first = write_call(1, "w1", "/w/a.rs", "one\n");
-    o.attached(&attached("s", "c1", &first, &[]));
+    o.attached(&mut attached("s", "c1", &first, &[]));
     let t = tab(&o, "s", "a.rs");
     let look = o.look(1, &t, true);
     assert_eq!((look.now, look.versions), (Now::Current, 1));
@@ -81,12 +81,12 @@ fn an_attach_and_its_appends_are_folded_once() {
     // An append after what was folded, one overlapping it, one with a gap.
     let second = write_call(2, "w2", "/w/a.rs", "two\n");
     let g0 = o.wire_gen;
-    o.history("s", &HistoryUpdate::Append { base_len: 2, messages: second.to_vec() });
+    o.history("s", &mut HistoryUpdate::Append { base_len: 2, messages: second.to_vec() });
     assert!(o.wire_gen > g0, "the wire changed");
     let mut both = first.to_vec();
     both.extend(second.clone());
-    o.history("s", &HistoryUpdate::Append { base_len: 0, messages: both });
-    o.history("s", &HistoryUpdate::Append { base_len: 9, messages: write_call(9, "w9", "/w/a.rs", "nine\n").to_vec() });
+    o.history("s", &mut HistoryUpdate::Append { base_len: 0, messages: both });
+    o.history("s", &mut HistoryUpdate::Append { base_len: 9, messages: write_call(9, "w9", "/w/a.rs", "nine\n").to_vec() });
     let look = o.look(1, &t, true);
     assert_eq!(look.versions, 2, "each call once; the gap folded nothing");
     assert_eq!(text(&o, look.version.as_ref().unwrap()), "two\n");
@@ -96,7 +96,7 @@ fn an_attach_and_its_appends_are_folded_once() {
 #[test]
 fn live_tool_events_are_folded_and_nothing_else() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &[], &[]));
+    o.attached(&mut attached("s", "c1", &[], &[]));
     let g0 = o.wire_gen;
     o.event("s", &ev(json!({"kind": "llm", "llm": "text_delta", "text": "hi"})), &at(3));
     assert_eq!(o.wire_gen, g0, "a text delta isn't the files'");
@@ -122,16 +122,16 @@ fn live_tool_events_are_folded_and_nothing_else() {
 fn a_replaced_conversation_is_a_new_lineage_and_its_tabs_keep_what_they_showed() {
     let mut o = OpenFiles::default();
     let first = write_call(1, "w1", "/w/a", "one\n");
-    o.attached(&attached("s", "c1", &first, &[]));
+    o.attached(&mut attached("s", "c1", &first, &[]));
     let t = tab(&o, "s", "/w/a");
     assert!(o.look(7, &t, true).version.is_some());
     // The same conversation, rewritten: the same lineage.
-    o.history("s", &HistoryUpdate::Replace { messages: first.to_vec() });
+    o.history("s", &mut HistoryUpdate::Replace { messages: first.to_vec() });
     assert_eq!(o.now(&t.lineage), Now::Current);
     assert_eq!(o.look(7, &t, true).versions, 1);
     // Compacted: another conversation, another lineage.
     o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(5));
-    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
     assert_eq!(o.now(&t.lineage), Now::Replaced);
     let look = o.look(7, &t, true);
     assert_eq!((look.now, look.versions), (Now::Replaced, 0));
@@ -151,7 +151,7 @@ fn a_replaced_conversation_is_a_new_lineage_and_its_tabs_keep_what_they_showed()
 #[test]
 fn a_session_no_longer_listed_is_closed_unless_a_store_holds_it() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     o.look(1, &t, false);
     o.listed(&HashSet::new(), &HashSet::from(["s"]));
@@ -169,14 +169,14 @@ fn a_session_no_longer_listed_is_closed_unless_a_store_holds_it() {
 fn a_tab_holds_what_it_shows_and_lets_go_when_it_closes() {
     let mut o = OpenFiles::default();
     o.wire.store = crate::wirefiles::SourceStore::with_caps(100, 50, 80);
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", &"a".repeat(60)), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", &"a".repeat(60)), &[]));
     let t = tab(&o, "s", "/w/a");
     let id = match o.look(1, &t, true).version.unwrap().content {
         Content::Kept(id) => id,
         c => panic!("{c:?}"),
     };
     // Another session's write that needs its room: refused, never evicting it.
-    o.attached(&attached("u", "c9", &write_call(2, "w2", "/w/b", &"b".repeat(60)), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(2, "w2", "/w/b", &"b".repeat(60)), &[]));
     assert!(o.wire.store.contains(id), "on screen: never evicted");
     let b = tab(&o, "u", "/w/b");
     assert_eq!(
@@ -188,7 +188,7 @@ fn a_tab_holds_what_it_shows_and_lets_go_when_it_closes() {
     assert_eq!(o.holds(), 1);
     o.frame(&[], &HashSet::new());
     assert_eq!(o.holds(), 0);
-    o.attached(&attached("u", "c9", &write_call(2, "w2", "/w/b", &"b".repeat(60)), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(2, "w2", "/w/b", &"b".repeat(60)), &[]));
     assert!(!o.wire.store.contains(id), "let go: evicted for room");
     let look = o.look(2, &b, false);
     assert_eq!(text(&o, look.version.as_ref().unwrap()), "b".repeat(60));
@@ -204,7 +204,7 @@ fn a_path_with_only_attempts_shows_the_newest() {
         json!({"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "read", "input": {"path": "/w/a"}}], "_synaps_at": at(1)}),
         json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "Tool execution failed: No such file or directory"}], "_synaps_at": at(1)}),
     ];
-    o.attached(&attached("s", "c1", &read, &[]));
+    o.attached(&mut attached("s", "c1", &read, &[]));
     let look = o.look(1, &tab(&o, "s", "/w/a"), true);
     assert_eq!(look.version, None);
     assert!(matches!(look.attempt, Some((_, Attempt::ReadFailed(_)))), "{look:?}");
@@ -234,7 +234,7 @@ fn kept(look: &Look) -> SourceId {
 #[test]
 fn a_tabs_hold_follows_it_on_and_off_screen() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     let id = kept(&o.look(1, &t, true));
     let tabs = |o: &OpenFiles| o.wire.store.tabs_of(id);
@@ -262,7 +262,7 @@ fn an_unrecognized_results_tab_holds_it() {
         json!({"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "read", "input": {"path": "/w/a"}}], "_synaps_at": at(1)}),
         json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "a hook rewrote this"}], "_synaps_at": at(1)}),
     ];
-    o.attached(&attached("s", "c1", &read, &[]));
+    o.attached(&mut attached("s", "c1", &read, &[]));
     let look = o.look(1, &tab(&o, "s", "/w/a"), true);
     let Some((_, Attempt::Unrecognized(Payload::Kept(id)))) = look.attempt else { panic!("{look:?}") };
     assert_eq!((look.version, o.holds(), o.wire.store.tabs_of(id)), (None, 1, Some((1, 1))));
@@ -274,21 +274,21 @@ fn an_unrecognized_results_tab_holds_it() {
 #[test]
 fn versions_are_kept_while_their_lineage_is_current() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     o.look(1, &t, true);
     assert_eq!(o.looked(), 1);
     o.frame(&[(1, true)], &HashSet::new());
     assert_eq!(o.looked(), 1, "current: kept");
     // Replaced (another conversation): its versions go.
-    o.attached(&attached("s", "c2", &write_call(2, "w2", "/w/b", "two\n"), &[]));
+    o.attached(&mut attached("s", "c2", &write_call(2, "w2", "/w/b", "two\n"), &[]));
     o.frame(&[(1, true)], &HashSet::new());
     assert_eq!(o.looked(), 0, "replaced: let go");
     // Another session's change on the same endpoint makes it stale; that
     // session closing is a change on the wire: found again.
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
-    o.attached(&attached("u", "c9", &write_call(3, "w9", "/w/a", "nine\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(3, "w9", "/w/a", "nine\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     let before = o.look(1, &t, true).version.unwrap().status;
     assert_eq!(before, o.wire.view_key(&t.lineage, t.path().unwrap()).newest().unwrap().status);
@@ -303,9 +303,9 @@ fn versions_are_kept_while_their_lineage_is_current() {
 #[test]
 fn what_was_found_before_a_change_is_never_found_again() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     for u in ["u1", "u2"] {
-        o.attached(&attached(u, u, &write_call(2, u, "/w/z", "z\n"), &[]));
+        o.attached(&mut attached(u, u, &write_call(2, u, "/w/z", "z\n"), &[]));
     }
     let t = tab(&o, "s", "/w/a");
     let v = o.look(1, &t, true).version.unwrap();
@@ -325,8 +325,8 @@ fn what_was_found_before_a_change_is_never_found_again() {
 #[test]
 fn a_change_by_a_session_gone_stays_known() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a.rs", "x=1\nshared=A\n"), &[]));
-    o.attached(&attached("u", "c9", &write_call(3, "w9", "/w/a.rs", "x=1\nshared=B\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a.rs", "x=1\nshared=A\n"), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(3, "w9", "/w/a.rs", "x=1\nshared=B\n"), &[]));
     let t = tab(&o, "s", "/w/a.rs");
     let elsewhere = |o: &mut OpenFiles| matches!(o.look(1, &t, true).version.unwrap().status, Status::Stale(Stale::Elsewhere { .. }));
     assert!(elsewhere(&mut o), "changed in another session");
@@ -354,18 +354,18 @@ fn a_change_by_a_session_gone_stays_known() {
 #[test]
 fn a_replaced_history_keeps_its_changes_known_to_the_others() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("u", "c9", &write_call(1, "w9", "/w/a.rs", "u\n"), &[]));
-    o.attached(&attached("s", "c1", &write_call(3, "w1", "/w/a.rs", "s\n"), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(1, "w9", "/w/a.rs", "u\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(3, "w1", "/w/a.rs", "s\n"), &[]));
     let tu = tab(&o, "u", "/w/a.rs");
     let elsewhere =
         |o: &mut OpenFiles, t: &FileTab| matches!(o.look(1, t, true).version.unwrap().status, Status::Stale(Stale::Elsewhere { .. }));
     assert!(elsewhere(&mut o, &tu));
-    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
     assert!(elsewhere(&mut o, &tu), "s's write gone from its index, still known");
     // Alone: s's history replaced by the same calls; its write is its own.
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(3, "w1", "/w/a.rs", "s\n"), &[]));
-    o.history("s", &HistoryUpdate::Replace { messages: write_call(3, "w1", "/w/a.rs", "s\n").to_vec() });
+    o.attached(&mut attached("s", "c1", &write_call(3, "w1", "/w/a.rs", "s\n"), &[]));
+    o.history("s", &mut HistoryUpdate::Replace { messages: write_call(3, "w1", "/w/a.rs", "s\n").to_vec() });
     let ts = tab(&o, "s", "/w/a.rs");
     let v = o.look(2, &ts, true).version.unwrap();
     assert_eq!((text(&o, &v), v.status), ("s\n".to_string(), Status::Latest));
@@ -376,8 +376,8 @@ fn a_replaced_history_keeps_its_changes_known_to_the_others() {
 #[test]
 fn a_frame_says_whether_it_let_anything_go() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "a\n"), &[]));
-    o.attached(&attached("u", "c9", &write_call(2, "w2", "/w/b", "b\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "a\n"), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(2, "w2", "/w/b", "b\n"), &[]));
     let kept = |o: &mut OpenFiles, n: u64, t: &FileTab| match o.look(n, t, true).version.unwrap().content {
         Content::Kept(id) => id,
         c => panic!("{c:?}"),
@@ -412,10 +412,10 @@ fn a_frame_says_whether_it_let_anything_go() {
 #[test]
 fn a_session_unlisted_is_seen_at_once_by_the_others() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("u", "c9", &write_call(1, "w9", "/w/a.rs", "u\n"), &[]));
+    o.attached(&mut attached("u", "c9", &write_call(1, "w9", "/w/a.rs", "u\n"), &[]));
     let mut two = write_call(3, "w1", "/w/a.rs", "s\n").to_vec();
     two.extend(write_call(5, "w2", "/w/a.rs", "t\n"));
-    o.attached(&attached("s", "c1", &two, &[]));
+    o.attached(&mut attached("s", "c1", &two, &[]));
     let tu = tab(&o, "u", "/w/a.rs");
     let status = |o: &mut OpenFiles| o.look(1, &tu, true).version.unwrap().status;
     let fresh = |o: &mut OpenFiles| {
@@ -444,7 +444,7 @@ fn live(o: &mut OpenFiles, id: &str, tool: &str, input: Value, result: Option<&s
 #[test]
 fn a_tabs_last_change_is_from_what_it_showed_to_the_next() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     assert_eq!(o.look(1, &t, true).change, None, "nothing shown before it");
     live(&mut o, "w2", "write", json!({"path": "/w/a", "content": "two\n"}), Some("ok"), 2);
@@ -468,7 +468,7 @@ fn a_tabs_last_change_is_from_what_it_showed_to_the_next() {
     assert_eq!((text(&o, &c.from), c.to.completeness), ("three\n".into(), crate::wirefiles::Completeness::Excerpt));
     // Replaced: no change of it is claimed.
     o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
-    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
     assert_eq!(o.look(1, &t, true).change, None);
 }
 
@@ -478,7 +478,7 @@ fn a_tabs_last_change_is_from_what_it_showed_to_the_next() {
 #[test]
 fn a_withdrawn_projection_is_no_change() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "a\nb\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "a\nb\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     assert!(o.look(1, &t, true).version.is_some());
     o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
@@ -502,7 +502,7 @@ fn a_withdrawn_projection_is_no_change() {
 #[test]
 fn a_look_says_a_change_is_under_way_and_carries_the_paths_calls() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     let look = o.look(1, &t, true);
     assert!(!look.changing);
@@ -519,7 +519,7 @@ fn a_look_says_a_change_is_under_way_and_carries_the_paths_calls() {
     assert_eq!(text(&o, look.version.as_ref().unwrap()), "1\n");
     // Replaced: no walk of it.
     o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
-    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
     let look = o.look(1, &t, true);
     assert!(look.walk.entries.is_empty() && !look.changing);
 }
@@ -532,7 +532,7 @@ fn a_tab_given_another_file_keeps_nothing_of_the_last() {
     let mut o = OpenFiles::default();
     let mut history = write_call(1, "w1", "/w/a", "one\n").to_vec();
     history.extend(write_call(2, "w2", "/w/b", "bee\n"));
-    o.attached(&attached("s", "c1", &history, &[]));
+    o.attached(&mut attached("s", "c1", &history, &[]));
     let (a, b) = (tab(&o, "s", "/w/a"), tab(&o, "s", "/w/b"));
     assert!(o.look(1, &a, true).version.is_some());
     let look = o.look(1, &b, true);
@@ -543,7 +543,7 @@ fn a_tab_given_another_file_keeps_nothing_of_the_last() {
     assert!(o.look(1, &a, true).version.is_some());
     assert_eq!(o.look(1, &c, true).version, None);
     o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
-    o.history("s", &HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
+    o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] });
     let look = o.look(1, &c, true);
     assert_eq!((look.now, look.version), (Now::Replaced, None));
 }
@@ -559,11 +559,11 @@ fn a_confirmed_read_is_no_change() {
         ]
     };
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &read(1, "r1", "1\tone\n"), &[]));
+    o.attached(&mut attached("s", "c1", &read(1, "r1", "1\tone\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     assert!(o.look(1, &t, true).version.is_some());
     let (a, b) = synaps_client::transcript::reads::UNCHANGED;
-    o.history("s", &HistoryUpdate::Append { base_len: 2, messages: read(2, "r2", &format!("{a}r1{b}")).to_vec() });
+    o.history("s", &mut HistoryUpdate::Append { base_len: 2, messages: read(2, "r2", &format!("{a}r1{b}")).to_vec() });
     let look = o.look(1, &t, true);
     let v = look.version.as_ref().unwrap();
     assert_eq!((v.chain.len(), v.confirmed.is_some()), (2, true), "{v:?}");
@@ -580,7 +580,7 @@ fn corrected(o: &mut OpenFiles, id: &str, input: Value, m: u32) {
         json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "write", "input": input}], "_synaps_at": at(m)}),
         json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}], "_synaps_at": at(m)}),
     ];
-    o.history("s", &HistoryUpdate::Append { base_len, messages });
+    o.history("s", &mut HistoryUpdate::Append { base_len, messages });
 }
 
 /// Shady R180-04: history correcting the call a tab shows (the same call,
@@ -591,7 +591,7 @@ fn corrected(o: &mut OpenFiles, id: &str, input: Value, m: u32) {
 #[test]
 fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     o.look(1, &t, true);
     o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
@@ -652,10 +652,10 @@ fn go_tos_files_are_every_sessions_paths_newest_first_one_row_a_path() {
     h.extend(read_call(3, "r1", "/w/part.rs", 2, 10));
     h.extend(read_call(5, "r2", "/w/whole.rs", 3, 3));
     h.extend(write_call(7, "w2", "/w/both.rs", "s\n"));
-    o.attached(&attached("s", "c1", &h, &[]));
+    o.attached(&mut attached("s", "c1", &h, &[]));
     let mut t = write_call(4, "w3", "/w/both.rs", "t\n").to_vec();
     t.extend(write_call(9, "w4", "/w/newest.rs", "n\n"));
-    o.attached(&attached("t", "c2", &t, &[]));
+    o.attached(&mut attached("t", "c2", &t, &[]));
     let rows = o.goto_files();
     let got: Vec<(&str, &str, Carried)> = rows.iter().map(|s| (s.key.as_str(), &*s.lineage.session, s.carried)).collect();
     assert_eq!(
@@ -679,7 +679,7 @@ fn go_tos_files_are_every_sessions_paths_newest_first_one_row_a_path() {
         json!({"role": "assistant", "content": [{"type": "tool_use", "id": "w5", "name": "write", "input": {"path": "/w/part.rs", "content": "y"}}], "_synaps_at": at(20)}),
         json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "w5", "content": "Error: denied", "is_error": true}], "_synaps_at": at(20)}),
     ];
-    o.history("s", &HistoryUpdate::Append { base_len: h.len(), messages: failed.to_vec() });
+    o.history("s", &mut HistoryUpdate::Append { base_len: h.len(), messages: failed.to_vec() });
     let rows = o.goto_files();
     assert_eq!(o.goto_made.get(), 2, "the wire changed: made again");
     assert_eq!((rows[0].key.as_str(), rows[0].carried), ("/w/part.rs", Carried::Partial));
@@ -688,7 +688,7 @@ fn go_tos_files_are_every_sessions_paths_newest_first_one_row_a_path() {
     for m in &mut bare {
         m.as_object_mut().expect("a message").remove("_synaps_at");
     }
-    o.history("s", &HistoryUpdate::Append { base_len: h.len() + 2, messages: bare.to_vec() });
+    o.history("s", &mut HistoryUpdate::Append { base_len: h.len() + 2, messages: bare.to_vec() });
     assert_eq!(o.goto_files()[0].key.as_str(), "/w/bare.rs");
     // A session closed: its paths go.
     o.listed(&HashSet::from(["s"]), &HashSet::new());
@@ -702,7 +702,7 @@ fn go_tos_files_are_bounded_and_made_in_one_pass() {
     let n = GOTO_FILES_MAX + 300;
     let h: Vec<Value> =
         (0..n).flat_map(|k| write_call(1 + (k / 60) as u32 % 59, &format!("w{k}"), &format!("/w/f{k:05}.rs"), "x\n")).collect();
-    o.attached(&attached("s", "c1", &h, &[]));
+    o.attached(&mut attached("s", "c1", &h, &[]));
     let t = std::time::Instant::now();
     let rows = o.goto_files();
     let took = t.elapsed();
@@ -717,12 +717,12 @@ fn go_tos_files_are_bounded_and_made_in_one_pass() {
 #[test]
 fn a_key_is_a_path_the_wire_carried_a_call_of() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/src/a.rs", "x\n"), &[]));
-    o.attached(&attached("t", "c2", &write_call(1, "w2", "/w/src/b.rs", "x\n"), &[]));
+    o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/src/a.rs", "x\n"), &[]));
+    o.attached(&mut attached("t", "c2", &write_call(1, "w2", "/w/src/b.rs", "x\n"), &[]));
     assert!(o.is_key("s", "src/a.rs") && o.is_key("s", "/w/src/a.rs") && o.is_key("s", "./src//a.rs"));
     assert!(!o.is_key("s", "src/b.rs"), "another session's");
     assert!(!o.is_key("s", "src/c.rs") && !o.is_key("nobody", "src/a.rs"));
-    o.history("s", &HistoryUpdate::Replace { messages: Vec::new() });
+    o.history("s", &mut HistoryUpdate::Replace { messages: Vec::new() });
     assert!(!o.is_key("s", "src/a.rs"), "its lineage's history replaced");
 }
 
@@ -765,21 +765,27 @@ fn doc_tab(o: &OpenFiles, session: &str, block: u32) -> FileTab {
 fn a_document_is_held_once_across_the_attach_the_history_and_live() {
     let mut o = OpenFiles::default();
     let h = attachments();
-    o.attached(&attached("s", "c1", &h, &[json!({"kind": "llm", "llm": "response_start"})]));
+    o.attached(&mut attached("s", "c1", &h, &[json!({"kind": "llm", "llm": "response_start"})]));
+    o.wire.run_doc_jobs();
     let l = o.lineage("s").unwrap();
     assert_eq!(o.wire.doc_count(&l), 2);
     let used = o.wire.store.used();
     assert_eq!(used, "one\ntwo\n".len(), "the text document's text, once; the PDF's bytes not kept");
+    let held = o.wire.doc(&l, &doc_tab(&o, "s", 0).doc().unwrap()).unwrap().text;
     // The round's history, over what's folded: nothing again.
     let mut more = h.clone();
     more.push(json!({"role": "assistant", "content": "done", "_synaps_at": at(1)}));
-    o.history("s", &HistoryUpdate::Append { base_len: 0, messages: more });
+    o.history("s", &mut HistoryUpdate::Append { base_len: 0, messages: more });
+    o.wire.run_doc_jobs();
     o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"})), &at(2));
     assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (2, used));
-    // A resync: the same lineage folded anew, the same documents.
-    o.history("s", &HistoryUpdate::Replace { messages: h });
+    // A resync: the same lineage folded anew, the same documents, the
+    // same source (R187-02).
+    o.history("s", &mut HistoryUpdate::Replace { messages: h });
+    o.wire.run_doc_jobs();
     let l = o.lineage("s").unwrap();
     assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (2, used));
+    assert_eq!(o.wire.doc(&l, &doc_tab(&o, "s", 0).doc().unwrap()).unwrap().text, held, "its text held as it was");
 }
 
 /// P2b: a document is never matched to a path: its title isn't a key,
@@ -787,7 +793,8 @@ fn a_document_is_held_once_across_the_attach_the_history_and_live() {
 #[test]
 fn a_document_is_never_a_path() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &attachments(), &[]));
+    o.attached(&mut attached("s", "c1", &attachments(), &[]));
+    o.wire.run_doc_jobs();
     assert_eq!(o.wire.doc_count(&o.lineage("s").unwrap()), 2, "its documents are here");
     assert!(!o.is_key("s", "notes.txt"));
     assert!(!o.is_key("s", "/w/notes.txt"));
@@ -802,7 +809,8 @@ fn a_document_is_never_a_path() {
 #[test]
 fn a_text_document_is_its_text_and_a_pdf_never_text() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &attachments(), &[]));
+    o.attached(&mut attached("s", "c1", &attachments(), &[]));
+    o.wire.run_doc_jobs();
     let look = o.look(1, &doc_tab(&o, "s", 0), true);
     let v = look.version.clone().expect("its text");
     assert_eq!((v.kind, v.status.clone(), text(&o, &v)), (Kind::Document, Status::Latest, "one\ntwo\n".to_string()));
@@ -831,11 +839,13 @@ fn documents_past_their_max_let_the_oldest_go() {
         vec![json!({"role": "user", "_synaps_at": at(0), "content": content})]
     };
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &docs(DOCS_MAX), &[]));
+    o.attached(&mut attached("s", "c1", &docs(DOCS_MAX), &[]));
+    o.wire.run_doc_jobs();
     let l = o.lineage("s").unwrap();
     assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (DOCS_MAX, DOCS_MAX));
     let h = docs(DOCS_MAX + 1);
-    o.attached(&attached("s", "c1", &h, &[]));
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    o.wire.run_doc_jobs();
     let l = o.lineage("s").unwrap();
     assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (DOCS_MAX, DOCS_MAX), "the oldest let go, its text too");
     let chips = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0);
@@ -847,7 +857,8 @@ fn documents_past_their_max_let_the_oldest_go() {
 #[test]
 fn a_documents_text_let_go_is_gone() {
     let mut o = OpenFiles::default();
-    o.attached(&attached("s", "c1", &attachments(), &[]));
+    o.attached(&mut attached("s", "c1", &attachments(), &[]));
+    o.wire.run_doc_jobs();
     let t = doc_tab(&o, "s", 0);
     let d = o.wire.doc(&t.lineage, &t.doc().unwrap()).unwrap();
     o.wire.store.drop_row(d.text.id().unwrap());
@@ -855,4 +866,161 @@ fn a_documents_text_let_go_is_gone() {
     let v = o.look(1, &t, true).version.unwrap();
     assert_eq!((v.kind, v.content), (Kind::Document, Content::Gone));
     assert_eq!(crate::wirefiles::content_line(&v).as_deref(), Some(crate::wirefiles::EVICTED));
+}
+
+/// One user message per text document (`n` bytes each, base64 when
+/// `base64`), each its own message.
+fn text_docs(texts: &[String], base64: bool) -> Vec<Value> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let source = if base64 {
+                json!({"type": "base64", "media_type": "text/plain", "data": b64(t.as_bytes())})
+            } else {
+                json!({"type": "text", "media_type": "text/plain", "data": t})
+            };
+            json!({"role": "user", "_synaps_at": at(i as u32), "content": [{"type": "document", "title": format!("d{i}.txt"), "source": source}]})
+        })
+        .collect()
+}
+
+/// Its documents' keys, message by message.
+fn doc_keys(h: &[Value]) -> Vec<synaps_client::transcript::docs::DocKey> {
+    h.iter()
+        .enumerate()
+        .flat_map(|(i, m)| synaps_client::transcript::docs::chips(m["content"].as_array().unwrap(), i as u64))
+        .map(|c| c.key)
+        .collect()
+}
+
+/// R187-01: folding a history reads no document: each chip and its
+/// admission take no more than its first bytes; its text is read once, by
+/// its job, which holds what was admitted for it till it lands.
+#[test]
+fn a_document_is_read_by_its_job_never_as_its_folded() {
+    use synaps_client::transcript::docs::decoded_here;
+    let texts: Vec<String> = (0..4).map(|i| format!("{i}\n").repeat(4 << 20)).collect();
+    let h = text_docs(&texts, true);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    let before = decoded_here();
+    let t = std::time::Instant::now();
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    let took = t.elapsed();
+    assert!(decoded_here() - before <= 9 * 4, "its chips' first bytes only: {}", decoded_here() - before);
+    println!("MEASURE fold of 4 x 8 MiB base64 text (attach): {took:?}");
+    let l = o.lineage("s").unwrap();
+    for k in &keys {
+        let d = o.wire.doc(&l, k).unwrap();
+        assert!(d.reading(), "being read");
+        assert_eq!(crate::wirefiles::doc_version(&d), None);
+    }
+    // Its admitted bytes wait for its job; nothing is held yet.
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (4 * (8 << 20), 4 * (8 << 20)));
+    assert_eq!(o.wire.work.queued(), 4, "a job each");
+    // The jobs, one at a time: each its text, once.
+    assert_eq!(o.wire.run_doc_jobs(), 4);
+    assert_eq!(decoded_here() - before, 9 * 4 + 4 * (8 << 20), "each read once");
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, 4 * (8 << 20)));
+    assert_eq!((o.wire.work.held(), o.wire.work.peak()), (0, 8 << 20), "one job's scratch at a time");
+    for (k, t) in keys.iter().zip(&texts) {
+        let d = o.wire.doc(&l, k).unwrap();
+        assert!(!d.reading() && d.chip.checked);
+        let v = crate::wirefiles::doc_version(&d).unwrap();
+        assert_eq!(&text(&o, &v), t);
+    }
+}
+
+/// R187-01: a burst past the ledger (a small one): what fits is admitted
+/// and read by its job, one at a time, the rest refused for room; nothing
+/// decoded as it's folded.
+#[test]
+fn a_burst_of_documents_is_admitted_then_read_never_as_its_folded() {
+    use crate::wirefiles::{Held, SourceStore};
+    use synaps_client::transcript::capture::Refused;
+    use synaps_client::transcript::docs::decoded_here;
+    const N: usize = 64 << 10;
+    let (n, fit) = (32, 16);
+    let texts: Vec<String> = (0..n).map(|i| format!("{:07}\n", i).repeat(N / 8)).collect();
+    let h = text_docs(&texts, true);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    o.wire.store = SourceStore::with_caps(fit * N, 0, N);
+    let before = decoded_here();
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    assert!(decoded_here() - before <= 9 * n as u64);
+    assert_eq!(o.wire.work.queued(), fit, "a job for each it had room for");
+    assert_eq!((o.wire.store.used(), o.wire.store.waiting()), (fit * N, fit * N));
+    let l = o.lineage("s").unwrap();
+    let refused = keys.iter().filter(|k| o.wire.doc(&l, k).unwrap().text == Held::Refused(Refused::NoRoom, N)).count();
+    assert_eq!(refused, n - fit);
+    assert_eq!(o.wire.run_doc_jobs(), fit);
+    assert_eq!(decoded_here() - before, 9 * n as u64 + (fit * N) as u64, "each admitted one read once");
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.work.peak()), (0, fit * N, 0, N));
+    for (k, t) in keys.iter().zip(&texts).take(fit) {
+        let v = crate::wirefiles::doc_version(&o.wire.doc(&l, k).unwrap()).unwrap();
+        assert_eq!(&text(&o, &v), t);
+    }
+}
+
+/// R187-02: at a full ledger, documents open in tabs keep their text
+/// across a resync and a reload of the same lineage: carried, checked
+/// against what's folded again, never admitted again beside themselves. A
+/// changed one doesn't keep its old text.
+#[test]
+fn open_documents_keep_their_text_across_a_resync_at_a_full_ledger() {
+    const N: usize = 10 << 10;
+    let texts: Vec<String> = (0..4).map(|i| format!("{i}{}", "x".repeat(N - 1))).collect();
+    let h = text_docs(&texts, false);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    o.wire.store = crate::wirefiles::SourceStore::with_caps(4 * N, 0, N);
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    o.wire.run_doc_jobs();
+    let l = o.lineage("s").unwrap();
+    let tab = |key| FileTab {
+        lineage: l.clone(),
+        target: Target::Doc(key),
+        raw: "d.txt".into(),
+        mode: FileMode::Source,
+        own: true,
+        anchor: None,
+        sel: None,
+    };
+    let ids: Vec<_> = keys.iter().map(|k| o.wire.doc(&l, k).unwrap().text).collect();
+    for (n, k) in keys.iter().enumerate() {
+        let v = o.look(n as u64, &tab(*k), true).version.unwrap();
+        assert_eq!(text(&o, &v), texts[n]);
+    }
+    assert_eq!((o.wire.store.used(), o.holds()), (4 * N, 4), "full, every source on screen");
+    let check = |o: &mut OpenFiles, why: &str| {
+        for (n, k) in keys.iter().enumerate() {
+            assert_eq!(o.wire.doc(&l, k).unwrap().text, ids[n], "{why}: the same source");
+            let v = o.look(n as u64, &tab(*k), true).version.expect(why);
+            assert_eq!(text(o, &v), texts[n], "{why}");
+        }
+        assert_eq!((o.wire.store.used(), o.wire.store.waiting()), (4 * N, 0), "{why}: nothing twice");
+    };
+    // A resync: readable while it's checked, and after.
+    o.history("s", &mut HistoryUpdate::Replace { messages: h.clone() });
+    check(&mut o, "resync, being checked");
+    assert_eq!(o.wire.run_doc_jobs(), 4, "each checked");
+    check(&mut o, "resync");
+    // A reload of the same conversation.
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    o.wire.run_doc_jobs();
+    check(&mut o, "reload");
+    // Changed in its middle (the same print): its old text isn't its own.
+    let mut changed = texts.clone();
+    changed[1] = format!("1{}y{}", "x".repeat(N / 2), "x".repeat(N / 2 - 2));
+    let h2 = text_docs(&changed, false);
+    assert_eq!(doc_keys(&h2), keys, "the same keys");
+    o.history("s", &mut HistoryUpdate::Replace { messages: h2 });
+    o.wire.run_doc_jobs();
+    let d = o.wire.doc(&l, &keys[1]).unwrap();
+    assert_ne!(d.text, ids[1], "not its old text");
+    let v = o.look(1, &tab(keys[1]), true).version.unwrap();
+    assert!(matches!(v.content, Content::NotKept(..)), "no room beside the others on screen: {:?}", v.content);
+    assert_eq!(o.wire.doc(&l, &keys[0]).unwrap().text, ids[0], "the others as they were");
 }

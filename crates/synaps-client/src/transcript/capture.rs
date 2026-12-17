@@ -339,13 +339,12 @@ pub enum FileEvent<'a> {
     Doc(DocCapture),
 }
 
-/// A document the history carried ([`super::docs`]): what it is, and
-/// what was kept of it (a text document's text, admitted; nothing of any
-/// other).
+/// A document the history carried ([`super::docs`]): what it is, read in
+/// time that doesn't grow with it. Its text is the desk's to admit and to
+/// read off the UI thread ([`docs::read`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocCapture {
     pub chip: DocChip,
-    pub payload: Payload,
     /// Its message's time (RFC 3339).
     pub at: Option<Arc<str>>,
 }
@@ -557,8 +556,7 @@ impl FileFold {
             // Its documents, each once: as its message is folded.
             for (n, (b, call)) in docs::documents(blocks).into_iter().enumerate() {
                 let chip = docs::chip(b, step, n as u32, call);
-                let payload = docs::payload(b, &chip, admit);
-                out.push(FileEvent::Doc(DocCapture { chip, payload, at: at.clone() }));
+                out.push(FileEvent::Doc(DocCapture { chip, at: at.clone() }));
             }
             let mut place = 0u32;
             for b in blocks {

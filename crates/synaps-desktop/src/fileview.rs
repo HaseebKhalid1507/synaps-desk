@@ -48,6 +48,8 @@ pub(crate) const REPLACED: &str = "older snapshot from before the conversation w
 pub(crate) const VIEW_REFUSED: &str = "not shown: too large with the other open files' views";
 /// An empty file.
 pub(crate) const EMPTY: &str = "an empty file";
+/// A document being read (R187-01): its card until its text is here.
+pub(crate) const DOC_READING: &str = "being read: its text shows once it's read";
 /// A PDF's info card (P2b, §7.8): why there's no preview.
 pub(crate) const NO_PDF_PREVIEW: &str = "no preview until PDF support";
 /// Any other document's (not text, not a PDF).
@@ -79,12 +81,25 @@ pub(crate) fn card_facts(d: &Doc) -> (String, String, &'static str) {
         Some(u) => unread_line(u),
         None => wirefiles::size(d.chip.len),
     };
+    if d.reading() {
+        return (kind, "…".into(), DOC_READING);
+    }
     let why = if d.chip.kind == DocKind::Pdf { NO_PDF_PREVIEW } else { NO_DOC_PREVIEW };
     (kind, size, why)
 }
 
-/// A document chip's words: its name, its size, its kind.
-pub(crate) fn chip_words(c: &DocChip) -> String {
+/// A row's chip's id, under its row's (R187-03): the row's, then its
+/// index, never packed together, so no two chips share one.
+pub(crate) fn chip_ids(item: u64, n: usize) -> (ElementId, ElementId) {
+    ("doc-chips".into(), ("doc-chip", (item << 8) | n as u64).into())
+}
+
+/// A document chip's words: its name, its size, its kind; `…` while its
+/// job reads it (R187-01).
+pub(crate) fn chip_words(c: &DocChip, reading: bool) -> String {
+    if reading {
+        return format!("{} · …", shown(c.name()));
+    }
     let size = if c.unread.is_some() { "size unknown".to_string() } else { wirefiles::size(c.len) };
     format!("{} · {size} · {}", shown(c.name()), c.kind.word())
 }
@@ -341,14 +356,23 @@ impl AppView {
     /// A row's documents as chips (P2b, §5): name, size and kind, under
     /// its words as its images sit. A click opens one in the file tab,
     /// Ctrl/Cmd or a middle click in a tab of its own.
-    pub(crate) fn doc_chips(&self, docs: &Arc<[DocChip]>, item: u64, p: &Palette, m: &Metrics, cx: &Context<Self>) -> Div {
+    pub(crate) fn doc_chips(&self, docs: &Arc<[DocChip]>, item: u64, p: &Palette, m: &Metrics, cx: &Context<Self>) -> Stateful<Div> {
         let session = self.files_session();
-        let mut out = h_flex().w_full().flex_wrap().gap(px(8.)).pt(px(6.));
+        let of = &self.model.open_files;
+        let lineage = session.as_deref().and_then(|s| of.lineage(s));
+        // Each chip's id under its row's (R187-03): never two alike, however
+        // many a row has.
+        let mut out = h_flex().id(chip_ids(item, 0).0).w_full().flex_wrap().gap(px(8.)).pt(px(6.));
         for (n, c) in docs.iter().enumerate() {
-            let words = chip_words(c);
+            // What its job read, once it has (its kind, its size).
+            let held = lineage.as_ref().and_then(|l| of.wire.doc(l, &c.key));
+            let words = match &held {
+                Some(d) => chip_words(&d.chip, d.reading()),
+                None => chip_words(c, false),
+            };
             let sel = format!("doc-chip {item} {n}");
             let chip = mono(words, m.meta, p.dim)
-                .id(("doc-chip", (item << 8) | n as u64))
+                .id(chip_ids(item, n).1)
                 .flex_none()
                 .px(px(8.))
                 .py(px(2.))
@@ -398,9 +422,9 @@ impl AppView {
             .cursor_pointer()
             .debug_selector(|| "doc-copy-name".into())
             .on_click(move |_: &ClickEvent, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(name.clone())));
-        // P2d (#185): the opener's `Open with default app` joins Copy name
-        // here, under its one policy (complete eligible bytes: a PDF by its
-        // `%PDF-` header). Until it lands, a document's bytes aren't kept.
+        // The opener (#185) joins Copy name here for a PDF once its bytes
+        // are a source the ledger holds (a bytes class, not yet): a text
+        // document's tab already has Open outside, its kept text the file.
         let caption = h_flex()
             .h(px(m.mono_line + 16.))
             .flex_none()
@@ -616,6 +640,8 @@ impl AppView {
             FileJob::Prepare(k) => views.hl(*k).is_some(),
             FileJob::Tones(k, _) => views.prepared(*k).is_some(),
             FileJob::Make(x) => views.pending(*x),
+            // A document's: until it starts (one gone is dropped then).
+            FileJob::Doc(_) => true,
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
@@ -627,6 +653,38 @@ impl AppView {
             stop.store(true, Ordering::Relaxed);
         }
         self.md_frame(&tabs, cx);
+    }
+
+    /// A text document's one read (R187-01), off the UI thread: its source
+    /// taken from its message, its admitted bytes held for it until it
+    /// lands; `false`: no longer wanted (the next may start).
+    fn start_doc(&mut self, id: u64, budget: crate::work::Job, cx: &Context<Self>) -> bool {
+        let of = &mut self.model.open_files;
+        let job = FileJob::Doc(id);
+        let Some(input) = of.wire.doc_input(id) else {
+            of.wire.work.done(&job, budget);
+            return false;
+        };
+        self.file_views.running = Some((job, Arc::new(AtomicBool::new(false))));
+        self.file_views.started += 1;
+        cx.spawn(async move |this, cx| {
+            let ex = cx.background_executor().clone();
+            let (input, read, back) = crate::app::off_ui(ex, move || crate::wirefiles::read_doc(input)).await;
+            let _ = this.update(cx, |v, cx| {
+                let of = &mut v.model.open_files;
+                of.wire.work.done(&job, budget);
+                of.wire.doc_landed(input, read, back, None);
+                of.wire_gen += 1;
+                v.file_views.running = None;
+                v.file_pump(cx);
+                if !v.files_busy() {
+                    v.decode_ended(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     /// Start the next highlighting job, if none runs: its text borrowed
@@ -644,6 +702,11 @@ impl AppView {
             let Some(next) = of.wire.work.next() else { return };
             let (job, budget) = match next {
                 Ok(j) => j,
+                Err(FileJob::Doc(id)) => {
+                    // No room in the work budget: not read, and it says so.
+                    of.wire.doc_refused(id);
+                    continue;
+                }
                 Err(FileJob::Make(x)) => {
                     // No room in the work budget: not made, and it says so.
                     of.views.no_room_extra(x);
@@ -668,13 +731,19 @@ impl AppView {
                     }
                     continue;
                 }
+                FileJob::Doc(id) => {
+                    if self.start_doc(id, budget, cx) {
+                        return;
+                    }
+                    continue;
+                }
             };
             let layout = of.views.held_layout(key);
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
                 FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
-                FileJob::Make(_) => None,
+                FileJob::Make(_) | FileJob::Doc(_) => None,
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {

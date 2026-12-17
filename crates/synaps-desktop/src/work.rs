@@ -129,8 +129,7 @@ impl<K: PartialEq + Clone> Work<K> {
         self.queue.retain(|(k, _)| wanted(k));
     }
 
-    /// Jobs waiting (tests).
-    #[cfg(test)]
+    /// Jobs waiting.
     pub(crate) fn queued(&self) -> usize {
         self.queue.len()
     }
