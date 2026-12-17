@@ -65,6 +65,24 @@ pub(crate) fn unread_line(u: Unread) -> String {
     }
 }
 
+/// A document's info card's facts (§7.8): its kind (by its bytes; the
+/// media type it said, never trusted, beside "document"), its size (or why
+/// it's unknown), and why there's no preview.
+pub(crate) fn card_facts(d: &Doc) -> (String, String, &'static str) {
+    let kind = match d.chip.kind {
+        DocKind::Pdf => "PDF (its bytes start %PDF-)".to_string(),
+        DocKind::Text => "text".to_string(),
+        DocKind::Other if d.chip.media.is_empty() => "document".to_string(),
+        DocKind::Other => format!("document ({})", d.chip.media),
+    };
+    let size = match d.chip.unread {
+        Some(u) => unread_line(u),
+        None => wirefiles::size(d.chip.len),
+    };
+    let why = if d.chip.kind == DocKind::Pdf { NO_PDF_PREVIEW } else { NO_DOC_PREVIEW };
+    (kind, size, why)
+}
+
 /// A document chip's words: its name, its size, its kind.
 pub(crate) fn chip_words(c: &DocChip) -> String {
     let size = if c.unread.is_some() { "size unknown".to_string() } else { wirefiles::size(c.len) };
@@ -366,17 +384,7 @@ impl AppView {
     /// there's no preview, and Copy name. A PDF never reaches a text view.
     fn render_doc_card(&self, f: &FileTab, d: &Doc, p: &Palette, m: &Metrics) -> AnyElement {
         let sent = d.at.as_deref().and_then(clock).map(|t| format!(" · sent {t}")).unwrap_or_default();
-        let kind = match d.chip.kind {
-            DocKind::Pdf => "PDF (its bytes start %PDF-)".to_string(),
-            DocKind::Text => "text".to_string(),
-            DocKind::Other if d.chip.media.is_empty() => "document".to_string(),
-            DocKind::Other => format!("document ({})", d.chip.media),
-        };
-        let size = match d.chip.unread {
-            Some(u) => unread_line(u),
-            None => wirefiles::size(d.chip.len),
-        };
-        let why = if d.chip.kind == DocKind::Pdf { NO_PDF_PREVIEW } else { NO_DOC_PREVIEW };
+        let (kind, size, why) = card_facts(d);
         let fact = |label: &'static str, value: String| {
             h_flex()
                 .gap(px(12.))

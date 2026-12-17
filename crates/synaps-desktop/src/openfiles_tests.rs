@@ -818,3 +818,41 @@ fn a_text_document_is_its_text_and_a_pdf_never_text() {
     );
     assert_eq!(o.holds(), 1, "a PDF's tab holds nothing");
 }
+
+/// P2b: past [`crate::wirefiles::DOCS_MAX`] documents, the oldest goes,
+/// its text with it; at the max, none goes.
+#[test]
+fn documents_past_their_max_let_the_oldest_go() {
+    use crate::wirefiles::DOCS_MAX;
+    let docs = |n: usize| -> Vec<Value> {
+        let content: Vec<Value> = (0..n)
+            .map(|i| json!({"type": "document", "title": format!("d{i}.txt"), "source": {"type": "text", "media_type": "text/plain", "data": "x"}}))
+            .collect();
+        vec![json!({"role": "user", "_synaps_at": at(0), "content": content})]
+    };
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &docs(DOCS_MAX), &[]));
+    let l = o.lineage("s").unwrap();
+    assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (DOCS_MAX, DOCS_MAX));
+    let h = docs(DOCS_MAX + 1);
+    o.attached(&attached("s", "c1", &h, &[]));
+    let l = o.lineage("s").unwrap();
+    assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (DOCS_MAX, DOCS_MAX), "the oldest let go, its text too");
+    let chips = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0);
+    assert!(o.wire.doc(&l, &chips[0].key).is_none(), "the first");
+    assert!(o.wire.doc(&l, &chips[DOCS_MAX].key).is_some(), "the last");
+}
+
+/// P2b: a text document's text the ledger let go of is gone, and said so.
+#[test]
+fn a_documents_text_let_go_is_gone() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &attachments(), &[]));
+    let t = doc_tab(&o, "s", 0);
+    let d = o.wire.doc(&t.lineage, &t.doc().unwrap()).unwrap();
+    o.wire.store.drop_row(d.text.id().unwrap());
+    assert_eq!(o.wire.store.used(), 0);
+    let v = o.look(1, &t, true).version.unwrap();
+    assert_eq!((v.kind, v.content), (Kind::Document, Content::Gone));
+    assert_eq!(crate::wirefiles::content_line(&v).as_deref(), Some(crate::wirefiles::EVICTED));
+}

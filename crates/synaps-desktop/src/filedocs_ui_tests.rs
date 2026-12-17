@@ -187,3 +187,73 @@ fn a_pdf_gets_the_info_card_never_a_text_view(cx: &mut TestAppContext) {
     press(cx, w, "doc-copy-name", MouseButton::Left, Modifiers::none());
     assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("spec.pdf"));
 }
+
+/// The card's and a chip's words, from what each document is.
+#[test]
+fn a_cards_and_a_chips_words() {
+    use crate::fileview::{NO_DOC_PREVIEW, NO_PDF_PREVIEW, card_facts, chip_words, unread_line};
+    use crate::wirefiles::{Doc, Held};
+    use synaps_client::transcript::docs::{DOC_ENCODED_MAX, DocChip, DocKey, DocKind, Unread};
+    let chip = |kind: DocKind, media: &str, len: usize, unread: Option<Unread>| DocChip {
+        key: DocKey { message: 0, block: 0, hash: 0 },
+        title: "a.pdf".into(),
+        media: media.into(),
+        kind,
+        len,
+        unread,
+        call: None,
+    };
+    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None };
+    assert_eq!(
+        card_facts(&doc(chip(DocKind::Pdf, "application/pdf", 3 << 20, None))),
+        ("PDF (its bytes start %PDF-)".to_string(), "3 MiB".to_string(), NO_PDF_PREVIEW)
+    );
+    assert_eq!(card_facts(&doc(chip(DocKind::Other, "", 10, None))), ("document".to_string(), "10 B".to_string(), NO_DOC_PREVIEW));
+    assert_eq!(
+        card_facts(&doc(chip(DocKind::Other, "application/zip", 0, Some(Unread::BadBase64)))),
+        ("document (application/zip)".to_string(), unread_line(Unread::BadBase64), NO_DOC_PREVIEW)
+    );
+    assert_eq!(card_facts(&doc(chip(DocKind::Text, "text/plain", 2048, None))).0, "text");
+    assert_eq!(unread_line(Unread::BadBase64), "not read: its data isn't valid base64");
+    assert_eq!(unread_line(Unread::NoData), "not read: the history holds no data for it");
+    assert_eq!(unread_line(Unread::OverMax(DOC_ENCODED_MAX + 4)), "not read: 20.0 MiB of base64, over 20 MiB");
+    assert_eq!(chip_words(&chip(DocKind::Pdf, "", 1536, None)), "a.pdf · 1 KiB · PDF");
+    assert_eq!(chip_words(&chip(DocKind::Other, "", 0, Some(Unread::NoData))), "a.pdf · size unknown · document");
+}
+
+#[gpui_kit::test]
+fn a_documents_tab_names_it_and_says_when_its_gone(cx: &mut TestAppContext) {
+    let (w, view, _e) = docs(cx);
+    let user = chip_rows(cx, &view)[0].0;
+    let drawn = view.read_with(cx, |v, _| v.model.rail_gen);
+    press(cx, w, &format!("doc-chip {user} 0"), MouseButton::Left, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.model.rail_gen) > drawn, "the rail drawn again");
+    // A name, never a path; no Changes (no calls on a document).
+    assert!(bounds(cx, w, "doc-copy-name".into()).is_some());
+    assert!(bounds(cx, w, "file-copy-path".into()).is_none());
+    assert!(bounds(cx, w, "file-mode Changes".into()).is_none());
+    assert!(bounds(cx, w, "file-mode Source".into()).is_some());
+    let text_caption = bounds(cx, w, "file-caption".into()).expect("its caption");
+    // A PDF's card: its caption as tall as a text's.
+    back(cx, w, &view);
+    press(cx, w, &format!("doc-chip {user} 1"), MouseButton::Left, Modifiers::none());
+    let card_caption = bounds(cx, w, "file-caption".into()).expect("the card's caption");
+    assert_eq!(card_caption.size.height, text_caption.size.height);
+    // Its history replaced in the same conversation, the document gone:
+    // no longer kept, never "not on the wire".
+    back(cx, w, &view);
+    press(cx, w, &format!("doc-chip {user} 0"), MouseButton::Left, Modifiers::none());
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "read these"})] };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 1, update }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let lines = view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().unwrap();
+        let f = t.file.unwrap();
+        v.file_words(t.id, &f).lines
+    });
+    assert_eq!(lines, [crate::wirefiles::EVICTED.to_string()]);
+}

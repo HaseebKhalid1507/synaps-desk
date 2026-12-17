@@ -2182,7 +2182,7 @@ pub(crate) fn doc_version(d: &Doc) -> Option<Version> {
         Held::Kept(id) => (Completeness::Complete, Content::Kept(id)),
         Held::Excerpt(id, _) => (Completeness::Excerpt, Content::Kept(id)),
         Held::Refused(why, len) => (Completeness::Complete, Content::NotKept(why, len)),
-        Held::None if d.chip.len == 0 => (Completeness::Complete, Content::Empty),
+        // Let go of by the ledger.
         Held::None => (Completeness::Complete, Content::Gone),
     };
     let k = d.chip.key;

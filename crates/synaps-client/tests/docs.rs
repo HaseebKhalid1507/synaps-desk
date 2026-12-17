@@ -127,6 +127,18 @@ fn a_documents_kind_is_its_bytes_never_its_media_type() {
 }
 
 #[test]
+fn a_text_over_its_max_is_never_read() {
+    let over = text_doc("big.txt", &"x".repeat(DOC_ENCODED_MAX + 1));
+    let c = docs::chip(&over, 0, 0, None);
+    assert_eq!((c.kind, c.len, c.unread), (DocKind::Other, 0, Some(Unread::OverMax(DOC_ENCODED_MAX + 1))));
+    let at = text_doc("big.txt", &"x".repeat(DOC_ENCODED_MAX));
+    let c = docs::chip(&at, 0, 0, None);
+    assert_eq!((c.kind, c.len, c.unread), (DocKind::Text, DOC_ENCODED_MAX, None));
+    // A chip's words for its kind.
+    assert_eq!([DocKind::Text, DocKind::Pdf, DocKind::Other].map(DocKind::word), ["text", "PDF", "document"]);
+}
+
+#[test]
 fn a_title_is_a_name_cleaned() {
     let c = docs::chip(&text_doc("re\u{202e}port\u{0007}.txt", "x"), 0, 0, None);
     assert_eq!(&*c.title, "report.txt");

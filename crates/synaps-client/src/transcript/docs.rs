@@ -151,15 +151,13 @@ pub fn decode(data: &str, max: usize, mut out: impl FnMut(&[u8])) -> Result<usiz
         }
         let mut v = 0u32;
         for &c in &q[..4 - pad] {
-            v = (v << 6) | sextet(c).ok_or(Unread::BadBase64)?;
+            v = (v << 6) + sextet(c).ok_or(Unread::BadBase64)?;
         }
         v <<= 6 * pad as u32;
         let group = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
         let got = &group[..3 - pad];
         let room = max.saturating_sub(n);
-        if room > 0 {
-            out(&got[..got.len().min(room)]);
-        }
+        out(&got[..got.len().min(room)]);
         n += got.len();
     }
     Ok(n)
@@ -186,7 +184,9 @@ impl Utf8 {
             let s = &buf[..=self.held];
             match std::str::from_utf8(s) {
                 Ok(_) => self.held = 0,
-                Err(e) if e.error_len().is_none() && s.len() < 4 => {
+                // A cut character's first bytes: at most 3 (a 4-byte one
+                // with its last byte is whole, or not UTF-8).
+                Err(e) if e.error_len().is_none() => {
                     self.carry[..s.len()].copy_from_slice(s);
                     self.held = s.len();
                 }

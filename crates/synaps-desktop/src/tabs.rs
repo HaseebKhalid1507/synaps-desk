@@ -2913,4 +2913,21 @@ mod tests {
         assert_eq!(t.current_session(), Some("x"));
         unique(&t);
     }
+
+    /// P2b: a document's tab is its document, never a path: it differs
+    /// from a path's tab of the same name, has no path, and says so.
+    #[test]
+    fn a_documents_tab_is_its_document_never_a_path() {
+        let path = file("a", "notes.txt", false);
+        let key = DocKey { message: 0, block: 1, hash: 7 };
+        let doc = FileTab { target: Target::Doc(key), ..path.clone() };
+        assert_ne!(path, doc);
+        assert!(!path.same(&doc));
+        assert_eq!(doc, doc.clone());
+        assert!(doc.same(&FileTab { own: true, ..doc.clone() }));
+        assert_eq!((path.path().map(PathKey::as_str), path.doc()), (Some("/w/notes.txt"), None));
+        assert_eq!((doc.path(), doc.doc()), (None, Some(key)));
+        assert_eq!(format!("{doc:?}"), "FileTab(a doc 0#1 Source own=false)");
+        assert_eq!(format!("{path:?}"), "FileTab(a /w/notes.txt Source own=false)");
+    }
 }
