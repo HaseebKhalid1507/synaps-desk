@@ -938,3 +938,119 @@ fn the_parse_holds_within_its_reservation() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// The desk keeps only the converter's values: `href`, `src`, `alt`,
+/// `start`, `align`, and a `code`'s `class`; every other as its length.
+#[test]
+fn the_desk_keeps_only_the_converters_values() {
+    let a = parse("<a href=h title=tt><img src=s alt=al width=9><ol start=3 type=a><td align=left><code class=rust id=c><p class=x>");
+    let mut seen = Vec::new();
+    for n in &a.nodes {
+        if let Data::Element(e) = &n.data {
+            for x in &e.attrs {
+                seen.push(format!(
+                    "{}.{}={}",
+                    &*e.name.local,
+                    &*x.name.local,
+                    x.value.as_deref().map_or(format!("#{}", x.len), str::to_string)
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "a.href=h",
+            "a.title=#2",
+            "img.src=s",
+            "img.alt=al",
+            "img.width=#1",
+            "ol.start=3",
+            "ol.type=#1",
+            "code.class=rust",
+            "code.id=#1",
+            "p.class=#1"
+        ]
+    );
+}
+
+/// A charge is ATTR_COST and the name and value bytes, a formatting
+/// element's twice; the attribute cap is passed only past its last byte.
+#[test]
+fn attributes_are_charged_their_bytes_and_capped_exactly() {
+    assert_eq!(parse("<div ab=cde>").charges.attrs, ATTR_COST + 5);
+    assert_eq!(parse("<b ab=cde>").charges.attrs, 2 * (ATTR_COST + 5));
+    let div = || QualName::new(None, ns!(html), local_name!("div"));
+    let with = |len: usize| {
+        vec![Attribute { name: QualName::new(None, ns!(), local_name!("id")), value: StrTendril::from_slice(&"v".repeat(len)) }]
+    };
+    let at = HTML_ATTRS_MAX - ATTR_COST - 2;
+    let mut a = Arena::new(false);
+    a.create_element(div(), with(at), ElementFlags::default());
+    assert_eq!((a.charges.attrs, a.over()), (HTML_ATTRS_MAX, None));
+    let mut a = Arena::new(false);
+    a.create_element(div(), with(at + 1), ElementFlags::default());
+    assert_eq!(a.over(), Some(Over::Attrs));
+    // Merged: what's added is charged, at the cap the same.
+    let mut a = Arena::new(false);
+    let body = a.create_element(QualName::new(None, ns!(html), local_name!("body")), vec![], ElementFlags::default());
+    a.add_attrs_if_missing(&body, with(at));
+    assert_eq!((a.charges.attrs, a.over()), (HTML_ATTRS_MAX, None));
+    a.add_attrs_if_missing(&body, with(9));
+    assert_eq!((a.charges.attrs, a.over()), (HTML_ATTRS_MAX, None), "a name it has: nothing added");
+}
+
+/// RcDom's index quirk: `append_before_sibling` with a child earlier
+/// under the same parent puts it after the sibling (the index is taken
+/// before the child is removed). The arena does as RcDom does.
+#[test]
+fn a_child_moved_before_a_later_sibling_lands_as_rcdoms_does() {
+    let name = |s: &str| QualName::new(None, ns!(html), LocalName::from(s));
+    let mut dom = Oracle::default();
+    let mut a = Arena::new(true);
+    let (dd, ad) = (dom.get_document(), a.get_document());
+    let mut dh = Vec::new();
+    let mut ah = Vec::new();
+    for t in ["c", "x", "s"] {
+        let h = dom.create_element(name(t), vec![], ElementFlags::default());
+        dom.append(&dd, NodeOrText::AppendNode(h.clone()));
+        dh.push(h);
+        let h = a.create_element(name(t), vec![], ElementFlags::default());
+        a.append(&ad, NodeOrText::AppendNode(h));
+        ah.push(h);
+    }
+    // `c` before `s`, then `s` before `c` (the other way), then onto itself.
+    for (child, sib) in [(0, 2), (2, 0), (1, 1)] {
+        dom.append_before_sibling(&dh[sib], NodeOrText::AppendNode(dh[child].clone()));
+        a.append_before_sibling(&ah[sib], NodeOrText::AppendNode(ah[child]));
+        assert_eq!(dump(&a, true), dump_dom(&dom.dom.document), "{child} before {sib}");
+    }
+    assert_eq!(a.over(), None);
+}
+
+/// A held tag whose attribute starts times its bytes pass
+/// `PENDING_WORK_MAX` is refused while it's fed; a few starts fewer is
+/// not.
+#[test]
+fn a_held_tags_work_is_capped() {
+    let tag = |k: usize| format!("<a{}=\"{}", (0..k).map(|i| format!(" x{i:04}")).collect::<String>(), "v".repeat(1_030_000));
+    let over = parse(&tag(2100));
+    assert!(matches!(over.over(), Some(Over::Pending(n)) if n < PENDING_MAX), "{:?}", over.over());
+    assert_eq!(parse(&tag(1900)).over(), None);
+}
+
+/// `--html-survival`: the answer and 0; a bad argument or a missing file,
+/// 2.
+#[test]
+fn the_survival_entry_answers() {
+    let f = std::env::temp_dir().join(format!("html-survival-{}.html", std::process::id()));
+    std::fs::write(&f, "<p>x").expect("written");
+    let path = f.to_string_lossy().into_owned();
+    assert_eq!(survival_main([path.clone()].into_iter()), 0);
+    assert_eq!(survival_main(["--piece".into(), "1".into(), path.clone()].into_iter()), 0);
+    assert_eq!(survival_main(["--piece".into(), "0".into(), path].into_iter()), 2);
+    assert_eq!(survival_main(["--nope".to_string()].into_iter()), 2);
+    assert_eq!(survival_main(std::iter::empty()), 2);
+    let _ = std::fs::remove_file(&f);
+    assert_eq!(survival_main([f.to_string_lossy().into_owned()].into_iter()), 2);
+}
