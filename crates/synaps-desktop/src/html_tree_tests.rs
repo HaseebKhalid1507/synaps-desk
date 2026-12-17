@@ -1,0 +1,940 @@
+//! The counting tree ([`super`]) against RcDom (markup5ever_rcdom 0.3.0,
+//! the kit's), like with like, same tokenizer, options and feed (DESIGN
+//! §7.2, *A's gates*): the final tree exactly (every value kept, then the
+//! desk's projection), the charges exactly (an RcDom wrapper counting the
+//! same calls), the height bounds one-sided after every call. Inputs: the
+//! corpus, the hostile shapes, every reproducer of Shady's #184 review and
+//! a soup generator, each fed whole, a byte at a time and at random
+//! boundaries. Then the caps' boundaries, the tokenizer's accounting, the
+//! sort constant and the memory witnesses.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use html5ever::driver::ParseOpts;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerResult};
+use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeSink};
+use html5ever::{Attribute, ExpandedName, QualName};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+
+use super::*;
+
+/// RcDom, charged as the arena charges, call for call.
+#[derive(Default)]
+struct Oracle {
+    dom: RcDom,
+    charges: Charges,
+}
+
+fn is_text(h: &Handle) -> bool {
+    matches!(h.data, NodeData::Text { .. })
+}
+
+impl Oracle {
+    fn node(&mut self) {
+        self.charges.nodes += 1;
+    }
+}
+
+impl TreeSink for Oracle {
+    type Handle = Handle;
+    type Output = Self;
+
+    fn finish(self) -> Self {
+        self
+    }
+    fn parse_error(&mut self, msg: std::borrow::Cow<'static, str>) {
+        self.charges.errors += 1;
+        self.dom.parse_error(msg);
+    }
+    fn get_document(&mut self) -> Handle {
+        self.dom.get_document()
+    }
+    fn elem_name<'a>(&'a self, target: &'a Handle) -> ExpandedName<'a> {
+        self.dom.elem_name(target)
+    }
+    fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
+        let twice = if name.ns == ns!(html) && formatting(&name.local) { 2 } else { 1 };
+        self.charges.attrs += twice * attrs.iter().map(charge).sum::<usize>();
+        self.node();
+        if flags.template {
+            self.node();
+        }
+        self.dom.create_element(name, attrs, flags)
+    }
+    fn create_comment(&mut self, text: StrTendril) -> Handle {
+        self.node();
+        self.dom.create_comment(text)
+    }
+    fn create_pi(&mut self, target: StrTendril, data: StrTendril) -> Handle {
+        self.node();
+        self.dom.create_pi(target, data)
+    }
+    fn append(&mut self, parent: &Handle, child: NodeOrText<Handle>) {
+        if let NodeOrText::AppendText(t) = &child {
+            self.charges.text += t.len();
+            if !parent.children.borrow().last().is_some_and(is_text) {
+                self.node();
+            }
+        }
+        self.dom.append(parent, child)
+    }
+    fn append_based_on_parent_node(&mut self, element: &Handle, prev_element: &Handle, child: NodeOrText<Handle>) {
+        let parent = element.parent.take();
+        let has = parent.is_some();
+        element.parent.set(parent);
+        if has { self.append_before_sibling(element, child) } else { self.append(prev_element, child) }
+    }
+    fn append_doctype_to_document(&mut self, name: StrTendril, public_id: StrTendril, system_id: StrTendril) {
+        self.node();
+        self.dom.append_doctype_to_document(name, public_id, system_id)
+    }
+    fn get_template_contents(&mut self, target: &Handle) -> Handle {
+        self.dom.get_template_contents(target)
+    }
+    fn same_node(&self, x: &Handle, y: &Handle) -> bool {
+        self.dom.same_node(x, y)
+    }
+    fn set_quirks_mode(&mut self, mode: QuirksMode) {
+        self.dom.set_quirks_mode(mode)
+    }
+    fn append_before_sibling(&mut self, sibling: &Handle, new_node: NodeOrText<Handle>) {
+        if let NodeOrText::AppendText(t) = &new_node {
+            self.charges.text += t.len();
+            let parent = sibling.parent.take();
+            sibling.parent.set(parent.clone());
+            let parent = parent.and_then(|w| w.upgrade()).expect("a parent");
+            let kids = parent.children.borrow();
+            let i = kids.iter().position(|c| Rc::ptr_eq(c, sibling)).expect("its child");
+            if i == 0 || !is_text(&kids[i - 1]) {
+                self.charges.nodes += 1;
+            }
+        }
+        self.dom.append_before_sibling(sibling, new_node)
+    }
+    fn add_attrs_if_missing(&mut self, target: &Handle, attrs: Vec<Attribute>) {
+        if let NodeData::Element { attrs: have, .. } = &target.data {
+            let names: HashSet<QualName> = have.borrow().iter().map(|a| a.name.clone()).collect();
+            self.charges.attrs += attrs.iter().filter(|a| !names.contains(&a.name)).map(charge).sum::<usize>();
+        }
+        self.dom.add_attrs_if_missing(target, attrs)
+    }
+    fn remove_from_parent(&mut self, target: &Handle) {
+        self.dom.remove_from_parent(target)
+    }
+    fn reparent_children(&mut self, node: &Handle, new_parent: &Handle) {
+        self.dom.reparent_children(node, new_parent)
+    }
+    fn is_mathml_annotation_xml_integration_point(&self, handle: &Handle) -> bool {
+        self.dom.is_mathml_annotation_xml_integration_point(handle)
+    }
+}
+
+/// Piece sizes: `whole`, a byte at a time, or seeded random (1–64).
+#[derive(Clone, Copy, Debug)]
+enum Feed {
+    Whole,
+    Bytes,
+    Random(u64),
+    Pieces(usize),
+}
+
+impl Feed {
+    fn sizes(self) -> impl FnMut() -> usize {
+        let mut seed = match self {
+            Feed::Random(s) => s | 1,
+            _ => 0,
+        };
+        move || match self {
+            Feed::Whole => usize::MAX / 2,
+            Feed::Bytes => 1,
+            Feed::Pieces(n) => n,
+            Feed::Random(_) => {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                1 + ((seed >> 33) % 64) as usize
+            }
+        }
+    }
+}
+
+/// RcDom, built from `text` fed as `feed` feeds the arena (no gate).
+fn oracle(text: &str, feed: Feed) -> Oracle {
+    let (tok_opts, tb_opts) = opts();
+    let mut tok = Tokenizer::new(TreeBuilder::new(Oracle::default(), tb_opts), tok_opts);
+    let mut queue = BufferQueue::default();
+    let mut size = feed.sizes();
+    let mut at = 0;
+    while at < text.len() {
+        let end = piece_end(text, at, size());
+        queue.push_back(StrTendril::from_slice(&text[at..end]));
+        while let TokenizerResult::Script(_) = tok.feed(&mut queue) {}
+        at = end;
+    }
+    while let TokenizerResult::Script(_) = tok.feed(&mut queue) {}
+    tok.end();
+    tok.sink.sink
+}
+
+fn qual(q: &QualName) -> String {
+    format!("{}:{}:{}", q.prefix.as_deref().unwrap_or(""), &*q.ns, &*q.local)
+}
+
+/// RcDom's tree written out, node per line: its level, then what it is
+/// (every value), template contents after its children.
+fn dump_dom(doc: &Handle) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(doc.clone(), 0usize)];
+    while let Some((n, d)) = stack.pop() {
+        out.push(format!(
+            "{d} {}",
+            match &n.data {
+                NodeData::Document => "#document".into(),
+                NodeData::Doctype { name, public_id, system_id } => format!("<!{name} {public_id} {system_id}>"),
+                NodeData::Text { contents } => format!("{:?}", &**contents.borrow()),
+                NodeData::Comment { contents } => format!("<!--{contents}-->"),
+                NodeData::ProcessingInstruction { target, contents } => format!("<?{target} {contents}>"),
+                NodeData::Element { name, attrs, mathml_annotation_xml_integration_point: x, .. } => format!(
+                    "<{} {x}{}>",
+                    qual(name),
+                    attrs.borrow().iter().map(|a| format!(" {}={:?}", qual(&a.name), &*a.value)).collect::<String>()
+                ),
+            }
+        ));
+        let mut kids: Vec<_> = n.children.borrow().iter().map(|c| (c.clone(), d + 1)).collect();
+        if let NodeData::Element { template_contents, .. } = &n.data
+            && let Some(t) = template_contents.borrow().as_ref()
+        {
+            kids.push((t.clone(), d + 1));
+        }
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+/// The arena written out as [`dump_dom`] writes RcDom's (`all`), or as
+/// the desk keeps it: the converter's values, every other as its length
+/// (`#N`), comments, doctypes and instructions empty.
+fn dump(a: &Arena, all: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(0u32, 0usize)];
+    while let Some((id, d)) = stack.pop() {
+        out.push(format!(
+            "{d} {}",
+            match &a.nodes[id as usize].data {
+                Data::Document => "#document".into(),
+                Data::Doctype(_) if !all => "<!  >".into(),
+                Data::Comment(_) if !all => "<!---->".into(),
+                Data::Pi(..) if !all => "<? >".into(),
+                Data::Doctype([n, p, s]) => format!("<!{n} {p} {s}>"),
+                Data::Text(t) => format!("{:?}", &**t),
+                Data::Comment(c) => format!("<!--{c}-->"),
+                Data::Pi(t, c) => format!("<?{t} {c}>"),
+                Data::Element(e) => format!(
+                    "<{} {}{}>",
+                    qual(&e.name),
+                    e.axml,
+                    e.attrs
+                        .iter()
+                        .map(|x| match &x.value {
+                            Some(v) if all || kept(&e.name, &x.name) => format!(" {}={:?}", qual(&x.name), &**v),
+                            _ => format!(" {}=#{}", qual(&x.name), x.len),
+                        })
+                        .collect::<String>()
+                ),
+            }
+        ));
+        let kids: Vec<_> = a.children(id).map(|c| (c, d + 1)).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+/// The tree's shape: its deepest level and its nodes (the document not
+/// counted), from RcDom.
+fn shape(doc: &Handle) -> Live {
+    let mut l = Live::default();
+    let mut stack = vec![(doc.clone(), 0usize)];
+    while let Some((n, d)) = stack.pop() {
+        l.nodes += 1;
+        l.depth = l.depth.max(d);
+        if let NodeData::Element { attrs, template_contents, .. } = &n.data {
+            l.attrs += attrs.borrow().len();
+            if let Some(t) = template_contents.borrow().as_ref() {
+                stack.push((t.clone(), d + 1));
+            }
+        }
+        stack.extend(n.children.borrow().iter().map(|c| (c.clone(), d + 1)));
+    }
+    l.nodes -= 1;
+    l
+}
+
+/// What a differential run found.
+#[derive(Debug, Default)]
+struct Found {
+    /// Built under the caps, equal to RcDom.
+    built: usize,
+    /// Refused, RcDom's tree over that cap too (or the gate's own).
+    refused: usize,
+    /// Refused where RcDom's tree is under every cap (listed).
+    conservative: Vec<String>,
+}
+
+/// Height checks after every call only for sources this small (each is a
+/// walk of the tree).
+const CHECKED_MAX: usize = 16 << 10;
+
+/// `text` through the arena (every value kept, then the desk's) and
+/// RcDom, fed as `feed`: equal below the caps; refused only where RcDom's
+/// tree is over the same cap, else listed as conservative.
+fn differ(name: &str, text: &str, feed: Feed, found: &mut Found) -> Result<(), String> {
+    let mut full = Arena::new(true);
+    if text.len() <= CHECKED_MAX {
+        full.checked = Some(Vec::new());
+    }
+    let full = parse_into(full, text, feed.sizes());
+    if let Some(bad) = full.checked.as_ref().filter(|b| !b.is_empty()) {
+        return Err(format!("{name} {feed:?}: heights {bad:?}"));
+    }
+    let desk = parse_with(text, false, feed.sizes());
+    if desk.over() != full.over() || desk.charges != full.charges {
+        return Err(format!(
+            "{name} {feed:?}: the desk's {:?} {:?}, every value's {:?} {:?}",
+            desk.over(),
+            desk.charges,
+            full.over(),
+            full.charges
+        ));
+    }
+    let o = oracle(text, feed);
+    let live = shape(&o.dom.document);
+    match full.over() {
+        None => {
+            let (a, b) = (dump(&full, true), dump_dom(&o.dom.document));
+            if a != b {
+                let i = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+                return Err(format!("{name} {feed:?}: line {i}: {:?} vs RcDom {:?}", a.get(i), b.get(i)));
+            }
+            if full.charges != o.charges {
+                return Err(format!("{name} {feed:?}: charged {:?}, RcDom's {:?}", full.charges, o.charges));
+            }
+            if full.live() != live || desk.live() != live {
+                return Err(format!("{name} {feed:?}: live {:?} / {:?}, RcDom's {live:?}", full.live(), desk.live()));
+            }
+            // The desk's projection: every name, each value's length, the
+            // values it keeps.
+            if dump(&desk, false) != dump(&full, false) {
+                return Err(format!("{name} {feed:?}: the desk's projection differs"));
+            }
+            found.built += 1;
+        }
+        Some(over) => {
+            let past = match over {
+                Over::Nodes => o.charges.nodes > HTML_NODES_MAX,
+                Over::Attrs => o.charges.attrs > HTML_ATTRS_MAX,
+                Over::Depth => live.depth > HTML_DEPTH_MAX,
+                Over::TagAttrs(_) | Over::Cmp | Over::Pending(_) | Over::Large(_) => true,
+                Over::Broken => return Err(format!("{name} {feed:?}: a call RcDom would panic on")),
+            };
+            if past {
+                found.refused += 1;
+            } else {
+                found.conservative.push(format!("{name} {feed:?}: {over:?}, RcDom {live:?} {:?}", o.charges));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `text` fed whole, a byte at a time (in pieces of `bytes` for a long
+/// one) and at seeded random boundaries: each equal to RcDom, and the
+/// three alike.
+fn differs(name: &str, text: &str, found: &mut Found, bad: &mut Vec<String>) {
+    let small = if text.len() <= 32 << 10 { Feed::Bytes } else { Feed::Pieces(7) };
+    let mut overs = Vec::new();
+    for feed in [Feed::Whole, small, Feed::Random(name.len() as u64 * 7919 + text.len() as u64), Feed::Pieces(PIECE)] {
+        if let Err(e) = differ(name, text, feed, found) {
+            bad.push(e);
+        }
+        overs.push(parse_with(text, false, feed.sizes()).over());
+    }
+    // A byte at a time: the tokenizer's pending checks see other pieces,
+    // so only the tree caps must agree.
+    let tree = |o: &Option<Over>| o.filter(|o| !matches!(o, Over::Pending(_)));
+    if overs.iter().any(|o| tree(o) != tree(&overs[0])) {
+        bad.push(format!("{name}: the feeds differ: {overs:?}"));
+    }
+}
+
+fn report(what: &str, found: &Found, bad: &[String]) {
+    eprintln!("{what}: {} built equal, {} refused over a cap, {} conservative", found.built, found.refused, found.conservative.len());
+    assert!(bad.is_empty(), "{what}: {bad:#?}");
+}
+
+#[test]
+fn the_options_are_the_kits() {
+    let (t, b) = opts();
+    let kit = ParseOpts::default();
+    let (kt, kb) = (kit.tokenizer, kit.tree_builder);
+    assert_eq!(
+        (t.exact_errors, t.discard_bom, t.profile, t.initial_state.is_none(), t.last_start_tag_name),
+        (kt.exact_errors, kt.discard_bom, kt.profile, kt.initial_state.is_none(), kt.last_start_tag_name)
+    );
+    assert_eq!(
+        (b.exact_errors, b.scripting_enabled, b.iframe_srcdoc, b.drop_doctype, b.ignore_missing_rules, b.quirks_mode),
+        (kb.exact_errors, kb.scripting_enabled, kb.iframe_srcdoc, kb.drop_doctype, kb.ignore_missing_rules, kb.quirks_mode)
+    );
+}
+
+/// Hostile shapes, each a unit repeated (#184's, DESIGN §7.2), with what's
+/// before and after the units.
+fn shapes() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        ("div-span", "", "<div></span>", ""),
+        ("div-span-inline", "x ", "<div></span>", ""),
+        ("span-div", "", "<span></div>", ""),
+        ("p-div", "", "<p><div></p>", ""),
+        ("nested-divs", "", "<div>", "x"),
+        ("unclosed-formatting", "", "<b><i><u><s><em><strong>", "x"),
+        ("formatting-paragraphs", "<b><i><u>", "<p>x</p>", ""),
+        ("misnested-formatting", "", "<b><div></b>", "x"),
+        ("anchors", "", "<a href=x><div><a href=y>", ""),
+        ("tables", "", "<table><tr><td>", "x"),
+        ("lists", "<ul>", "<li>x", "</ul>"),
+        ("paragraphs", "", "<p>x", ""),
+        ("svg-paths", "<svg>", "<path d='x'/>", "</svg>"),
+        ("svg-breakout", "<svg><b>", "<path d='x'/>", ""),
+        ("svg-integration", "<svg><foreignObject>", "<div/>", ""),
+        ("math-text", "<math><mi>", "<span/>", ""),
+        ("select-xmp", "<select><xmp></select>", "<div>", ""),
+        ("script-markup", "<script>", "<div>", "</script>"),
+        ("svg-script", "<svg><script>", "<g>", ""),
+        ("cdata", "<svg><![CDATA[", "<div>", "]]>"),
+        ("comments", "", "<!-- <div> -->", ""),
+        ("attributes", "<div ", "a=1 ", ">"),
+        ("bodies", "", "<body a=1 b=2>", ""),
+        ("text", "", "words and words ", ""),
+        ("aa-chain", "", "<a><b><p></a>", "x"),
+        ("markers", "<b>", "<td><b></b>", ""),
+        ("fosters", "<table>", "<b>x", ""),
+        ("templates", "", "<template><div>", ""),
+        ("captions", "<table><caption><b>", "<object><b>", ""),
+        ("menuitems", "", "<menuitem></menuitem>", ""),
+    ]
+}
+
+/// `<p>`, 32 distinct `b`s of `k` attributes, `</p>`, then `n` paragraphs
+/// of text: each reconstructs the 32 (Shady's S1).
+fn s1(k: usize, n: usize) -> String {
+    let bs: String = (0..32).map(|j| format!("<b{}>", (0..k).map(|i| format!(" a{i}={j}")).collect::<String>())).collect();
+    format!("<p>{bs}</p>{}", "<p>x</p>".repeat(n))
+}
+
+/// Every reproducer of Shady's #184 review (B1–B3, S1) and the rest of
+/// the gate's list (DESIGN §7.2): each as he gave it, at `n` units.
+fn reproducers(n: usize) -> Vec<(String, String)> {
+    let divs = "<div>".repeat(n);
+    let mut out = Vec::new();
+    for p in
+        ["<xmp><!--</xmp>", "<iframe><!--</iframe>", "<noembed><!--</noembed>", "<noframes><!--</noframes>", "<noscript><!--</noscript>"]
+    {
+        out.push((format!("B1 {p}"), format!("{p}{divs}")));
+    }
+    for p in [
+        "<select><script><!--</script></select>",
+        "x<frameset><script><!--</script>",
+        "<svg></x></svg><style><!--</style>",
+        "<svg><![CDATA[><!--]]>",
+        "<xmp><a title=\"</xmp>",
+        "<xmp><script></xmp>",
+    ] {
+        out.push((format!("B1 {p}"), format!("{p}{divs}")));
+    }
+    out.push(("B2 svg".into(), format!("<svg/>{}", "<g/>".repeat(n))));
+    out.push(("B2 math".into(), format!("<math/>{}", "<mi/>".repeat(n))));
+    out.push(("B3 unquoted".into(), format!("<span title=\"x>{divs}\">")));
+    out.push(("B3 menuitem".into(), "<menuitem></menuitem>".repeat(n)));
+    out.push(("B3 command".into(), "<command></command>".repeat(n)));
+    out.push(("B3 foreign style".into(), format!("<svg><style>{}</style></svg>", "&lt;div&gt;".repeat(n))));
+    // S1: 32 formatting elements closed off the stack by `</p>`, then
+    // reconstructed by each paragraph's text (distinct: equal ones the
+    // builder keeps three of).
+    out.push(("S1".into(), s1(HTML_TAG_ATTRS_MAX, n.min(200))));
+    out.push(("S1 small".into(), s1(8, n.min(200))));
+    out.push(("div-span family".into(), "<div></span>".repeat(n)));
+    out.push(("span-div family".into(), "<span></div>".repeat(n)));
+    out
+}
+
+#[test]
+fn the_tree_is_rcdoms_on_every_reproducer() {
+    let (mut found, mut bad) = (Found::default(), Vec::new());
+    for n in [1, 3, 60, 1000] {
+        for (name, text) in reproducers(n) {
+            differs(&format!("{name} ×{n}"), &text, &mut found, &mut bad);
+        }
+    }
+    report("reproducers", &found, &bad);
+    assert!(found.conservative.is_empty(), "{:#?}", found.conservative);
+}
+
+#[test]
+fn the_tree_is_rcdoms_on_every_hostile_shape() {
+    let (mut found, mut bad) = (Found::default(), Vec::new());
+    for (name, before, unit, after) in shapes() {
+        for n in [1, 2, 40, 200] {
+            let text = format!("{before}{}{after}", unit.repeat(n));
+            differs(&format!("{name} ×{n}"), &text, &mut found, &mut bad);
+        }
+    }
+    report("shapes", &found, &bad);
+    eprintln!("conservative: {:#?}", found.conservative);
+}
+
+#[test]
+fn the_tree_is_rcdoms_on_the_corpus() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/markdown/corpus");
+    let mut files: Vec<_> = std::fs::read_dir(&dir).expect("the corpus").map(|e| e.expect("an entry").path()).collect();
+    files.sort();
+    assert!(files.len() >= 700, "{} files", files.len());
+    let (mut found, mut bad) = (Found::default(), Vec::new());
+    for f in &files {
+        let text = String::from_utf8_lossy(&std::fs::read(f).expect("read")).into_owned();
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        differs(&name, &text, &mut found, &mut bad);
+    }
+    report("corpus", &found, &bad);
+    assert!(found.conservative.is_empty(), "the corpus has none: {:#?}", found.conservative);
+}
+
+/// Shady's vocabulary (the #184 soup's and his additions: raw text
+/// elements, an unclosed comment, CDATA holding `>`, self-closing foreign
+/// roots, the minifier's voids), random, seeded.
+#[test]
+fn the_tree_is_rcdoms_on_random_soup() {
+    const WORDS: &[&str] = &[
+        "<div>",
+        "</div>",
+        "<span>",
+        "</span>",
+        "<p>",
+        "</p>",
+        "<li>",
+        "</li>",
+        "<ul>",
+        "</ul>",
+        "<table>",
+        "</table>",
+        "<tr>",
+        "<td>",
+        "</td>",
+        "<th>",
+        "<b>",
+        "</b>",
+        "<i>",
+        "</i>",
+        "<a href=x>",
+        "</a>",
+        "<nobr>",
+        "</nobr>",
+        "<font color=red>",
+        "</font>",
+        "<svg>",
+        "</svg>",
+        "<path/>",
+        "<g>",
+        "</g>",
+        "<foreignObject>",
+        "</foreignObject>",
+        "<desc>",
+        "<math>",
+        "</math>",
+        "<mi>",
+        "</mi>",
+        "<select>",
+        "</select>",
+        "<option>",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+        "<title>",
+        "</title>",
+        "<textarea>",
+        "</textarea>",
+        "<template>",
+        "</template>",
+        "<frameset>",
+        "<br>",
+        "</br>",
+        "<img>",
+        "<button>",
+        "</button>",
+        "<h1>",
+        "</h1>",
+        "x",
+        "<!--c-->",
+        "<![CDATA[y]]>",
+        "<div/>",
+        "<body a=1>",
+        "<xmp>",
+        "</xmp>",
+        "<iframe>",
+        "</iframe>",
+        "<noembed>",
+        "</noembed>",
+        "<noframes>",
+        "</noframes>",
+        "<noscript>",
+        "</noscript>",
+        "<plaintext>",
+        "<!--",
+        "<![CDATA[>]]>",
+        "<svg/>",
+        "<math/>",
+        "<menuitem>",
+        "</menuitem>",
+        "<command>",
+        "<caption>",
+        "<object>",
+        "</object>",
+        "<html b=2>",
+        "<annotation-xml encoding=text/html>",
+        "<mtext>",
+        "<a href=y>",
+        "<code class=rust>",
+        "<b c=1>",
+        "\n",
+    ];
+    let mut seed: u64 = 0x5eed;
+    let mut next = |m: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % m
+    };
+    let (mut found, mut bad) = (Found::default(), Vec::new());
+    for run in 0..1500 {
+        let len = 1 + next(160) as usize;
+        let text: String = (0..len).map(|_| WORDS[next(WORDS.len() as u64) as usize]).collect();
+        differs(&format!("soup {run}"), &text, &mut found, &mut bad);
+    }
+    report("soup", &found, &bad);
+    assert!(found.conservative.is_empty(), "{:#?}", found.conservative);
+}
+
+/// The depth cap is exact on nested `div`s: 126 under `html` and `body`
+/// reach level 128 and are built; one more poisons, at the call that
+/// passes it.
+#[test]
+fn the_depth_cap_is_exact() {
+    for (n, ok) in [(126, true), (127, false)] {
+        let text = "<div>".repeat(n);
+        assert_eq!(shape(&oracle(&text, Feed::Whole).dom.document).depth, n + 2);
+        let a = parse(&text);
+        assert_eq!(a.over().is_none(), ok, "{n}: {:?}", a.over());
+        if !ok {
+            assert_eq!(a.over(), Some(Over::Depth));
+        }
+    }
+    // 1 MiB of them: refused, in its first pieces.
+    let a = parse(&"<div>".repeat((RENDER_MAX - 16) / 5));
+    assert_eq!(a.over(), Some(Over::Depth));
+    assert!(a.charges.nodes < 200, "{:?}", a.charges);
+}
+
+/// The node cap: `<p>x` makes two nodes each.
+#[test]
+fn the_node_cap_is_exact() {
+    let at = |n: usize| parse(&"<p>x".repeat(n));
+    // html, head, body: 3.
+    let most = (HTML_NODES_MAX - 3) / 2;
+    assert_eq!(at(most).over(), None);
+    assert_eq!(at(most).charges.nodes, 3 + 2 * most);
+    assert_eq!(at(most + 1).over(), Some(Over::Nodes));
+}
+
+/// Tags of 255, 256 and 257 attributes: the last is refused before it is
+/// forwarded; the others built as RcDom builds them.
+#[test]
+fn a_tag_over_its_attributes_is_refused_before_the_builder() {
+    let (mut found, mut bad) = (Found::default(), Vec::new());
+    for n in [255, 256, 257] {
+        for tag in ["b", "div", "body"] {
+            let text = format!("<{tag}{}>x", (0..n).map(|i| format!(" a{i}={i}")).collect::<String>());
+            differs(&format!("{tag} of {n}"), &text, &mut found, &mut bad);
+            let a = parse(&text);
+            if n > HTML_TAG_ATTRS_MAX {
+                assert_eq!(a.over(), Some(Over::TagAttrs(n)));
+                // Refused before the builder saw it: its implied html, head
+                // and body only.
+                assert!(a.charges.attrs == 0, "{tag}: {:?}", a.charges);
+            } else {
+                assert_eq!(a.over(), None);
+            }
+        }
+    }
+    report("tag attributes", &found, &bad);
+}
+
+/// `html` and `body` merge attributes from repeated tags, overlapping
+/// names: built as RcDom builds them, each merge charging only what it
+/// adds, up to the attribute cap.
+#[test]
+fn merges_are_charged_what_they_add() {
+    let (mut found, mut bad) = (Found::default(), Vec::new());
+    let tag = |t: &str, from: usize| format!("<{t}{}>", (from..from + 200).map(|i| format!(" m{i}=v")).collect::<String>());
+    let text: String = (0..40).map(|k| tag(if k % 2 == 0 { "body" } else { "html" }, k * 100)).collect();
+    differs("merges", &text, &mut found, &mut bad);
+    let a = parse(&text);
+    assert_eq!(a.over(), None);
+    let live = a.live();
+    // html: 0..200 then 100s; body likewise: each name once.
+    assert!(live.attrs >= 4000, "{live:?}");
+    report("merges", &found, &bad);
+}
+
+/// DESIGN §7.2, Shady round 3: an error notification completes no token.
+/// Tags with a recoverable error at every attribute reach `PENDING_MAX` at
+/// the same piece as a tag of the same bytes and separators without
+/// errors (Shady round 4: matched counts, the same feeds), whatever the
+/// pieces. #184 reset the count on any token, errors too: fed in pieces,
+/// the first never reached it.
+#[test]
+fn an_error_notification_never_resets_the_pending_count() {
+    // More attribute starts than the cap, each pair's alike.
+    let n = PENDING_MAX + 1000;
+    let pairs: Vec<(&str, String, String)> = vec![
+        (
+            "a solidus between attributes",
+            format!("<a{}", (0..n).map(|i| format!("/b{i:05}=\"1\"")).collect::<String>()),
+            format!("<a{}", (0..n).map(|i| format!(" b{i:05}=\"1\"")).collect::<String>()),
+        ),
+        (
+            "repeated names",
+            format!("<a{}", " aaaa".repeat(n)),
+            format!("<a{}", (0..n).map(|i| format!(" {:04x}", i + 0xa000)).collect::<String>()),
+        ),
+    ];
+    for (name, errs, clean) in pairs {
+        assert_eq!((errs.len(), starts(&errs)), (clean.len(), starts(&clean)), "{name}: matched bytes and separators");
+        for feed in [Feed::Pieces(PIECE), Feed::Pieces(1000), Feed::Random(7), Feed::Bytes] {
+            let (e, c) = (parse_with(&errs, false, feed.sizes()), parse_with(&clean, false, feed.sizes()));
+            assert!(e.charges.errors > 0, "{name}: errors reported");
+            assert_eq!(c.charges.errors, 0, "{name}: none");
+            assert!(matches!(c.over(), Some(Over::Pending(_))), "{name} {feed:?}: {:?}", c.over());
+            assert_eq!(e.over(), c.over(), "{name} {feed:?}: with errors, at the same piece as without");
+        }
+    }
+}
+
+thread_local! {
+    static COMPARED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// html5ever's `Attribute`, its comparisons counted: the same layout and
+/// auto traits, so std's sort takes the same path. Every comparison std
+/// may call counts: `cmp`, `partial_cmp`, `lt`, `le`, `gt`, `ge` (Shady
+/// round 4: the sort calls `lt`).
+#[repr(transparent)]
+#[derive(PartialEq, Eq)]
+struct Counted(Attribute);
+
+fn counted<T>(t: T) -> T {
+    COMPARED.with(|c| c.set(c.get() + 1));
+    t
+}
+
+impl Ord for Counted {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        counted(self.0.cmp(&o.0))
+    }
+}
+
+impl PartialOrd for Counted {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+    fn lt(&self, o: &Self) -> bool {
+        counted(self.0 < o.0)
+    }
+    fn le(&self, o: &Self) -> bool {
+        counted(self.0 <= o.0)
+    }
+    fn gt(&self, o: &Self) -> bool {
+        counted(self.0 > o.0)
+    }
+    fn ge(&self, o: &Self) -> bool {
+        counted(self.0 >= o.0)
+    }
+}
+
+/// [`SORT_K`] is at least twice the most comparisons std's stable sort
+/// makes per n·⌈log₂(n + 1)⌉ on html5ever's `Attribute` for every n ≤ 256,
+/// over sorted, reversed, sawtooth, organ-pipe, random and nearly sorted
+/// orders (DESIGN §7.2: a calibration at the pinned toolchain).
+#[test]
+fn the_sort_constant_covers_what_std_compares() {
+    assert_eq!(std::mem::size_of::<Counted>(), std::mem::size_of::<Attribute>());
+    let attr = |i: usize| Attribute {
+        name: QualName::new(None, ns!(), html5ever::LocalName::from(format!("n{i:04}"))),
+        value: StrTendril::from_slice("v"),
+    };
+    let mut seed: u64 = 0xa77;
+    let mut worst = (0f64, 0, "");
+    for n in 1..=HTML_TAG_ATTRS_MAX {
+        let mut orders: Vec<(&str, Vec<usize>)> = vec![
+            ("sorted", (0..n).collect()),
+            ("reversed", (0..n).rev().collect()),
+            ("sawtooth", (0..n).map(|i| (i * 7) % n).collect()),
+            ("organ pipe", (0..n).map(|i| if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 }).collect()),
+            ("nearly", (0..n).map(|i| if i + 1 == n { 0 } else { i + 1 }).collect()),
+            ("halves", (0..n).map(|i| (i + n / 2) % n).collect()),
+        ];
+        for _ in 0..12 {
+            let mut v: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                v.swap(i, (seed >> 33) as usize % (i + 1));
+            }
+            orders.push(("random", v));
+        }
+        for (what, order) in orders {
+            let mut v: Vec<Counted> = order.iter().map(|&i| Counted(attr(i))).collect();
+            COMPARED.with(|c| c.set(0));
+            v.sort();
+            let made = COMPARED.with(Cell::get);
+            let per = made as f64 / (n as f64 * log(n as u64) as f64);
+            if per > worst.0 {
+                worst = (per, n, what);
+            }
+        }
+    }
+    eprintln!("SORT: at most {:.3} comparisons per n·⌈log₂(n + 1)⌉ ({} of {}); SORT_K {SORT_K}", worst.0, worst.2, worst.1);
+    assert!(2. * worst.0 <= SORT_K as f64, "{worst:?}");
+}
+
+/// Formatting tags of the same name with distinct long attributes: the
+/// comparisons are debited before each is forwarded, and the cap refuses
+/// the tag that would pass it, not one after.
+#[test]
+fn comparisons_are_debited_before_their_tag() {
+    let text: String = (0..120).map(same_name).collect();
+    assert!(text.len() < RENDER_MAX);
+    let a = parse(&text);
+    assert_eq!(a.over(), Some(Over::Cmp), "{} debited", a.cmp);
+    assert!(a.cmp > HTML_CMP_MAX);
+    // Refused before the builder saw it: the tags before it, each a `b`
+    // open and charged.
+    let bs = a.nodes.iter().filter(|n| matches!(&n.data, Data::Element(e) if &*e.name.local == "b")).count();
+    let before = parse(&(0..bs).map(same_name).collect::<String>());
+    assert_eq!(before.over(), None, "{bs} tags fit");
+    assert!(before.cmp <= HTML_CMP_MAX);
+}
+
+/// A `b` of [`HTML_TAG_ATTRS_MAX`] distinct attributes of 24-byte names,
+/// its own (`k`).
+fn same_name(k: usize) -> String {
+    format!("<b{}>", (0..HTML_TAG_ATTRS_MAX).map(|i| format!(" {}{i:03}x{k:04}=1", "n".repeat(16))).collect::<String>())
+}
+
+/// A malformed sink call (RcDom panics) answers inertly and poisons.
+#[test]
+fn a_call_rcdom_panics_on_poisons_instead() {
+    let mut a = Arena::new(false);
+    let doc = a.get_document();
+    let text = a.create_comment(StrTendril::from_slice("c"));
+    assert!(a.elem_name(&text).local.is_empty());
+    assert_eq!(a.over(), Some(Over::Broken));
+    let mut a = Arena::new(false);
+    let void = a.get_template_contents(&doc);
+    assert_ne!(void, doc);
+    assert_eq!(a.over(), Some(Over::Broken));
+    let a = Arena::new(false);
+    assert!(!a.is_mathml_annotation_xml_integration_point(&doc));
+    assert_eq!(a.over(), Some(Over::Broken));
+    let mut a = Arena::new(false);
+    a.add_attrs_if_missing(&doc, vec![]);
+    assert_eq!(a.over(), Some(Over::Broken));
+    // A child with a parent appended again, a sibling with none, a handle
+    // never made, a node under itself.
+    let mut a = Arena::new(false);
+    let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
+    a.append(&doc, NodeOrText::AppendNode(div));
+    assert_eq!(a.over(), None);
+    a.append(&doc, NodeOrText::AppendNode(div));
+    assert_eq!(a.over(), Some(Over::Broken));
+    let mut a = Arena::new(false);
+    let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
+    a.append_before_sibling(&div, NodeOrText::AppendText(StrTendril::from_slice("x")));
+    assert_eq!(a.over(), Some(Over::Broken));
+    let mut a = Arena::new(false);
+    a.append(&99, NodeOrText::AppendText(StrTendril::from_slice("x")));
+    assert_eq!(a.over(), Some(Over::Broken));
+    let mut a = Arena::new(false);
+    let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
+    let span = a.create_element(QualName::new(None, ns!(html), local_name!("span")), vec![], ElementFlags::default());
+    a.append(&div, NodeOrText::AppendNode(span));
+    a.append(&span, NodeOrText::AppendText(StrTendril::from_slice("x")));
+    a.reparent_children(&div, &span);
+    assert_eq!(a.over(), Some(Over::Broken), "a cycle");
+    assert_eq!(a.live().nodes, 0);
+}
+
+/// The gate forwards the CDATA question: CDATA in `svg` is text to `]]>`
+/// (B1's last case), and `end` only while unpoisoned.
+#[test]
+fn the_gate_forwards_the_cdata_question() {
+    let a = parse("<svg><![CDATA[a>b<div>]]></svg>x");
+    assert_eq!(a.over(), None);
+    assert!(dump(&a, false).iter().any(|l| l.ends_with("\"a>b<div>\"")), "{:#?}", dump(&a, false));
+}
+
+/// Allocator witnesses (DESIGN §7.2 *Memory*): the parse's peak stays
+/// within its reservation at each cap, at all together, and in poisoned
+/// runs with the largest tails.
+#[test]
+fn the_parse_holds_within_its_reservation() {
+    crate::heap::mine();
+    let mib = |unit: &str, before: &str| format!("{before}{}", unit.repeat((RENDER_MAX - before.len() - 16) / unit.len()));
+    let attrs = |k: usize, v: &str| (0..k).map(|i| format!(" a{i}={v}")).collect::<String>();
+    let inputs: Vec<(&str, String)> = vec![
+        ("nodes", "<p>x".repeat((HTML_NODES_MAX - 3) / 2)),
+        ("depth", format!("{}x", "<div>".repeat(125))),
+        ("attributes", mib(&format!("<br{}>", attrs(100, &"v".repeat(60))), "")),
+        ("attribute cap, the AFE reconstructed", s1(HTML_TAG_ATTRS_MAX, 40)),
+        ("comparisons", (0..120).map(same_name).collect()),
+        // Attributes, comparisons, depth and nodes near their caps at
+        // once: the cell's marker stops reconstruction inside it.
+        ("all caps", format!("{}<table><tr><td>{}{}", s1(HTML_TAG_ATTRS_MAX, 6), "<div>".repeat(120), "<br>".repeat(15_900))),
+        ("adoption early", format!("{}{}", "<a><b><p></a>".repeat(2000), "x")),
+        ("adoption at the cap", format!("{}{}", "<a><b><p></a>".repeat(5460), "x")),
+        ("adoption at the cap +1", format!("<br>{}{}", "<a><b><p></a>".repeat(5460), "x")),
+        ("adoption at the cap +2", format!("<br><br>{}{}", "<a><b><p></a>".repeat(5460), "x")),
+        ("adoption at the cap +3", format!("<br><br><br>{}{}", "<a><b><p></a>".repeat(5460), "x")),
+        ("table text", mib("x\n", "<table>")),
+        ("table newlines", mib("\n", "<table>")),
+        ("text", mib("words and words ", "")),
+        ("a long value", format!("<a b=\"{}\">", "v".repeat(RENDER_MAX - 16))),
+        ("a long comment", format!("<!--{}-->", "c".repeat(RENDER_MAX - 16))),
+        ("one-letter attributes", format!("<a{}>", " b".repeat(12_000))),
+        ("nul text", mib("\0", "")),
+    ];
+    let mut bad = Vec::new();
+    for (name, text) in &inputs {
+        assert!(text.len() <= RENDER_MAX, "{name}: {}", text.len());
+        let (a, held) = crate::heap::rise(|| parse(text));
+        let r = reserve(text.len());
+        eprintln!(
+            "{name}: {} B source, {held} B held of {r} reserved ({:.0}%), {:?} {:?}",
+            text.len(),
+            held as f64 * 100. / r as f64,
+            a.over(),
+            a.charges
+        );
+        if held < 0 || held as usize > r {
+            bad.push(format!("{name}: {held} B held, {r} reserved"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
