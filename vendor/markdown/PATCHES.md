@@ -1,4 +1,4 @@
-# `markdown` 1.0.0, vendored with its panic fixes
+# `markdown` 1.0.0, vendored with its panic fixes and one time fix
 
 synaps-desk renders Markdown through the GPUI kit, which parses with
 `markdown` (markdown-rs) 1.0.0, the newest release (2025-04-23); upstream
@@ -6,8 +6,9 @@ has had no commit since. The desk's release build has `panic = "abort"`, so
 the kit's `catch_unwind` around the parser does nothing there: a parser
 panic ends the desk. This copy is upstream 1.0.0 (crates.io, checksum
 `a5cab8f2…1deb`) plus a fix for every open upstream panic report that
-reproduces under the desk's options (GFM, math, raw HTML off, MDX off).
-Nothing else goes in. It is patched in by path from the workspace
+reproduces under the desk's options (GFM, math, raw HTML off, MDX off),
+and one fix for time: a decode that was quadratic in what any Markdown
+file or transcript may hold (fix 5). Nothing else goes in. It is patched in by path from the workspace
 `Cargo.toml` (`[patch.crates-io]`), keeps the version 1.0.0 and the MIT
 licence (`license`), and goes once a release carries every fix
 (file-viewer DESIGN §7.2, D14).
@@ -23,6 +24,15 @@ here).
 | 2 | #263 | `called Option::unwrap() on a None value` (`subtokenize.rs:218`) on an email address in an image title that spans lines, with GFM | `construct/gfm_autolink_literal.rs`: linked data (string content, such as a title) is not searched for literals | PR #263, as proposed |
 | 3 | #79, #207, #209, #211 | `expected link` (`subtokenize.rs:149`): a title or label with a space before a line ending | `subtokenize.rs` (`divide_events`): a link's new index is computed from the event's own index, not from the previous link's plus 2. The whitespace resolver puts a `SpaceOrTab` between the two (`a ␊`), so the chain pointed at it | Ours, to offer upstream |
 | 4 | #23 | `mismatched (non-jsx): ListUnordered / ListOrdered` (`to_mdast.rs:1817`) on `*\t~~~\n1.` | `construct/list_item.rs`: a list item ends at its own exit. `skip::opt` went on over the next item when nothing was between them (unclosed fenced code keeps the line ending), so two lists with other markers overlapped | Ours, to offer upstream |
+
+## Time fix
+
+| # | Upstream | Cost (1.0.0, release) | Fix | Source |
+|---|---|---|---|---|
+| 5 | Not reported. Upstream `main` (`1506572`, 2025-04-23) has the same loop in `to_mdast.rs` and `to_html.rs`: to report | In code or math text in a GFM table cell, each `\|` becomes `|`: its backslash goes by `Vec::remove`, which moves the rest of the text each time, so the decode is quadratic. One cell of `\|` pairs took 280 ms at 256 KiB and 1.38 s at 512 KiB (Spike, jade); about 5.5 s at the desk's `RENDER_MAX` (1 MiB), paid twice (the desk's bound, then the kit) | `to_mdast.rs`: the decode is `unescape_pipes`, one pass (`str::replace`). No `\|` overlaps another, so the same ones go | Ours, to offer upstream |
+
+`to_html.rs` has the same loop and is left as it is: the desk and the kit
+build no HTML.
 
 ## Checked and left alone
 
@@ -70,3 +80,13 @@ panic:
   against today's `serde`, and the desk has MDX off.
 - The desk's fuzz target (`fuzz/markdown/`) runs `to_mdast` with the desk's
   options.
+- Fix 5: unit tests in `to_mdast.rs` (`tests`), run by CI (the lint job,
+  Linux, release) with this crate on its own. `unescape_pipes` gives what
+  upstream's loop gave on the edges (escaped backslashes, `\|` at either
+  end, runs, line endings, multibyte neighbours), on every text of up to
+  7 characters over `\`, `|`, `a` and `é`, and on 20,000 pseudo-random
+  texts; a table cell's code is decoded through the parser, and code
+  outside a table is not. Two timing tests require 32 times the text
+  (32 KiB to 1 MiB of `\|` pairs) to take at most 128 times as long, the
+  function alone and Spike's input through `to_mdast`; upstream's loop
+  fails both.

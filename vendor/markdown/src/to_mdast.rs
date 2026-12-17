@@ -1056,24 +1056,15 @@ fn on_exit_code_indented(context: &mut CompileContext) -> Result<(), message::Me
 }
 
 /// Decode escaped pipes (`\|` to `|`) in code or math text in a GFM table.
+///
+/// synaps-desk (`PATCHES.md`, fix 5): in one pass. Upstream removed each
+/// backslash with `Vec::remove`, moving the rest of the text each time:
+/// quadratic in its length. No `\|` overlaps another (it starts with a
+/// backslash and ends with a pipe), so those found left to right are the
+/// ones upstream's loop removed, and nothing else changes.
 fn unescape_pipes(value: String) -> String {
-    let mut bytes = value.as_bytes().to_vec();
-    let mut index = 0;
-    let mut len = bytes.len();
-    let mut replace = false;
-
-    while index < len {
-        if index + 1 < len && bytes[index] == b'\\' && bytes[index + 1] == b'|' {
-            replace = true;
-            bytes.remove(index);
-            len -= 1;
-        }
-
-        index += 1;
-    }
-
-    if replace {
-        str::from_utf8(&bytes).unwrap().into()
+    if value.contains("\\|") {
+        value.replace("\\|", "|")
     } else {
         value
     }
