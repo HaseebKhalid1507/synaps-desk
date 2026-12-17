@@ -2194,8 +2194,9 @@ impl Model {
                     l.answered.retain(|(_, id)| pending.iter().any(|p| p.id == *id));
                 }
             }
-            Event::History { attach_seq, session_id, mut update, .. } if self.lives[lid].current(attach_seq) => {
-                if self.lives[lid].transcript.apply_update(&update).is_err() {
+            Event::History { attach_seq, session_id, mut update, hashed, .. } if self.lives[lid].current(attach_seq) => {
+                // Its hash, the client's reader's (off the UI thread).
+                if self.lives[lid].transcript.apply_hashed(&update, hashed).is_err() {
                     effects.push(Effect::Resync(attach_seq));
                 } else {
                     self.lives[lid].stats.on_history(&update);
@@ -3056,6 +3057,7 @@ mod tests {
                 base_len,
                 messages: (0..n).map(|i| json!({"role": "assistant", "content": format!("m{i}")})).collect(),
             },
+            hashed: None,
         };
         let turn = |text: Option<&str>| SessionEvent::TurnStarted {
             turn_baseline: 0,
@@ -3146,7 +3148,13 @@ mod tests {
                 .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("round {round} msg {i}")}))
                 .collect();
             m.apply(session(1, SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::Text { text: "delta ".repeat(20) }) }));
-            m.apply(Event::History { attach_seq: 1, session_id: "s".into(), seq: 0, update: HistoryUpdate::Replace { messages } });
+            m.apply(Event::History {
+                attach_seq: 1,
+                session_id: "s".into(),
+                seq: 0,
+                update: HistoryUpdate::Replace { messages },
+                hashed: None,
+            });
         }
         assert_eq!(m.transcript.len(), 50);
         assert_eq!(m.transcript.items()[0].text, "round 399 msg 0");

@@ -180,12 +180,19 @@ impl Rig {
             session_id: S.into(),
             seq: 0,
             update: HistoryUpdate::Append { base_len, messages: msgs },
+            hashed: None,
         });
     }
 
     fn replace(&mut self, msgs: Vec<Value>) {
         self.len = msgs.len();
-        self.m.apply(Event::History { attach_seq: 1, session_id: S.into(), seq: 0, update: HistoryUpdate::Replace { messages: msgs } });
+        self.m.apply(Event::History {
+            attach_seq: 1,
+            session_id: S.into(),
+            seq: 0,
+            update: HistoryUpdate::Replace { messages: msgs },
+            hashed: None,
+        });
     }
 
     fn shown(&self, ms: u64) -> Shown {

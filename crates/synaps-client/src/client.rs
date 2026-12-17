@@ -35,7 +35,7 @@ use tokio::time::Instant;
 use crate::auth_state::{AuthStateQuery, AuthStateReport, predates_auth_state};
 use crate::cache_expiry::{CacheExpiry, QueryError, decode_query_reply};
 use crate::conn::{Conn, Endpoint, Identity, Incompatible};
-use crate::history::{HistoryMirror, HistoryUpdate};
+use crate::history::{Hashed, HistoryMirror, HistoryUpdate};
 use crate::protocol::*;
 
 const BACKOFF_START: Duration = Duration::from_millis(100);
@@ -530,6 +530,10 @@ pub enum Event {
         session_id: String,
         seq: u64,
         update: HistoryUpdate,
+        /// What the client's reader hashed of it ([`Hashed`]): the
+        /// transcript's mirror takes its hash from here, never hashing the
+        /// messages on the UI thread. `None` on an event made by hand.
+        hashed: Option<Hashed>,
     },
     /// Who owns input changed. `client` is this connection's id.
     InputOwner {
@@ -2148,7 +2152,10 @@ async fn session_loop(
         let me = attached.client;
         let mut owner = attached.input_owner;
         let mut generation = conn.welcome.generation;
-        let mut mirror = full.then(|| HistoryMirror::new(&attached.conversation.api_messages));
+        // Hashed here, off the UI thread: the transcript takes it.
+        let hashed = Hashed::of(&attached.conversation.api_messages);
+        attached.hashed = Some(hashed);
+        let mut mirror = full.then(|| HistoryMirror::hashed(hashed.len, hashed.hash));
         // Our resync query id: below the reserved range, random so another
         // client's `QueryResult` (broadcast) is never taken for ours.
         let query_id = crate::conn::random_pair().0 & (RESERVED_QUERY_ID_BASE - 1);
@@ -2322,8 +2329,8 @@ async fn session_loop(
                                 _ => Vec::new(),
                             };
                             drop(v);
-                            let update = m.update(messages);
-                            emit(&events, Event::History { attach_seq, session_id: esid, seq, update });
+                            let (update, hashed) = m.update_hashed(messages);
+                            emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: Some(hashed) });
                             continue;
                         }
                         if v.get("ev").and_then(Value::as_str) == Some("query_result")
@@ -2387,8 +2394,8 @@ async fn session_loop(
                             {
                                 match v.get_mut("value").map(Value::take) {
                                     Some(Value::Array(messages)) => {
-                                        let update = m.resynced(messages, trigger.as_ref());
-                                        emit(&events, Event::History { attach_seq, session_id: esid, seq, update });
+                                        let (update, hashed) = m.resynced_hashed(messages, trigger.as_ref());
+                                        emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: Some(hashed) });
                                     }
                                     other => emit_error(&events, Some(attach_seq), Error::Decode(DecodeError {
                                         kind: "query_result:messages".into(),
@@ -2431,8 +2438,8 @@ async fn session_loop(
                                     && !m.matches(digest)
                                 {
                                     if digest.messages_len == 0 {
-                                        m.reset(&[]);
-                                        emit(&events, Event::History { attach_seq, session_id: esid.clone(), seq, update: HistoryUpdate::Replace { messages: Vec::new() } });
+                                        let (update, hashed) = m.resynced_hashed(Vec::new(), None);
+                                        emit(&events, Event::History { attach_seq, session_id: esid.clone(), seq, update, hashed: Some(hashed) });
                                     } else {
                                         send_query = resync.is_none();
                                         resync = Some(Some(digest.clone()));

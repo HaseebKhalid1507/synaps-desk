@@ -49,7 +49,7 @@ fn replace(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
     let (seq, s) = attachment(cx, view);
     view.update(cx, |v, cx| {
         let update = synaps_client::HistoryUpdate::Replace { messages: h };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: s, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: s, seq: 0, update, hashed: None }], cx);
     });
     landed(cx, w, view);
     board(cx, w, view);

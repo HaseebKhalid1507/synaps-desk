@@ -934,7 +934,7 @@ fn a_job_paused_mid_fold_publishes_only_the_snapshot_it_ends_on(cx: &mut TestApp
         let base_len = v.model.lives[live].transcript.history_len();
         let messages = synaps_client::synthetic::history(30_000, 3);
         let update = synaps_client::HistoryUpdate::Append { base_len, messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed: None }], cx);
     });
     frame(cx);
     let (s0, p0) = at(cx);

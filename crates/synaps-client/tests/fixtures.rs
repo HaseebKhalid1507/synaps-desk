@@ -8,7 +8,7 @@
 //! `turn_events.ndjson` were recomputed. The first digest (seq 5) is the
 //! daemon's own and checks hash parity.
 
-use synaps_client::history::{HistoryMirror, HistoryUpdate, messages_hash};
+use synaps_client::history::{Hashed, HistoryMirror, HistoryUpdate, generations_here, hashed_here, messages_hash};
 use synaps_client::protocol::*;
 use synaps_client::transcript::{ItemKind, ToolStatus, Transcript, TranscriptError};
 
@@ -592,6 +592,47 @@ fn a_real_turn_through_the_mirror_appends_and_digests_match() {
         t.apply(&ev);
     }
     assert_eq!(appended, vec![(0, 1), (1, 2), (3, 1)]);
+    let mut fresh = Transcript::new();
+    fresh.load_attached(&attached("attached_history.json")).unwrap();
+    assert_eq!(texts(&t), texts(&fresh));
+}
+
+/// Shady #187's follow-up: with what the client's reader hashed handed
+/// over (an attach's `Attached::hashed`, each update's `Hashed`), a real
+/// turn is folded without hashing a byte (or a generation) on the
+/// transcript's thread, and the conversation check is as it was: each
+/// digest settles it; one that disagrees on the hash alone doesn't.
+#[test]
+fn a_real_turn_with_the_readers_hashes_hashes_nothing_here() {
+    let mut a = attached("attached_create.json");
+    let mut mirror = HistoryMirror::new(&a.conversation.api_messages);
+    a.hashed = Some(Hashed::of(&a.conversation.api_messages));
+    let mut t = Transcript::new();
+    let (before, gens) = (hashed_here(), generations_here());
+    t.load_attached(&a).unwrap();
+    let mut here = hashed_here() - before;
+    assert_eq!(generations_here(), gens, "its generation taken");
+    let mut digests = 0;
+    for (_, ev) in events("turn_events.ndjson") {
+        if let Some(messages) = history_of(&ev) {
+            let (up, hashed) = mirror.update_hashed(messages.clone());
+            let (before, gens) = (hashed_here(), generations_here());
+            t.apply_hashed(&up, Some(hashed)).unwrap();
+            here += hashed_here() - before;
+            assert_eq!(generations_here(), gens, "its first's generation taken");
+            continue;
+        }
+        t.apply(&ev);
+        if let SessionEvent::Conversation { digest } = &ev {
+            assert!(mirror.matches(digest));
+            assert!(t.history_settled(), "digest {} settles it", digest.messages_len);
+            digests += 1;
+        }
+    }
+    assert_eq!((here, digests > 0), (0, true), "nothing hashed here");
+    let off = ConversationDigest { messages_len: mirror.len(), messages_hash: mirror.hash() ^ 1, ..Default::default() };
+    t.apply(&SessionEvent::Conversation { digest: off });
+    assert!(!t.history_settled(), "a digest that disagrees on the hash");
     let mut fresh = Transcript::new();
     fresh.load_attached(&attached("attached_history.json")).unwrap();
     assert_eq!(texts(&t), texts(&fresh));

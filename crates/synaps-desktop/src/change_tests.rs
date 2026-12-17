@@ -392,7 +392,7 @@ fn a_card_gone_from_the_history_takes_no_change(cx: &mut TestAppContext) {
         let update = synaps_client::HistoryUpdate::Replace {
             messages: vec![json!({"role": "user", "content": "<context-summary>…</context-summary>"})],
         };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     play(cx, w, &view);
     assert!(!has(cx, w, format!("ask-change {row}")) && !has(cx, w, format!("ask-receipt {row}")), "gone");
@@ -742,7 +742,9 @@ fn a_change_keeps_its_way_through_a_gap_when_the_answer_it_changes_lands(cx: &mu
     let with_a = history_with(cx, &view, "toolu_d2", "cd2takn", &input, &[&a]);
     let (seq, sid) = attachment(cx, &view);
     let update = synaps_client::HistoryUpdate::Replace { messages: with_a.clone() };
-    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx));
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx)
+    });
     play(cx, w, &view);
     view.read_with(cx, |v, _| {
         let t = &v.model.lives[v.panes.cur.live].transcript;
@@ -1021,7 +1023,9 @@ fn a_chain_keeps_its_way_through_a_gap(cx: &mut TestAppContext) {
     let with_a = history_with(cx, &view, tool, id, &input, &[&a]);
     let (seq, sid) = attachment(cx, &view);
     let update = synaps_client::HistoryUpdate::Replace { messages: with_a };
-    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx));
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx)
+    });
     play(cx, w, &view);
     view.read_with(cx, |v, _| {
         let t = &v.model.lives[v.panes.cur.live].transcript;

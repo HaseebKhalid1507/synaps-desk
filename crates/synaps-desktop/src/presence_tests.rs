@@ -183,7 +183,7 @@ fn a_wait_card_arrives_once_after_its_attach() {
     assert_eq!(a.take().len(), 1);
     // What each event says.
     let ev = |v: Value| Event::session(4, "s", 0, decode_event(&v).unwrap(), Arc::new(v));
-    let hist = |update| Event::History { attach_seq: 4, session_id: "s".into(), seq: 0, update };
+    let hist = |update| Event::History { attach_seq: 4, session_id: "s".into(), seq: 0, update, hashed: None };
     assert_eq!(Look::of(&ev(json!({"ev": "idle"}))), Some((Look::Live, 4)));
     assert_eq!(Look::of(&hist(HistoryUpdate::Append { base_len: 2, messages: vec![] })), Some((Look::Live, 4)));
     assert_eq!(Look::of(&hist(HistoryUpdate::Replace { messages: vec![] })), Some((Look::Baseline, 4)), "a resync, /resume, compaction");
@@ -524,7 +524,13 @@ fn card_turn(seq: u64, sid: &str, base_len: usize, tool: &str, card: &str, input
             json!({"ev": "idle"}),
         ],
     );
-    out.push(Event::History { attach_seq: seq, session_id: sid.to_string(), seq: 0, update: HistoryUpdate::Append { base_len, messages } });
+    out.push(Event::History {
+        attach_seq: seq,
+        session_id: sid.to_string(),
+        seq: 0,
+        update: HistoryUpdate::Append { base_len, messages },
+        hashed: None,
+    });
     out
 }
 
@@ -755,7 +761,7 @@ fn a_card_dropped_and_brought_back_is_not_new(cx: &mut TestAppContext) {
     let (shown_n, _) = told(cx);
     assert_eq!(shown_n.len(), 1);
     let (seq, sid) = here(cx, &view);
-    let hist = |update| Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update };
+    let hist = |update| Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed: None };
     batch(cx, w, &view, vec![hist(HistoryUpdate::Replace { messages: base.clone() })]);
     assert!(view.read_with(cx, |v, _| v.model.presence.get(ASK_OPEN, "toolu_r1").is_none()), "dropped");
     assert!(told(cx).1.contains(&shown_n[0].tag.to_string()), "its notification taken down");
@@ -942,7 +948,7 @@ fn a_stale_notification_click_does_nothing(cx: &mut TestAppContext) {
     let reply = cards_spec::Reply::Answer(cards_spec::parse_answer(&doc, &json!({"choice": "Yes"})).unwrap());
     let answer = json!({"role": "user", "content": cards_spec::message::build(&CardId::parse("c7s1aaa").unwrap(), &doc, &reply)});
     let update = HistoryUpdate::Append { base_len, messages: vec![answer] };
-    batch(cx, w, &view, vec![Event::History { attach_seq: seq, session_id: sid, seq: 0, update }]);
+    batch(cx, w, &view, vec![Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }]);
     assert!(told(cx).1.contains(&tag1), "answered: taken down");
     show_tab(cx, w, &view, 0);
     let before = (shown(cx, &view), view.read_with(cx, |v, _| v.model.tabs.len()));
@@ -1254,7 +1260,7 @@ fn rebound_then_jump(cx: &mut TestAppContext, by_dot: bool) {
     let bound = |card: &str, q: &str| {
         let mut messages = base.clone();
         messages.extend(card_messages("toolu_r1", card, &wait_card(q)).0);
-        vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update: HistoryUpdate::Replace { messages } }]
+        vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update: HistoryUpdate::Replace { messages }, hashed: None }]
     };
     let key = |card: &str| Key { session: sid.clone(), tool_id: "toolu_r1".into(), card: CardId::parse(card).unwrap() };
     let waiting = |v: &AppView| v.model.presence.listed().map(Open::key).collect::<Vec<_>>();
@@ -1359,8 +1365,9 @@ fn a_time_alone_reorders_the_waiting_cards(cx: &mut TestAppContext) {
         h
     };
     let (seq, sid) = here(cx, &view);
-    let replace =
-        |messages| vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update: HistoryUpdate::Replace { messages } }];
+    let replace = |messages| {
+        vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update: HistoryUpdate::Replace { messages }, hashed: None }]
+    };
     let waits = |cx: &mut TestAppContext| {
         view.read_with(cx, |v, _| v.model.presence.listed().filter(|c| c.wait).map(|c| c.tool_id.clone()).collect::<Vec<_>>())
     };

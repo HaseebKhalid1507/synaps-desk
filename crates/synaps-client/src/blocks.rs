@@ -307,10 +307,17 @@ impl HistoryBlocks {
         }
     }
 
+    /// The history's first message's generation, worked out elsewhere
+    /// (the client's reader: [`crate::history::Hashed::first`]): its first
+    /// [`HistoryBlocks::message`] doesn't again.
+    pub fn first_is(&mut self, generation: block::Generation) {
+        self.generation = self.generation.or(Some(generation));
+    }
+
     /// History message `m`, its rows `rows` (the rows it pushed, in order).
     pub fn message(&mut self, m: &Value, rows: &[Item]) {
         if self.generation.is_none() {
-            self.generation = Some(block::Generation::of(m));
+            self.generation = crate::history::first_generation(std::slice::from_ref(m));
         }
         let role = m["role"].as_str();
         let open = self.open.take();

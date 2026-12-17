@@ -899,6 +899,9 @@ impl std::fmt::Debug for DocInput {
 pub(crate) struct DocJobs {
     next: u64,
     inputs: HashMap<u64, DocInput>,
+    /// Inputs taken by their jobs ([`Wire::doc_input`]) that haven't
+    /// landed: [`DOC_JOBS_MAX`] counts them with the queued.
+    running: usize,
     /// Queued since the work queue last heard: each with its scratch.
     fresh: Vec<(u64, usize)>,
 }
@@ -918,6 +921,12 @@ impl DocJobs {
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.inputs.len()
+    }
+
+    /// Inputs their jobs took that haven't landed (tests).
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        self.running
     }
 
     /// Bytes its queued inputs' sources own (tests).
@@ -1014,7 +1023,7 @@ impl Files {
             }
         }
         let scratch = if w.base64 { w.keep } else { 0 };
-        let charge = if jobs.inputs.len() < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
+        let charge = if jobs.inputs.len() + jobs.running < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
         let Some(charge) = charge else {
             // Its old text can't be checked against it: not its own.
             if w.expect.is_some()
@@ -2341,24 +2350,34 @@ impl Wire {
         self.work.cancel(|k| !matches!(k, FileJob::Doc(id) if !inputs.contains_key(id)));
     }
 
-    /// Document job `id`'s input, as it starts; `None`: no longer wanted.
+    /// Document job `id`'s input, as it starts (running till it lands,
+    /// [`Wire::doc_landed`]); `None`: no longer wanted.
     pub(crate) fn doc_input(&mut self, id: u64) -> Option<DocInput> {
-        self.doc_jobs.inputs.remove(&id)
+        let i = self.doc_jobs.inputs.remove(&id)?;
+        self.doc_jobs.running += 1;
+        Some(i)
     }
 
     /// Document job `id` refused by the work budget: not read, said so.
     pub(crate) fn doc_refused(&mut self, id: u64) {
         let Some(i) = self.doc_jobs.inputs.remove(&id) else { return };
         let r = Read { len: i.chip.len, unread: None, text: true, sum: 0, kept: None };
-        self.doc_landed(i, r, None, Some(Refused::NoRoom));
+        self.doc_ended(i, r, None, Some(Refused::NoRoom));
     }
 
-    /// A document's job landed (`back`: its source, when what was folded
-    /// again isn't what was held): what it read is its document's, what it
+    /// A document's job landed: its input, taken as it started
+    /// ([`Wire::doc_input`]), no longer running ([`Wire::doc_ended`]).
+    pub(crate) fn doc_landed(&mut self, i: DocInput, r: Read, back: Option<String>, refused: Option<Refused>) {
+        self.doc_jobs.running -= 1;
+        self.doc_ended(i, r, back, refused);
+    }
+
+    /// A document's job landed or refused (`back`: its source, when what
+    /// was folded again isn't what was held): what it read is its document's, what it
     /// held given back. One replaced (R187-04) or no longer here changes
     /// nothing: what it held for its text is the newest input's, if that
     /// one replaced it running, else given back.
-    pub(crate) fn doc_landed(&mut self, mut i: DocInput, r: Read, back: Option<String>, refused: Option<Refused>) {
+    fn doc_ended(&mut self, mut i: DocInput, r: Read, back: Option<String>, refused: Option<Refused>) {
         let found = self.files.get_mut(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage).and_then(|f| f.docs.get_mut(&i.key));
         let Some(d) = found.filter(|d| d.job == Some(i.id)) else {
             let next = self.doc_jobs.inputs.values_mut().find(|n| n.after == Some(i.id));

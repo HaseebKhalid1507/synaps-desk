@@ -1409,3 +1409,34 @@ fn the_document_queue_holds_at_most_its_max() {
     assert_eq!(o.wire.run_doc_jobs(), DOC_JOBS_MAX);
     assert_eq!((o.wire.work.held(), o.wire.store.waiting(), o.wire.doc_jobs.queued()), (0, 0, 0));
 }
+
+/// Shady #187 round 3: [`DOC_JOBS_MAX`] is inputs queued *or running*:
+/// with one job running, the queue takes one fewer; once it lands, one
+/// more is taken again.
+#[test]
+fn a_running_document_counts_toward_the_queues_max() {
+    use crate::wirefiles::{DOC_JOBS_MAX, Held};
+    use synaps_client::transcript::capture::Refused;
+    let mut o = OpenFiles::default();
+    o.attached(&mut attached("s0", "c0", &text_docs(&[String::from("x\n")], false), &[]));
+    let running = start_doc_job(&mut o);
+    let texts: Vec<String> = (0..DOC_JOBS_MAX).map(|_| String::from("a\n")).collect();
+    let h = text_docs(&texts, false);
+    let keys = doc_keys(&h);
+    o.attached(&mut attached("s1", "c1", &h, &[]));
+    assert_eq!((o.wire.doc_jobs.queued(), o.wire.doc_jobs.running()), (DOC_JOBS_MAX - 1, 1), "the running one counts");
+    let l1 = o.lineage("s1").unwrap();
+    assert!(o.wire.doc(&l1, &keys[DOC_JOBS_MAX - 2]).unwrap().reading());
+    assert_eq!(o.wire.doc(&l1, &keys[DOC_JOBS_MAX - 1]).unwrap().text, Held::Refused(Refused::NoRoom, 2), "past the max");
+    land_doc_job(&mut o, running);
+    assert_eq!((o.wire.doc_jobs.queued(), o.wire.doc_jobs.running()), (DOC_JOBS_MAX - 1, 0));
+    // Room for one: the next document's input is taken.
+    o.attached(&mut attached("s2", "c2", &text_docs(&[String::from("y\n"), String::from("z\n")], false), &[]));
+    assert_eq!(o.wire.doc_jobs.queued(), DOC_JOBS_MAX);
+    let l2 = o.lineage("s2").unwrap();
+    let k2 = doc_keys(&text_docs(&[String::from("y\n"), String::from("z\n")], false));
+    assert!(o.wire.doc(&l2, &k2[0]).unwrap().reading());
+    assert_eq!(o.wire.doc(&l2, &k2[1]).unwrap().text, Held::Refused(Refused::NoRoom, 2));
+    assert_eq!(o.wire.run_doc_jobs(), DOC_JOBS_MAX);
+    assert_eq!((o.wire.work.held(), o.wire.store.waiting(), o.wire.doc_jobs.queued(), o.wire.doc_jobs.running()), (0, 0, 0, 0));
+}

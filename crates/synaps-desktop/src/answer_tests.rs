@@ -231,7 +231,7 @@ pub(super) fn land(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<Ap
     view.update(cx, |v, cx| {
         let base_len = v.model.lives[v.panes.cur.live].transcript.history_len();
         let update = synaps_client::HistoryUpdate::Append { base_len, messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
     });
     cx.run_until_parked();
     settle(cx, w, 8);
@@ -732,7 +732,7 @@ fn resynced(cx: &mut TestAppContext, view: &Entity<AppView>, history_only: bool)
     let d = slot_digest(&messages, None);
     let update = synaps_client::HistoryUpdate::Replace { messages };
     view.update(cx, |v, cx| {
-        let mut batch = vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update }];
+        let mut batch = vec![synaps_client::Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed: None }];
         if !history_only {
             batch.push(synaps_client::Event::session(seq, sid, 0, decode_event(&d).unwrap(), Arc::new(d)));
         }

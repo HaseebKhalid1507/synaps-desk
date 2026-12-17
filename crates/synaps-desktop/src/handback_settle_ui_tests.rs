@@ -77,7 +77,10 @@ fn lands_before_the_board(cx: &mut TestAppContext, view: &Entity<AppView>, messa
     view.update(cx, |v, cx| {
         let base_len = v.model.lives[v.panes.cur.live].transcript.history_len();
         let update = synaps_client::HistoryUpdate::Append { base_len, messages };
-        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: session.clone(), seq: 0, update }], cx);
+        v.apply_batch(
+            vec![synaps_client::Event::History { attach_seq: seq, session_id: session.clone(), seq: 0, update, hashed: None }],
+            cx,
+        );
         for _ in 0..frames {
             v.sync_drafts(cx);
         }

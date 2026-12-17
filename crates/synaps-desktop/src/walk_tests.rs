@@ -2658,7 +2658,7 @@ fn a_past_revision_never_draws_another_historys_body(cx: &mut TestAppContext) {
     messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w0", "content": block_receipt(&put)}]}));
     let epoch = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.blocks_epoch());
     let update = synaps_client::HistoryUpdate::Replace { messages };
-    frame(cx, vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }]);
+    frame(cx, vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }]);
     assert_ne!(view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.blocks_epoch()), epoch, "another history");
     assert!(rev_open(cx, &view), "r1 still in view");
     assert_eq!(body(cx), Some("loading"), "another history: never the old one's r1");
@@ -2762,7 +2762,9 @@ fn every_compaction_replaces_the_archive_an_empty_predecessor_too(cx: &mut TestA
     // The successor's history: no block call, no board.
     let (seq, sid) = attachment(cx, &view);
     let update = synaps_client::HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "after the compaction"})] };
-    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx));
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx)
+    });
     cx.run_until_parked();
     wait(cx, w, &view, 300);
     assert!(view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.drawn().is_none()), "no board");
@@ -3086,6 +3088,7 @@ fn compaction_onto(cx: &mut TestAppContext, view: &Entity<AppView>, journal: &st
             session_id: sid,
             seq: 0,
             update: synaps_client::HistoryUpdate::Replace { messages: successor },
+            hashed: None,
         },
     ]
 }
@@ -3094,7 +3097,9 @@ fn compaction_onto(cx: &mut TestAppContext, view: &Entity<AppView>, journal: &st
 fn history_now(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, messages: Vec<Value>) {
     let (seq, sid) = attachment(cx, view);
     let update = synaps_client::HistoryUpdate::Replace { messages };
-    view.update(cx, |v, cx| v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx));
+    view.update(cx, |v, cx| {
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx)
+    });
     cx.run_until_parked();
     wait(cx, w, view, 300);
 }
