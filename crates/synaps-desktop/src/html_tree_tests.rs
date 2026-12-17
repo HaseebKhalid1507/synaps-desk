@@ -976,6 +976,9 @@ fn the_parse_holds_within_its_reservation() {
         // Runs: interrupted in table text up to the cap; one run of a
         // megabyte copied across pieces; a long name and value held.
         ("interrupted table text", format!("<table>{}", "x<1 ".repeat(HTML_RUNS_MAX))),
+        // A run split as a column group ends (Shady, #193): at the cap,
+        // one pending entry more than its runs.
+        ("a column group's run, split", column_group_runs(HTML_RUNS_MAX)),
         ("one run across pieces", mib("x\n", "<table>")),
         ("references", mib("&nGt;", "<table>")),
         ("a long tag name", format!("<{}", "n".repeat(RENDER_MAX - 16))),
@@ -1309,6 +1312,31 @@ fn a_run_of_table_text_is_one_entry() {
     assert_eq!(parse("<table>a<1 b").runs, 2);
     assert_eq!(parse("<table>a<!doctype x>b<!doctype x>c").runs, 3);
     assert_eq!(parse("<table>a<!---->b<td>c").runs, 1);
+}
+
+/// `k` runs of table text after a column group: the first, `x y`, ends it
+/// and is split (html5ever's `InColumnGroup` takes its first
+/// non-whitespace segment, `x`, then queues the rest), so pending table
+/// text holds k + 1 entries; doctypes end the others.
+fn column_group_runs(k: usize) -> String {
+    format!("<table><colgroup>x y{}", "<!doctype a>z".repeat(k - 1))
+}
+
+/// A column group's split run is one run to the gate, and its two pending
+/// entries are the one over the runs the reservation's table term allows
+/// (Shady, #193: ≤ R + 1, its 3·R slots as the vector doubles); at the cap
+/// the parse holds within its reservation (`the_parse_holds_within_its_reservation`)
+/// and its text is fostered as RcDom's.
+#[test]
+fn a_column_groups_run_is_split_once() {
+    let a = parse(&column_group_runs(HTML_RUNS_MAX));
+    assert_eq!((a.over(), a.runs), (None, HTML_RUNS_MAX));
+    let a = parse(&column_group_runs(HTML_RUNS_MAX + 1));
+    assert_eq!(a.over(), Some(Over::Runs(HTML_RUNS_MAX + 1)));
+    let text = "<table><colgroup>x y<!doctype a>z</table>";
+    let a = parse(text);
+    assert_eq!((a.over(), a.runs), (None, 2));
+    assert_eq!(dump(&a, true), dump_dom(&oracle(text, Feed::Whole).dom.document));
 }
 
 /// Runs since the last tag or comment are capped at their last: the gate

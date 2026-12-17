@@ -103,13 +103,35 @@ pub fn convert(a: &Arena) -> Result<String, Refused> {
 /// kind and nesting, a leaf's text as it should read back with its inline
 /// kinds (the round-trip gate's side of the comparison).
 pub(crate) fn convert_with(a: &Arena, model: bool) -> Result<(String, Vec<String>), Refused> {
-    if let Some(o) = a.over() {
+    run(&mut Conv::new(a, model))
+}
+
+fn run(c: &mut Conv) -> Result<(String, Vec<String>), Refused> {
+    if let Some(o) = c.a.over() {
         return Err(Refused::Over(o));
     }
-    let mut c = Conv { a, w: Writer::new(model), lead: Line::new(Mode::Flow, model), cell: None, strong: 0, em: 0, link: false, flat: 0 };
     c.walk(0).and_then(|()| c.end_leaf()).map_err(|Long| Refused::Long)?;
-    let model = c.w.model.take().unwrap_or_default();
-    Ok((c.w.out, model))
+    #[cfg(test)]
+    c.observe();
+    Ok((std::mem::take(&mut c.w.out), c.w.model.take().unwrap_or_default()))
+}
+
+/// What a conversion did, for the tests: the most walks under way at once,
+/// and the most the output, the held cells and the lines came to after a
+/// step.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Probe {
+    pub walks: usize,
+    pub most: usize,
+}
+
+/// [`convert`], and its [`Probe`].
+#[cfg(test)]
+pub(crate) fn probe(a: &Arena) -> (Result<String, Refused>, Probe) {
+    let mut c = Conv::new(a, false);
+    let out = run(&mut c).map(|(md, _)| md);
+    (out, c.probe)
 }
 
 // ── what an element is ─────────────────────────────────────────────
@@ -1025,9 +1047,36 @@ struct Conv<'a> {
     /// Inside a heading, link, emphasis or bold line: a block is a space,
     /// not a paragraph boundary.
     flat: u32,
+    #[cfg(test)]
+    probe: Probe,
+    #[cfg(test)]
+    walking: usize,
 }
 
-impl Conv<'_> {
+impl<'a> Conv<'a> {
+    fn new(a: &'a Arena, model: bool) -> Self {
+        Conv {
+            a,
+            w: Writer::new(model),
+            lead: Line::new(Mode::Flow, model),
+            cell: None,
+            strong: 0,
+            em: 0,
+            link: false,
+            flat: 0,
+            #[cfg(test)]
+            probe: Probe::default(),
+            #[cfg(test)]
+            walking: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn observe(&mut self) {
+        let total = self.w.out.len() + self.w.held + self.lead.text.len() + self.cell.as_ref().map_or(0, |c| c.text.len());
+        self.probe.most = self.probe.most.max(total);
+    }
+
     fn line(&mut self) -> &mut Line {
         match &mut self.cell {
             Some(c) => c,
@@ -1055,6 +1104,11 @@ impl Conv<'_> {
     /// `root`'s children, walked: blocks and leaves into the writer (or,
     /// in a cell, everything into its line).
     fn walk(&mut self, root: u32) -> Result<(), Long> {
+        #[cfg(test)]
+        {
+            self.walking += 1;
+            self.probe.walks = self.probe.walks.max(self.walking);
+        }
         let a = self.a;
         let mut stack: Vec<Frame> = self.children(root).map(Frame::Enter).collect();
         stack.reverse();
@@ -1067,12 +1121,18 @@ impl Conv<'_> {
                             // escaped (whitespace runs only shrink).
                             self.room(t.len() + t.bytes().filter(u8::is_ascii_punctuation).count())?;
                             self.line().text(t);
+                            #[cfg(test)]
+                            self.observe();
                             continue;
                         }
                         Data::Element(e) => self.enter(id, e)?,
                         _ => None,
                     };
-                    let Some(undo) = undo else { continue };
+                    let Some(undo) = undo else {
+                        #[cfg(test)]
+                        self.observe();
+                        continue;
+                    };
                     stack.push(Frame::Exit(id, undo));
                     let at = stack.len();
                     stack.extend(self.children(id).map(Frame::Enter));
@@ -1080,6 +1140,12 @@ impl Conv<'_> {
                 }
                 Frame::Exit(id, undo) => self.exit(id, undo)?,
             }
+            #[cfg(test)]
+            self.observe();
+        }
+        #[cfg(test)]
+        {
+            self.walking -= 1;
         }
         Ok(())
     }

@@ -149,6 +149,15 @@ fn each_rule_as_written() {
         ("<b>a</b><i>b</i>", "**a**b\n"),
         ("<b></b>x<i> </i>", "x\n"),
         ("<em>a</em> <i>b</i>", "*a* *b*\n"),
+        ("<p><b>a</b> <b>c</b> <i>d</i> <i>e</i></p>", "**a** **c** *d* *e*\n"),
+        ("a<b><i>x</i></b>b", "a***x***b\n"),
+        ("<b><i>x.</i></b>b", "x\\.b\n"),
+        // A neighbour the parser might class either way counts as each: a
+        // symbol as punctuation or not, a Unicode space as a space too.
+        ("<p>a<b>€x</b></p>", "a€x\n"),
+        ("<b>x€</b>", "**x€**\n"),
+        ("<p>a<b>éx</b></p>", "a**éx**\n"),
+        ("<b>\u{a0}x</b>", "\u{a0}x\n"),
         // Code.
         ("<code>a`b</code>", "`` a`b ``\n"),
         ("<p>x<kbd>Ctrl</kbd>y</p>", "x` Ctrl `y\n"),
@@ -160,6 +169,7 @@ fn each_rule_as_written() {
         ("<b><code>a</code></b><code>b</code>", "**` a `** ` b `\n"),
         ("<code>a</code><b><code>b</code></b>", "` a ` **` b `**\n"),
         ("x<i><code>a</code></i><code>b</code>y", "x` a ` ` b `y\n"),
+        ("<code>a<br>b</code>", "` a b `\n"),
         // Links and images.
         ("<a href=\"http://x/(y)\">t</a>", "[t](http\\:\\/\\/x\\/\\(y\\))\n"),
         ("<a href=\"a b\">t</a>", "[t](<a b>)\n"),
@@ -167,6 +177,11 @@ fn each_rule_as_written() {
         ("<a href=\"x\"></a>", "[x](x)\n"),
         ("<a href=\" \tx\ny \">t</a>", "[t](xy)\n"),
         ("<a href=\"Details  OPEN\">t</a>", "t\n"),
+        ("<a href=\"details x\">t</a>", "[t](<details x>)\n"),
+        ("<a href=\"x open\">t</a>", "[t](<x open>)\n"),
+        ("<a href=\"details open x\">t</a>", "[t](<details open x>)\n"),
+        ("<a href=details>t</a>", "[t](details)\n"),
+        ("<p><a href=x>a</a></p><p>b</p>", "[a](x)\n\nb\n"),
         ("<a href=\"a&#1;b\">t</a>", "t\n"),
         ("<a>t</a>", "t\n"),
         ("<a href=x>a<a href=y>b</a></a>", "[a](x)[b](y)\n"),
@@ -182,6 +197,8 @@ fn each_rule_as_written() {
         ("<h1>a<br>b</h1>", "# a b\n"),
         // Headings and rules.
         ("<h2>a</h2>", "## a\n"),
+        ("<h4>a</h4><h5>b</h5><h6>c</h6>", "#### a\n\n##### b\n\n###### c\n"),
+        ("<h1>a</h1><p>b</p><p>c</p>", "# a\n\nb\n\nc\n"),
         ("<h3></h3>", "###\n"),
         ("<h1>a<p>b</p></h1>", "# a b\n"),
         ("<hr>", "***\n"),
@@ -206,11 +223,19 @@ fn each_rule_as_written() {
         ("<pre><code class=\"language-rust\">fn x() {\n  `a`\n}</code></pre>", "```rust\nfn x() {\n  `a`\n}\n```\n"),
         ("<pre>```\nx  \n</pre>", "````\n```\nx  \n````\n"),
         ("<pre></pre>", "```\n```\n"),
+        ("<pre>a<br>b</pre>", "```\na\nb\n```\n"),
+        ("<pre> <code class=\"language-rust\">x</code></pre>", "```rust\n x\n```\n"),
+        ("<pre>a<code class=\"language-rust\">x</code></pre>", "```\nax\n```\n"),
         ("<pre><code class=\"language-a`b x\">y</code></pre>", "```\ny\n```\n"),
         ("<ul><li><pre>a\n\nb</pre></li></ul>", "- ```\n  a\n\n  b\n  ```\n"),
         // Tables.
         ("<table><tr><th>a</th><th align=right>b</th></tr><tr><td>1</td></tr></table>", "| a | b |\n| --- | ---: |\n| 1 |  |\n"),
         ("<table><tr><td align=center>x</td></tr></table>", "|  |\n| :---: |\n| x |\n"),
+        (
+            "<table><tr><td align=left>a<td align=center>b<td align=right>c<td align=x>d</table>",
+            "|  |  |  |  |\n| :--- | :---: | ---: | --- |\n| a | b | c | d |\n",
+        ),
+        ("<table><tr><td>a</td></tr></table><p>b</p><p>c</p>", "|  |\n| --- |\n| a |\n\nb\n\nc\n"),
         ("<table><caption>c</caption><tr><td>x<br>y<p>z</p></td></tr></table>", "c\n\n|  |\n| --- |\n| x y z |\n"),
         (
             "<table><tr><td><code>a|b</code></td><td><code>a\\|b</code></td></tr></table>",
@@ -224,6 +249,7 @@ fn each_rule_as_written() {
         ("<p><u>a</u><sub>b</sub><sup>c</sup><mark>d</mark><span style=color:red>e</span></p>", "abcde\n"),
         ("<details><summary>s</summary>t</details>", "**s**\n\nt\n"),
         ("<dl><dt>a</dt><dd>b</dd></dl>", "**a**\n\nb\n"),
+        ("<dl><dt>a</dt></dl><p>b</p><p><b>c</b></p>", "**a**\n\nb\n\n**c**\n"),
     ];
     let mut bad = Vec::new();
     for (html, want) in cases {
@@ -605,23 +631,143 @@ fn the_corpus_converts() {
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n\n"));
 }
 
+/// The most of `unit` after `head` the arena takes (a table's implied
+/// `tbody` is a level more than its tags), then `x`: the HTML and its tree.
+fn deepest(head: &str, unit: &str) -> (String, Arena) {
+    let (html, a) = (1..crate::html_tree::HTML_DEPTH_MAX)
+        .rev()
+        .map(|n| format!("{head}{}x", unit.repeat(n)))
+        .map(|html| {
+            let a = parse(&html);
+            (html, a)
+        })
+        .find(|(_, a)| a.over().is_none())
+        .expect(unit);
+    assert!(a.live().depth > crate::html_tree::HTML_DEPTH_MAX - 8, "{unit}: {}", a.live().depth);
+    (html, a)
+}
+
 /// No recursion: the deepest trees the arena builds, of each container,
-/// convert (P0 may then refuse them as too deep for it).
+/// convert in one walk (P0 may then refuse them as too deep for it).
 #[test]
 fn the_deepest_trees_convert() {
-    for (head, unit) in
-        [("", "<div>"), ("", "<blockquote>"), ("", "<ul><li>"), ("", "<b><i>"), ("", "<table><tr><td>"), ("<a href=x>", "<span>")]
-    {
-        // The most units the arena takes (a table's implied `tbody` is a
-        // level more than its tags).
-        let a = (1..crate::html_tree::HTML_DEPTH_MAX)
-            .rev()
-            .map(|n| parse(&format!("{head}{}x", unit.repeat(n))))
-            .find(|a| a.over().is_none())
-            .expect(unit);
-        assert!(a.live().depth > crate::html_tree::HTML_DEPTH_MAX - 8, "{unit}: {}", a.live().depth);
-        let out = convert(&a).expect(unit);
+    for (head, unit) in [
+        ("", "<div>"),
+        ("", "<blockquote>"),
+        ("", "<ul><li>"),
+        ("", "<b><i>"),
+        ("", "<table><tr><td>"),
+        ("", "<table><caption>"),
+        ("<a href=x>", "<span>"),
+    ] {
+        let (out, p) = probe(&deepest(head, unit).1);
+        let out = out.expect(unit);
         assert!(out.contains('x'), "{unit}: {out:?}");
+        assert_eq!(p.walks, 1, "{unit}");
+    }
+}
+
+/// No recursion (Shady, #194 R1): a table's captions, rows and cells are
+/// frames of the one walk. A caption takes a table as its content
+/// (html5ever's `InCaption` sends it through `InBody`), so tables nest
+/// through captions to the depth cap, with rows around them and cells
+/// holding tables of their own: each converts in one walk, captions before
+/// rows, reads back as meant and holds within the reservation.
+#[test]
+fn tables_are_frames_of_the_one_walk() {
+    crate::heap::mine();
+    for unit in [
+        "<table><caption>",
+        "<table><tr><td>a</td></tr><caption>",
+        "<table><caption>c</caption><tr><th>h<td>a<table><tr><td>b</table></table><table><caption>",
+        "<table><caption><table><tr><td>",
+    ] {
+        let (html, a) = deepest("", unit);
+        let ((out, p), held) = crate::heap::rise_strict(|| probe(&a));
+        let out = out.expect(unit);
+        assert!(out.contains('x'), "{unit}: {out:?}");
+        assert_eq!(p.walks, 1, "{unit}");
+        round_trip(&html).unwrap_or_else(|e| panic!("{unit}: {e}"));
+        eprintln!("{unit}: {held} B held of {}", reserve());
+        assert!(held >= 0 && held as usize <= reserve(), "{unit}: {held} B held");
+    }
+    // Captions before rows, wherever they are: the rows' cells held until
+    // the table's end.
+    for (html, want) in [
+        ("<table><tr><td>a</td></tr><caption>c</caption></table>", "c\n\n|  |\n| --- |\n| a |\n"),
+        (
+            "<table><caption>c<table><caption>d</caption><tr><td>e</table></caption><tr><td>a</table>",
+            "c\n\nd\n\n|  |\n| --- |\n| e |\n\n|  |\n| --- |\n| a |\n",
+        ),
+    ] {
+        assert_eq!(md(html), want, "{html}");
+        round_trip(html).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Code spans are admitted whole (Shady, #194 R2): a span's room (what
+/// waits before it, its fences and padding, its `\|`s; joined to the span
+/// before it, the two as one) is checked before its line grows. At the
+/// bound it is written; one byte over, refused, the lines still within it.
+#[test]
+fn code_spans_are_admitted_whole() {
+    let m = HTML_MD_MAX;
+    let ticks = |k: usize| "`".repeat(k);
+    let pipes = |k: usize| "|".repeat(k);
+    // v backticks: fences of v + 1 each, a space inside each, a newline.
+    let v = (m - 5) / 3;
+    assert_eq!(3 * v + 5, m);
+    // p pipes in a cell, each `\|`: `|  |`, `| --- |`, `| ` 2·p + 4 ` |`.
+    let p = (m - 22) / 2;
+    assert_eq!(2 * p + 22, m);
+    let mut cases = Vec::new();
+    for (over, n) in [(false, 0), (true, 1)] {
+        cases.push((format!("<p><code>{}</code>", ticks(v + n)), over));
+        cases.push((format!("<p><code>{}</code><code>{}</code>", ticks(1000), ticks(v - 1000 + n)), over));
+        cases.push((format!("<p><b>a</b> <code>{}</code>", ticks(v - 2 + n)), over));
+        cases.push((format!("<table><tr><td><code>{}</code>", pipes(p + n)), over));
+    }
+    // Far over: written whole, these would leave a line half again the
+    // bound.
+    cases.push((format!("<p><code>{}</code>", ticks(m * 9 / 20)), true));
+    cases.push((format!("<p><code>{0}</code><code>{0}</code>", ticks(m * 2 / 11)), true));
+    cases.push((format!("<p><i>a</i><code>{}</code>", ticks(m * 9 / 20)), true));
+    for (html, over) in &cases {
+        let a = parse(html);
+        let (out, probe) = probe(&a);
+        let name = &html[..html.len().min(40)];
+        assert_eq!(out.as_ref().err(), over.then_some(&Refused::Long), "{name}");
+        if let Ok(out) = &out {
+            assert_eq!(out.len(), m, "{name}");
+        }
+        assert!(probe.most <= m + 4 * a.nodes.len(), "{name}: {} > {m}", probe.most);
+    }
+}
+
+/// A value over its room is refused before it is copied (Shady, #194 R2):
+/// refusing it, a conversion holds no more than what it admitted (a code
+/// span's value, gathered to size to be measured as a span; a table's
+/// cells as they came, while they fit) and a few blocks.
+#[test]
+fn values_over_their_room_are_not_copied() {
+    crate::heap::mine();
+    let m = HTML_MD_MAX;
+    let cell = format!("<td>{}", "x".repeat(m / 8));
+    for (name, html, admitted) in [
+        ("a code span's fences", format!("<p><code>{}</code>", "`".repeat(m * 9 / 20)), m * 9 / 20),
+        ("a code span's value", format!("<p><code>{}</code>", "x".repeat(m + 1)), 0),
+        ("a pre's text", format!("<pre>{}</pre>", "x".repeat(m + 1)), 0),
+        ("an href", format!("<a href=\"{}\">t</a>", "x".repeat(m + 1)), 0),
+        ("an image's alt and src", format!("<img src=\"{0}\" alt=\"{0}\">", "x".repeat(m / 2 + 1)), 0),
+        // Seven cells fit (fifteen are there), each held made to size; the
+        // line each was written in, and its render, at most twice one.
+        ("a table's cells", format!("<table><tr>{}", cell.repeat(15)), m + m / 4),
+    ] {
+        let a = parse(&html);
+        let ((out, _), held) = crate::heap::rise_strict(|| probe(&a));
+        assert_eq!(out, Err(Refused::Long), "{name}");
+        eprintln!("{name}: {held} B held");
+        assert!(held >= 0 && held as usize <= admitted + (16 << 10), "{name}: {held} B held, {admitted} admitted");
     }
 }
 
@@ -651,15 +797,30 @@ fn the_conversion_holds_within_its_reservation() {
         ("an href over", format!("<a href=\"{}\">t</a>", "x".repeat(HTML_MD_MAX))),
         // A line of touching runs, settled over passes.
         ("touching clusters", format!("<p>{}", "<b>a<i>b</i></b><i><b>c</b></i>".repeat(n / 8))),
+        // Code spans at the bound: fences, joined, pipes in a cell.
+        ("a code span at the bound", format!("<p><code>{}</code>", "`".repeat((HTML_MD_MAX - 5) / 3))),
+        ("joined code spans", format!("<p><code>{0}</code><code>{0}</code>", "`".repeat(HTML_MD_MAX / 7))),
+        ("code spans joined in turn", format!("<p>{}", "<code>`</code>".repeat(n / 2))),
+        ("pipes in a cell", format!("<table><tr><td><code>{}</code>", "|".repeat((HTML_MD_MAX - 22) / 2))),
+        ("a pre at the bound", format!("<pre>{}</pre>", "x".repeat(HTML_MD_MAX - 10))),
+        // Tables nested through captions, deepest and side by side.
+        ("captions", deepest("", "<table><caption>").0),
+        ("captions side by side", format!("{}x{}", "<table><caption>".repeat(60), "</caption></table>".repeat(60)).repeat(n / 122)),
+        ("cells around captions", deepest("", "<table><tr><td>a</td></tr><caption>").0),
     ];
     let mut bad = Vec::new();
     for (name, html) in &inputs {
         let a = parse(html);
         assert_eq!(a.over(), None, "{name}");
-        let (out, held) = crate::heap::rise_strict(|| convert(&a));
-        eprintln!("{name}: {held} B held of {} ({:?})", reserve(), out.as_ref().map(String::len));
+        let ((out, p), held) = crate::heap::rise_strict(|| probe(&a));
+        eprintln!("{name}: {held} B held of {}, lines {} ({:?})", reserve(), p.most, out.as_ref().map(String::len));
         if held < 0 || held as usize > reserve() {
             bad.push(format!("{name}: {held} > {}", reserve()));
+        }
+        // The output, held cells and lines: within the bound but for a few
+        // bytes a node.
+        if p.most > HTML_MD_MAX + 4 * a.nodes.len() {
+            bad.push(format!("{name}: lines {} > {} + 4·{}", p.most, HTML_MD_MAX, a.nodes.len()));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
@@ -686,4 +847,9 @@ fn each_phase_fits_the_work_budget() {
     for (phase, b) in [("tree and conversion", one), ("assessment", two), ("parse", three)] {
         assert!(b <= budget, "{phase}: {b} > {budget}");
     }
+    // The reservation as derived (DESIGN §7.2 *Memory*, the converter's).
+    assert_eq!(reserve(), RESERVE);
 }
+
+/// [`reserve`] on a 64-bit target (DESIGN §7.2).
+const RESERVE: usize = 11_068_208;
