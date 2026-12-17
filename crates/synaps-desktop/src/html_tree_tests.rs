@@ -321,7 +321,10 @@ fn differ(name: &str, text: &str, feed: Feed, found: &mut Found) -> Result<(), S
                 let i = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
                 return Err(format!("{name} {feed:?}: line {i}: {:?} vs RcDom {:?}", a.get(i), b.get(i)));
             }
-            if full.charges != o.charges {
+            // Errors: the builder reports some per character token, and the
+            // gate forwards a run as one, so no more than RcDom's.
+            let no_errors = |c: Charges| Charges { errors: 0, ..c };
+            if no_errors(full.charges) != no_errors(o.charges) || full.charges.errors > o.charges.errors {
                 return Err(format!("{name} {feed:?}: charged {:?}, RcDom's {:?}", full.charges, o.charges));
             }
             if full.live() != live || desk.live() != live {
@@ -339,7 +342,7 @@ fn differ(name: &str, text: &str, feed: Feed, found: &mut Found) -> Result<(), S
                 Over::Nodes => o.charges.nodes > HTML_NODES_MAX,
                 Over::Attrs => o.charges.attrs > HTML_ATTRS_MAX,
                 Over::Depth => live.depth > HTML_DEPTH_MAX,
-                Over::TagAttrs(_) | Over::Cmp | Over::Pending(_) | Over::Large(_) => true,
+                Over::TagAttrs(_) | Over::Cmp | Over::Pending(_) | Over::Runs(_) | Over::Nul | Over::Large(_) => true,
                 Over::Broken => return Err(format!("{name} {feed:?}: a call RcDom would panic on")),
             };
             if past {
@@ -420,6 +423,24 @@ fn shapes() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
         ("attributes", "<div ", "a=1 ", ">"),
         ("bodies", "", "<body a=1 b=2>", ""),
         ("text", "", "words and words ", ""),
+        // Runs (the gate holds characters and forwards each run as one):
+        // ended by an error, a doctype or a tag, in table text and out.
+        ("table-lines", "<table>", "x\n", ""),
+        ("table-spaces", "<table><tr>", "\n  ", "<td>"),
+        ("table-errors", "<table>", "x<1 ", ""),
+        ("table-doctypes", "<table>", "x<!doctype a>", ""),
+        ("table-references", "<table>", "x&amp;&nGt;&nosuch;\n", ""),
+        ("table-comments", "<table>", " x<!--c--> ", ""),
+        ("pre-lines", "<pre>", "\n<1x\n", "</pre>"),
+        ("pre-first", "", "<pre>\nx", ""),
+        ("pre-error-first", "", "<pre>&nosuch;\nx", ""),
+        ("textarea-first", "", "<textarea>\n&lt;\n</textarea>", ""),
+        ("listing-first", "", "<listing>\n\nx</listing>", ""),
+        ("rawtext-runs", "<style>", "a<1\n</x>", "</style>"),
+        ("script-runs", "<script>", "a<!--<script>\n", ""),
+        ("plaintext-runs", "<plaintext>", "a<b>\n&amp;", ""),
+        ("cdata-reconstructed", "<svg><foreignObject>", "<p><b></p>x<![CDATA[y]]>", ""),
+        ("cdata-implied", "", "x<svg><![CDATA[y]]></svg>", ""),
         ("aa-chain", "", "<a><b><p></a>", "x"),
         ("markers", "<b>", "<td><b></b>", ""),
         ("fosters", "<table>", "<b>x", ""),
@@ -468,6 +489,9 @@ fn reproducers(n: usize) -> Vec<(String, String)> {
     out.push(("S1".into(), s1(HTML_TAG_ATTRS_MAX, n.min(200))));
     out.push(("S1 small".into(), s1(8, n.min(200))));
     out.push(("div-span family".into(), "<div></span>".repeat(n)));
+    // The CDATA question after held text: a reconstruction makes the
+    // current node `b`, not `foreignObject` (Shady, #189 round 2).
+    out.push(("cdata after a reconstruction".into(), format!("<svg><foreignObject><p><b></p>x<![CDATA[{divs}]]>")));
     out.push(("span-div family".into(), "<span></div>".repeat(n)));
     out
 }
@@ -611,6 +635,13 @@ fn the_tree_is_rcdoms_on_random_soup() {
         "<code class=rust>",
         "<b c=1>",
         "\n",
+        "<pre>",
+        "<listing>",
+        "x<1",
+        "&nosuch;",
+        "&nGt;",
+        "<!doctype a>",
+        "  ",
     ];
     let mut seed: u64 = 0x5eed;
     let mut next = |m: u64| {
@@ -902,14 +933,17 @@ fn the_gate_forwards_the_cdata_question() {
     assert!(dump(&a, false).iter().any(|l| l.ends_with("\"a>b<div>\"")), "{:#?}", dump(&a, false));
 }
 
-/// Allocator witnesses (DESIGN §7.2 *Memory*): the parse's peak stays
-/// within its reservation at each cap, at all together, and in poisoned
-/// runs with the largest tails.
+/// Allocator witnesses (DESIGN §7.2 *Memory*): the parse's peak, counted
+/// strictly (each block as the system holds it, each reallocation a copy:
+/// `heap::rise_strict`), stays within its reservation at each cap, at all
+/// together, and in poisoned runs with the largest tails.
 #[test]
 fn the_parse_holds_within_its_reservation() {
     crate::heap::mine();
     let mib = |unit: &str, before: &str| format!("{before}{}", unit.repeat((RENDER_MAX - before.len() - 16) / unit.len()));
     let attrs = |k: usize, v: &str| (0..k).map(|i| format!(" a{i}={v}")).collect::<String>();
+    // Names html5ever doesn't know, 8 bytes or more: each interned.
+    let long = |k: usize, at: usize| (0..k).map(|i| format!(" n{:07}={i}", at + i)).collect::<String>();
     let inputs: Vec<(&str, String)> = vec![
         ("nodes", "<p>x".repeat((HTML_NODES_MAX - 3) / 2)),
         ("depth", format!("{}x", "<div>".repeat(125))),
@@ -933,11 +967,24 @@ fn the_parse_holds_within_its_reservation() {
         ("a long comment", format!("<!--{}-->", "c".repeat(RENDER_MAX - 16))),
         ("one-letter attributes", format!("<a{}>", " b".repeat(12_000))),
         ("nul text", mib("\0", "")),
+        // Interned names to the attribute cap, held ones, elements'.
+        ("interned names", (0..2_000).map(|t| format!("<br{}>", long(16, 16 * t))).collect()),
+        ("interned names held", format!("<a{}", long(PENDING_MAX, 0))),
+        ("interned elements", (0..HTML_NODES_MAX).map(|i| format!("<x{i:07}></x{i:07}>")).collect()),
+        // Merges at the cap: `html` and `body` gathering every name.
+        ("merges", (0..400).map(|t| format!("<html{}><body{}>", long(40, 80 * t), long(40, 80 * t + 40))).collect()),
+        // Runs: interrupted in table text up to the cap; one run of a
+        // megabyte copied across pieces; a long name and value held.
+        ("interrupted table text", format!("<table>{}", "x<1 ".repeat(HTML_RUNS_MAX))),
+        ("one run across pieces", mib("x\n", "<table>")),
+        ("references", mib("&nGt;", "<table>")),
+        ("a long tag name", format!("<{}", "n".repeat(RENDER_MAX - 16))),
+        ("a long attribute name", format!("<a {}", "n".repeat(RENDER_MAX - 16))),
     ];
     let mut bad = Vec::new();
     for (name, text) in &inputs {
         assert!(text.len() <= RENDER_MAX, "{name}: {}", text.len());
-        let (a, held) = crate::heap::rise(|| parse(text));
+        let (a, held) = crate::heap::rise_strict(|| parse(text));
         let r = reserve(text.len());
         eprintln!(
             "{name}: {} B source, {held} B held of {r} reserved ({:.0}%), {:?} {:?}",
@@ -1100,25 +1147,29 @@ fn the_comparison_cap_is_exact() {
     let tag = || html5ever::tokenizer::Tag { kind: TagKind::StartTag, name: local_name!("b"), self_closing: false, attrs: vec![] };
     for (before, ok) in [(HTML_CMP_MAX - 4, true), (HTML_CMP_MAX - 3, false), (HTML_CMP_MAX + 1, false)] {
         let (_, tb_opts) = opts();
-        let mut g = Gate { tb: TreeBuilder::new(Arena::new(false), tb_opts), made: false };
-        g.tb.sink.cmp = before;
+        let mut g = Gate::new(Arena::new(false), tb_opts);
+        g.arena().cmp = before;
         assert_eq!(g.debit(&tag()), ok, "{before}");
-        assert_eq!(g.tb.sink.over().is_none(), ok);
+        assert_eq!(g.arena().over().is_none(), ok);
     }
 }
 
-/// The reservation is its stated envelope, pinned (64-bit layouts): 66 B
-/// a source byte (the held token's 6, pending table text's 2·24 + 6, text's
-/// 6) over 77,339,136 B (the arena at the tail envelope, the builder's
-/// lists, the tokenizer's records, a comparison). The witnesses above show
-/// the peak under it; this shows it is the sum §7.2 states, not a larger
-/// or smaller one.
+/// The reservation is its stated envelope, pinned (64-bit layouts), and
+/// within the tree phase's ceiling for every source it reads: a byte of
+/// source costs the byte and its piece's share, and 7·6/5 decoded (8.4,
+/// with rounding), over a base of the caps' terms. The witnesses above
+/// show the peak under it; this shows it is the sum §7.2 states.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_reservation_is_its_stated_envelope() {
-    assert_eq!(reserve(0), 77_339_136);
-    assert_eq!(reserve(PIECE), 77_339_136 + 66 * PIECE);
-    assert_eq!(reserve(RENDER_MAX), 77_339_136 + 66 * RENDER_MAX);
+    let base = reserve(0) - (TENDRIL + ALLOC);
+    eprintln!("reserve: {base} B + about 9.4 B a byte; {} B at RENDER_MAX", reserve(RENDER_MAX));
+    assert_eq!(base, 34_594_555);
+    assert_eq!(reserve(5 * PIECE), base + 5 * PIECE + 6 * (TENDRIL + ALLOC) + 7 * 6 * PIECE);
+    assert_eq!(reserve(RENDER_MAX), base + RENDER_MAX + (RENDER_MAX / PIECE + 1) * (TENDRIL + ALLOC) + 7 * decoded(RENDER_MAX));
+    assert!(reserve(RENDER_MAX) <= HTML_TREE_MAX, "{} > {HTML_TREE_MAX}", reserve(RENDER_MAX));
+    assert_eq!(decoded(5), 6);
+    assert_eq!(decoded(6), 8);
 }
 
 /// Calls no HTML source makes, or whose effect no tree shows: a
@@ -1239,4 +1290,224 @@ fn a_refused_table_text_flush_keeps_nothing() {
         // RcDom's tree passes the cap too.
         assert!(shape(&oracle(&format!("{head}{unit}"), Feed::Whole).dom.document).depth > HTML_DEPTH_MAX, "{t:?}");
     }
+}
+
+/// The gate forwards a run of characters as one token: a megabyte of
+/// lines in table text is one pending entry, one append (Shady, #189
+/// implementation round 2, item 1), and the tree is RcDom's (the shapes'
+/// `table-lines`).
+#[test]
+fn a_run_of_table_text_is_one_entry() {
+    for (head, unit) in [("<table>", "x\n"), ("<table><tr>", "\n"), ("<p>", "x\n")] {
+        let n = (RENDER_MAX - 64) / unit.len();
+        let a = parse(&format!("{head}{}", unit.repeat(n)));
+        assert_eq!((a.over(), a.appends, a.runs), (None, 1, 1), "{head}");
+        assert_eq!(a.charges.text, n * unit.len(), "{head}");
+    }
+    // Ended by an error, a NUL character's replacement, a doctype: a run
+    // each; by a tag or a comment: counted again from one.
+    assert_eq!(parse("<table>a<1 b").runs, 2);
+    assert_eq!(parse("<table>a<!doctype x>b<!doctype x>c").runs, 3);
+    assert_eq!(parse("<table>a<!---->b<td>c").runs, 1);
+}
+
+/// Runs since the last tag or comment are capped at their last: the gate
+/// forwards [`HTML_RUNS_MAX`] of them, and refuses the next before the
+/// builder sees it; a tag or a comment counts from none again.
+#[test]
+fn runs_are_capped_since_the_last_tag_or_comment() {
+    let runs = |k: usize| format!("x{}", "<!doctype a>x".repeat(k - 1));
+    for (head, k, over) in [
+        ("<table>", HTML_RUNS_MAX, None),
+        ("<table>", HTML_RUNS_MAX + 1, Some(Over::Runs(HTML_RUNS_MAX + 1))),
+        ("<pre>", HTML_RUNS_MAX + 1, Some(Over::Runs(HTML_RUNS_MAX + 1))),
+    ] {
+        let a = parse(&format!("{head}{}", runs(k)));
+        assert_eq!(a.over(), over, "{head} {k}");
+        // In a `pre` the runs before it were kept, a byte each: refused
+        // before it was forwarded. (Table text waits for its flush, which
+        // the poison stops.)
+        if head == "<pre>" {
+            assert_eq!(a.charges.text, HTML_RUNS_MAX, "{head} {k}");
+        }
+    }
+    let k = HTML_RUNS_MAX;
+    for reset in ["<i>", "</i>", "<!--c-->"] {
+        let a = parse(&format!("<table>{}{reset}{}", runs(k), runs(k)));
+        assert_eq!((a.over(), a.runs), (None, k), "{reset}");
+    }
+    // An error ends a run as a doctype does.
+    let a = parse(&format!("<table>{}", "x<1 ".repeat(HTML_RUNS_MAX + 1)));
+    assert_eq!(a.over(), Some(Over::Runs(HTML_RUNS_MAX + 1)));
+}
+
+/// A NUL is refused before anything is read: binary, as the desk reads
+/// text (`filetext::BINARY`), and the decoding bound's premise.
+#[test]
+fn a_nul_is_refused_unread() {
+    let a = parse("<p>a\0b");
+    assert_eq!((a.over(), a.nodes.len(), a.charges), (Some(Over::Nul), 1, Charges::default()));
+    assert_eq!(parse("<p>a\u{1}b").over(), None);
+}
+
+/// Decoding grows a NUL-free source by at most 6/5 ([`decoded`]): every
+/// named reference, with its semicolon and without, and the numeric ones
+/// that decode longest (windows-1252's remaps, the replacement character,
+/// the highest planes), in text and in an attribute value, through the
+/// tokenizer.
+#[test]
+fn decoding_grows_a_source_by_at_most_six_fifths() {
+    let mut refs: Vec<String> = html5ever::data::NAMED_ENTITIES.keys().map(|k| format!("&{k}")).collect();
+    for n in [0u32, 0x80, 0x85, 0x99, 0x9f, 0xd800, 0xfffd, 0x10000, 0x10ffff, 0x110000] {
+        refs.extend([format!("&#{n};"), format!("&#{n}"), format!("&#x{n:x};"), format!("&#x{n:x}")]);
+    }
+    let (mut most, mut worst) = (0.0f64, String::new());
+    for r in &refs {
+        // Each alone, and followed by a letter (a reference without its
+        // semicolon may take it).
+        for unit in [format!("{r} "), format!("{r}a")] {
+            let text = format!("<p>{}", unit.repeat(64));
+            let a = parse(&text);
+            let ratio = a.charges.text as f64 / (text.len() - 3) as f64;
+            assert!(a.charges.text <= decoded(text.len() - 3), "{unit:?}: {} from {}", a.charges.text, text.len() - 3);
+            let value = format!("<div id=\"{}\">", unit.repeat(64));
+            let len = parse(&value).nodes.iter().find_map(|n| match &n.data {
+                Data::Element(e) if &*e.name.local == "div" => Some(e.attrs[0].len),
+                _ => None,
+            });
+            assert!(len.is_some_and(|l| l <= decoded(unit.len() * 64)), "{unit:?} in a value: {len:?}");
+            if ratio > most {
+                (most, worst) = (ratio, unit);
+            }
+        }
+    }
+    eprintln!("decoded at most {most:.3} a byte ({worst:?})");
+    assert!(most > 1.0, "the references were decoded");
+}
+
+/// The CDATA question is answered after the text held before it: here a
+/// reconstruction makes `b` the current node, so `<![CDATA[` starts a
+/// bogus comment, as RcDom's tree has it, not CDATA text.
+#[test]
+fn the_cdata_question_sees_the_text_before_it() {
+    let text = "<svg><foreignObject><p><b></p>x<![CDATA[y]]>";
+    let a = parse_with(text, true, || PIECE);
+    assert_eq!(dump(&a, true), dump_dom(&oracle(text, Feed::Whole).dom.document));
+    assert!(dump(&a, true).iter().any(|l| l.contains("[CDATA[y]]")), "{:#?}", dump(&a, true));
+}
+
+/// Real pages (DESIGN §7.2, Shady #189 round 2: the attribute cap's
+/// refusals measured before wiring): every `.html` under `HTML_PAGES`, by
+/// its first directory, with what the parse made, why it refused, its peak
+/// against [`reserve`] and its time (a debug build: times are relative).
+/// `HTML_PAGES=DIR cargo test -p synaps-desktop -- --ignored real_pages`.
+#[test]
+#[ignore = "measures a directory of pages (HTML_PAGES)"]
+fn real_pages() {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    crate::heap::mine();
+    let root = PathBuf::from(std::env::var("HTML_PAGES").expect("HTML_PAGES: a directory of pages"));
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        let mut es: Vec<_> = std::fs::read_dir(d).expect("a directory").map(|e| e.expect("an entry").path()).collect();
+        es.sort();
+        for p in es {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "html" || x == "htm") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    #[derive(Default)]
+    struct Kind {
+        pages: usize,
+        bytes: usize,
+        trees: usize,
+        over: BTreeMap<String, usize>,
+        attrs: Vec<usize>,
+        nodes: usize,
+        depth: usize,
+        peak: f64,
+        ms: u128,
+        lossy: usize,
+    }
+    let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
+    let mut near = Vec::new();
+    let mut refused = Vec::new();
+    for f in &files {
+        let kind = f.strip_prefix(&root).ok().and_then(|p| p.iter().next()).map_or("-".into(), |c| c.to_string_lossy().into_owned());
+        let bytes = std::fs::read(f).expect("read");
+        let k = kinds.entry(kind).or_default();
+        k.pages += 1;
+        k.bytes = k.bytes.max(bytes.len());
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                k.lossy += 1;
+                String::from_utf8_lossy(e.as_bytes()).into_owned()
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let (a, held) = crate::heap::rise_strict(|| parse(&text));
+        k.ms = k.ms.max(t0.elapsed().as_millis());
+        if text.len() <= RENDER_MAX {
+            k.peak = k.peak.max(held as f64 / reserve(text.len()) as f64);
+            assert!(held >= 0 && held as usize <= reserve(text.len()), "{}: {held} B held", f.display());
+        }
+        k.attrs.push(a.charges.attrs);
+        if a.charges.attrs > HTML_ATTRS_MAX / 2 {
+            near.push(format!("{}: {} B charged, {:?}", f.display(), a.charges.attrs, a.over()));
+        }
+        match a.over() {
+            None => {
+                k.trees += 1;
+                k.nodes = k.nodes.max(a.charges.nodes);
+                k.depth = k.depth.max(a.live().depth);
+            }
+            Some(o) => {
+                let name = format!("{o:?}");
+                *k.over.entry(name.split('(').next().unwrap_or(&name).to_string()).or_default() += 1;
+                // What RcDom makes of it, uncapped: whether only this cap
+                // refused it.
+                if text.len() <= RENDER_MAX {
+                    let all = oracle(&text, Feed::Pieces(PIECE)).charges;
+                    refused.push(format!(
+                        "{}: {} B, {o:?}; uncapped {} nodes, {} B attributes charged",
+                        f.display(),
+                        text.len(),
+                        all.nodes,
+                        all.attrs
+                    ));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "| Pages | n | largest | trees | refused | attrs charged, p50 / p99 / max | nodes max | depth max | peak / reserve | ms max | not UTF-8 |"
+    );
+    eprintln!("|---|---|---|---|---|---|---|---|---|---|---|");
+    for (name, k) in &mut kinds {
+        k.attrs.sort();
+        let at = |q: f64| k.attrs[((k.attrs.len() - 1) as f64 * q) as usize];
+        eprintln!(
+            "| {name} | {} | {} KiB | {} | {:?} | {} / {} / {} | {} | {} | {:.0}% | {} | {} |",
+            k.pages,
+            k.bytes >> 10,
+            k.trees,
+            k.over,
+            at(0.5),
+            at(0.99),
+            at(1.0),
+            k.nodes,
+            k.depth,
+            k.peak * 100.,
+            k.ms,
+            k.lossy
+        );
+    }
+    eprintln!("charged over half the attribute cap ({} B): {near:#?}", HTML_ATTRS_MAX / 2);
+    eprintln!("refused: {refused:#?}");
 }
