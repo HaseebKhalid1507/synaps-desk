@@ -110,6 +110,7 @@ mod handback_view;
 #[cfg(test)]
 #[path = "../../synaps-client/tests/heap/mod.rs"]
 mod heap;
+mod html_tree;
 mod images;
 mod lease;
 mod live;
@@ -226,6 +227,10 @@ fn main() {
     // The desk's Markdown entry, headless (`scripts/md-survival.py`).
     if std::env::args().nth(1).as_deref() == Some("--md-survival") {
         std::process::exit(render_policy::survival_main(std::env::args().skip(2)));
+    }
+    // The HTML reader's counting tree, headless (`scripts/html-survival.py`).
+    if std::env::args().nth(1).as_deref() == Some("--html-survival") {
+        std::process::exit(html_tree::survival_main(std::env::args().skip(2)));
     }
     // Markdown safe mode: a marker left by a parser panic makes Markdown
     // plain text; the hook leaves one (file-viewer DESIGN §7.2).
