@@ -489,7 +489,7 @@ impl Temps {
     /// made by deleting this instance's oldest copies past
     /// [`TEMP_MIN_AGE`], or refused.
     fn admit(&mut self, len: u64, now: SystemTime) -> Result<(), Refused> {
-        let mut used = used(&self.root);
+        let mut used = used(&self.root).unwrap_or(0);
         if used + len <= self.max {
             return Ok(());
         }
@@ -534,8 +534,8 @@ fn copies_in(dir: &Path) -> Vec<(PathBuf, u64)> {
 }
 
 /// What all instances' copies under `root` hold on disk.
-pub(crate) fn used(root: &Path) -> u64 {
-    instances(root).iter().flat_map(|(d, _)| copies_in(d)).map(|(_, len)| len).sum()
+pub(crate) fn used(root: &Path) -> io::Result<u64> {
+    Ok(instances(root).iter().flat_map(|(d, _)| copies_in(d)).map(|(_, len)| len).sum())
 }
 
 /// What a sweep did.

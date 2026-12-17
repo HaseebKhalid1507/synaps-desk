@@ -37,11 +37,9 @@ fn the_wires_bytes_are_their_contents_type_never_their_names() {
         ("a.jpg", image(image::ImageFormat::Jpeg), Ok(Type::Jpeg)),
         ("a.gif", image(image::ImageFormat::Gif), Ok(Type::Gif)),
         ("a.webp", image(image::ImageFormat::WebP), Ok(Type::Webp)),
-        // A signature whose header doesn't decode is no raster; nor is
-        // one of no pixels; nor a RIFF too short to say what it holds.
+        // A signature whose header doesn't decode is no raster; nor a
+        // RIFF too short to say what it holds.
         ("bad.png", [&png[..8], b"\xff\xfe garbage"].concat(), Err(Refused::Binary)),
-        ("wide0.gif", b"GIF89a\x00\x00\x01\x00\x00\x00\x00;".to_vec(), Err(Refused::Binary)),
-        ("high0.gif", b"GIF89a\x01\x00\x00\x00\x00\x00\x00;".to_vec(), Err(Refused::Binary)),
         ("a.txt", b"RIFF".to_vec(), Ok(Type::Text)),
         ("a.html", b"<!doctype html><p>x".to_vec(), Ok(Type::Html)),
         ("A.HTM", b"<p>x".to_vec(), Ok(Type::Html)),
@@ -146,9 +144,9 @@ fn only_a_complete_write_or_projection_kept_is_the_file() {
 
 #[test]
 fn the_html_action_says_what_it_runs() {
-    assert_eq!(action("/w/a.md", false), ("Open with default app", None));
+    assert_eq!(action("/w/a.md", false), ("Open outside", None));
     let (words, beside) = action("/w/Page.HTML", false);
-    assert_eq!(words, "Open active HTML in browser");
+    assert_eq!(words, "Open in browser…");
     assert_eq!(beside.as_deref(), Some("Runs its scripts and may load from the network. Files it links to aren't included."));
     let (_, beside) = action("/w/a.htm", true);
     assert_eq!(
@@ -214,22 +212,25 @@ fn the_copies_folder_is_this_processs() {
     assert!(root().is_some_and(|r| r.is_absolute() && r.ends_with("open")), "{:?}", root());
 }
 
-/// A symbolic link at `to` naming `target`: false where this OS or user
-/// may not make one (Windows without the privilege), said so.
+/// A symbolic link at `to` naming `target`, made (said so: CI keeps the
+/// opener tests' output) or the test fails. Only a Windows user without
+/// the privilege may pass over them, asking to (`SYNAPS_TEST_NO_LINKS`);
+/// CI never does.
 fn link(target: &Path, to: &Path) -> bool {
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(target, to);
     #[cfg(windows)]
     let made = if target.is_dir() { std::os::windows::fs::symlink_dir(target, to) } else { std::os::windows::fs::symlink_file(target, to) };
     match made {
-        Ok(()) => true,
-        Err(e) => {
-            if !cfg!(windows) {
-                panic!("a link: {e}");
-            }
-            eprintln!("SKIP a link on Windows: {e}");
+        Ok(()) => {
+            eprintln!("LINK made: {} -> {}", to.display(), target.display());
+            true
+        }
+        Err(e) if cfg!(windows) && std::env::var_os("SYNAPS_TEST_NO_LINKS").is_some() => {
+            eprintln!("SKIP a link (SYNAPS_TEST_NO_LINKS): {e}");
             false
         }
+        Err(e) => panic!("a link at {}: {e}", to.display()),
     }
 }
 
@@ -312,6 +313,35 @@ fn the_copies_and_their_folders_are_this_users_only() {
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(Temps::new(&open).is_err(), "a folder open to others");
     }
+    // Windows: a folder for all that was there is checked as one made is,
+    // its owner and DACL through a handle to it.
+    #[cfg(windows)]
+    {
+        use crate::recall::win::acl;
+        let me = acl::Sid::of_this_process().unwrap();
+        let made = |name: &str, sddl: Option<String>| {
+            let p = d.join(name);
+            fs::create_dir(&p).unwrap();
+            if let Some(sddl) = sddl {
+                acl::set_dacl(&p, &sddl).unwrap();
+            }
+            p
+        };
+        // Made plainly: entries inherited from the temp folder's, for
+        // others (the system, the administrators).
+        let plain = made("plain-root", None);
+        assert!(Temps::new(&plain).is_err(), "inherited entries for others: {}", acl::dacl(&plain).unwrap());
+        let everyone = made("everyone-root", Some(format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;WD)", me.text)));
+        assert!(Temps::new(&everyone).is_err(), "open to Everyone: {}", acl::dacl(&everyone).unwrap());
+        let mine = made("mine-root", Some(format!("D:P(A;OICI;FA;;;{})", me.text)));
+        drop(Temps::new(&mine).expect("this user's only, there already"));
+        // A junction in a folder's place.
+        let junction = d.join("junction-root");
+        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&mine).status().unwrap();
+        assert!(ok.success() && fs::symlink_metadata(&junction).is_ok(), "a junction made");
+        assert!(Temps::new(&junction).is_err(), "a junction");
+        let _ = fs::remove_dir(&junction);
+    }
     drop(t);
     let _ = fs::remove_dir_all(&d);
 }
@@ -388,21 +418,125 @@ fn copies_stay_under_their_most_on_disk() {
     let mut b = Temps::new(&root).unwrap().with_max(1000);
     let t0 = SystemTime::now();
     let first = a.copy("a.txt", Type::Text, &[b'a'; 600], t0).unwrap();
-    assert_eq!(used(&root), 600);
+    assert_eq!(used(&root).unwrap(), 600);
     assert_eq!(a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + Duration::from_secs(9 * 60)), Err(Refused::NoRoom), "its copy is too young");
     assert!(first.exists());
     let second = a.copy("b.txt", Type::Text, &[b'b'; 600], t0 + TEMP_MIN_AGE).unwrap();
     assert!(!first.exists() && second.exists(), "its oldest, past the age, deleted");
-    assert_eq!(used(&root), 600);
+    assert_eq!(used(&root).unwrap(), 600);
     // Another instance's copies count, and are never deleted by this one.
     assert_eq!(b.copy("c.txt", Type::Text, &[b'c'; 500], t0 + HOUR), Err(Refused::NoRoom), "the other's copy is not its own");
     assert!(second.exists());
     b.copy("c.txt", Type::Text, &[b'c'; 400], t0 + HOUR).unwrap();
-    assert_eq!(used(&root), 1000, "exactly the most");
+    assert_eq!(used(&root).unwrap(), 1000, "exactly the most");
     // Its own copy, past the age by now, makes room for its next.
     let third = a.copy("d.txt", Type::Text, &[b'd'; 1], t0 + HOUR).unwrap();
     assert!(!second.exists() && third.exists());
-    assert_eq!(used(&root), 401);
+    assert_eq!(used(&root).unwrap(), 401);
+    drop((a, b));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A whole GIF of `w` × `h` (its logical screen), one 1×1 frame.
+fn gif(w: u8, h: u8) -> Vec<u8> {
+    let mut b = b"GIF89a".to_vec();
+    b.extend([w, 0, h, 0, 0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff]);
+    b.extend([0x21, 0xf9, 4, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]);
+    b
+}
+
+/// A raster of no pixels is no raster: a whole GIF of no width or no
+/// height decodes to that size (the decoder doesn't refuse it: Shady
+/// #185), and the opener's own check refuses it.
+#[test]
+fn a_raster_of_no_pixels_is_no_raster() {
+    let size = |b: &[u8]| image::ImageReader::with_format(io::Cursor::new(b), image::ImageFormat::Gif).into_dimensions().ok();
+    assert_eq!((size(&gif(1, 1)), sniff("a.gif", &gif(1, 1))), (Some((1, 1)), Ok(Type::Gif)));
+    for (w, h) in [(0, 1), (1, 0)] {
+        assert_eq!(size(&gif(w, h)), Some((w.into(), h.into())), "decoded, {w}×{h}");
+        assert_eq!(sniff("a.gif", &gif(w, h)), Err(Refused::Binary), "{w}×{h}");
+    }
+}
+
+/// Two instances copying at once share the most: one measures only once
+/// the other's copy is written, so of two copies that can't both fit, one
+/// is refused. Each waits, past its admission and before its write, for
+/// the other to get there too (a while, then goes on alone).
+#[test]
+fn two_instances_copying_at_once_stay_under_the_most() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let d = dir("race");
+    let root = d.join("open");
+    let inside = std::sync::Arc::new(AtomicUsize::new(0));
+    let go = |name: &'static str| {
+        let mut t = Temps::new(&root).unwrap().with_max(1000);
+        let inside = inside.clone();
+        std::thread::spawn(move || {
+            let mut r = || {
+                inside.fetch_add(1, SeqCst);
+                let until = std::time::Instant::now() + Duration::from_millis(500);
+                while inside.load(SeqCst) < 2 && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                random()
+            };
+            let got = t.copy_as(name, Type::Text, &[b'x'; 600], SystemTime::now(), &mut r);
+            (t, got)
+        })
+    };
+    let (a, b) = (go("a.txt"), go("b.txt"));
+    let ((ta, ra), (tb, rb)) = (a.join().unwrap(), b.join().unwrap());
+    let on_disk = used(&root).unwrap();
+    assert!(on_disk <= 1000, "{on_disk} B on disk: {ra:?} {rb:?}");
+    assert!(ra.is_ok() != rb.is_ok() && [&ra, &rb].iter().any(|r| **r == Err(Refused::NoRoom)), "{ra:?} {rb:?}");
+    drop((ta, tb));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A copy deleted to make room frees what it holds now, not what it held
+/// when written: one shrunk since (its app saved it) frees less.
+#[test]
+fn a_copy_changed_since_it_was_written_frees_what_it_holds_now() {
+    let d = dir("changed");
+    let root = d.join("open");
+    let mut a = Temps::new(&root).unwrap().with_max(1000);
+    let mut b = Temps::new(&root).unwrap().with_max(1000);
+    let t0 = SystemTime::now();
+    let first = a.copy("a.txt", Type::Text, &[b'a'; 600], t0).unwrap();
+    fs::write(&first, [b'a'; 100]).unwrap();
+    b.copy("b.txt", Type::Text, &[b'b'; 500], t0).unwrap();
+    assert_eq!(used(&root).unwrap(), 600);
+    // Its old copy goes, freeing 100: 500 + 600 is still over.
+    assert_eq!(a.copy("c.txt", Type::Text, &[b'c'; 600], t0 + TEMP_MIN_AGE), Err(Refused::NoRoom));
+    assert!(!first.exists(), "deleted, and still no room");
+    assert_eq!(used(&root).unwrap(), 500);
+    // A copy grown since frees what it holds: room for its next.
+    let second = a.copy("d.txt", Type::Text, &[b'd'; 100], t0).unwrap();
+    fs::write(&second, [b'd'; 400]).unwrap();
+    assert_eq!(used(&root).unwrap(), 900);
+    a.copy("e.txt", Type::Text, &[b'e'; 500], t0 + TEMP_MIN_AGE).unwrap();
+    assert!(!second.exists());
+    assert_eq!(used(&root).unwrap(), 1000);
+    drop((a, b));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Copies that can't all be counted (an instance's folder unreadable) are
+/// no room, never none.
+#[cfg(unix)]
+#[test]
+fn copies_that_cant_be_counted_leave_no_room() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("uncounted");
+    let root = d.join("open");
+    let mut a = Temps::new(&root).unwrap().with_max(1000);
+    let b = Temps::new(&root).unwrap();
+    fs::set_permissions(b.dir(), fs::Permissions::from_mode(0o000)).unwrap();
+    let got = a.copy("a.txt", Type::Text, b"x", SystemTime::now());
+    let counted = used(&root);
+    fs::set_permissions(b.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(got, Err(Refused::Io(_))), "{got:?}");
+    assert!(counted.is_err(), "{counted:?}");
     drop((a, b));
     let _ = fs::remove_dir_all(&d);
 }
@@ -417,12 +551,12 @@ fn room_is_made_to_the_byte() {
     let mut a = Temps::new(&root).unwrap().with_max(1000);
     let t0 = SystemTime::now();
     assert_eq!(a.copy("big.txt", Type::Text, &[b'x'; 1001], t0), Err(Refused::NoRoom), "over the most");
-    assert_eq!(used(&root), 0);
+    assert_eq!(used(&root).unwrap(), 0);
     let one = a.copy("a.txt", Type::Text, &[b'a'; 300], t0).unwrap();
     let two = a.copy("b.txt", Type::Text, &[b'b'; 300], t0 + Duration::from_secs(1)).unwrap();
     let three = a.copy("c.txt", Type::Text, &[b'c'; 700], t0 + HOUR).unwrap();
     assert!(!one.exists() && two.exists() && three.exists(), "the oldest only");
-    assert_eq!(used(&root), 1000);
+    assert_eq!(used(&root).unwrap(), 1000);
     drop(a);
     let _ = fs::remove_dir_all(&d);
 }
