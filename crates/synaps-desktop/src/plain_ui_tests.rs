@@ -551,9 +551,12 @@ fn find_opens_a_long_lines_part_holding_its_match_in_view(cx: &mut TestAppContex
     let p = at / LINE_DRAW_MAX;
     assert!(p > 1);
     in_view(cx, w, &view, (1, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
-    // Its row's text there is the match's.
+    // Its row's text there is the match's; placed right the first time
+    // (its part shaped: R192-06).
     let (shown, layout) = drawn(cx, &view);
     assert!(matches!(layout.row(&shown, p), Some(Row::More { n: 1, part, text }) if part == p && text.contains("needle66")));
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    assert_eq!(view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2)), Some(0), "never put right");
 }
 
 /// Worker `sa_2` (`sleeper`) watched in the pane, its page of `events`
@@ -755,7 +758,7 @@ fn a_match_placed_wrong_is_put_right_once_its_row_is_drawn(cx: &mut TestAppConte
     in_view(cx, w, &view, (1, at / LINE_DRAW_MAX), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
     let tries = view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2));
-    assert!(tries >= Some(1), "put right once drawn: {tries:?}");
+    assert_eq!(tries, Some(1), "put right once drawn, then seen in view");
 }
 
 /// Shady #192 R192-06 with this platform's real text system and its
@@ -827,7 +830,8 @@ fn late_match_in_cjk(cx: &mut TestAppContext) {
         matches!(layout.row(&shown, 6), Some(Row::More { n: 1, part: 6, text }) if text.chars().count() == LINE_DRAW_MAX && text.contains("needle"))
     );
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
-    let (p, b, _) = view.read_with(cx, |v, _| v.revealed(tab)).expect("its part drawn");
+    let (p, b, tries) = view.read_with(cx, |v, _| v.revealed(tab)).expect("its part drawn");
+    assert!(tries <= 1, "seen in view, put right at most once: {tries}");
     let row = bounds(cx, w, "file-text 1.6".into()).expect("its part on screen");
     assert!(p.x >= row.left() && (p.y - row.top()).abs() < px(1.), "the match at {p:?} on its part {row:?}");
     // In view: the match and its six letters.
