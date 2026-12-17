@@ -664,3 +664,90 @@ fn an_export_makes_its_folder_and_sweeps_at_the_first() {
     drop(temps);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// `f` run at each [`Seam`] while `body` runs (this thread), then taken
+/// away.
+fn at_seams<T>(f: impl FnMut(Seam, &Path) + 'static, body: impl FnOnce() -> T) -> T {
+    BETWEEN.with(|b| *b.borrow_mut() = Some(Box::new(f)));
+    let out = body();
+    BETWEEN.with(|b| *b.borrow_mut() = None);
+    out
+}
+
+/// The admission lock, each way its making can go: another instance
+/// makes it between this one finding it missing and making it (used, not
+/// an error); making it fails otherwise (that failure, not a retry); a
+/// link where it would be (refused, nothing made).
+#[test]
+fn the_admission_lock_is_made_once_whoever_makes_it() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let d = dir("admit-lock");
+    fs::create_dir_all(&d).unwrap();
+    let made = Rc::new(Cell::new(0));
+    let m = made.clone();
+    let path = d.join(ADMIT);
+    let got = at_seams(
+        move |seam, p| {
+            if seam == Seam::Create {
+                m.set(m.get() + 1);
+                drop(crate::recall::create_private(p).unwrap());
+            }
+        },
+        || locked(&path),
+    );
+    assert!(got.is_ok() && made.get() == 1, "{got:?}");
+    drop(got);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = d.join("ro");
+        fs::create_dir(&ro).unwrap();
+        let r = ro.clone();
+        let got = at_seams(
+            move |seam, _| {
+                if seam == Seam::Create {
+                    fs::set_permissions(&r, fs::Permissions::from_mode(0o500)).unwrap();
+                }
+            },
+            || locked(&ro.join(ADMIT)),
+        );
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(got.map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::PermissionDenied));
+    }
+    let target = d.join("elsewhere");
+    fs::write(&target, b"").unwrap();
+    let linked = d.join("linked");
+    fs::create_dir(&linked).unwrap();
+    if link(&target, &linked.join(ADMIT)) {
+        let tried = Rc::new(Cell::new(false));
+        let t = tried.clone();
+        let got = at_seams(move |seam, _| t.set(t.get() || seam == Seam::Create), || locked(&linked.join(ADMIT)));
+        assert!(got.is_err() && !tried.get(), "a link: {got:?}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A copy deleted while copies are counted (outside the lock: the user,
+/// or the app it was opened in) is passed over, not an error.
+#[test]
+fn a_copy_gone_while_counted_is_passed_over() {
+    let d = dir("gone");
+    let root = d.join("open");
+    let mut a = Temps::new(&root).unwrap().with_max(1000);
+    let mut b = Temps::new(&root).unwrap();
+    let theirs = b.copy("b.txt", Type::Text, &[b'b'; 600], SystemTime::now()).unwrap();
+    let t = theirs.clone();
+    let got = at_seams(
+        move |seam, p| {
+            if seam == Seam::Measure && p == t {
+                let _ = fs::remove_file(p);
+            }
+        },
+        || a.copy("a.txt", Type::Text, &[b'a'; 600], SystemTime::now()),
+    );
+    assert!(got.is_ok() && !theirs.exists(), "{got:?}");
+    assert_eq!(used(&root).unwrap(), 600);
+    drop((a, b));
+    let _ = fs::remove_dir_all(&d);
+}

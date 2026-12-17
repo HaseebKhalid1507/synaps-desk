@@ -401,7 +401,7 @@ pub(crate) fn check_private_dir(path: &Path) -> io::Result<()> {
 /// lock). Made private if missing.
 fn locked(path: &Path) -> io::Result<File> {
     let f = match open_no_link(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match crate::recall::create_private(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match make(path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_no_link(path)?,
             r => r?,
         },
@@ -412,6 +412,45 @@ fn locked(path: &Path) -> io::Result<File> {
     }
     f.lock()?;
     Ok(f)
+}
+
+/// A moment between a check and its act where another instance, or the
+/// user, may act on the same file: tests act there ([`BETWEEN`]), so each
+/// way the race goes is tested, not argued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seam {
+    /// [`locked`]: its file found missing, before it's made.
+    Create,
+    /// Counting copies: an entry listed, before it's measured.
+    Measure,
+}
+
+/// Tests: what acts at a [`Seam`].
+#[cfg(test)]
+pub(crate) type AtSeam = Box<dyn FnMut(Seam, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run at each [`Seam`] on this thread, with its path.
+    pub(crate) static BETWEEN: std::cell::RefCell<Option<AtSeam>> = const { std::cell::RefCell::new(None) };
+}
+
+/// At `seam` (tests: [`BETWEEN`]; else nothing).
+#[cfg_attr(not(test), expect(unused_variables, reason = "a seam for the tests only"))]
+fn between(seam: Seam, path: &Path) {
+    #[cfg(test)]
+    BETWEEN.with(|b| {
+        if let Some(f) = b.borrow_mut().as_mut() {
+            f(seam, path);
+        }
+    });
+}
+
+/// [`locked`]'s file made, private and exclusive: another instance may
+/// make it first, at this moment ([`Seam::Create`]).
+fn make(path: &Path) -> io::Result<File> {
+    between(Seam::Create, path);
+    crate::recall::create_private(path)
 }
 
 /// The folder for all instances: made if missing (private), then checked.
@@ -546,6 +585,8 @@ fn entries(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<Vec<(PathBuf, 
         if !keep(&e.file_name().to_string_lossy()) {
             continue;
         }
+        // Its file may go here, at this moment (deleted outside the lock).
+        between(Seam::Measure, &e.path());
         match fs::symlink_metadata(e.path()) {
             Ok(m) => out.push((e.path(), m)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -614,6 +655,15 @@ pub(crate) fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> Swept {
     swept
 }
 
+/// The document an open is for: its file (lineage and path) and its
+/// version (the calls it came from).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Doc {
+    pub(crate) lineage: crate::wirefiles::Lineage,
+    pub(crate) key: crate::wirefiles::PathKey,
+    pub(crate) chain: Vec<Arc<str>>,
+}
+
 /// The window's opener: its folder for copies, its copies (the instance's
 /// folder made, and the sweep run, at its first open), and the line each
 /// tab's last open left.
@@ -622,8 +672,10 @@ pub(crate) struct Opener {
     pub(crate) root: Option<PathBuf>,
     pub(crate) temps: Arc<Mutex<Option<Temps>>>,
     pub(crate) said: HashMap<u64, String>,
-    /// The tab whose active HTML open waits on its warning's consent.
-    pub(crate) asking: Option<u64>,
+    /// The tab whose active HTML open waits on its warning's consent, and
+    /// the document asked for: shown, and opened, only while the tab
+    /// shows that document.
+    pub(crate) asking: Option<(u64, Doc)>,
     /// Tests: what would have been handed to the system, in order.
     #[cfg(test)]
     pub(crate) launched: Vec<PathBuf>,

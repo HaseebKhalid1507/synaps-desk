@@ -63,8 +63,8 @@ pub(crate) struct FileWords {
     /// Changes: its path's calls.
     pub(crate) walk: Option<Arc<FileView>>,
     /// Its external open (§7.8), if its bytes are the file: the action's
-    /// words, and what goes beside it.
-    pub(crate) open: Option<(&'static str, Option<String>)>,
+    /// words, its warning to consent to (HTML), and the document.
+    pub(crate) open: Option<(&'static str, Option<String>, opener::Doc)>,
     /// The mode it draws ([`AppView::md_shows`]; Changes its own).
     pub(crate) shows: FileMode,
 }
@@ -652,7 +652,8 @@ impl AppView {
                 return None;
             }
             lines.extend(opener::caveat(v));
-            Some(opener::action(&f.raw, false))
+            let (words, warning) = opener::action(&f.raw, false);
+            Some((words, warning, opener::Doc { lineage: f.lineage.clone(), key: f.key.clone(), chain: v.chain.clone() }))
         });
         lines.extend(self.file_views.opener.said.get(&tab).cloned());
         FileWords { says, lines, body, raw_ok, marks, walk: None, shows: shows.mode, open }
@@ -677,8 +678,15 @@ impl AppView {
         // What it draws now is what it keeps (§9.1).
         self.file_views.changes.begin(tab);
         let FileWords { says, lines, body, raw_ok, marks, walk, shows, open } = self.file_words(tab, &f);
-        let asked = (self.file_views.opener.asking == Some(tab)).then(|| open.as_ref().and_then(|(_, w)| w.clone())).flatten();
-        let consent = asked.map(|w| self.open_consent(tab, w, p, m, cx));
+        // An open asked for is its document's: this tab showing another
+        // (a reused tab), or a newer version, drops it.
+        let doc = open.as_ref().map(|o| o.2.clone());
+        let asking = &mut self.file_views.opener.asking;
+        if asking.as_ref().is_some_and(|(t, d)| *t == tab && Some(d) != doc.as_ref()) {
+            *asking = None;
+        }
+        let asked = asking.as_ref().filter(|(t, _)| *t == tab).and_then(|(_, d)| Some((open.as_ref()?.1.clone()?, d.clone())));
+        let consent = asked.map(|(w, d)| self.open_consent(tab, w, d, p, m, cx));
         let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, marks, open, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
@@ -733,7 +741,7 @@ impl AppView {
         says: String,
         raw_ok: bool,
         marks: Option<Arc<Diff>>,
-        open: Option<(&'static str, Option<String>)>,
+        open: Option<(&'static str, Option<String>, opener::Doc)>,
         p: &Palette,
         m: &Metrics,
         cx: &Context<Self>,
@@ -765,7 +773,7 @@ impl AppView {
             .on_click(move |_: &ClickEvent, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())));
         // Its external open (§7.8): at once, or (HTML) its warning first,
         // in a row of its own under the caption.
-        let open = open.map(|(words, warning)| {
+        let open = open.map(|(words, warning, doc)| {
             mono(words, m.meta, p.dim)
                 .id("file-open")
                 .flex_none()
@@ -774,7 +782,7 @@ impl AppView {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     if warning.is_some() {
-                        this.file_views.opener.asking = Some(tab);
+                        this.file_views.opener.asking = Some((tab, doc.clone()));
                     } else {
                         this.file_open_external(tab, cx);
                     }
@@ -841,8 +849,9 @@ impl AppView {
 
     /// An active HTML open's consent (§7.8), under the caption: its whole
     /// warning (wrapping), then the open and Cancel.
-    fn open_consent(&self, tab: u64, warning: String, p: &Palette, m: &Metrics, cx: &mut Context<Self>) -> AnyElement {
+    fn open_consent(&self, tab: u64, warning: String, doc: opener::Doc, p: &Palette, m: &Metrics, cx: &mut Context<Self>) -> AnyElement {
         let button = |words: &'static str, color: Hsla, go: bool| {
+            let doc = doc.clone();
             mono(words, m.meta, color)
                 .id(words)
                 .flex_none()
@@ -850,8 +859,11 @@ impl AppView {
                 .debug_selector(move || format!("file-open-{}", if go { "go" } else { "cancel" }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    this.file_views.opener.asking = None;
-                    if go {
+                    // Consent is for a document: opened only if it's still
+                    // asked for (whichever tab asked) and this tab still
+                    // shows it.
+                    let asked = this.file_views.opener.asking.take();
+                    if go && asked.is_some_and(|(_, d)| d == doc) && this.open_doc(tab).as_ref() == Some(&doc) {
                         this.file_open_external(tab, cx);
                     }
                     cx.notify();
@@ -876,6 +888,13 @@ impl AppView {
                     .child(button("Cancel", p.dim, false)),
             )
             .into_any_element()
+    }
+
+    /// The document tab `tab` would open outside now ([`opener::Doc`]).
+    fn open_doc(&mut self, tab: u64) -> Option<opener::Doc> {
+        let f = self.file_tab_mut(tab).map(|f| f.clone())?;
+        let v = self.model.open_files.look(tab, &f, true).version?;
+        Some(opener::Doc { lineage: f.lineage, key: f.key, chain: v.chain })
     }
 
     /// Tab `tab`'s file opened outside the desk (§7.8): its bytes, if they
