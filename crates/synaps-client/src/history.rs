@@ -11,6 +11,9 @@
 //! messages), classifies each new history as an append or a replacement,
 //! and says when a digest means "re-query `Messages`".
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use cards_spec::block::Generation;
 use serde_json::Value;
 
@@ -60,8 +63,11 @@ thread_local! {
 /// history, off the UI thread (`Event::History`, `Attached::hashed`): the
 /// transcript takes them from here instead of hashing the messages again
 /// (its mirror's hash: their JSON a byte at a time, 72 ms for a 44 MB
-/// message; their first's generation: its canonical JSON's SHA-256).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// message; their first's generation: its canonical JSON's SHA-256; each
+/// image's body, copied and hashed: 3 ms for 8 MiB). All of it or none: a
+/// handover the mirror refuses (fed onto another hash, of another length)
+/// is worked out here whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hashed {
     /// The history's length after it.
     pub len: usize,
@@ -74,13 +80,96 @@ pub struct Hashed {
     /// (`cards_spec::block::Generation::of`), when it holds the first
     /// message (a replacement, an append onto nothing); else `None`.
     pub first: Option<Generation>,
+    /// Its messages' base64 image bodies, each read here ([`ImageBodies`]).
+    pub images: ImageBodies,
 }
 
 impl Hashed {
     /// What the reader hashed of a whole history, `messages`.
     pub fn of(messages: &[Value]) -> Self {
-        Self { len: messages.len(), onto: FNV_OFFSET, hash: messages_hash(messages), first: first_generation(messages) }
+        Self {
+            len: messages.len(),
+            onto: FNV_OFFSET,
+            hash: messages_hash(messages),
+            first: first_generation(messages),
+            images: ImageBodies::of(messages, 0),
+        }
     }
+}
+
+/// A base64 image's body, read by the client's reader: its data, shared,
+/// and its [`crate::transcript::image_hash`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBody {
+    pub data: Arc<str>,
+    pub hash: u64,
+}
+
+impl ImageBody {
+    /// Whether this is `data`'s body: its length, and its ends (the
+    /// first and last [`IMAGE_ENDS`] bytes), are `data`'s.
+    pub fn is(&self, data: &str) -> bool {
+        let (a, b) = (self.data.as_bytes(), data.as_bytes());
+        let n = IMAGE_ENDS.min(a.len());
+        a.len() == b.len() && a[..n] == b[..n] && a[a.len() - n..] == b[b.len() - n..]
+    }
+}
+
+/// The bytes at each end of an image's body [`ImageBody::is`] compares.
+pub const IMAGE_ENDS: usize = 64;
+
+/// Where an image block is in a history: its message's index, its
+/// block's in the message, and, in a `tool_result`'s content, its part's
+/// there (`None`: the block is the image).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImagePlace {
+    pub message: usize,
+    pub block: usize,
+    pub part: Option<usize>,
+}
+
+/// The base64 image bodies of a history update's messages, by place
+/// ([`ImagePlace`]): each copied once into its shared data and hashed by
+/// the client's reader, off the UI thread, so the transcript's fold
+/// takes it from here. `None`: no image.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageBodies(Option<Arc<HashMap<ImagePlace, ImageBody>>>);
+
+impl ImageBodies {
+    /// The image bodies of `messages`, the history's from index `from` on:
+    /// a message's own image blocks, and those in its `tool_result`s'
+    /// content (as the transcript's fold reads them).
+    pub fn of(messages: &[Value], from: usize) -> Self {
+        let mut out = HashMap::new();
+        let mut put = |place: ImagePlace, b: &Value| {
+            if let Some(d) = base64_image(b) {
+                out.insert(place, ImageBody { data: Arc::from(d), hash: crate::transcript::image_hash(d) });
+            }
+        };
+        for (i, m) in messages.iter().enumerate() {
+            for (block, b) in m.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                let message = from + i;
+                put(ImagePlace { message, block, part: None }, b);
+                if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    for (part, p) in b.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                        put(ImagePlace { message, block, part: Some(part) }, p);
+                    }
+                }
+            }
+        }
+        Self((!out.is_empty()).then(|| Arc::new(out)))
+    }
+
+    /// The body at `place`, if it is `data`'s ([`ImageBody::is`]).
+    pub fn get(&self, place: ImagePlace, data: &str) -> Option<&ImageBody> {
+        self.0.as_ref()?.get(&place).filter(|b| b.is(data))
+    }
+}
+
+/// An `image` block's base64 data, if it has one.
+fn base64_image(b: &Value) -> Option<&str> {
+    let src = b.get("source").filter(|_| b.get("type").and_then(Value::as_str) == Some("image"))?;
+    (src.get("type").and_then(Value::as_str) == Some("base64")).then(|| src.get("data").and_then(Value::as_str)).flatten()
 }
 
 /// `messages`' first one's block generation ([`Hashed::first`]).
@@ -187,28 +276,37 @@ impl HistoryMirror {
 
     /// [`HistoryMirror::append`], its hash taken from `hashed` when it was
     /// fed onto this mirror's and ends where these messages do; else
-    /// worked out here.
-    pub fn append_hashed(&mut self, messages: &[Value], hashed: Option<Hashed>) {
+    /// worked out here. Whether it was taken: what else the reader worked
+    /// out is taken with it or not at all.
+    pub fn append_hashed(&mut self, messages: &[Value], hashed: Option<&Hashed>) -> bool {
         match hashed {
             Some(h) if h.onto == self.hash && h.len == self.len + messages.len() => {
                 self.len = h.len;
                 self.hash = h.hash;
+                true
             }
-            _ => self.append(messages),
+            _ => {
+                self.append(messages);
+                false
+            }
         }
     }
 
     /// [`HistoryMirror::replaced`], its hash taken from `hashed` when it
     /// is a whole history's of these messages' length; else worked out
-    /// here.
-    pub fn replaced_hashed(&mut self, messages: &[Value], digest: Option<&ConversationDigest>, hashed: Option<Hashed>) {
+    /// here. Whether it was taken, as [`HistoryMirror::append_hashed`].
+    pub fn replaced_hashed(&mut self, messages: &[Value], digest: Option<&ConversationDigest>, hashed: Option<&Hashed>) -> bool {
         match hashed {
             Some(h) if h.onto == FNV_OFFSET && h.len == messages.len() => {
                 self.len = h.len;
                 self.hash = h.hash;
                 self.distrust_if(digest);
+                true
             }
-            _ => self.replaced(messages, digest),
+            _ => {
+                self.replaced(messages, digest);
+                false
+            }
         }
     }
 
@@ -216,18 +314,20 @@ impl HistoryMirror {
     pub fn update_hashed(&mut self, messages: Vec<Value>) -> (HistoryUpdate, Hashed) {
         let onto = self.hash;
         let update = self.update(messages);
-        let (onto, first) = match &update {
-            HistoryUpdate::Append { base_len, messages } => (onto, if *base_len == 0 { first_generation(messages) } else { None }),
-            HistoryUpdate::Replace { messages } => (FNV_OFFSET, first_generation(messages)),
+        let (onto, first, images) = match &update {
+            HistoryUpdate::Append { base_len, messages } => {
+                (onto, if *base_len == 0 { first_generation(messages) } else { None }, ImageBodies::of(messages, *base_len))
+            }
+            HistoryUpdate::Replace { messages } => (FNV_OFFSET, first_generation(messages), ImageBodies::of(messages, 0)),
         };
-        (update, Hashed { len: self.len, onto, hash: self.hash, first })
+        (update, Hashed { len: self.len, onto, hash: self.hash, first, images })
     }
 
     /// [`HistoryMirror::resynced`], with what it hashed ([`Hashed`]).
     pub fn resynced_hashed(&mut self, messages: Vec<Value>, digest: Option<&ConversationDigest>) -> (HistoryUpdate, Hashed) {
-        let first = first_generation(&messages);
+        let (first, images) = (first_generation(&messages), ImageBodies::of(&messages, 0));
         let update = self.resynced(messages, digest);
-        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first })
+        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images })
     }
 
     /// Whether `digest` describes the mirrored messages, as
@@ -352,54 +452,66 @@ mod tests {
         let m = msgs(4);
         let mut reader = HistoryMirror::new(&m[..2]);
         let (up, hashed) = reader.update_hashed(m.clone());
-        assert_eq!(hashed, Hashed { len: 4, onto: messages_hash(&m[..2]), hash: messages_hash(&m), first: None });
+        assert_eq!(
+            hashed,
+            Hashed { len: 4, onto: messages_hash(&m[..2]), hash: messages_hash(&m), first: None, images: ImageBodies::default() }
+        );
         let HistoryUpdate::Append { messages: tail, .. } = &up else { panic!("{up:?}") };
         let mut ui = HistoryMirror::new(&m[..2]);
         let before = hashed_here();
-        ui.append_hashed(tail, Some(hashed));
+        assert!(ui.append_hashed(tail, Some(&hashed)), "taken");
         assert_eq!((hashed_here() - before, ui.len(), ui.hash()), (0, 4, messages_hash(&m)));
         // Onto another history of that length, or to another length:
         // worked out here.
         let two = [json!("x"), json!("y")];
         for (mut other, h) in [
-            (HistoryMirror::new(&two), hashed),
-            (HistoryMirror::new(&m[..2]), Hashed { len: 5, ..hashed }),
-            (HistoryMirror::new(&m[..2]), Hashed { len: 3, ..hashed }),
+            (HistoryMirror::new(&two), hashed.clone()),
+            (HistoryMirror::new(&m[..2]), Hashed { len: 5, ..hashed.clone() }),
+            (HistoryMirror::new(&m[..2]), Hashed { len: 3, ..hashed.clone() }),
         ] {
             let at = other.hash();
             let before = hashed_here();
-            other.append_hashed(tail, Some(h));
+            assert!(!other.append_hashed(tail, Some(&h)), "{h:?}: refused");
             assert!(hashed_here() > before, "{h:?}");
             assert_eq!((other.len(), other.hash()), (4, feed(at, tail)));
         }
         let mut none = HistoryMirror::new(&m[..2]);
-        none.append_hashed(tail, None);
+        assert!(!none.append_hashed(tail, None));
         assert_eq!(none.hash(), messages_hash(&m));
 
         // A replacement: fed onto nothing, taken at its length.
         let three = msgs(3);
         let (up, hashed) = reader.resynced_hashed(three.clone(), None);
         assert_eq!(up, HistoryUpdate::Replace { messages: three.clone() });
-        assert_eq!(hashed, Hashed { len: 3, onto: FNV_OFFSET, hash: messages_hash(&three), first: Some(Generation::of(&three[0])) });
+        assert_eq!(
+            hashed,
+            Hashed {
+                len: 3,
+                onto: FNV_OFFSET,
+                hash: messages_hash(&three),
+                first: Some(Generation::of(&three[0])),
+                images: ImageBodies::default()
+            }
+        );
         assert_eq!(hashed, Hashed::of(&three));
         let before = hashed_here();
-        ui.replaced_hashed(&three, None, Some(hashed));
+        assert!(ui.replaced_hashed(&three, None, Some(&hashed)), "taken");
         assert_eq!((hashed_here() - before, ui.len(), ui.hash()), (0, 3, messages_hash(&three)));
-        for h in [Hashed { onto: 7, ..hashed }, Hashed { len: 2, ..hashed }, Hashed { len: 4, ..hashed }] {
+        for h in [Hashed { onto: 7, ..hashed.clone() }, Hashed { len: 2, ..hashed.clone() }, Hashed { len: 4, ..hashed.clone() }] {
             let mut other = HistoryMirror::new(&m);
             let before = hashed_here();
-            other.replaced_hashed(&three, None, Some(h));
+            assert!(!other.replaced_hashed(&three, None, Some(&h)), "{h:?}: refused");
             assert!(hashed_here() > before, "{h:?}");
             assert_eq!((other.len(), other.hash()), (3, messages_hash(&three)));
         }
         // One that still disagrees with the digest it was asked for after:
         // the hash distrusted, as [`HistoryMirror::replaced`] does.
         let off = ConversationDigest { messages_len: 3, messages_hash: 7, ..Default::default() };
-        ui.replaced_hashed(&three, Some(&off), Some(hashed));
+        ui.replaced_hashed(&three, Some(&off), Some(&hashed));
         assert!(!ui.hash_trusted());
         let longer = ConversationDigest { messages_len: 4, messages_hash: 7, ..Default::default() };
         let mut ok = HistoryMirror::new(&three);
-        ok.replaced_hashed(&three, Some(&longer), Some(hashed));
+        ok.replaced_hashed(&three, Some(&longer), Some(&hashed));
         assert!(ok.hash_trusted());
 
         // A rewrite the reader classes as a replacement: onto nothing.
@@ -409,17 +521,56 @@ mod tests {
         assert!(matches!(up, HistoryUpdate::Replace { .. }));
         assert_eq!(
             hashed,
-            Hashed { len: 4, onto: FNV_OFFSET, hash: messages_hash(&rewritten), first: Some(Generation::of(&rewritten[0])) }
+            Hashed {
+                len: 4,
+                onto: FNV_OFFSET,
+                hash: messages_hash(&rewritten),
+                first: Some(Generation::of(&rewritten[0])),
+                images: ImageBodies::default()
+            }
         );
         // Grown from nothing: an append that holds the first message.
         let mut empty = HistoryMirror::default();
         let (up, hashed) = empty.update_hashed(m.clone());
         assert!(matches!(up, HistoryUpdate::Append { base_len: 0, .. }));
-        assert_eq!(hashed, Hashed { len: 4, onto: FNV_OFFSET, hash: messages_hash(&m), first: Some(Generation::of(&m[0])) });
-        assert_eq!(Hashed::of(&[]), Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None });
+        assert_eq!(
+            hashed,
+            Hashed {
+                len: 4,
+                onto: FNV_OFFSET,
+                hash: messages_hash(&m),
+                first: Some(Generation::of(&m[0])),
+                images: ImageBodies::default()
+            }
+        );
+        assert_eq!(Hashed::of(&[]), Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None, images: ImageBodies::default() });
         let before = generations_here();
         assert_eq!(first_generation(&m[1..]), Some(Generation::of(&m[1])));
         assert_eq!(generations_here() - before, 1);
+    }
+
+    /// An image's body is a block's when its length and its ends are the
+    /// block's data's: one that differs at either end, or in length, is
+    /// another's (a body that differs only inside, past both ends, isn't
+    /// told apart: the place and the mirror's hash say it's this one).
+    #[test]
+    fn an_image_body_is_the_data_it_was_read_from() {
+        let data: String = (0..200u8).map(|i| char::from(b'A' + i % 26)).collect();
+        let body = ImageBody { data: Arc::from(data.as_str()), hash: crate::transcript::image_hash(&data) };
+        assert!(body.is(&data));
+        let at = |k: usize| {
+            let mut d = data.clone().into_bytes();
+            d[k] = b'z';
+            String::from_utf8(d).unwrap()
+        };
+        assert!(!body.is(&at(0)), "its head");
+        assert!(!body.is(&at(IMAGE_ENDS - 1)));
+        assert!(!body.is(&at(199)), "its tail");
+        assert!(!body.is(&at(200 - IMAGE_ENDS)));
+        assert!(body.is(&at(100)), "inside: not compared");
+        assert!(!body.is(&data[..199]) && !body.is(&format!("{data}A")), "its length");
+        let short = ImageBody { data: Arc::from("aGk="), hash: 0 };
+        assert!(short.is("aGk=") && !short.is("aGl=") && !short.is("aGk"));
     }
 
     /// N1: under distrust no history is append-shaped: a same-length or a

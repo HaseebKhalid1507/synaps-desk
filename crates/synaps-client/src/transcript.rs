@@ -61,7 +61,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::events::ExternalEvent;
-use crate::history::{Hashed, HistoryUpdate};
+use crate::history::{Hashed, HistoryUpdate, ImageBodies, ImageBody, ImagePlace};
 use crate::protocol::*;
 
 /// File tools' payloads, captured before any preview cuts them, each
@@ -404,7 +404,9 @@ pub fn image_hash(s: &str) -> u64 {
 }
 
 /// An `image` block's source ([`ImageSource`]), `None`: not an image block.
-fn image_source(b: &Value) -> Option<ImageSource> {
+/// Its body `given` by the client's reader, if it is this block's
+/// ([`ImageBody::is`]); else copied and hashed here.
+fn image_source(b: &Value, given: Option<&ImageBody>) -> Option<ImageSource> {
     if b.get("type").and_then(Value::as_str) != Some("image") {
         return None;
     }
@@ -414,7 +416,14 @@ fn image_source(b: &Value) -> Option<ImageSource> {
     Some(match field("type") {
         Some("base64") => match field("data") {
             Some(d) => {
-                ImageSource::Base64 { data: Arc::from(d), media_type: Arc::from(field("media_type").unwrap_or("")), hash: image_hash(d) }
+                let (data, hash) = match given.filter(|g| g.is(d)) {
+                    Some(g) => (g.data.clone(), g.hash),
+                    None => {
+                        IMAGE_BYTES.with(|n| n.set(n.get() + d.len() as u64));
+                        (Arc::from(d), image_hash(d))
+                    }
+                };
+                ImageSource::Base64 { data, media_type: Arc::from(field("media_type").unwrap_or("")), hash }
             }
             None => gone(Gone::NoData),
         },
@@ -440,12 +449,70 @@ fn omitted_image(b: &Value) -> Option<Gone> {
     }
 }
 
+thread_local! {
+    static IMAGE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static TEXT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes of history text the fold copied into rows on this thread (tests:
+/// the UI thread copies none of a history it takes,
+/// [`Transcript::take_hashed`]).
+pub fn text_bytes_here() -> u64 {
+    TEXT_BYTES.with(std::cell::Cell::get)
+}
+
+fn copied(text: String) -> String {
+    TEXT_BYTES.with(|n| n.set(n.get() + text.len() as u64));
+    text
+}
+
+/// The messages a fold reads: borrowed (each row's text copied from its
+/// message), or the caller's to take from ([`Transcript::take_hashed`]:
+/// each row's text moved out of its message once that is folded).
+enum Messages<'a> {
+    Read(&'a [Value]),
+    Take(&'a mut [Value]),
+}
+
+impl Messages<'_> {
+    fn all(&self) -> &[Value] {
+        match self {
+            Messages::Read(m) => m,
+            Messages::Take(m) => m,
+        }
+    }
+}
+
+/// Where a row's text is in its message ([`Transcript::push_lent`]): its
+/// string content, or the text or thinking block at that place.
+#[derive(Clone, Copy, Debug)]
+enum Lent {
+    Content,
+    Text(usize),
+    Thinking(usize),
+}
+
+/// Bytes of image bodies copied and hashed on this thread by the fold
+/// (tests: the UI thread copies none the client's reader read).
+pub fn image_bytes_here() -> u64 {
+    IMAGE_BYTES.with(std::cell::Cell::get)
+}
+
 /// The images of a block list, in order (an image, or the daemon's words
 /// for one it left out, takes the next place), each keyed `<key>#<n>`.
-fn images_of(blocks: &[Value], key: &str) -> Option<Arc<[ImageBlock]>> {
+/// `place`: where the `n`th block is in the history, for its body given
+/// ([`ImageBodies`]).
+fn images_of(blocks: &[Value], key: &str, given: &ImageBodies, place: impl Fn(usize) -> ImagePlace) -> Option<Arc<[ImageBlock]>> {
     let out: Vec<ImageBlock> = blocks
         .iter()
-        .filter_map(|b| image_source(b).or_else(|| omitted_image(b).map(|why| ImageSource::Gone { why, was: None })))
+        .enumerate()
+        .filter_map(|(n, b)| {
+            let body = b.pointer("/source/data").and_then(Value::as_str).and_then(|d| given.get(place(n), d));
+            image_source(b, body).or_else(|| omitted_image(b).map(|why| ImageSource::Gone { why, was: None }))
+        })
         .enumerate()
         .map(|(n, source)| ImageBlock { key: Arc::from(format!("{key}#{n}")), source })
         .collect();
@@ -715,6 +782,14 @@ pub struct Transcript {
     /// out ([`Hashed::first`]), for the fold under way: taken by its first
     /// message, so it isn't worked out again here.
     first_given: Option<cards_spec::block::Generation>,
+    /// Its messages' image bodies the client's reader read
+    /// ([`Hashed::images`]), for the fold under way: each image takes its
+    /// own from here, so none is copied or hashed again here.
+    images_given: ImageBodies,
+    /// While a fold takes its rows' text from its messages
+    /// ([`Transcript::take_hashed`]): the rows the message being folded
+    /// lent its strings to ([`Transcript::push_lent`]), each string's place.
+    lent: Option<Vec<(u64, Lent)>>,
     /// The hash of the image last seen in each image place (by key), while
     /// the last thing seen there was an image: what an image gone from it
     /// was ([`ImageSource::Gone`]'s `was`). Any other source there (a URL,
@@ -1272,6 +1347,15 @@ impl Transcript {
         self.cost_usd
     }
 
+    /// Whether `update` folds onto this history (an append onto its
+    /// length; a replacement, always): else [`TranscriptError::OutOfSync`].
+    pub fn takes(&self, update: &HistoryUpdate) -> bool {
+        match update {
+            HistoryUpdate::Append { base_len, .. } => *base_len == self.history_len,
+            HistoryUpdate::Replace { .. } => true,
+        }
+    }
+
     /// History messages folded so far.
     pub fn history_len(&self) -> usize {
         self.history_len
@@ -1566,7 +1650,21 @@ impl Transcript {
     /// the in-flight turn's events. A re-attach to the same session (after a
     /// reload) keeps row ids and notes; another session starts fresh.
     pub fn load_attached(&mut self, a: &Attached) -> Result<(), TranscriptError> {
-        if a.conversation.api_messages.is_empty() && a.conversation.messages_len > 0 {
+        self.load(a, Messages::Read(&a.conversation.api_messages))
+    }
+
+    /// [`Transcript::load_attached`], its rows' text taken out of `a`'s
+    /// history, not copied, as [`Transcript::take_hashed`] takes it.
+    pub fn take_attached(&mut self, a: &mut Attached) -> Result<(), TranscriptError> {
+        let mut messages = std::mem::take(&mut a.conversation.api_messages);
+        let r = self.load(a, Messages::Take(&mut messages));
+        a.conversation.api_messages = messages;
+        r
+    }
+
+    /// An attach snapshot `a`, its history `messages`.
+    fn load(&mut self, a: &Attached, messages: Messages<'_>) -> Result<(), TranscriptError> {
+        if messages.all().is_empty() && a.conversation.messages_len > 0 {
             return Err(TranscriptError::DigestHistory);
         }
         let same = self.session_id.as_deref() == Some(a.meta.id.as_str());
@@ -1616,11 +1714,11 @@ impl Transcript {
         self.pending_prompts = a.pending_prompts.clone();
         // The client's reader hashed it (off the UI thread), else here.
         self.mirror = crate::history::HistoryMirror::default();
-        self.mirror.replaced_hashed(&a.conversation.api_messages, None, a.hashed);
-        self.first_given = a.hashed.and_then(|h| h.first);
+        let taken = self.mirror.replaced_hashed(messages.all(), None, a.hashed.as_ref());
+        self.given(a.hashed.clone().filter(|_| taken));
         self.queued.clone_from(&a.conversation.queued_message);
-        self.fold_with_notes(&a.conversation.api_messages, notes, &mut reuse);
-        self.first_given = None;
+        self.fold_with_notes(messages, notes, &mut reuse);
+        self.given(None);
         self.busy = a.streaming;
         self.replaying = true;
         self.kept_notes = kept_notes;
@@ -1663,26 +1761,54 @@ impl Transcript {
     /// when it was fed onto this mirror's, so the messages aren't hashed
     /// again here (the UI thread); else worked out here.
     pub fn apply_hashed(&mut self, update: &HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
-        self.first_given = hashed.and_then(|h| h.first);
-        let r = self.fold_update(update, hashed);
-        self.first_given = None;
+        let r = match update {
+            HistoryUpdate::Append { base_len, messages } => self.fold_update(Some(*base_len), Messages::Read(messages), hashed),
+            HistoryUpdate::Replace { messages } => self.fold_update(None, Messages::Read(messages), hashed),
+        };
+        self.given(None);
         r
     }
 
-    fn fold_update(&mut self, update: &HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
-        match update {
-            HistoryUpdate::Append { base_len, messages } => {
-                if *base_len != self.history_len {
-                    return Err(TranscriptError::OutOfSync { have: self.history_len, base_len: *base_len });
+    /// [`Transcript::apply_hashed`], its rows' text taken out of `update`'s
+    /// messages, not copied: a message's string content, a text block
+    /// that is its row's whole text, a thinking block, each left empty
+    /// there once its message is folded. What reads `update` after reads
+    /// no such text (its tool calls, results, images and documents are
+    /// left whole).
+    pub fn take_hashed(&mut self, update: &mut HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
+        let r = match update {
+            HistoryUpdate::Append { base_len, messages } => self.fold_update(Some(*base_len), Messages::Take(messages), hashed),
+            HistoryUpdate::Replace { messages } => self.fold_update(None, Messages::Take(messages), hashed),
+        };
+        self.given(None);
+        r
+    }
+
+    /// What the client's reader worked out beside the history ([`Hashed`])
+    /// for the fold under way, if the mirror took its hash: all of it or
+    /// none (Shady #190: a handover refused is worked out here whole).
+    fn given(&mut self, hashed: Option<Hashed>) {
+        (self.first_given, self.images_given) = hashed.map(|h| (h.first, h.images)).unwrap_or_default();
+    }
+
+    /// An update's `messages`: appended after the first `base_len`, or
+    /// (`None`) the whole history.
+    fn fold_update(&mut self, base_len: Option<usize>, messages: Messages<'_>, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
+        match base_len {
+            Some(base_len) => {
+                if base_len != self.history_len {
+                    return Err(TranscriptError::OutOfSync { have: self.history_len, base_len });
                 }
-                self.mirror.append_hashed(messages, hashed);
+                let taken = self.mirror.append_hashed(messages.all(), hashed.as_ref());
+                self.given(hashed.filter(|_| taken));
                 self.rebuild(|t| t.append_history(messages));
             }
-            HistoryUpdate::Replace { messages } => {
+            None => {
                 // The history asked for again: one that still disagrees with
                 // the digest on the hash alone is trusted by its length, as
                 // the client's mirror does.
-                self.mirror.replaced_hashed(messages, self.digest.as_ref(), hashed);
+                let taken = self.mirror.replaced_hashed(messages.all(), self.digest.as_ref(), hashed.as_ref());
+                self.given(hashed.filter(|_| taken));
                 self.swap_pending = false;
                 self.resyncing = false;
                 self.rebuild(|t| t.replace_history(messages));
@@ -1699,10 +1825,10 @@ impl Transcript {
             if messages.len() >= t.history_len {
                 let start = t.history_len;
                 t.mirror.append(&messages[start..]);
-                t.append_history(&messages[start..]);
+                t.append_history(Messages::Read(&messages[start..]));
             } else {
                 t.mirror.reset(messages);
-                t.replace_history(messages);
+                t.replace_history(Messages::Read(messages));
             }
         });
     }
@@ -1710,14 +1836,15 @@ impl Transcript {
     /// Fold `messages` after the history folded so far. Live rows since
     /// the last fold are replaced by their history form (ids reused by
     /// kind); notes among them stay, after the new rows.
-    fn append_history(&mut self, messages: &[Value]) {
+    fn append_history(&mut self, mut messages: Messages<'_>) {
         let (notes, mut reuse) = self.take_rows(self.history_end);
-        let notes = self.hold_events(notes, messages);
-        for (i, m) in messages.iter().enumerate() {
+        let notes = self.hold_events(notes, messages.all());
+        let n = messages.all().len();
+        for i in 0..n {
             self.fold_at = self.history_len + i;
-            self.fold_message(m, &mut reuse);
+            self.fold_nth(&mut messages, i, &mut reuse);
         }
-        self.history_len += messages.len();
+        self.history_len += n;
         let (pending, mut notes): (Vec<Item>, Vec<Item>) = notes.into_iter().partition(|n| self.pending.contains(&n.id));
         notes.append(&mut self.held);
         for n in notes {
@@ -1742,7 +1869,7 @@ impl Transcript {
     }
 
     /// Rebuild from a whole history (resync, rewrite, clear, compaction).
-    fn replace_history(&mut self, messages: &[Value]) {
+    fn replace_history(&mut self, messages: Messages<'_>) {
         // This turn's notes (after the last fold) go at the end; after a
         // conversation swap they are the only ones that still apply.
         let live_from = self.history_end.min(self.items.len());
@@ -1772,29 +1899,30 @@ impl Transcript {
 
     /// Fold a whole history from empty, interleaving `notes` by anchor.
     /// Events not delivered yet go last, whatever their anchors.
-    fn fold_with_notes(&mut self, messages: &[Value], notes: Vec<Item>, reuse: &mut Reuse) {
+    fn fold_with_notes(&mut self, mut messages: Messages<'_>, notes: Vec<Item>, reuse: &mut Reuse) {
+        let n = messages.all().len();
         self.after_summary = false;
-        self.successor = messages.first().is_some_and(is_compaction_summary);
+        self.successor = messages.all().first().is_some_and(is_compaction_summary);
         self.cards = crate::cards::HistoryCards::default();
         self.blocks = crate::blocks::HistoryBlocks::default();
         self.live_log = self.live_log.renewed();
         self.cards_dirty = true;
         self.recount = true;
-        let notes = self.hold_events(notes, messages);
+        let notes = self.hold_events(notes, messages.all());
         let (pending, mut notes): (Vec<Item>, Vec<Item>) = notes.into_iter().partition(|n| self.pending.contains(&n.id));
         notes.sort_by_key(|n| n.anchor);
         let mut notes = notes.into_iter().peekable();
-        for (i, m) in messages.iter().enumerate() {
-            while let Some(n) = notes.next_if(|n| n.anchor.unwrap_or(0) <= i) {
-                self.push_note(n, i);
+        for i in 0..n {
+            while let Some(note) = notes.next_if(|note| note.anchor.unwrap_or(0) <= i) {
+                self.push_note(note, i);
             }
             self.fold_at = i;
-            self.fold_message(m, reuse);
+            self.fold_nth(&mut messages, i, reuse);
         }
-        for n in notes.chain(std::mem::take(&mut self.held)) {
-            self.push_note(n, messages.len());
+        for note in notes.chain(std::mem::take(&mut self.held)) {
+            self.push_note(note, n);
         }
-        self.history_len = messages.len();
+        self.history_len = n;
         self.history_end = self.items.len();
         self.push_pending(pending);
     }
@@ -1984,6 +2112,50 @@ impl Transcript {
         self.card_unkeep();
     }
 
+    /// Message `i` of `messages` folded ([`Transcript::fold_message`]);
+    /// when they are the fold's to take from, the text it lent its rows
+    /// taken out of it after ([`Transcript::push_lent`]).
+    fn fold_nth(&mut self, messages: &mut Messages<'_>, i: usize, reuse: &mut Reuse) {
+        match messages {
+            Messages::Read(ms) => self.fold_message(&ms[i], reuse),
+            Messages::Take(ms) => {
+                self.lent = Some(Vec::new());
+                self.fold_message(&ms[i], reuse);
+                self.take_lent(&mut ms[i]);
+            }
+        }
+    }
+
+    /// A row of `kind` whose text is `s`, the string at `at` in the
+    /// message being folded: while the fold takes ([`Transcript::lent`]),
+    /// moved there from the message once it is folded; else copied.
+    fn push_lent(&mut self, kind: ItemKind, s: &str, at: Lent, reuse: &mut Reuse) -> usize {
+        let text = if self.lent.is_some() { String::new() } else { copied(s.to_string()) };
+        let ix = self.push(kind, text, None, false, reuse);
+        let id = self.items[ix].id;
+        if let Some(lent) = self.lent.as_mut() {
+            lent.push((id, at));
+        }
+        ix
+    }
+
+    /// Message `m`, folded: the strings it lent its rows moved to them.
+    fn take_lent(&mut self, m: &mut Value) {
+        for (id, at) in self.lent.take().unwrap_or_default() {
+            let content = m.get_mut("content");
+            let s = match at {
+                Lent::Content => content,
+                Lent::Text(b) => content.and_then(|c| c.get_mut(b)).and_then(|b| b.get_mut("text")),
+                Lent::Thinking(b) => content.and_then(|c| c.get_mut(b)).and_then(|b| b.get_mut("thinking")),
+            };
+            if let Some(Value::String(s)) = s
+                && let Some(row) = self.items.iter_mut().rev().find(|i| i.id == id)
+            {
+                row.text = std::mem::take(s);
+            }
+        }
+    }
+
     fn fold_message(&mut self, m: &Value, reuse: &mut Reuse) {
         // Its rows have its time or none: never the event's it came in.
         let outer = (std::mem::replace(&mut self.stamp, message_at(m).map(Arc::from)), std::mem::take(&mut self.event_ts));
@@ -1991,14 +2163,17 @@ impl Transcript {
         self.fold_blocks(m, reuse);
         (self.stamp, self.event_ts) = outer;
         // Its rows are the ones it just pushed (notes go between messages).
-        self.cards.message(m, &self.items[first..]);
+        // Its cards' events read once: the history's cards and its blocks
+        // share them (a user message's text copied once, not twice).
+        let events = cards_spec::fold::events(std::slice::from_ref(m));
+        self.cards.message(m, &self.items[first..], &events);
         // The first's generation, if the client's reader worked it out.
         if self.fold_at == 0
             && let Some(g) = self.first_given.take()
         {
             self.blocks.first_is(g);
         }
-        self.blocks.message(m, &self.items[first..]);
+        self.blocks.message_with(m, &self.items[first..], events);
         self.cards_dirty = true;
         self.recount = true;
     }
@@ -2214,10 +2389,10 @@ impl Transcript {
         match (role, content) {
             ("user", Value::String(s)) if is_event_form(role, s) => self.fold_event(s, reuse),
             ("user", Value::String(s)) => {
-                self.push(ItemKind::User, s.clone(), None, false, reuse);
+                self.push_lent(ItemKind::User, s, Lent::Content, reuse);
             }
             ("assistant", Value::String(s)) => {
-                self.push(ItemKind::Assistant, s.clone(), None, false, reuse);
+                self.push_lent(ItemKind::Assistant, s, Lent::Content, reuse);
             }
             (_, Value::Array(blocks)) => {
                 // A user message's own images (pasted, attached; the daemon's
@@ -2237,7 +2412,8 @@ impl Transcript {
                             .filter_map(|b| b.get("text").and_then(Value::as_str))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        images_of(blocks, &format!("{conv}@{}:{:08x}", self.fold_at, image_hash(&words) as u32))
+                        let key = format!("{conv}@{}:{:08x}", self.fold_at, image_hash(&words) as u32);
+                        images_of(blocks, &key, &self.images_given, |block| ImagePlace { message: self.fold_at, block, part: None })
                     })
                     .flatten()
                     .map(|i| self.remember_images(i));
@@ -2246,15 +2422,30 @@ impl Transcript {
                 let chips = docs::chips(blocks, self.fold_at as u64);
                 let own: Vec<docs::DocChip> = chips.iter().filter(|c| c.call.is_none()).cloned().collect();
                 let own = (role == "user" && !own.is_empty()).then(|| Arc::<[docs::DocChip]>::from(own));
-                let mut text = String::new();
-                let flush = |this: &mut Self, text: &mut String, reuse: &mut Reuse| {
-                    if !text.trim().is_empty() {
+                // The text blocks since the last other row (by place): one
+                // lends its row its string; more are joined, a blank line
+                // between each and the one before it, if that left any text.
+                let mut text: Vec<usize> = Vec::new();
+                let text_at = |at: usize| blocks[at].get("text").and_then(Value::as_str).unwrap_or("");
+                let flush = |this: &mut Self, text: &mut Vec<usize>, reuse: &mut Reuse| {
+                    if text.iter().any(|&at| !text_at(at).trim().is_empty()) {
                         let kind = if role == "assistant" { ItemKind::Assistant } else { ItemKind::User };
-                        this.push(kind, std::mem::take(text), None, false, reuse);
+                        if let [at] = text[..] {
+                            this.push_lent(kind, text_at(at), Lent::Text(at), reuse);
+                        } else {
+                            let mut joined = String::new();
+                            for &at in text.iter() {
+                                if !joined.is_empty() {
+                                    joined.push_str("\n\n");
+                                }
+                                joined.push_str(text_at(at));
+                            }
+                            this.push(kind, copied(joined), None, false, reuse);
+                        }
                     }
                     text.clear();
                 };
-                for b in blocks {
+                for (block, b) in blocks.iter().enumerate() {
                     match b.get("type").and_then(Value::as_str).unwrap_or("") {
                         // An event's form in a user message's blocks: its row.
                         "text" if b.get("text").and_then(Value::as_str).is_some_and(|t| is_event_form(role, t)) => {
@@ -2262,17 +2453,12 @@ impl Transcript {
                             self.fold_event(b.get("text").and_then(Value::as_str).unwrap_or(""), reuse);
                         }
                         "text" if images.is_some() && omitted_image(b).is_some() => {}
-                        "text" => {
-                            if !text.is_empty() {
-                                text.push_str("\n\n");
-                            }
-                            text.push_str(b.get("text").and_then(Value::as_str).unwrap_or(""));
-                        }
+                        "text" => text.push(block),
                         "thinking" => {
                             flush(self, &mut text, reuse);
-                            let t = b.get("thinking").and_then(Value::as_str).unwrap_or("").to_string();
+                            let t = b.get("thinking").and_then(Value::as_str).unwrap_or("");
                             if !t.is_empty() {
-                                self.push(ItemKind::Thinking, t, None, false, reuse);
+                                self.push_lent(ItemKind::Thinking, t, Lent::Thinking(block), reuse);
                             }
                         }
                         "tool_use" => {
@@ -2305,7 +2491,13 @@ impl Transcript {
                                     t.tail = tail(&result);
                                 }
                                 let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
-                                let images = match b.get("content").and_then(Value::as_array).and_then(|c| images_of(c, id)) {
+                                let message = self.fold_at;
+                                let place = |part| ImagePlace { message, block, part: Some(part) };
+                                let images = match b
+                                    .get("content")
+                                    .and_then(Value::as_array)
+                                    .and_then(|c| images_of(c, id, &self.images_given, place))
+                                {
                                     // A read's image the history does not have (its
                                     // summary says there was one): missing.
                                     None if read && result.starts_with(READ_IMAGE) => Some(Arc::from([ImageBlock {
@@ -2922,12 +3114,12 @@ fn compact(v: &Value) -> String {
     }
 }
 
-fn result_text(v: &Value) -> String {
+fn result_text(v: &Value) -> std::borrow::Cow<'_, str> {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
-        Value::Null => String::new(),
-        other => other.to_string(),
+        Value::String(s) => s.as_str().into(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n").into(),
+        Value::Null => "".into(),
+        other => other.to_string().into(),
     }
 }
 

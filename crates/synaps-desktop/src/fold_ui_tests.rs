@@ -1,15 +1,18 @@
 //! A large history applied on the UI thread (Shady #187's follow-up): the
 //! window folds it without hashing its messages again (the client's
-//! reader hashed them, off the UI thread: `history::Hashed`), whatever
-//! they carry (documents, images, text), and the conversation's digest
-//! still settles it, or doesn't.
+//! reader hashed them, off the UI thread: `history::Hashed`), nor copying
+//! or hashing its images' bodies (the reader's, shared), nor copying its
+//! text (its rows take it out of the messages), whatever they carry
+//! (documents, images, text), and the conversation's digest still settles
+//! it, or doesn't.
 
 use std::sync::Arc;
 
 use gpui_kit::{Entity, TestAppContext};
 use serde_json::{Value, json};
-use synaps_client::history::{Hashed, first_generation, generations_here, hashed_here, messages_hash};
+use synaps_client::history::{Hashed, ImageBodies, first_generation, generations_here, hashed_here, messages_hash};
 use synaps_client::protocol::decode_event;
+use synaps_client::transcript::{image_bytes_here, text_bytes_here};
 use synaps_client::{Event, HistoryUpdate};
 
 use super::answer_tests::attachment;
@@ -69,17 +72,27 @@ fn settled(cx: &mut TestAppContext, view: &Entity<AppView>) -> bool {
     view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.history_settled())
 }
 
-/// `batch` applied as the window applies it: bytes it hashed on this
-/// thread (and generations it worked out), and how long `apply_batch`
-/// took (the window's draw that follows it in a test's update aside).
-fn apply(cx: &mut TestAppContext, view: &Entity<AppView>, batch: Vec<Event>) -> ((u64, u64), std::time::Duration) {
-    let before = (hashed_here(), generations_here());
+/// What the UI thread did of a history's bytes: its messages' JSON
+/// hashed, first messages' generations worked out, image bodies copied
+/// and hashed, text copied into rows.
+type Work = (u64, u64, u64, u64);
+
+fn work_here() -> Work {
+    (hashed_here(), generations_here(), image_bytes_here(), text_bytes_here())
+}
+
+/// `batch` applied as the window applies it: what it did on this thread
+/// ([`Work`]), and how long `apply_batch` took (the window's draw that
+/// follows it in a test's update aside).
+fn apply(cx: &mut TestAppContext, view: &Entity<AppView>, batch: Vec<Event>) -> (Work, std::time::Duration) {
+    let before = work_here();
     let took = view.update(cx, |v, cx| {
         let t0 = std::time::Instant::now();
         v.apply_batch(batch, cx);
         t0.elapsed()
     });
-    ((hashed_here() - before.0, generations_here() - before.1), took)
+    let after = work_here();
+    ((after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3), took)
 }
 
 /// A large history, replaced then grown, as the client hands it over
@@ -97,18 +110,24 @@ fn a_large_history_is_never_hashed_on_the_ui_thread(cx: &mut TestAppContext) {
         all.extend(messages.iter().cloned());
         let (hash, grown) = (messages_hash(&messages), messages_hash(&all));
         let update = HistoryUpdate::Replace { messages: messages.clone() };
-        let hashed = Some(Hashed { len: n, onto: messages_hash(&[]), hash, first: first_generation(&messages) });
+        let hashed = Some(Hashed {
+            len: n,
+            onto: messages_hash(&[]),
+            hash,
+            first: first_generation(&messages),
+            images: ImageBodies::of(&messages, 0),
+        });
         let (bytes, took) = apply(cx, &view, vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed }]);
         println!("MEASURE apply_batch, {what} (a replacement): {took:?}");
-        assert_eq!(bytes, (0, 0), "{what}: the UI thread hashes none of it");
+        assert_eq!(bytes, (0, 0, 0, 0), "{what}: the UI thread hashes none of it, nor copies it");
         apply(cx, &view, vec![digest(seq, &sid, n, hash)]);
         assert!(settled(cx, &view), "{what}: its digest settles it");
 
         let update = HistoryUpdate::Append { base_len: n, messages: messages.clone() };
-        let hashed = Some(Hashed { len: 2 * n, onto: hash, hash: grown, first: None });
+        let hashed = Some(Hashed { len: 2 * n, onto: hash, hash: grown, first: None, images: ImageBodies::of(&messages, n) });
         let (bytes, took) = apply(cx, &view, vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed }]);
         println!("MEASURE apply_batch, {what} (an append): {took:?}");
-        assert_eq!(bytes, (0, 0), "{what}: none of what it grew by");
+        assert_eq!(bytes, (0, 0, 0, 0), "{what}: none of what it grew by");
         apply(cx, &view, vec![digest(seq, &sid, 2 * n, grown)]);
         assert!(settled(cx, &view), "{what}: the grown one's digest settles it");
         apply(cx, &view, vec![digest(seq, &sid, 2 * n, grown ^ 1)]);
@@ -127,6 +146,7 @@ fn a_history_without_its_hash_is_hashed_as_before(cx: &mut TestAppContext) {
     let update = HistoryUpdate::Replace { messages: messages.clone() };
     let (bytes, _) = apply(cx, &view, vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed: None }]);
     assert!(bytes.0 > 0 && bytes.1 == 1, "worked out here: {bytes:?}");
+    assert_eq!((bytes.2, bytes.3), (0, 0), "its text taken all the same: {bytes:?}");
     apply(cx, &view, vec![digest(seq, &sid, 2, hash)]);
     assert!(settled(cx, &view));
     apply(cx, &view, vec![digest(seq, &sid, 2, hash ^ 1)]);

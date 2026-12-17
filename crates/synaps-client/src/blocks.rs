@@ -316,6 +316,14 @@ impl HistoryBlocks {
 
     /// History message `m`, its rows `rows` (the rows it pushed, in order).
     pub fn message(&mut self, m: &Value, rows: &[Item]) {
+        self.message_with(m, rows, fold::events(std::slice::from_ref(m)));
+    }
+
+    /// [`HistoryBlocks::message`], its events `evs` read already
+    /// ([`cards_spec::fold::events`] of it alone: the transcript's, which
+    /// its cards read first): its user text taken from there, not copied
+    /// again.
+    pub fn message_with(&mut self, m: &Value, rows: &[Item], evs: Vec<Event>) {
         if self.generation.is_none() {
             self.generation = crate::history::first_generation(std::slice::from_ref(m));
         }
@@ -366,7 +374,7 @@ impl HistoryBlocks {
                 // Its text, if the host's rule leaves it one string, on its
                 // row: a hand-back's outcome is drawn there (D8b).
                 let user = rows.iter().find(|i| i.kind == ItemKind::User).map(|i| i.id);
-                for e in fold::events(std::slice::from_ref(m)).into_iter().filter(|e| matches!(e, Event::User { .. })) {
+                for e in evs.into_iter().filter(|e| matches!(e, Event::User { .. })) {
                     push(e, user);
                 }
             }

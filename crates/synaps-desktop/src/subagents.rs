@@ -1647,11 +1647,11 @@ fn steer_note(body: &str) -> Option<String> {
 }
 
 /// A tool result's text (a string, or text blocks).
-fn text_of(v: &Value) -> String {
+fn text_of(v: &Value) -> std::borrow::Cow<'_, str> {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
-        _ => String::new(),
+        Value::String(s) => s.as_str().into(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n").into(),
+        _ => "".into(),
     }
 }
 

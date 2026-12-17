@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use cards_spec::fold::State;
-use cards_spec::fold::{Event, Fold, NAMES, events};
+use cards_spec::fold::{Event, Fold, NAMES};
 pub use cards_spec::{Answer, CardDoc, CardField, CardId, CardOption, Choice, DefaultChoice, FieldKind, FieldValue, Mode, Reply};
 use serde_json::Value;
 
@@ -155,8 +155,9 @@ impl HistoryCards {
         }
     }
 
-    /// History message `m`, folded into `rows` (its rows, in order).
-    pub(crate) fn message(&mut self, m: &Value, rows: &[Item]) {
+    /// History message `m`, folded into `rows` (its rows, in order); its
+    /// events, [`cards_spec::fold::events`] of it alone.
+    pub(crate) fn message(&mut self, m: &Value, rows: &[Item], evs: &[Event]) {
         let role = m["role"].as_str();
         let ends = std::mem::replace(&mut self.after_assistant, role == Some("assistant"));
         match role {
@@ -165,10 +166,10 @@ impl HistoryCards {
                     self.push(&Event::ResultsEnd, None, None);
                 }
                 let mut tools = rows.iter().filter(|i| i.kind == ItemKind::Tool);
-                for e in events(std::slice::from_ref(m)) {
-                    let Event::Call { tool_id, .. } = &e else { continue };
+                for e in evs {
+                    let Event::Call { tool_id, .. } = e else { continue };
                     let row = tools.by_ref().find(|i| i.tool.as_ref().is_some_and(|t| t.tool_id == *tool_id)).map(|i| i.id);
-                    self.push(&e, row, None);
+                    self.push(e, row, None);
                 }
             }
             Some("user") => {
@@ -187,7 +188,7 @@ impl HistoryCards {
                 // Its text, if the host's rule leaves it one string: no
                 // result in a one-message slice (its call is outside it).
                 let row = rows.iter().find(|i| i.kind == ItemKind::User).map(|i| i.id);
-                for e in events(std::slice::from_ref(m)).iter().filter(|e| matches!(e, Event::User { .. })) {
+                for e in evs.iter().filter(|e| matches!(e, Event::User { .. })) {
                     self.push(e, row, None);
                 }
             }
@@ -535,7 +536,7 @@ fn want(history: &HistoryCards, read: &HistoryCards) -> HashMap<u64, CardRow> {
 
 #[cfg(test)]
 mod tests {
-    use cards_spec::fold::fold;
+    use cards_spec::fold::{events, fold};
     use cards_spec::{Envelope, Input, parse_input};
     use serde_json::json;
 
@@ -573,7 +574,7 @@ mod tests {
         ];
         let mut read = HistoryCards::default();
         for m in &history {
-            read.message(m, &[]);
+            read.message(m, &[], &events(std::slice::from_ref(m)));
         }
         let whole = fold(&events(&history));
         assert_eq!(read.fold.cards(), whole.cards());
@@ -583,7 +584,7 @@ mod tests {
         let history = crate::synthetic::blocks_history();
         let mut read = HistoryCards::default();
         for m in &history {
-            read.message(m, &[]);
+            read.message(m, &[], &events(std::slice::from_ref(m)));
         }
         let whole = fold(&events(&history));
         assert_eq!(read.fold.cards(), whole.cards());

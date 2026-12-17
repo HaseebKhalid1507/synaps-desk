@@ -2154,8 +2154,8 @@ async fn session_loop(
         let mut generation = conn.welcome.generation;
         // Hashed here, off the UI thread: the transcript takes it.
         let hashed = Hashed::of(&attached.conversation.api_messages);
-        attached.hashed = Some(hashed);
         let mut mirror = full.then(|| HistoryMirror::hashed(hashed.len, hashed.hash));
+        attached.hashed = Some(hashed);
         // Our resync query id: below the reserved range, random so another
         // client's `QueryResult` (broadcast) is never taken for ours.
         let query_id = crate::conn::random_pair().0 & (RESERVED_QUERY_ID_BASE - 1);
