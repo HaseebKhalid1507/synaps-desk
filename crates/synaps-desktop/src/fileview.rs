@@ -986,13 +986,16 @@ impl AppView {
         true
     }
 
-    /// Start the next highlighting job, if none runs: its text borrowed
+    /// Start the next highlighting job, if none runs and no waiting
+    /// rendered tab is owed the turn (R195-02): its text borrowed
     /// from the ledger (charged, never evicted, until it lands), its
     /// scratch reserved from the work budget. One the budget refuses: its
     /// view plain. A preparation, or the tones of the rows around those on
     /// screen: both off the UI thread.
     pub(crate) fn file_pump(&mut self, cx: &Context<Self>) {
-        if self.files_busy() {
+        // A waiting rendered tab's turn first, if it's owed one (R195-02):
+        // it starts as the frame ends ([`AppView::md_turn`]).
+        if self.files_busy() || self.file_views.md.yields() {
             return;
         }
         loop {
@@ -1000,7 +1003,10 @@ impl AppView {
             let fv = &mut self.file_views;
             let Some(next) = of.wire.work.next() else { return };
             let (job, budget) = match next {
-                Ok(j) => j,
+                Ok(j) => {
+                    fv.md.ordinary_started();
+                    j
+                }
                 Err(FileJob::Doc(id)) => {
                     // No room in the work budget: not read, and it says so.
                     of.wire.doc_refused(id);

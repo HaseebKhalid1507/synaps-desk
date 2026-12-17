@@ -26,6 +26,10 @@
 //!   ([`Job::scratch`]); over what a parse may hold, its assessment
 //!   refuses it, before any plan. A late one (the tab closed, switched to Source,
 //!   or shown another version) lands on nothing.
+//! - **Tabs wait in order** (R195-02): a tab asks for a turn as it's
+//!   drawn, and keeps its place in the queue while it's drawn, a new
+//!   version in its tab's place; the first starts as a frame ends with the
+//!   turn free. Tabs' jobs and ordinary file work's take turns.
 //! - **Its view is the tab's** (its scroll and selection are the view's
 //!   own), charged to its version's view state ([`view_bytes`],
 //!   [`crate::viewcache::ViewCache::render`]) and let go for room
@@ -37,10 +41,16 @@
 //! - **Each reservation is a guard** ([`Guard`]) the job's memory owns:
 //!   it goes off the UI thread with the phase's input, comes back with
 //!   what the phase made, and is given back after what it covers is
-//!   dropped, not when the tab stops wanting it.
+//!   dropped, not when the tab stops wanting it. A view's parse outlives
+//!   its window: the app keeps the view and its guard until the parse
+//!   lands ([`AppView::md_outlive`], R195-01).
+//! - **A panic is not recovered from:** release builds abort
+//!   (`panic = "abort"`), so a guard is no panic cleanup; in a test's
+//!   unwinding build a phase that panics never lands, and its turn is
+//!   never given back (accepted: the test fails).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gpui_kit::base::TextViewState;
@@ -351,6 +361,19 @@ struct Draining {
     pinned: usize,
 }
 
+/// A tab's ask for a turn (R195-02): its version's source (`key`), whether
+/// it's an HTML file's, its length and its read's lines; and whether its
+/// tab asked in this frame (one that didn't leaves the queue as the frame
+/// ends).
+struct Waiting {
+    tab: u64,
+    key: ViewKey,
+    html: bool,
+    len: usize,
+    lines: Option<ReadLines>,
+    asked: bool,
+}
+
 /// A tab's job running, and its reservation while the UI thread holds
 /// what it covers (from its plan's landing until its view's parse lands);
 /// none while a phase off the UI thread owns it ([`Landed`]).
@@ -379,6 +402,17 @@ pub(crate) struct MdFiles {
     running: Option<Running>,
     /// Its view let go while its parse may run (its phase [`Phase::Drain`]).
     draining: Option<Draining>,
+    /// Tabs waiting for a turn, in the order they first asked: a new
+    /// version keeps its tab's place (R195-02).
+    waiting: VecDeque<Waiting>,
+    /// A waiting tab goes before ordinary file work's next job: an
+    /// ordinary job started since a tab's last did. The two take turns, so
+    /// a tab drawn each frame starts within its place's worth of tabs'
+    /// jobs, each followed by at most one ordinary job (R195-02).
+    owed: bool,
+    /// Ordinary work's next job waited for a tab's since the last frame
+    /// ended: pumped again as the next ends.
+    deferred: bool,
     /// The mode last chosen for a Markdown file (D10).
     pub(crate) chosen: Option<FileMode>,
     /// The mode last chosen for an HTML file (D10: per type).
@@ -393,6 +427,33 @@ impl MdFiles {
         self.running.is_some()
     }
 
+    /// Whether ordinary file work's next job waits for a tab's (owed the
+    /// turn): if so, it's pumped again as the frame ends.
+    pub(crate) fn yields(&mut self) -> bool {
+        let first = self.owed && !self.waiting.is_empty();
+        self.deferred |= first;
+        first
+    }
+
+    /// An ordinary job started: a waiting tab's turn is next.
+    pub(crate) fn ordinary_started(&mut self) {
+        self.owed = true;
+    }
+
+    /// Tab `tab` asks for a turn for `version` (of `key`): in its place
+    /// if it waits already (its version the latest), else last.
+    fn ask(&mut self, tab: u64, key: ViewKey, html: bool, version: &Version) {
+        match self.waiting.iter_mut().find(|w| w.tab == tab) {
+            Some(w) => {
+                w.asked = true;
+                if w.key != key {
+                    (w.key, w.html, w.len, w.lines) = (key, html, version.len, version.lines.clone());
+                }
+            }
+            None => self.waiting.push_back(Waiting { tab, key, html, len: version.len, lines: version.lines.clone(), asked: true }),
+        }
+    }
+
     /// The mode last chosen for a file of `path`'s type, if any (D10).
     pub(crate) fn chosen_for(&self, path: &str) -> Option<FileMode> {
         if markdown(path) {
@@ -403,6 +464,28 @@ impl MdFiles {
             None
         }
     }
+}
+
+/// `view`'s parse (of `len` bytes) and its reservation, kept by the app,
+/// no window, until the parse lands (R195-01); then both go, the view
+/// first. Already landed: both go now. (The view's own teardown after its
+/// parse landed is #179's disclosed tail.)
+fn outlive(view: Entity<TextViewState>, len: usize, guard: Guard, cx: &mut App) {
+    let landed = move |view: &Entity<TextViewState>, cx: &App| view.read(cx).rendered_text().source().len() == len;
+    if landed(&view, cx) {
+        drop(view);
+        drop(guard);
+        return;
+    }
+    let mut kept = Some(Landed { made: view.clone(), guard });
+    cx.observe(&view, move |view, cx| {
+        if kept.is_some() && landed(&view, cx) {
+            #[cfg(test)]
+            crate::wakes::note(|| format!("markdown file view outlived its window, its parse of {len} bytes landed"));
+            drop(kept.take());
+        }
+    })
+    .detach();
 }
 
 /// What a file tab shows ([`AppView::md_shows`]): its mode as drawn, and
@@ -441,7 +524,7 @@ impl AppView {
 
     /// File tab `tab`'s rendered view of `version` (its source `key`; an
     /// HTML file's if `html`), if made and parsed; else none (meanwhile a
-    /// line says so), its job started if it has none and none runs.
+    /// line says so), its turn asked for if it has no job.
     pub(crate) fn md_body(
         &mut self,
         tab: u64,
@@ -488,30 +571,57 @@ impl AppView {
             }
             None => {}
         }
-        if self.files_busy() {
-            return None;
+        // Its turn asked for, in its place: started as the frame ends, if
+        // it's first and the turn is free ([`AppView::md_turn`]).
+        self.file_views.md.ask(tab, key, html, version);
+        None
+    }
+
+    /// The frame drawn (R195-02): tabs that didn't ask for a turn in it
+    /// leave the queue; with the turn free, ordinary file work's next job
+    /// if it's owed the turn, then the first waiting tab's (one that can't
+    /// start goes, and the next is asked), then ordinary work's.
+    pub(crate) fn md_turn(&mut self, cx: &mut Context<Self>) {
+        let md = &mut self.file_views.md;
+        if md.waiting.is_empty() && !std::mem::take(&mut md.deferred) {
+            return;
         }
+        md.deferred = false;
+        md.waiting.retain_mut(|w| std::mem::take(&mut w.asked));
+        self.file_pump(cx);
+        while !self.files_busy()
+            && let Some(w) = self.file_views.md.waiting.pop_front()
+        {
+            self.md_start(w, cx);
+        }
+        self.file_pump(cx);
+    }
+
+    /// Tab `w.tab`'s turn: its job's first phase reserved and started (an
+    /// HTML file's tree and conversion, else its assessment); or no room,
+    /// its Source saying so.
+    fn md_start(&mut self, w: Waiting, cx: &mut Context<Self>) {
+        let Waiting { tab, key, html, len, lines, .. } = w;
         let of = &mut self.model.open_files;
-        // An HTML file's first phase (its tree and conversion), else its
-        // assessment: reserved before it starts.
-        let need = if html { filehtml::scratch(version.len, version.lines.is_some()) } else { assess_scratch(version.len) };
+        let need = if html { filehtml::scratch(len, lines.is_some()) } else { assess_scratch(len) };
         let Some(budget) = of.wire.work.guard(need) else {
             self.file_views.md.tabs.insert(tab, TabMd::NoRoom { source: key.source });
             cx.notify();
-            return None;
+            return;
         };
         let Some(parts) = of.wire.store.borrow(key.source) else {
             drop(budget);
-            return None;
+            return;
         };
         let text = parts.first().cloned().unwrap_or_default();
         let md = &mut self.file_views.md;
         md.started += 1;
+        md.owed = false;
         md.tabs.insert(tab, TabMd::Planning { source: key.source });
         let phase = if html { Phase::Convert } else { Phase::Assess };
         md.running = Some(Running { tab, phase, budget: None });
         if html {
-            let job = filehtml::Convert { text, lines: version.lines.clone(), guard: budget };
+            let job = filehtml::Convert { text, lines, guard: budget };
             #[cfg(test)]
             crate::wakes::note(|| format!("html file {tab} written off the frame, {} bytes", job.text.len()));
             let converted = cx.background_spawn(async move {
@@ -526,13 +636,12 @@ impl AppView {
                 });
             })
             .detach();
-            return None;
+            return;
         }
-        let job = Landed { made: Assess { text, lines: version.lines.clone(), safe: render_policy::safe::on() }, guard: budget };
+        let job = Landed { made: Assess { text, lines, safe: render_policy::safe::on() }, guard: budget };
         #[cfg(test)]
         crate::wakes::note(|| format!("markdown file plan {tab} off the frame, {} bytes", job.made.text.len()));
         self.md_assess(tab, key, job, true, std::time::Duration::ZERO, cx);
-        None
     }
 
     /// Tab `tab`'s HTML file (`key`) written as Markdown: its reservation
@@ -794,6 +903,7 @@ impl AppView {
     /// ([`AppView::md_lost`]).
     pub(crate) fn md_drop(&mut self, tab: u64) {
         let md = &mut self.file_views.md;
+        md.waiting.retain(|w| w.tab != tab);
         let Some(t) = md.tabs.remove(&tab) else { return };
         let key = ViewKey { source: t.source(), raw: false };
         let views = &mut self.model.open_files.views;
@@ -806,6 +916,29 @@ impl AppView {
             }
             TabMd::Planned { pinned, .. } => views.unpin(pinned),
             _ => views.unrender(key, tab),
+        }
+    }
+
+    /// The window gone (its view released; R195-01): a view whose parse
+    /// may still run, its tab's or let go ([`Draining`]), is kept by the
+    /// app with its job's reservation until that parse lands
+    /// ([`outlive`]): the kit parses in one poll that dropping the view
+    /// can't stop, so its release is no acknowledgement. A job in any
+    /// other phase is no window's to keep: off the UI thread its phase
+    /// owns its guard (landing on nothing); planned, its source and guard
+    /// go with the window, in that order.
+    pub(crate) fn md_outlive(&mut self, cx: &mut App) {
+        let md = &mut self.file_views.md;
+        let Some(r) = md.running.take_if(|r| matches!(r.phase, Phase::Parse | Phase::Drain)) else { return };
+        let parse = match r.phase {
+            Phase::Parse => match md.tabs.remove(&r.tab) {
+                Some(TabMd::Parsing { view, len, .. }) => Some((view, len)),
+                _ => None,
+            },
+            _ => md.draining.take().map(|d| (d.view, d.len)),
+        };
+        if let (Some((view, len)), Some(guard)) = (parse, r.budget) {
+            outlive(view, len, guard, cx);
         }
     }
 

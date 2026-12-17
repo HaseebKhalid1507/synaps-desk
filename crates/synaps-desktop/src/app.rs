@@ -3212,6 +3212,8 @@ impl AppView {
             this.flush_wishes();
             let gone = crate::presence::window_gone(this, cx);
             crate::notify::closing(gone, cx);
+            // A file view's parse outlives the window (R195-01).
+            this.md_outlive(cx);
         }));
         subs.push(cx.on_app_quit(|this, cx| {
             theme::closing(|| {
@@ -11996,6 +11998,8 @@ impl Render for AppView {
             .children(self.draw_probe(cx));
         // A rail this frame did not draw keeps nothing (D6a).
         self.rail_unseen();
+        // Every pane drawn: the file tabs' turn (R195-02).
+        self.md_turn(cx);
         root
     }
 }
