@@ -972,8 +972,9 @@ pub(crate) struct TextKey {
 impl TextKey {
     /// Row `row`'s, of `text` (read whole: once an open).
     pub(crate) fn of(row: u64, text: &str) -> Self {
-        let _ = text;
-        TextKey { row, len: 0, hash: 0 }
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        TextKey { row, len: text.len(), hash: h.finish() }
     }
 }
 
@@ -2583,15 +2584,53 @@ impl Wire {
     /// the window's ledger, not at all, the tab saying so. Kept once: its
     /// key's again is the same. `false`: no index of `lineage`.
     pub(crate) fn keep_text(&mut self, lineage: &Lineage, key: TextKey, text: Arc<str>, at: Option<Arc<str>>) -> bool {
-        let _ = (lineage, key, text, at);
-        false
+        let Some(f) = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return false };
+        let store = &mut self.store;
+        // Kept already, and still: nothing more (a refusal is asked again).
+        if f.texts.get(&key).and_then(|t| t.text.id()).is_some_and(|id| store.contains(id)) {
+            return true;
+        }
+        let len = text.len();
+        let held = if store.admit_shared(len) { Held::Kept(store.hold(vec![text], lineage)) } else { Held::Refused(Refused::NoRoom, len) };
+        f.kept_texts += 1;
+        if let Some(old) = f.texts.insert(key, Text { text: held, at, kept: f.kept_texts })
+            && let Some(id) = old.text.id()
+        {
+            store.drop_row(id);
+        }
+        // At most [`TEXTS_MAX`]: the one kept longest goes.
+        while f.texts.len() > TEXTS_MAX {
+            let Some(oldest) = f.texts.iter().min_by_key(|(_, t)| t.kept).map(|(k, _)| *k) else { break };
+            if let Some(id) = f.texts.remove(&oldest).and_then(|t| t.text.id()) {
+                store.drop_row(id);
+            }
+        }
+        true
     }
 
     /// The version a message's text kept for a tab is ([`Wire::keep_text`]):
     /// all of it, not kept (no room), or let go of by the ledger.
     pub(crate) fn text_version(&self, lineage: &Lineage, key: &TextKey) -> Option<Version> {
-        let _ = (lineage, key);
-        None
+        let f = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage)?;
+        let t = f.texts.get(key)?;
+        let content = match t.text {
+            Held::Kept(id) if self.store.contains(id) => Content::Kept(id),
+            Held::Refused(why, len) => Content::NotKept(why, len),
+            _ => Content::Gone,
+        };
+        Some(Version {
+            kind: Kind::Message,
+            completeness: Completeness::Complete,
+            status: Status::Latest,
+            chain: vec![Arc::from(format!("text@{}:{}:{:016x}", key.row, key.len, key.hash))],
+            at: t.at.clone(),
+            content,
+            lines: None,
+            len: key.len,
+            confirmed: None,
+            seeds: false,
+            edit: None,
+        })
     }
 
     /// Documents `lineage`'s index holds (tests).
