@@ -735,3 +735,101 @@ fn a_parted_text_is_never_highlighted(cx: &mut TestAppContext) {
     let lang = crate::filetext::language("your message", &text, &Layout::whole(&text)).map(|l| l.name.as_str());
     assert_eq!(lang, Some("Python"), "a file of it would be");
 }
+
+/// Shady #192 R192-06: a byte's first placement across is checked where
+/// its row drew it, and put right (here put 5,000 px wrong on purpose);
+/// its anchor is let go of only once it's in view.
+#[gpui_kit::test]
+fn a_match_placed_wrong_is_put_right_once_its_row_is_drawn(cx: &mut TestAppContext) {
+    let text = one_line(2 << 20).replacen("w0140166 ", "needle66 ", 1);
+    let at = text.find("needle").expect("its match");
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    view.update(cx, |v, _| v.file_views.skew = 5000.);
+    click(cx, w, &format!("plain-open {id}"));
+    settle(cx, w, 8);
+    let tabs = files(cx, &view);
+    assert_eq!((tabs[0].anchor, tabs[0].col, tabs[0].sel), (None, None, Some((1, 1))), "its anchor let go of, in view");
+    in_view(cx, w, &view, (1, at / LINE_DRAW_MAX), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let tries = view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2));
+    assert!(tries >= Some(1), "put right once drawn: {tries:?}");
+}
+
+/// Shady #192 R192-06 with this platform's real text system and its
+/// fallback fonts (`--features stills` links the real platform; CI's real
+/// text job installs Noto CJK and Noto Color Emoji): find's match late in
+/// a part of a line of ideographs, kana and emoji opens in view, where the
+/// part as drawn put it (its own layout's, not a sum of advances).
+#[cfg(feature = "stills")]
+#[test]
+fn real_text_a_late_match_in_a_line_of_cjk_and_emoji_opens_in_view() {
+    gpui_kit::run_test(
+        1,
+        &[],
+        0,
+        &mut |dispatcher, _| {
+            let text = gpui_kit::platform::current_platform(true).text_system();
+            let mut cx = TestAppContext::build_with_text_system(dispatcher.clone(), Some("real_text_cjk"), text);
+            late_match_in_cjk(&mut cx);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.background_executor().forbid_parking();
+                cx.quit();
+            });
+            cx.run_until_parked();
+        },
+        None,
+    );
+}
+
+#[cfg(feature = "stills")]
+fn late_match_in_cjk(cx: &mut TestAppContext) {
+    // Seven ideographs and kana and an emoji, again and again (no cluster
+    // spans a part's end: parts of 2,000 chars): `needle` 1,500 chars into
+    // part 6, past the head (32 KiB: 3 bytes a char and more).
+    let unit = "漢字かな交じり😀";
+    let before: String = unit.chars().cycle().take(6 * LINE_DRAW_MAX + 1500).collect();
+    let text = format!("{before}needle{}", unit.repeat(400));
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    // The fallback is real: an ideograph is wider than the mono face's `m`,
+    // an emoji too.
+    let (han, smile, m) = cx
+        .update_window(w, |_, window, _| {
+            let width = |s: &str| {
+                let run = gpui_kit::TextRun {
+                    len: s.len(),
+                    font: gpui_kit::font(crate::fonts::MONO),
+                    color: gpui_kit::Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                f32::from(window.text_system().shape_line(s.to_string().into(), px(14.), &[run], None).width)
+            };
+            (width("漢"), width("😀"), width("m"))
+        })
+        .expect("the window");
+    assert!(han > 1.3 * m && smile > 1.3 * m, "no CJK or emoji fallback ({han}, {smile} vs {m}): install Noto CJK and Noto Color Emoji");
+    let id = row(cx, &view, ItemKind::User);
+    let at = text.find("needle").expect("its match");
+    assert!(at > head(cx, &view, id).expect("cut").len(), "past the head");
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    // Opened at find's match (its row's Open in viewer, clicked elsewhere:
+    // here the head, wrapped as real text wraps, is taller than the window).
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 12);
+    let (shown, layout) = drawn(cx, &view);
+    assert!(
+        matches!(layout.row(&shown, 6), Some(Row::More { n: 1, part: 6, text }) if text.chars().count() == LINE_DRAW_MAX && text.contains("needle"))
+    );
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let (p, b, _) = view.read_with(cx, |v, _| v.revealed(tab)).expect("its part drawn");
+    let row = bounds(cx, w, "file-text 1.6".into()).expect("its part on screen");
+    assert!(p.x >= row.left() && (p.y - row.top()).abs() < px(1.), "the match at {p:?} on its part {row:?}");
+    // In view: the match and its six letters.
+    assert!(b.left() <= p.x && p.x + px(6. * m) <= b.right(), "the match at {p:?}: out of view {b:?}");
+}

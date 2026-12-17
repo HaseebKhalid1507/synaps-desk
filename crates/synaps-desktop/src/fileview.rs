@@ -21,8 +21,10 @@
 //! - **Lines** are selected whole (a gutter click, Shift extends) and
 //!   copied with Ctrl/Cmd+C or the caption's Copy.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -160,6 +162,26 @@ pub(crate) struct FileViews {
     pub(crate) md: crate::filemd::MdFiles,
     /// External opens: copies, and each tab's last line (§7.8).
     pub(crate) opener: crate::opener::Opener,
+    /// Each text tab's byte brought into view (its anchor's column).
+    pub(crate) reveal: HashMap<u64, Reveal>,
+    /// Added to a byte's first placement across (px): one put wrong, for
+    /// the tests of its check.
+    #[cfg(test)]
+    pub(crate) skew: f32,
+}
+
+/// A text tab's byte brought into view (its anchor's column, Shady #192
+/// R192-06): line `from.0`'s byte `from.1`, on row `ix`, byte `at` of the
+/// row as it draws it ([`filetext::styled`]'s); where the row's own layout
+/// drew it (each frame it's drawn, once it's prepainted: [`Rows::line`]);
+/// the frames it was put right in; whether it's done.
+pub(crate) struct Reveal {
+    from: (u64, usize),
+    ix: usize,
+    at: usize,
+    seen: Rc<Cell<Option<Point<Pixels>>>>,
+    tries: u8,
+    done: bool,
 }
 
 /// The row at the top of a list scrolled by `scroll` (rows `row_h` high).
@@ -223,6 +245,9 @@ struct Rows {
     wash: f32,
     /// A mark's ground at rest, at its wash's height, and its bar.
     mark: [Hsla; 3],
+    /// The byte brought into view's row, its byte as drawn, and where
+    /// its layout drew it ([`Reveal`]).
+    reveal: Option<(usize, usize, Rc<Cell<Option<Point<Pixels>>>>)>,
 }
 
 impl Rows {
@@ -278,6 +303,11 @@ impl Rows {
             d.toned().map(|(r, t)| (r.clone(), HighlightStyle { color: Some(tone_ink(*t)), ..Default::default() })).collect();
         let selected = self.sel.is_some_and(|(a, b)| (a..=b).contains(&n));
         let (tab, view) = (self.tab, view.clone());
+        let styled = StyledText::new(d.text).with_highlights(runs);
+        // The byte brought into view (R192-06): where this row's own layout
+        // drew it, read once it's prepainted (a canvas after it; a row the
+        // list only measures is never prepainted).
+        let seen = self.reveal.as_ref().filter(|r| r.0 == ix).map(|(_, at, seen)| (*at, seen.clone(), styled.layout().clone()));
         // A part's selectors name its line and part (`3.2`).
         let at = move || if part == 0 { n.to_string() } else { format!("{n}.{part}") };
         base.when(marked && !selected, |d| d.bg(crate::motion::mix(rest, washed, self.wash)))
@@ -312,16 +342,10 @@ impl Rows {
                     })
                     .when(part == 0, |d| d.child(div().debug_selector(move || format!("file-number {n}")).child(n.to_string()))),
             )
-            .child(
-                self.ruled(
-                    ix,
-                    div()
-                        .flex_none()
-                        .text_color(fg)
-                        .debug_selector(move || format!("file-text {}", at()))
-                        .child(StyledText::new(d.text).with_highlights(runs)),
-                ),
-            )
+            .child(self.ruled(ix, div().flex_none().text_color(fg).debug_selector(move || format!("file-text {}", at())).child(styled)))
+            .when_some(seen, |d, (at, seen, drawn)| {
+                d.child(canvas(move |_, _, _| seen.set(drawn.position_for_index(at)), |_, _, _, _| {}).absolute().size_0())
+            })
             .into_any_element()
     }
 }
@@ -572,6 +596,15 @@ impl AppView {
         self.file_views.running.is_some() || self.file_views.md.busy()
     }
 
+    /// Where tab `tab`'s byte brought into view was last drawn, its list's
+    /// bounds, and the frames it was put right in (tests).
+    #[cfg(test)]
+    pub(crate) fn revealed(&self, tab: u64) -> Option<(Point<Pixels>, Bounds<Pixels>, u8)> {
+        let r = self.file_views.reveal.get(&tab)?;
+        let b = self.file_views.scroll.get(&tab)?.0.borrow().base_handle.bounds();
+        Some((r.seen.get()?, b, r.tries))
+    }
+
     /// The session the focused pane shows its own calls of (not a
     /// worker's: its files are P4's).
     pub(crate) fn files_session(&self) -> Option<String> {
@@ -739,6 +772,7 @@ impl AppView {
         let fv = &mut self.file_views;
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
+        fv.reveal.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         // Changes' bodies and marks' diffs no open tab draws go, and those
         // of sources let go of (§9.1's after-close).
         fv.changes.frame(&tabs, &mut of.views, &of.wire.store);
@@ -1066,7 +1100,7 @@ impl AppView {
             }
             // Source (asked, or Rendered's) or Raw: its rows.
             (None, shows, body) => {
-                body.map(|(key, text, layout)| self.file_rows(tab, &f, shows, key, text, layout, (w, h - cap_h), p, m, cx))
+                body.map(|(key, text, layout)| self.file_rows(tab, &f, shows, key, text, layout, (w, h - cap_h), p, m, window, cx))
             }
         };
         // What was asked for while it was found (a diff, a body): started.
@@ -1330,8 +1364,10 @@ impl AppView {
         room: (f32, f32),
         p: &Palette,
         m: &Metrics,
+        window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let _ = &window;
         self.file_views.drawn.insert(key);
         let row_h = m.mono_line;
         let rows = layout.rows();
@@ -1345,10 +1381,15 @@ impl AppView {
             let at = f.col.and_then(|c| layout.row_at(&text, n, c));
             if let Some(ix) = at.map(|(ix, _)| ix).or_else(|| layout.row_of_line(n)) {
                 scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
-                if let Some((_, before)) = at {
-                    let x = (3. + gutter + drawn_width(before, m.mono, cx) - room.0 / 3.).max(0.);
+                if let Some((ix, before)) = at {
+                    let x = 3. + gutter + drawn_width(before, m.mono, cx) - room.0 / 3.;
+                    #[cfg(test)]
+                    let x = x + self.file_views.skew;
                     let state = scroll.0.borrow();
-                    state.base_handle.set_offset(point(px(-x), state.base_handle.offset().y));
+                    state.base_handle.set_offset(point(px(-x.max(0.)), state.base_handle.offset().y));
+                    let from = (n, f.col.unwrap_or(0));
+                    let r = Reveal { from, ix, at: filetext::styled(before, &[]).text.len(), seen: Rc::default(), tries: 0, done: true };
+                    self.file_views.reveal.insert(tab, r);
                 }
                 if let Some(t) = self.file_tab_mut(tab) {
                     t.anchor = None;
@@ -1424,6 +1465,7 @@ impl AppView {
             marks: now.diff,
             wash,
             mark: [p.add_bg, crate::motion::mix(p.add_bg, p.ok_o, 0.45), p.ok_o],
+            reveal: self.file_views.reveal.get(&tab).map(|r| (r.ix, r.at, r.seen.clone())),
         };
         let view = cx.entity().downgrade();
         uniform_list(("file-rows", tab), rows, move |range, _, _| range.map(|ix| r.row(ix, &view)).collect::<Vec<_>>())
