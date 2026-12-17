@@ -302,6 +302,8 @@ impl Arena {
                 return Ok(d);
             }
             d += 1;
+            // Defensive: no link passes the cap ([`Arena::admit`]), so no
+            // walk reaches this; its exact bound is moot.
             if d > HTML_DEPTH_MAX + 1 {
                 return Err(Over::Depth);
             }
@@ -310,14 +312,14 @@ impl Arena {
     }
 
     /// `child`'s subtree (height `h`) may go under `parent`: no cycle, and
-    /// within the depth cap (else poisoned: the link is still made unless
-    /// it is a cycle).
+    /// within the depth cap. Else poisoned, and the link isn't made: no
+    /// tree passes the cap, so no walk is longer than it.
     fn admit(&self, parent: u32, child: u32, h: usize) -> bool {
         match self.depth_of(parent, child) {
             Ok(d) if d + 1 + h <= HTML_DEPTH_MAX => true,
-            Ok(_) | Err(Over::Depth) => {
+            Ok(_) => {
                 self.poison(Over::Depth);
-                true
+                false
             }
             Err(o) => {
                 self.poison(o);
@@ -329,6 +331,7 @@ impl Arena {
     /// Heights above `parent` raised for a child subtree of height `h`.
     fn raise(&mut self, parent: u32, h: usize) {
         let (mut at, mut want) = (parent, h + 1);
+        // Defensive, as in `depth_of`: a walk up ends at a root first.
         for _ in 0..HTML_DEPTH_MAX + 2 {
             let n = &mut self.nodes[at as usize];
             let w = u32::try_from(want).unwrap_or(u32::MAX);
@@ -448,6 +451,10 @@ impl Arena {
         let mut l = Live::default();
         let mut stack = vec![(0u32, 0usize)];
         while let Some((id, d)) = stack.pop() {
+            // Defensive: links make no cycle, so no node is met twice.
+            if l.nodes > self.nodes.len() {
+                break;
+            }
             l.nodes += 1;
             l.depth = l.depth.max(d);
             l.attrs += self.element(id).map_or(0, |e| e.attrs.len());

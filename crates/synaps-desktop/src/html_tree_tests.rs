@@ -1104,3 +1104,31 @@ fn the_reservation_is_its_stated_envelope() {
     assert_eq!(reserve(PIECE), 77_339_136 + 66 * PIECE);
     assert_eq!(reserve(RENDER_MAX), 77_339_136 + 66 * RENDER_MAX);
 }
+
+/// Calls no HTML source makes, or whose effect no tree shows: a
+/// processing instruction is a node; a non-template's contents are the
+/// inert node; the quirks mode is RcDom's; reparenting an empty node
+/// raises no height; an unknown handle poisons without a panic.
+#[test]
+fn the_sinks_quiet_calls_answer_as_rcdoms() {
+    let mut a = Arena::new(false);
+    let pi = a.create_pi(StrTendril::from_slice("t"), StrTendril::from_slice("d"));
+    assert!(matches!(a.nodes[pi as usize].data, Data::Pi(..)) && pi != 0);
+    assert_eq!(a.charges.nodes, 1);
+    let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
+    let void = a.get_template_contents(&div);
+    assert!((void as usize) < a.nodes.len() && void != div);
+    assert_eq!(a.over(), Some(Over::Broken));
+    assert_eq!(parse("<p>x").quirks, QuirksMode::Quirks);
+    assert_eq!(parse("<!DOCTYPE html><p>x").quirks, QuirksMode::NoQuirks);
+    let mut a = Arena::new(false);
+    let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
+    let span = a.create_element(QualName::new(None, ns!(html), local_name!("span")), vec![], ElementFlags::default());
+    a.reparent_children(&div, &span);
+    assert_eq!((a.nodes[span as usize].height, a.over()), (0, None));
+    a.reparent_children(&99, &span);
+    assert_eq!(a.over(), Some(Over::Broken));
+    let mut a = Arena::new(false);
+    a.reparent_children(&0, &99);
+    assert_eq!(a.over(), Some(Over::Broken));
+}
