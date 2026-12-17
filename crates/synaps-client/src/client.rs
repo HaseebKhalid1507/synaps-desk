@@ -2152,7 +2152,10 @@ async fn session_loop(
         let me = attached.client;
         let mut owner = attached.input_owner;
         let mut generation = conn.welcome.generation;
-        let mut mirror = full.then(|| HistoryMirror::new(&attached.conversation.api_messages));
+        // Hashed here, off the UI thread: the transcript takes it.
+        let hashed = Hashed::of(&attached.conversation.api_messages);
+        attached.hashed = Some(hashed);
+        let mut mirror = full.then(|| HistoryMirror::hashed(hashed.len, hashed.hash));
         // Our resync query id: below the reserved range, random so another
         // client's `QueryResult` (broadcast) is never taken for ours.
         let query_id = crate::conn::random_pair().0 & (RESERVED_QUERY_ID_BASE - 1);
@@ -2326,8 +2329,8 @@ async fn session_loop(
                                 _ => Vec::new(),
                             };
                             drop(v);
-                            let update = m.update(messages);
-                            emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: None });
+                            let (update, hashed) = m.update_hashed(messages);
+                            emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: Some(hashed) });
                             continue;
                         }
                         if v.get("ev").and_then(Value::as_str) == Some("query_result")
@@ -2391,8 +2394,8 @@ async fn session_loop(
                             {
                                 match v.get_mut("value").map(Value::take) {
                                     Some(Value::Array(messages)) => {
-                                        let update = m.resynced(messages, trigger.as_ref());
-                                        emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: None });
+                                        let (update, hashed) = m.resynced_hashed(messages, trigger.as_ref());
+                                        emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: Some(hashed) });
                                     }
                                     other => emit_error(&events, Some(attach_seq), Error::Decode(DecodeError {
                                         kind: "query_result:messages".into(),
@@ -2435,9 +2438,8 @@ async fn session_loop(
                                     && !m.matches(digest)
                                 {
                                     if digest.messages_len == 0 {
-                                        m.reset(&[]);
-                                        let update = HistoryUpdate::Replace { messages: Vec::new() };
-                                        emit(&events, Event::History { attach_seq, session_id: esid.clone(), seq, update, hashed: None });
+                                        let (update, hashed) = m.resynced_hashed(Vec::new(), None);
+                                        emit(&events, Event::History { attach_seq, session_id: esid.clone(), seq, update, hashed: Some(hashed) });
                                     } else {
                                         send_query = resync.is_none();
                                         resync = Some(Some(digest.clone()));

@@ -189,18 +189,27 @@ impl HistoryMirror {
     /// fed onto this mirror's and ends where these messages do; else
     /// worked out here.
     pub fn append_hashed(&mut self, messages: &[Value], hashed: Option<Hashed>) {
-        // Red: not taken yet.
-        let _ = hashed;
-        self.append(messages);
+        match hashed {
+            Some(h) if h.onto == self.hash && h.len == self.len + messages.len() => {
+                self.len = h.len;
+                self.hash = h.hash;
+            }
+            _ => self.append(messages),
+        }
     }
 
     /// [`HistoryMirror::replaced`], its hash taken from `hashed` when it
     /// is a whole history's of these messages' length; else worked out
     /// here.
     pub fn replaced_hashed(&mut self, messages: &[Value], digest: Option<&ConversationDigest>, hashed: Option<Hashed>) {
-        // Red: not taken yet.
-        let _ = hashed;
-        self.replaced(messages, digest);
+        match hashed {
+            Some(h) if h.onto == FNV_OFFSET && h.len == messages.len() => {
+                self.len = h.len;
+                self.hash = h.hash;
+                self.distrust_if(digest);
+            }
+            _ => self.replaced(messages, digest),
+        }
     }
 
     /// [`HistoryMirror::update`], with what it hashed ([`Hashed`]).

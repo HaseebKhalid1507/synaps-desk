@@ -1617,6 +1617,7 @@ impl Transcript {
         // The client's reader hashed it (off the UI thread), else here.
         self.mirror = crate::history::HistoryMirror::default();
         self.mirror.replaced_hashed(&a.conversation.api_messages, None, a.hashed);
+        self.first_given = a.hashed.and_then(|h| h.first);
         self.queued.clone_from(&a.conversation.queued_message);
         self.fold_with_notes(&a.conversation.api_messages, notes, &mut reuse);
         self.first_given = None;
@@ -1662,6 +1663,7 @@ impl Transcript {
     /// when it was fed onto this mirror's, so the messages aren't hashed
     /// again here (the UI thread); else worked out here.
     pub fn apply_hashed(&mut self, update: &HistoryUpdate, hashed: Option<Hashed>) -> Result<(), TranscriptError> {
+        self.first_given = hashed.and_then(|h| h.first);
         let r = self.fold_update(update, hashed);
         self.first_given = None;
         r

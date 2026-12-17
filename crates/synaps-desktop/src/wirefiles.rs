@@ -899,6 +899,9 @@ impl std::fmt::Debug for DocInput {
 pub(crate) struct DocJobs {
     next: u64,
     inputs: HashMap<u64, DocInput>,
+    /// Inputs taken by their jobs ([`Wire::doc_input`]) that haven't
+    /// landed: [`DOC_JOBS_MAX`] counts them with the queued.
+    running: usize,
     /// Queued since the work queue last heard: each with its scratch.
     fresh: Vec<(u64, usize)>,
 }
@@ -923,8 +926,7 @@ impl DocJobs {
     /// Inputs their jobs took that haven't landed (tests).
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
-        // Red: not counted yet.
-        0
+        self.running
     }
 
     /// Bytes its queued inputs' sources own (tests).
@@ -1021,7 +1023,7 @@ impl Files {
             }
         }
         let scratch = if w.base64 { w.keep } else { 0 };
-        let charge = if jobs.inputs.len() < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
+        let charge = if jobs.inputs.len() + jobs.running < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
         let Some(charge) = charge else {
             // Its old text can't be checked against it: not its own.
             if w.expect.is_some()
@@ -2351,7 +2353,9 @@ impl Wire {
     /// Document job `id`'s input, as it starts (running till it lands,
     /// [`Wire::doc_landed`]); `None`: no longer wanted.
     pub(crate) fn doc_input(&mut self, id: u64) -> Option<DocInput> {
-        self.doc_jobs.inputs.remove(&id)
+        let i = self.doc_jobs.inputs.remove(&id)?;
+        self.doc_jobs.running += 1;
+        Some(i)
     }
 
     /// Document job `id` refused by the work budget: not read, said so.
@@ -2364,6 +2368,7 @@ impl Wire {
     /// A document's job landed: its input, taken as it started
     /// ([`Wire::doc_input`]), no longer running ([`Wire::doc_ended`]).
     pub(crate) fn doc_landed(&mut self, i: DocInput, r: Read, back: Option<String>, refused: Option<Refused>) {
+        self.doc_jobs.running -= 1;
         self.doc_ended(i, r, back, refused);
     }
 
