@@ -168,6 +168,17 @@ pub(crate) struct FileViews {
     /// wrong, for the tests of its check.
     #[cfg(test)]
     pub(crate) misplace: Option<f32>,
+    /// A byte's part's shaped width left out of the extent at its first
+    /// placement (as if shaped narrower than it's drawn), for the tests of
+    /// its check.
+    #[cfg(test)]
+    pub(crate) unheld: bool,
+    /// The row a list measures its width from and its ruler's columns
+    /// ([`Layout::widest`]), put here instead: a row narrower than a part,
+    /// as a fallback font can draw one wider than its columns say (Shady
+    /// #192 round 3), for the tests of the extent.
+    #[cfg(test)]
+    pub(crate) ruler: Option<(usize, usize)>,
 }
 
 /// Where a row's own layout drew a byte, once it's prepainted ([`Reveal`]).
@@ -1505,6 +1516,8 @@ impl AppView {
             return mono(filetext::BINARY, m.meta, p.dim).px(px(16.)).py(px(8.)).into_any_element();
         }
         let widest = layout.widest();
+        #[cfg(test)]
+        let widest = self.file_views.ruler.unwrap_or(widest);
         // Its last change's marks, and their wash (Source).
         let now = self.file_views.changes.marks(tab).cloned().filter(|_| shows == FileMode::Source).unwrap_or_default();
         let wash = match (&now.diff, now.of) {

@@ -805,6 +805,82 @@ fn a_match_in_a_texts_last_row_is_in_view_as_placed(cx: &mut TestAppContext) {
     assert!(layout.row(&shown, p).is_some_and(|r| matches!(r, Row::More { text, .. } if text.ends_with("needle"))));
 }
 
+/// A short line, then an enormous one with `needle` 1,494 bytes into its
+/// part 630: the window, its row, and where the match is in its line. The
+/// list measures its width from the short line (put so on purpose, as a
+/// fallback font can draw a part wider than the row its columns choose).
+fn past_the_measured_row(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>, u64, usize) {
+    let long = one_line(2 << 20).replacen("w0140166 ", "needle66 ", 1);
+    let at = long.find("needle").expect("its match");
+    let (w, view, _e) = window(cx, history(&format!("a short line\n{long}")), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    view.update(cx, |v, _| v.file_views.ruler = Some((0, 0)));
+    (w, view, id, at)
+}
+
+/// What file tab `tab`'s list scrolls across ends where line 2's part
+/// `p` does (the widest row).
+fn extent_holds(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, tab: u64, p: usize) {
+    let rows = bounds(cx, w, format!("file-rows {tab}")).expect("its rows");
+    let part = bounds(cx, w, format!("file-text 2.{p}")).expect("its part");
+    let (max, off) = view.read_with(cx, |v, _| {
+        let s = v.file_views.scroll[&tab].0.borrow();
+        (s.base_handle.max_offset().x, s.base_handle.offset().x)
+    });
+    let end = rows.left() + off + max + rows.size.width;
+    assert!((part.right() - end).abs() <= px(1.), "its part {part:?}: the list's extent ends at {end:?}");
+}
+
+/// Shady #192 round 3: a match in a part wider than the row the list
+/// measures its width from is placed right the first time: its part's
+/// shaped width held in the list's extent, never clamped short of it; and
+/// held after its anchor is let go of (the match stays in view).
+#[gpui_kit::test]
+fn a_part_wider_than_the_measured_row_is_held_in_the_extent(cx: &mut TestAppContext) {
+    let (w, view, id, at) = past_the_measured_row(cx);
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    let p = at / LINE_DRAW_MAX;
+    assert_eq!((p, at % LINE_DRAW_MAX), (630, 1494));
+    in_view(cx, w, &view, (2, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let tries = view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2));
+    assert_eq!(tries, Some(0), "placed right the first time");
+    let tabs = files(cx, &view);
+    assert_eq!((tabs[0].anchor, tabs[0].col), (None, None), "its anchor let go of, in view");
+    // The list scrolls across all of its part, and still does: the match
+    // where it was put.
+    extent_holds(cx, w, &view, tab, p);
+    settle(cx, w, 8);
+    in_view(cx, w, &view, (2, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
+}
+
+/// Shady #192 round 3: a match drawn out of view past the list's extent
+/// (its first placement put wrong on purpose, at its line's start, its
+/// part's width left out of the extent): its row as drawn is held in the
+/// extent and the match put right, in view the next frame: that frame
+/// widened the extent, never counted as a try (drawn outside, it's let go
+/// of only with nothing left to hold).
+#[gpui_kit::test]
+fn a_match_drawn_past_the_extent_widens_it_and_is_put_right(cx: &mut TestAppContext) {
+    let (w, view, id, at) = past_the_measured_row(cx);
+    view.update(cx, |v, _| (v.file_views.misplace, v.file_views.unheld) = (Some(0.), true));
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    let p = at / LINE_DRAW_MAX;
+    in_view(cx, w, &view, (2, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let tries = view.read_with(cx, |v, _| v.revealed(tab).map(|r| r.2));
+    assert_eq!(tries, Some(0), "put right once drawn, widening the extent: not a try");
+    let tabs = files(cx, &view);
+    assert_eq!((tabs[0].anchor, tabs[0].col), (None, None), "its anchor let go of, in view");
+    extent_holds(cx, w, &view, tab, p);
+    settle(cx, w, 8);
+    in_view(cx, w, &view, (2, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
+}
+
 /// Shady #192 R192-06 with this platform's real text system and its
 /// fallback fonts (`--features stills` links the real platform; CI's real
 /// text job installs Noto CJK and Noto Color Emoji): find's match late in
@@ -813,14 +889,33 @@ fn a_match_in_a_texts_last_row_is_in_view_as_placed(cx: &mut TestAppContext) {
 #[cfg(feature = "stills")]
 #[test]
 fn real_text_a_late_match_in_a_line_of_cjk_and_emoji_opens_in_view() {
+    with_real_text("real_text_cjk", late_match_in_cjk);
+}
+
+/// Shady #192 round 3 with the real text system: the row a list measures
+/// its width from is chosen by columns (two a wide char), and a fallback
+/// font can draw a wide char wider than two of the mono face's columns
+/// (DejaVu Sans's 😴, 1.6 em; two columns are 1.2): a part of 😴 and
+/// ideographs, fewer columns than a part of ideographs alone, is drawn
+/// wider than it. A match at that part's end, past where the measured row
+/// ends, opens in view: its part held in the list's extent.
+#[cfg(feature = "stills")]
+#[test]
+fn real_text_a_match_in_an_emoji_part_wider_than_the_measured_row_opens_in_view() {
+    with_real_text("real_text_wide", past_the_measured_row_in_emoji);
+}
+
+/// `test` with this platform's real text system.
+#[cfg(feature = "stills")]
+fn with_real_text(name: &'static str, test: fn(&mut TestAppContext)) {
     gpui_kit::run_test(
         1,
         &[],
         0,
         &mut |dispatcher, _| {
             let text = gpui_kit::platform::current_platform(true).text_system();
-            let mut cx = TestAppContext::build_with_text_system(dispatcher.clone(), Some("real_text_cjk"), text);
-            late_match_in_cjk(&mut cx);
+            let mut cx = TestAppContext::build_with_text_system(dispatcher.clone(), Some(name), text);
+            test(&mut cx);
             cx.run_until_parked();
             cx.update(|cx| {
                 cx.background_executor().forbid_parking();
@@ -880,4 +975,63 @@ fn late_match_in_cjk(cx: &mut TestAppContext) {
     assert!(p.x >= row.left() && (p.y - row.top()).abs() < px(1.), "the match at {p:?} on its part {row:?}");
     // In view: the match and its six letters.
     assert!(b.left() <= p.x && p.x + px(6. * m) <= b.right(), "the match at {p:?}: out of view {b:?}");
+}
+
+#[cfg(feature = "stills")]
+fn past_the_measured_row_in_emoji(cx: &mut TestAppContext) {
+    // 600 short lines (past the head's 512), then line 601: a part of
+    // ideographs and kana (4,000 columns: the row the list measures), then
+    // one of 😴 and ideographs (3,994 columns) ending in `needle`.
+    let lines: String = (1..=600).map(|i| format!("line {i}\n")).collect();
+    let han: String = "漢字かな交じり文".chars().cycle().take(LINE_DRAW_MAX).collect();
+    let wide = format!("{}needle", "😴漢".repeat(997));
+    assert_eq!(wide.chars().count(), LINE_DRAW_MAX);
+    let text = format!("{lines}{han}{wide}");
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    let at = text.find("needle").expect("its match");
+    assert!(at > head(cx, &view, id).expect("cut").len(), "past the head");
+    from_top(cx, w, &view);
+    find(cx, w, &view, "needle");
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 12);
+    let (shown, layout) = drawn(cx, &view);
+    let (cols, ix) = layout.widest();
+    assert!(matches!(layout.row(&shown, ix), Some(Row::Line { n: 601, text }) if text == han), "measured: row {ix}, {cols} columns");
+    assert!(matches!(layout.row(&shown, ix + 1), Some(Row::More { n: 601, part: 1, text }) if text == wide));
+    // As the rows shape them (their face and size): the match is drawn past
+    // where the measured row ends (its text, its ruler of `0`s).
+    let size = cx.update(|cx| crate::theme::metrics(cx).mono);
+    let (measured, needle) = cx
+        .update_window(w, |_, window, _| {
+            let shaped = |s: &str| {
+                let run = gpui_kit::TextRun {
+                    len: s.len(),
+                    font: gpui_kit::font(crate::fonts::MONO),
+                    color: gpui_kit::Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window.text_system().shape_line(s.to_string().into(), px(size), &[run], None)
+            };
+            let measured = shaped(&han).width.max(shaped(&"0".repeat(cols)).width);
+            (f32::from(measured), f32::from(shaped(&wide).x_for_index(wide.len() - "needle".len())))
+        })
+        .expect("the window");
+    assert!(
+        needle > measured + 100.,
+        "the match {needle} px into its part, the measured row {measured} px: install DejaVu Sans and Noto CJK"
+    );
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let (p, b, tries) = view.read_with(cx, |v, _| v.revealed(tab)).expect("its part drawn");
+    let part = bounds(cx, w, "file-text 601.1".into()).expect("its part");
+    assert!(p.x >= part.left() && (p.y - part.top()).abs() < px(1.), "the match at {p:?} on its part {part:?}");
+    assert!(
+        b.left() <= p.x && p.x < b.right(),
+        "the match at {p:?}: out of view {b:?} (measured row {measured} px, the match {needle} px in)"
+    );
+    assert_eq!(tries, 0, "placed right the first time: its part held in the extent");
+    let tabs = files(cx, &view);
+    assert_eq!((tabs[0].anchor, tabs[0].col), (None, None), "its anchor let go of, in view");
 }
