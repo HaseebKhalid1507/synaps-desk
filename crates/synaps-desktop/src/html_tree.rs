@@ -9,8 +9,8 @@
 //!   0.3.0), with ids for handles, never reused. Where RcDom panics, it
 //!   answers inertly and poisons. It keeps every attribute's name and
 //!   value length, the values the converter reads, and text.
-//! - **Three kinds of count:** [`Charges`], cumulative (every node, attribute
-//!   and text append made); the [`Live`] tree, measured once at the end; and
+//! - **Three kinds of count:** [`Charges`], cumulative (every node and
+//!   attribute made, every text append kept); the [`Live`] tree, measured once at the end; and
 //!   per-node height bounds, only growing, checked on every append and move
 //!   against [`HTML_DEPTH_MAX`].
 //! - **The gate** forwards a token to the builder only while the arena is
@@ -100,7 +100,7 @@ pub struct Charges {
     pub nodes: usize,
     /// Attribute bytes ([`HTML_ATTRS_MAX`]).
     pub attrs: usize,
-    /// Text appended, bytes.
+    /// Text kept, bytes (none once poisoned, none refused).
     pub text: usize,
     /// Parse errors the builder reported.
     pub errors: usize,
@@ -397,8 +397,29 @@ impl Arena {
         self.check();
     }
 
-    fn text_node(&mut self, t: StrTendril) -> u32 {
-        self.make(Data::Text(t))
+    /// Text under `p`, before `before` (else last): onto the text node
+    /// there, else a new one, made only once its link is admitted. Once
+    /// poisoned none is kept, no node and no growth: a table text flush is
+    /// a loop inside one token (`tree_builder/rules.rs:861–885`), an
+    /// append per buffered entry, which the gate can't stop.
+    fn append_text(&mut self, p: u32, before: u32, t: StrTendril) {
+        if self.over().is_some() {
+            return;
+        }
+        let at = if before == NONE { self.nodes[p as usize].last } else { self.nodes[before as usize].prev };
+        if self.is_text(at) {
+            self.charges.text += t.len();
+            self.push_text(at, &t);
+            return;
+        }
+        if self.admit(p, NONE, 0) {
+            self.charges.text += t.len();
+            let c = self.make(Data::Text(t));
+            self.link(p, c, before);
+            self.raise(p, 0);
+        }
+        #[cfg(test)]
+        self.check();
     }
 
     fn is_text(&self, id: u32) -> bool {
@@ -576,16 +597,7 @@ impl TreeSink for Arena {
             return;
         }
         match child {
-            NodeOrText::AppendText(t) => {
-                self.charges.text += t.len();
-                let last = self.nodes[p as usize].last;
-                if self.is_text(last) {
-                    self.push_text(last, &t);
-                    return;
-                }
-                let c = self.text_node(t);
-                self.attach(p, c, NONE);
-            }
+            NodeOrText::AppendText(t) => self.append_text(p, NONE, t),
             NodeOrText::AppendNode(c) => {
                 if !self.valid(c) {
                     return;
@@ -647,16 +659,7 @@ impl TreeSink for Arena {
             return;
         }
         match new_node {
-            NodeOrText::AppendText(t) => {
-                self.charges.text += t.len();
-                let prev = self.nodes[s as usize].prev;
-                if self.is_text(prev) {
-                    self.push_text(prev, &t);
-                    return;
-                }
-                let c = self.text_node(t);
-                self.attach(p, c, s);
-            }
+            NodeOrText::AppendText(t) => self.append_text(p, s, t),
             NodeOrText::AppendNode(c) => {
                 if !self.valid(c) || c == s {
                     return;
@@ -920,9 +923,11 @@ pub fn parse(text: &str) -> Arena {
 /// The heap [`parse`] may hold for a source of `len` bytes (≤
 /// [`RENDER_MAX`]), reserved before it starts (DESIGN §7.2 *Memory*):
 /// - **the arena at the tail envelope:** a poisoned token may still make
-///   ≤ |AFE| + 32 + c elements, so ≤ 2·[`HTML_NODES_MAX`] + 32 + c nodes
-///   in a vector grown by doubling; attribute records ≤ 3·those charged +
-///   64·[`HTML_TAG_ATTRS_MAX`] (each clone's two copies), each the larger
+///   ≤ |AFE| + 32 + c elements but no text (a text node is made only once
+///   admitted, and none is kept once poisoned), so ≤
+///   2·[`HTML_NODES_MAX`] + 32 + c nodes in a vector grown by doubling;
+///   attribute records ≤ 3·those charged + 64·[`HTML_TAG_ATTRS_MAX`]
+///   (each clone's two copies), each the larger
 ///   of the arena's and the builder's, with a merge target's name set;
 ///   their bytes, charged, three times;
 /// - **the builder:** the open elements and the active formatting list,
