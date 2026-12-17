@@ -169,6 +169,9 @@ pub(crate) struct FileViews {
     /// list scrolls across at least that (Shady #192 round 3), as long as
     /// the tab shows that view.
     wide: Extents,
+    /// Each tab's rows' widest as drawn ([`Drew`]): held in its extent the
+    /// next frame (Shady #192 R192-08).
+    drew: HashMap<u64, Drew>,
     /// A byte's first placement across (px), put here instead: one put
     /// wrong, for the tests of its check.
     #[cfg(test)]
@@ -189,6 +192,11 @@ pub(crate) struct FileViews {
 /// Where a row's own layout drew a byte, and how wide it drew the row's
 /// text, once it's prepainted ([`Reveal`]).
 type Seen = Rc<Cell<Option<(Point<Pixels>, Pixels)>>>;
+
+/// The widest a tab's rows drew their text (px) past what its list scrolls
+/// across, a frame, and the view it was of: a bounded row's own layout,
+/// read once it's prepainted ([`Rows::line`]); never the whole text shaped.
+type Drew = Rc<Cell<Option<(ViewKey, f32)>>>;
 
 /// Each tab's extent across ([`FileViews::wide`]): px, and the view it's
 /// of.
@@ -308,6 +316,10 @@ struct Rows {
     /// The byte brought into view's row, its byte as drawn, and where
     /// its layout drew it ([`Reveal`]).
     reveal: Option<(usize, usize, Seen)>,
+    /// Where a row drawn past the list's width says so, and the view
+    /// drawn; the list's scroll (its width this frame).
+    drew: (ViewKey, Drew),
+    scroll: UniformListScrollHandle,
 }
 
 impl Rows {
@@ -365,6 +377,29 @@ impl Rows {
         let selected = self.sel.is_some_and(|(a, b)| (a..=b).contains(&n));
         let (tab, view) = (self.tab, view.clone());
         let styled = StyledText::new(d.text).with_highlights(runs);
+        // Its text drawn past what the list scrolls across (a part a
+        // fallback font draws wider than the row the list measures,
+        // scrolled to by hand: Shady #192 R192-08): said, and held in the
+        // extent the next frame. The list's width this frame is set before
+        // its rows are prepainted.
+        let wider = {
+            let (layout, (key, drew), scroll, lead) = (styled.layout().clone(), self.drew.clone(), self.scroll.clone(), 3. + self.gutter);
+            canvas(
+                move |_, window, _| {
+                    let x = |i| layout.position_for_index(i);
+                    let Some(w) = x(layout.len()).zip(x(0)).map(|(b, a)| f32::from(b.x - a.x)) else { return };
+                    let room = scroll.0.borrow().last_item_size.map(|s| f32::from(s.contents.width) - lead);
+                    if room.is_some_and(|room| w > room + 0.5) {
+                        let was = drew.get().filter(|d| d.0 == key).map_or(0., |d| d.1);
+                        drew.set(Some((key, was.max(w))));
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        };
         // The byte brought into view (R192-06): where this row's own layout
         // drew it, read once it's prepainted (a canvas after it; a row the
         // list only measures is never prepainted).
@@ -404,6 +439,7 @@ impl Rows {
                     .when(part == 0, |d| d.child(div().debug_selector(move || format!("file-number {n}")).child(n.to_string()))),
             )
             .child(self.ruled(ix, div().flex_none().text_color(fg).debug_selector(move || format!("file-text {}", at())).child(styled)))
+            .child(wider)
             .when_some(seen, |d, (at, seen, drawn)| {
                 // (Its text drawn from 0 to its end: how wide.)
                 let drew = move || {
@@ -879,6 +915,7 @@ impl AppView {
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         fv.reveal.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         fv.wide.0.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
+        fv.drew.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         // Changes' bodies and marks' diffs no open tab draws go, and those
         // of sources let go of (§9.1's after-close).
         fv.changes.frame(&tabs, &mut of.views, &of.wire.store);
@@ -1571,6 +1608,13 @@ impl AppView {
         if layout.binary {
             return mono(filetext::BINARY, m.meta, p.dim).px(px(16.)).py(px(8.)).into_any_element();
         }
+        // Its rows as drawn last frame: the widest held in its extent.
+        let drew = self.file_views.drew.entry(tab).or_default().clone();
+        if let Some((k, w)) = drew.take()
+            && k == key
+        {
+            self.file_views.wide.hold(tab, key, w);
+        }
         let widest = layout.widest();
         #[cfg(test)]
         let widest = self.file_views.ruler.unwrap_or(widest);
@@ -1596,6 +1640,8 @@ impl AppView {
             wash,
             mark: [p.add_bg, crate::motion::mix(p.add_bg, p.ok_o, 0.45), p.ok_o],
             reveal: self.file_views.reveal.get(&tab).map(|r| (r.ix, r.at, r.seen.clone())),
+            drew: (key, drew),
+            scroll: scroll.clone(),
         };
         let view = cx.entity().downgrade();
         uniform_list(("file-rows", tab), rows, move |range, _, _| range.map(|ix| r.row(ix, &view)).collect::<Vec<_>>())
