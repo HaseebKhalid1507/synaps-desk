@@ -59,6 +59,12 @@ pub(crate) const PATHS_MAX: usize = 4096;
 /// results' documents; what each is, a text document's text in the
 /// ledger). Past it, the oldest goes (its chip then opens to [`EVICTED`]).
 pub(crate) const DOCS_MAX: usize = 1024;
+/// Documents' inputs (their sources, taken from their events) queued or
+/// running at once in a window, across its sessions (R187-06): one
+/// lineage's [`DOCS_MAX`]. Their bytes are the work budget's
+/// ([`crate::work::FILE_WORK_BYTES`]); past either, a document isn't
+/// taken and says no room.
+pub(crate) const DOC_JOBS_MAX: usize = DOCS_MAX;
 
 /// A read's text is lines (§3.4): a caption's tooltip says so.
 pub(crate) const LINES_NOT_BYTES: &str = "A read sends lines, not bytes: CRLF line endings and a missing final newline don't show.";
@@ -362,6 +368,12 @@ impl SourceStore {
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
         self.peak
+    }
+
+    /// Jobs that borrowed source `id`, while it's kept (tests).
+    #[cfg(test)]
+    pub(crate) fn borrowed(&self, id: SourceId) -> Option<u32> {
+        self.sources.get(&id).map(|s| s.jobs)
     }
 
     /// Bytes held by orphans (sources no row holds).
@@ -871,6 +883,18 @@ impl DocJobs {
         self.fresh.push((self.next, scratch));
         self.inputs.insert(self.next, input);
         self.next
+    }
+
+    /// Inputs queued (tests).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.inputs.len()
+    }
+
+    /// Bytes its queued inputs' sources own (tests).
+    #[cfg(test)]
+    pub(crate) fn input_bytes(&self) -> usize {
+        self.inputs.values().map(|i| i.src.capacity()).sum()
     }
 }
 

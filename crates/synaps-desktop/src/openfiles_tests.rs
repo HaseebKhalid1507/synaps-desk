@@ -919,11 +919,15 @@ fn a_document_is_read_by_its_job_never_as_its_folded() {
     // Its admitted bytes wait for its job; nothing is held yet.
     assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (4 * (8 << 20), 4 * (8 << 20)));
     assert_eq!(o.wire.work.queued(), 4, "a job each");
+    // Their sources charged to the work budget till their jobs end (R187-06).
+    let inputs = o.wire.doc_jobs.input_bytes();
+    assert_eq!(o.wire.work.held(), inputs);
+    assert!((4 * 4 * ((8 << 20) / 3 + 1)..4 * 4 * ((8 << 20) / 3 + 1) + 4096).contains(&inputs), "{inputs}");
     // The jobs, one at a time: each its text, once.
     assert_eq!(o.wire.run_doc_jobs(), 4);
     assert_eq!(decoded_here() - before, 9 * 4 + 4 * (8 << 20), "each read once");
     assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, 4 * (8 << 20)));
-    assert_eq!((o.wire.work.held(), o.wire.work.peak()), (0, 8 << 20), "one job's scratch at a time");
+    assert_eq!((o.wire.work.held(), o.wire.work.peak()), (0, inputs + (8 << 20)), "one job's scratch at a time, beside the inputs");
     for (k, t) in keys.iter().zip(&texts) {
         let d = o.wire.doc(&l, k).unwrap();
         assert!(!d.reading() && d.chip.checked);
@@ -952,12 +956,14 @@ fn a_burst_of_documents_is_admitted_then_read_never_as_its_folded() {
     assert!(decoded_here() - before <= 9 * n as u64);
     assert_eq!(o.wire.work.queued(), fit, "a job for each it had room for");
     assert_eq!((o.wire.store.used(), o.wire.store.waiting()), (fit * N, fit * N));
+    let inputs = o.wire.doc_jobs.input_bytes();
+    assert_eq!(o.wire.work.held(), inputs, "its sources charged (R187-06)");
     let l = o.lineage("s").unwrap();
     let refused = keys.iter().filter(|k| o.wire.doc(&l, k).unwrap().text == Held::Refused(Refused::NoRoom, N)).count();
     assert_eq!(refused, n - fit);
     assert_eq!(o.wire.run_doc_jobs(), fit);
     assert_eq!(decoded_here() - before, 9 * n as u64 + (fit * N) as u64, "each admitted one read once");
-    assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.work.peak()), (0, fit * N, 0, N));
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.work.peak()), (0, fit * N, 0, inputs + N));
     for (k, t) in keys.iter().zip(&texts).take(fit) {
         let v = crate::wirefiles::doc_version(&o.wire.doc(&l, k).unwrap()).unwrap();
         assert_eq!(&text(&o, &v), t);
@@ -1082,16 +1088,29 @@ fn a_changed_document_is_read_anew_with_room() {
 fn a_document_the_work_budget_refuses_says_so() {
     use crate::wirefiles::Held;
     use synaps_client::transcript::capture::Refused;
-    let h = text_docs(&["ab\n".repeat(100)], true);
+    // Base64 (its input 400 B, its scratch 300) then raw text (500 B):
+    // each taken with room for its scratch beside it, but the second
+    // leaves the first none as it starts.
+    let mut h = text_docs(&["ab\n".repeat(100)], true);
+    h.extend(text_docs(&["c".repeat(500)], false));
     let keys = doc_keys(&h);
     let mut o = OpenFiles::default();
-    o.wire.work = crate::work::Work::with_cap(16);
+    o.wire.work = crate::work::Work::with_cap(1000);
     o.attached(&mut attached("s", "c1", &h, &[]));
-    assert_eq!(o.wire.store.waiting(), 300);
-    assert_eq!(o.wire.run_doc_jobs(), 0, "refused, never started");
+    assert_eq!((o.wire.store.waiting(), o.wire.work.held()), (800, 900));
+    assert_eq!(o.wire.run_doc_jobs(), 1, "the first refused as it starts, never read");
+    let l = o.lineage("s").unwrap();
+    let d = o.wire.doc(&l, &keys[0]).unwrap();
+    assert_eq!((d.text, d.reading()), (Held::Refused(Refused::NoRoom, 300), false));
+    assert!(matches!(o.wire.doc(&l, &keys[1]).unwrap().text, Held::Kept(_)));
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held()), (0, 500, 0));
+    // No room for its source at all: never taken (R187-06).
+    let mut o = OpenFiles::default();
+    o.wire.work = crate::work::Work::with_cap(16);
+    o.attached(&mut attached("s", "c1", &h[..1], &[]));
     let d = o.wire.doc(&o.lineage("s").unwrap(), &keys[0]).unwrap();
     assert_eq!((d.text, d.reading()), (Held::Refused(Refused::NoRoom, 300), false));
-    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, 0));
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.work.queued()), (0, 0, 0, 0));
 }
 
 /// Round 1's survivors: past the payload max, its job keeps an excerpt
@@ -1111,4 +1130,279 @@ fn a_document_past_the_payload_max_is_an_excerpt() {
     let v = crate::wirefiles::doc_version(&d).unwrap();
     assert_eq!((v.completeness, text(&o, &v)), (Completeness::Excerpt, "line\nline\nline\n".to_string()));
     assert_eq!(o.wire.store.waiting(), 0);
+}
+
+// ── Shady round 2: a document's jobs' lifecycle ───────────────────────
+
+/// A document's job started as `file_pump` starts it: its input taken,
+/// not landed.
+fn start_doc_job(o: &mut OpenFiles) -> (crate::wirefiles::DocInput, crate::viewcache::FileJob, crate::work::Job) {
+    let Some(Ok((job, budget))) = o.wire.work.next() else { panic!("a job to start") };
+    let crate::viewcache::FileJob::Doc(id) = job else { panic!("{job:?}") };
+    (o.wire.doc_input(id).expect("its input"), job, budget)
+}
+
+/// A started job lands, as `start_doc`'s does.
+fn land_doc_job(o: &mut OpenFiles, (i, job, budget): (crate::wirefiles::DocInput, crate::viewcache::FileJob, crate::work::Job)) {
+    let (i, r, back) = crate::wirefiles::read_doc(i);
+    o.wire.work.done(&job, budget);
+    o.wire.doc_landed(i, r, back, None);
+}
+
+/// One text document of `N` bytes, `c` in its middle: each `c` its own
+/// text under the same key (its print: its length and its ends).
+fn middle(n: usize, c: char) -> Vec<String> {
+    vec![format!("0{}{c}{}", "x".repeat(n / 2), "x".repeat(n / 2 - 2))]
+}
+
+/// R187-04: a history replaced while its document is read (its job
+/// waiting, or running), twice, the same key each time: only the newest
+/// input's read is its document's; the older land replaced, never shown;
+/// nothing left held.
+#[test]
+fn a_document_replaced_while_it_is_read_is_its_newest() {
+    const N: usize = 10 << 10;
+    let (h1, h2, h3) = (text_docs(&middle(N, 'a'), false), text_docs(&middle(N, 'b'), false), text_docs(&middle(N, 'c'), false));
+    let keys = doc_keys(&h1);
+    assert!(doc_keys(&h2) == keys && doc_keys(&h3) == keys, "the same key");
+    for running in [false, true] {
+        let mut o = OpenFiles::default();
+        o.attached(&mut attached("s", "c1", &h1, &[]));
+        let l = o.lineage("s").unwrap();
+        let first = running.then(|| start_doc_job(&mut o));
+        o.history("s", &mut HistoryUpdate::Replace { messages: h2.clone() });
+        o.history("s", &mut HistoryUpdate::Replace { messages: h3.clone() });
+        assert!(o.wire.doc(&l, &keys[0]).unwrap().reading(), "running {running}: still being read");
+        if let Some(job) = first {
+            land_doc_job(&mut o, job);
+        }
+        o.wire.run_doc_jobs();
+        let d = o.wire.doc(&l, &keys[0]).unwrap();
+        let v = crate::wirefiles::doc_version(&d).expect("read");
+        assert_eq!(text(&o, &v), middle(N, 'c')[0], "running {running}: the newest input's");
+        assert_eq!(
+            (o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.doc_jobs.input_bytes()),
+            (0, N, 0, 0),
+            "running {running}: nothing stranded"
+        );
+    }
+}
+
+/// R187-04: a history replaced while its document's text is checked
+/// against it (its check waiting, or running), then twice more, changed in
+/// its middle (the same key): the newest input is checked, its old text
+/// never kept for it; read anew; nothing left held or leased.
+#[test]
+fn a_document_replaced_while_it_is_checked_is_its_newest() {
+    const N: usize = 10 << 10;
+    let (h1, h2, h3) = (text_docs(&middle(N, 'a'), false), text_docs(&middle(N, 'b'), false), text_docs(&middle(N, 'c'), false));
+    let keys = doc_keys(&h1);
+    for running in [false, true] {
+        let mut o = OpenFiles::default();
+        o.attached(&mut attached("s", "c1", &h1, &[]));
+        o.wire.run_doc_jobs();
+        let l = o.lineage("s").unwrap();
+        let old = o.wire.doc(&l, &keys[0]).unwrap().text.id().unwrap();
+        // The same again: its text checked against it.
+        o.history("s", &mut HistoryUpdate::Replace { messages: h1.clone() });
+        let first = running.then(|| start_doc_job(&mut o));
+        o.history("s", &mut HistoryUpdate::Replace { messages: h2.clone() });
+        o.history("s", &mut HistoryUpdate::Replace { messages: h3.clone() });
+        if let Some(job) = first {
+            land_doc_job(&mut o, job);
+        }
+        o.wire.run_doc_jobs();
+        let d = o.wire.doc(&l, &keys[0]).unwrap();
+        assert_ne!(d.text.id(), Some(old), "running {running}: not its old text");
+        let v = crate::wirefiles::doc_version(&d).expect("read");
+        assert_eq!(text(&o, &v), middle(N, 'c')[0], "running {running}: the newest input's");
+        assert_eq!(o.wire.store.borrowed(old), None, "running {running}: its old text let go");
+        assert_eq!(
+            (o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.doc_jobs.input_bytes()),
+            (0, N, 0, 0),
+            "running {running}: nothing stranded"
+        );
+    }
+}
+
+/// R187-04: the same input again while its text is checked (its check
+/// running): its text kept, checked once more, leased by no one after.
+#[test]
+fn a_document_folded_again_while_it_is_checked_keeps_its_text() {
+    const N: usize = 10 << 10;
+    let h = text_docs(&middle(N, 'a'), false);
+    let keys = doc_keys(&h);
+    let mut o = OpenFiles::default();
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    o.wire.run_doc_jobs();
+    let l = o.lineage("s").unwrap();
+    let old = o.wire.doc(&l, &keys[0]).unwrap().text.id().unwrap();
+    o.history("s", &mut HistoryUpdate::Replace { messages: h.clone() });
+    let first = start_doc_job(&mut o);
+    o.history("s", &mut HistoryUpdate::Replace { messages: h.clone() });
+    assert_eq!(o.wire.store.borrowed(old), Some(2), "leased by each check");
+    land_doc_job(&mut o, first);
+    assert_eq!(o.wire.run_doc_jobs(), 1, "the newest checked");
+    let d = o.wire.doc(&l, &keys[0]).unwrap();
+    assert_eq!(d.text.id(), Some(old), "its text kept");
+    assert_eq!(o.wire.store.borrowed(old), Some(0));
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held()), (0, N, 0));
+}
+
+/// R187-05: a document's text the ledger let go of for room (not open)
+/// is read again from a reload or a resync of the same conversation once
+/// there's room: never taken as kept by the id it remembers.
+#[test]
+fn an_evicted_documents_text_is_read_again_from_its_reload() {
+    use crate::wirefiles::{Held, SourceStore};
+    const N: usize = 10 << 10;
+    let texts = middle(N, 'a');
+    let h = text_docs(&texts, false);
+    let keys = doc_keys(&h);
+    let big = text_docs(&["y".repeat(2 * N)], false);
+    for reload in [false, true] {
+        let mut o = OpenFiles::default();
+        o.wire.store = SourceStore::with_caps(2 * N, 0, 2 * N);
+        o.attached(&mut attached("s", "c1", &h, &[]));
+        o.wire.run_doc_jobs();
+        let l = o.lineage("s").unwrap();
+        let old = o.wire.doc(&l, &keys[0]).unwrap().text.id().unwrap();
+        // Another session's document asks for all the room: this one goes.
+        o.attached(&mut attached("t", "c2", &big, &[]));
+        o.wire.run_doc_jobs();
+        assert!(!o.wire.store.contains(old), "evicted for room");
+        assert_eq!(o.wire.doc(&l, &keys[0]).unwrap().text, Held::None);
+        // Room made: the other session goes.
+        o.listed(&HashSet::from(["s"]), &HashSet::new());
+        assert_eq!(o.wire.store.used(), 0);
+        if reload {
+            o.attached(&mut attached("s", "c1", &h, &[]));
+        } else {
+            o.history("s", &mut HistoryUpdate::Replace { messages: h.clone() });
+        }
+        o.wire.run_doc_jobs();
+        let d = o.wire.doc(&l, &keys[0]).unwrap();
+        let v = crate::wirefiles::doc_version(&d).expect("read");
+        assert!(matches!(v.content, Content::Kept(_)), "reload {reload}: readable again: {:?}", v.content);
+        assert_eq!(text(&o, &v), texts[0], "reload {reload}");
+        assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held()), (0, N, 0), "reload {reload}");
+    }
+}
+
+/// R187-05: a document's text being checked against a resync is the
+/// ledger's till its check lands (waiting, or running): a demand for room
+/// meanwhile never lets it go, so the match keeps it readable.
+#[test]
+fn a_documents_text_is_kept_while_its_check_waits_or_runs() {
+    use crate::wirefiles::{Held, SourceStore};
+    use synaps_client::transcript::capture::Refused;
+    const N: usize = 10 << 10;
+    let texts = middle(N, 'a');
+    let h = text_docs(&texts, false);
+    let keys = doc_keys(&h);
+    let big = text_docs(&["y".repeat(2 * N)], false);
+    for running in [false, true] {
+        let mut o = OpenFiles::default();
+        o.wire.store = SourceStore::with_caps(2 * N, 0, 2 * N);
+        o.attached(&mut attached("s", "c1", &h, &[]));
+        o.wire.run_doc_jobs();
+        let l = o.lineage("s").unwrap();
+        let old = o.wire.doc(&l, &keys[0]).unwrap().text.id().unwrap();
+        o.history("s", &mut HistoryUpdate::Replace { messages: h.clone() });
+        let first = running.then(|| start_doc_job(&mut o));
+        // Another session's document asks for all the room meanwhile.
+        o.attached(&mut attached("t", "c2", &big, &[]));
+        let t = o.lineage("t").unwrap();
+        assert_eq!(o.wire.doc(&t, &doc_keys(&big)[0]).unwrap().text, Held::Refused(Refused::NoRoom, 2 * N), "running {running}");
+        assert!(o.wire.store.contains(old), "running {running}: leased by its check");
+        if let Some(job) = first {
+            land_doc_job(&mut o, job);
+        }
+        o.wire.run_doc_jobs();
+        let d = o.wire.doc(&l, &keys[0]).unwrap();
+        assert_eq!(d.text.id(), Some(old), "running {running}: checked, kept");
+        let v = crate::wirefiles::doc_version(&d).expect("read");
+        assert_eq!(text(&o, &v), texts[0], "running {running}");
+        assert_eq!(o.wire.store.borrowed(old), Some(0), "running {running}: given back");
+        assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held()), (0, N, 0), "running {running}");
+    }
+}
+
+/// R187-06: documents' sources taken from their events are charged to the
+/// window's work budget from then till their jobs end, waiting or running,
+/// beside a job's scratch: a burst across events and sessions (base64 and
+/// raw text past the payload max, checks of a resync) never holds more
+/// than the budget; past it, a document's source isn't taken and it says
+/// no room. Each charge is given back: read, checked, refused, its
+/// session closed.
+#[test]
+fn documents_inputs_are_charged_to_the_work_budget_till_their_jobs_end() {
+    use crate::wirefiles::{Held, SourceStore};
+    use synaps_client::transcript::capture::Refused;
+    const N: usize = 16 << 10;
+    let cap = 8 * N;
+    // Each 2N, kept as an excerpt of N; base64's input 8N/3, raw's 2N.
+    let texts: Vec<String> = (0..4).map(|i| format!("{i}\n").repeat(N)).collect();
+    let (b, r) = (text_docs(&texts, true), text_docs(&texts, false));
+    let mut o = OpenFiles::default();
+    o.wire.store = SourceStore::with_caps(64 * N, 0, N);
+    o.wire.work = crate::work::Work::with_cap(cap);
+    let within = |o: &OpenFiles, why: &str| {
+        let (held, inputs) = (o.wire.work.held(), o.wire.doc_jobs.input_bytes());
+        assert!(inputs > 0 && inputs <= held && held <= cap, "{why}: inputs {inputs}, held {held}, cap {cap}");
+    };
+    let refused = |o: &OpenFiles, s: &str, h: &[Value]| {
+        let l = o.lineage(s).unwrap();
+        doc_keys(h).iter().filter(|k| o.wire.doc(&l, k).unwrap().text == Held::Refused(Refused::NoRoom, 2 * N)).count()
+    };
+    o.attached(&mut attached("s1", "c1", &b, &[]));
+    within(&o, "base64");
+    assert_eq!(refused(&o, "s1", &b), 2, "two taken, each with room for its scratch beside it");
+    o.attached(&mut attached("s2", "c2", &r, &[]));
+    within(&o, "raw, another session");
+    assert_eq!(refused(&o, "s2", &r), 3);
+    o.attached(&mut attached("s3", "c3", &b, &[]));
+    within(&o, "no room");
+    assert_eq!(refused(&o, "s3", &b), 4);
+    // A session closed: its input's charge given back before it starts.
+    let before = o.wire.work.held();
+    o.listed(&HashSet::from(["s1", "s3"]), &HashSet::new());
+    assert_eq!(o.wire.work.held(), before - 2 * N, "s2's input given back");
+    // Read, each within the budget beside the inputs still waiting.
+    assert_eq!(o.wire.run_doc_jobs(), 2);
+    assert!(o.wire.work.peak() <= cap, "{}", o.wire.work.peak());
+    assert_eq!((o.wire.work.held(), o.wire.doc_jobs.input_bytes(), o.wire.store.waiting()), (0, 0, 0));
+    let l1 = o.lineage("s1").unwrap();
+    let keys = doc_keys(&b);
+    assert!(matches!(o.wire.doc(&l1, &keys[0]).unwrap().text, Held::Excerpt(_, n) if n == 2 * N));
+    // A resync: the two read are checked (their inputs charged, no scratch),
+    // the two refused admitted again; what doesn't fit says no room.
+    o.history("s1", &mut HistoryUpdate::Replace { messages: b.clone() });
+    within(&o, "a resync's checks");
+    assert_eq!(refused(&o, "s1", &b), 2);
+    o.wire.run_doc_jobs();
+    assert!(o.wire.work.peak() <= cap);
+    assert_eq!((o.wire.work.held(), o.wire.doc_jobs.input_bytes(), o.wire.store.waiting()), (0, 0, 0));
+    assert!(matches!(o.wire.doc(&l1, &keys[0]).unwrap().text, Held::Excerpt(_, n) if n == 2 * N), "checked, kept");
+}
+
+/// R187-06: the queue of documents' inputs holds at most
+/// [`DOC_JOBS_MAX`](crate::wirefiles::DOC_JOBS_MAX) across sessions (an
+/// empty source charges nothing): past it, a document says no room.
+#[test]
+fn the_document_queue_holds_at_most_its_max() {
+    use crate::wirefiles::{DOC_JOBS_MAX, Held};
+    use synaps_client::transcript::capture::Refused;
+    let n = DOC_JOBS_MAX / 2 + 10;
+    let texts = vec![String::from("a\n"); n];
+    let h = text_docs(&texts, false);
+    let mut o = OpenFiles::default();
+    o.attached(&mut attached("s1", "c1", &h, &[]));
+    o.attached(&mut attached("s2", "c2", &h, &[]));
+    assert_eq!(o.wire.doc_jobs.queued(), DOC_JOBS_MAX);
+    let l2 = o.lineage("s2").unwrap();
+    let refused = doc_keys(&h).iter().filter(|k| o.wire.doc(&l2, k).unwrap().text == Held::Refused(Refused::NoRoom, 2)).count();
+    assert_eq!(refused, 2 * n - DOC_JOBS_MAX);
+    assert_eq!(o.wire.run_doc_jobs(), DOC_JOBS_MAX);
+    assert_eq!((o.wire.work.held(), o.wire.store.waiting(), o.wire.doc_jobs.queued()), (0, 0, 0));
 }
