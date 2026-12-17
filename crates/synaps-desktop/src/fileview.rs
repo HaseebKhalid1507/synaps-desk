@@ -164,10 +164,10 @@ pub(crate) struct FileViews {
     pub(crate) opener: crate::opener::Opener,
     /// Each text tab's byte brought into view (its anchor's column).
     pub(crate) reveal: HashMap<u64, Reveal>,
-    /// Added to a byte's first placement across (px): one put wrong, for
-    /// the tests of its check.
+    /// A byte's first placement across (px), put here instead: one put
+    /// wrong, for the tests of its check.
     #[cfg(test)]
-    pub(crate) skew: f32,
+    pub(crate) misplace: Option<f32>,
 }
 
 /// Where a row's own layout drew a byte, once it's prepainted ([`Reveal`]).
@@ -615,16 +615,16 @@ impl AppView {
 
     /// Tab `tab`'s byte placed ([`Reveal`]): where its row as drawn put it
     /// (last frame's), in its list's bounds: its row's middle (rows `row_h`
-    /// high; its text's line, centred in it, can be taller), and a char's
-    /// room (`size`, the mono face's) after it? Done if so, or after
-    /// [`REVEAL_TRIES`] frames; else its row at the top again, a third of
-    /// the way in from where it was drawn, checked again next frame.
-    fn reveal_check(&mut self, tab: u64, scroll: &UniformListScrollHandle, (size, row_h): (f32, f32), window: &Window) -> bool {
+    /// high; its text's line, centred in it, can be taller) and its start?
+    /// Done if so, or after [`REVEAL_TRIES`] frames; else its row at the top
+    /// again, a third of the way in from where it was drawn, checked again
+    /// next frame.
+    fn reveal_check(&mut self, tab: u64, scroll: &UniformListScrollHandle, row_h: f32, window: &Window) -> bool {
         let Some(r) = self.file_views.reveal.get_mut(&tab) else { return true };
         let b = scroll.0.borrow().base_handle.bounds();
         let seen = r.seen.take();
         let down = seen.is_some_and(|p| (b.top()..b.bottom()).contains(&(p.y + px(row_h / 2.))));
-        let across = seen.is_some_and(|p| p.x >= b.left() && p.x + px(size) <= b.right());
+        let across = seen.is_some_and(|p| (b.left()..b.right()).contains(&p.x));
         if (down && across) || r.tries >= REVEAL_TRIES {
             r.done = true;
             return true;
@@ -1430,7 +1430,7 @@ impl AppView {
             let placed = self.file_views.reveal.get(&tab).is_some_and(|r| !r.done && r.from == from);
             let mut done = false;
             if placed && at.is_some() {
-                done = self.reveal_check(tab, &scroll, (m.mono, row_h), window);
+                done = self.reveal_check(tab, &scroll, row_h, window);
             } else if let Some(ix) = at.map(|(ix, _)| ix).or_else(|| layout.row_of_line(n)) {
                 scroll.scroll_to_item_strict(ix, ScrollStrategy::Top);
                 let part = |ix| match layout.row(&text, ix) {
@@ -1441,7 +1441,7 @@ impl AppView {
                     Some((ix, before, part)) => {
                         let x = 3. + gutter + shaped_x(part, before.len(), m.mono, window) - room.0 / 3.;
                         #[cfg(test)]
-                        let x = x + self.file_views.skew;
+                        let x = self.file_views.misplace.unwrap_or(x);
                         let state = scroll.0.borrow();
                         state.base_handle.set_offset(point(px(-x.max(0.)), state.base_handle.offset().y));
                         let r =
