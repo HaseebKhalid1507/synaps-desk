@@ -1,9 +1,10 @@
 //! The HTML reader's converter (file-viewer DESIGN §7.2, option A, slice
 //! 2): the counting tree ([`Arena`]) written as GFM, which then takes P0's
 //! Markdown path whole (the allowlist, the pre-pass and scratch estimate,
-//! the measured tree, the image and link handlers). No recursion: one walk
-//! with an explicit stack; a table's cells and a code element's text are
-//! walks of their own, iterative too.
+//! the measured tree, the image and link handlers). No recursion: one loop
+//! over an explicit stack of frames, a table's captions, rows and cells
+//! among them; a code element's or `pre`'s text is gathered by a loop of
+//! its own.
 //!
 //! - **Text** (outside code) opens nothing: whitespace runs a space, none
 //!   at a line's ends; C0 controls and DEL dropped; every ASCII punctuation
@@ -20,10 +21,11 @@
 //! - **Dropped,** with their content: scripts, styles, templates, embeds,
 //!   media, SVG, MathML, form controls, the head; comments and doctypes.
 //! - **Bounded:** at most [`HTML_MD_MAX`] bytes are written; past that
-//!   the file shows as Source ([`Refused::Long`]). What a conversion holds
-//!   beyond its arena is at most [`reserve`].
+//!   the file shows as Source ([`Refused::Long`]). Each step's room is
+//!   checked before its line grows or a value is copied; what a
+//!   conversion holds beyond its arena is at most [`reserve`].
 
-#![cfg_attr(not(test), expect(dead_code, reason = "option A's slice 3 wires the converter (DESIGN §7.2)"))]
+#![cfg_attr(not(test), expect(dead_code, reason = "option A's slice 3 wires the converter (DESIGN §7.2); the survival entry converts"))]
 
 use std::collections::HashMap;
 
@@ -55,40 +57,46 @@ struct Long;
 
 /// The heap a conversion holds beyond its arena, at most. M is
 /// [`HTML_MD_MAX`], n the nodes (≤ [`HTML_NODES_MAX`] + 1). A string or
-/// vector that doubles holds at most three times its contents (a block
-/// twice them, and its old block while it is copied); every block costs
-/// [`ALLOC`] more.
-/// - **Text:** the output and the lines (the leaf's, a cell's, a table's
-///   cells) are ≤ M together ([`Conv::room`]), with a few bytes a node
-///   pending (a break, an opener): 3·M + 4·n. Then the most of what never
-///   overlaps: a line's end renders it twice, both held (2·M, exact); a
-///   code element's or `pre`'s text (3·M), collapsed and joined to the
-///   code span before it (M); a destination's value, checked against the
-///   room left before any copy (preprocessed and alt ≤ M/2 each, written
-///   ≤ M + 2).
-/// - **Per node,** the walk's frames (an enter per node pending, an exit
-///   per ancestor), a table's and a code's stack of ids, all doubling;
-///   then the most a node is besides, as no node is two of these: a span
-///   (the line's spans and openers, doubling; at once, either the
-///   touching pass's two runs, doubling, or the render's two cut runs,
-///   doubling, their sums and each span's places twice; each span's
-///   partner, and the em index while partners are found, a hash table ≤
-///   7/8 full and doubling), a cell (a string and two vector entries,
-///   doubling) or a row (two vectors, doubling) and a row's child ids.
+/// vector that doubles holds at most three times the most it has held (a
+/// block twice that, and its old block while it is copied); one made to
+/// size, what it holds; every block costs [`ALLOC`] more.
+/// - **Text:** a step writes only what [`Conv::room`] admitted (the
+///   output, the held cells and the lines ≤ M together), but for a few
+///   bytes a node (an opener and its closer, a break, a space, a cell's
+///   separator: ≤ 4), so the lines hold ≤ L = M + 4·n. Then the output
+///   (≤ M, doubling: 3·M), the held cells (made to size: M), the lines
+///   (3·L; a line ended, its block ≤ 2·L and its text rendered, made to
+///   size, ≤ L) and the most of the values copied, which never overlap:
+///   a code span's value (made to size, ≤ M) with the span before it that
+///   it joins (≤ L); a `pre`'s text (≤ M); a link's or an image's
+///   preprocessed values (≤ M).
+/// - **Per node,** the walk's frames (one a node at most: an element's or
+///   a table part's start, then its end; doubling) and one stack of ids
+///   at a time (a table's captions found, a code's or `pre`'s text
+///   gathered; doubling); then the most a node is besides, as no node is
+///   two of these: a span (the line's spans and openers, doubling; at
+///   once, either the touching pass's two runs, doubling, or the render's
+///   cut runs, doubling, their sums and each span's places twice; each
+///   span's partner, and the em index while partners are found, a hash
+///   table ≤ 7/8 full and doubling), a cell (its text's block, and an
+///   entry in its row's texts and models and the alignments, doubling) or
+///   a row (an entry in the table's rows, doubling, and its two vectors'
+///   blocks).
 /// - **The writer:** containers and lists (≤ depth each, doubling, a
-///   marker or model string each), and a few dozen blocks at once.
+///   marker each), and a few dozen blocks at once.
 pub fn reserve() -> usize {
     let n = HTML_NODES_MAX + 1;
     let m = HTML_MD_MAX;
-    let text = 3 * m + 4 * n + (2 * m).max(4 * m).max(2 * m + 2);
-    let frames = 3 * size_of::<Frame>() + 2 * 3 * size_of::<u32>();
+    let l = m + 4 * n;
+    let text = 3 * m + m + 3 * l + (m + l);
+    let frames = 3 * size_of::<Frame>() + 3 * size_of::<u32>();
     let span = 3 * (size_of::<Span>() + size_of::<Opening>())
         + size_of::<usize>()
         + (2 * 3 * size_of::<(u32, usize, usize)>())
             .max(2 * 3 * size_of::<(usize, usize)>() + 2 * size_of::<usize>() + 2 * size_of::<(usize, usize)>())
             .max(2 * 2 * (size_of::<(u32, usize)>() + 1));
-    let cell = ALLOC + 2 * 3 * size_of::<String>();
-    let row = 3 * size_of::<(Vec<String>, Vec<String>)>() + 2 * ALLOC + 3 * size_of::<u32>();
+    let cell = ALLOC + 3 * (2 * size_of::<String>() + size_of::<&str>());
+    let row = 3 * size_of::<Row>() + 2 * ALLOC;
     let depth = crate::html_tree::HTML_DEPTH_MAX + 1;
     let writer = depth * 3 * (size_of::<Container>() + size_of::<List>() + 2 * ALLOC);
     text + n * (frames + span.max(cell).max(row)) + writer + 64 * ALLOC
@@ -110,7 +118,7 @@ fn run(c: &mut Conv) -> Result<(String, Vec<String>), Refused> {
     if let Some(o) = c.a.over() {
         return Err(Refused::Over(o));
     }
-    c.walk(0).and_then(|()| c.end_leaf()).map_err(|Long| Refused::Long)?;
+    c.walk().and_then(|()| c.end_leaf()).map_err(|Long| Refused::Long)?;
     #[cfg(test)]
     c.observe();
     Ok((std::mem::take(&mut c.w.out), c.w.model.take().unwrap_or_default()))
@@ -272,35 +280,48 @@ fn escape(s: &str, out: &mut String) {
 /// A destination after the URL parser's own preprocessing: leading and
 /// trailing C0 controls and spaces stripped, tabs and newlines removed.
 fn preprocess(v: &str) -> String {
-    v.trim_matches(|c: char| c <= ' ').chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect()
+    let v = v.trim_matches(|c: char| c <= ' ');
+    let mut out = String::with_capacity(v.len());
+    out.extend(v.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')));
+    out
 }
 
-/// `dest` (preprocessed) as a link's destination: every ASCII punctuation
-/// character escaped (so no character reference decodes twice), raw, or
-/// `<dest>` with a space, `<>` if empty. None: unwritable (a control
-/// left, or a `<…>` P0's allowlist reads as a tag: `<details open>`).
-fn destination(dest: &str) -> Option<String> {
+/// `s`'s bytes escaped ([`escape`]).
+fn escaped_len(s: &str) -> usize {
+    s.len() + s.bytes().filter(u8::is_ascii_punctuation).count()
+}
+
+/// Whether `dest` (preprocessed) can be a destination: no control left,
+/// and not a `<…>` P0's allowlist reads as a tag (`<details open>`).
+fn writable(dest: &str) -> bool {
     if dest.chars().any(|c| c.is_ascii_control()) {
-        return None;
+        return false;
     }
-    let mut out = String::with_capacity(2 * dest.len() + 2);
+    let mut words = dest.split(' ').filter(|w| !w.is_empty());
+    !(dest.contains(' ')
+        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("details"))
+        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("open"))
+        && words.next().is_none())
+}
+
+/// The bytes [`write_dest`] writes.
+fn dest_len(dest: &str) -> usize {
+    escaped_len(dest) + if dest.contains(' ') || dest.is_empty() { 2 } else { 0 }
+}
+
+/// `dest` (preprocessed, [`writable`]) as a link's destination: every
+/// ASCII punctuation character escaped (so no character reference decodes
+/// twice), raw, or `<dest>` with a space, `<>` if empty.
+fn write_dest(dest: &str, out: &mut String) {
     if dest.contains(' ') {
-        let mut words = dest.split(' ').filter(|w| !w.is_empty());
-        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("details"))
-            && words.next().is_some_and(|w| w.eq_ignore_ascii_case("open"))
-            && words.next().is_none()
-        {
-            return None;
-        }
         out.push('<');
-        escape(dest, &mut out);
+        escape(dest, out);
         out.push('>');
     } else if dest.is_empty() {
         out.push_str("<>");
     } else {
-        escape(dest, &mut out);
+        escape(dest, out);
     }
-    Some(out)
 }
 
 /// `s` whitespace-collapsed, controls dropped, its ends trimmed.
@@ -430,6 +451,73 @@ enum Opening {
 /// line's prefix when the line is written.
 const BREAK: char = '\n';
 
+/// A code span in a line's text: where it starts and ends, where its
+/// value's bytes are, where it starts in the model.
+#[derive(Clone, Copy, Debug)]
+struct CodeAt {
+    start: usize,
+    end: usize,
+    value: (usize, usize),
+    model_at: usize,
+}
+
+/// A code span's value from its bytes: in a cell `\|` is `|` (a value
+/// with a `\|` of its own is written as text, [`Line::code`]).
+fn decoded(bytes: &str, cell: bool) -> impl Iterator<Item = char> + '_ {
+    let mut chars = bytes.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        if cell && c == '\\' && chars.peek() == Some(&'|') { chars.next() } else { Some(c) }
+    })
+}
+
+/// What a code span's value needs: its longest backtick run, whether it
+/// is all spaces, its bytes, `|`s and ASCII punctuation, and whether a
+/// `\` comes right before a `|`.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    run: usize,
+    spaces: bool,
+    len: usize,
+    pipes: usize,
+    punct: usize,
+    backslash_pipe: bool,
+}
+
+impl Shape {
+    fn of(chars: impl Iterator<Item = char>) -> Shape {
+        let mut s = Shape { run: 0, spaces: true, len: 0, pipes: 0, punct: 0, backslash_pipe: false };
+        let (mut run, mut prev) = (0, None);
+        for c in chars {
+            run = if c == '`' { run + 1 } else { 0 };
+            s.run = s.run.max(run);
+            s.spaces &= c == ' ';
+            s.len += c.len_utf8();
+            s.pipes += usize::from(c == '|');
+            s.punct += usize::from(c.is_ascii_punctuation());
+            s.backslash_pipe |= prev == Some('\\') && c == '|';
+            prev = Some(c);
+        }
+        s
+    }
+
+    /// Whether a cell writes it as text: a `\` before a `|` has no
+    /// encoding there.
+    fn as_text(&self, cell: bool) -> bool {
+        cell && self.backslash_pipe
+    }
+
+    /// Its bytes written: a span (its fences a backtick longer than its
+    /// longest run, a space inside each unless all spaces; in a cell `|`
+    /// as `\|`), or as text (each punctuation character escaped).
+    fn written(&self, cell: bool) -> usize {
+        if self.as_text(cell) {
+            return self.len + self.punct;
+        }
+        2 * (self.run + 1) + if self.spaces { 0 } else { 2 } + self.len + if cell { self.pipes } else { 0 }
+    }
+}
+
 /// A leaf's inline content, written as it comes, its emphasis decided at
 /// its end ([`Line::finish`]).
 struct Line {
@@ -445,10 +533,9 @@ struct Line {
     /// The span closed last: if its closer ends the text, one of its kind
     /// opened next reopens it.
     closed: Option<usize>,
-    /// The code span written last: where it starts and ends in the text,
-    /// where it starts in the model, its value. One written right after
-    /// it joins it (their fences would touch and read as one run).
-    last_code: Option<(usize, usize, usize, String)>,
+    /// The code span written last: one written right after it joins it
+    /// (their fences would touch and read as one run).
+    last_code: Option<CodeAt>,
     /// What it meant ([`convert_with`]): text as it reads, inline kinds, a
     /// span's runs as placeholders until it is decided.
     model: Option<String>,
@@ -474,6 +561,34 @@ impl Line {
         if let Some(m) = &mut self.model {
             m.push_str(s);
         }
+    }
+
+    /// The model's `write` (none made without one).
+    fn model_with(&mut self, write: impl FnOnce(&mut String)) {
+        if let Some(m) = &mut self.model {
+            write(m);
+        }
+    }
+
+    /// The most [`Line::content`] writes now: hard breaks or the space
+    /// (none at the start), and the openers.
+    fn pending(&self) -> usize {
+        let lead = if self.text.is_empty() {
+            0
+        } else if self.breaks > 0 {
+            self.breaks
+        } else {
+            usize::from(self.space)
+        };
+        let opening: usize = self
+            .opening
+            .iter()
+            .map(|o| match o {
+                Opening::Link => 1,
+                Opening::Span(id) => self.spans[*id].len(),
+            })
+            .sum();
+        lead + opening
     }
 
     fn pos(&self) -> u32 {
@@ -528,8 +643,7 @@ impl Line {
         }
         self.spans[id].open = self.pos();
         self.text.push_str(kind.run());
-        let place = format!("\u{1}{id}\u{2}");
-        self.model(&place);
+        self.model_with(|m| m.push_str(&format!("\u{1}{id}\u{2}")));
     }
 
     fn open(&mut self, kind: Emph) -> usize {
@@ -553,15 +667,13 @@ impl Line {
         let s = &mut self.spans[id];
         (s.close, s.model_close) = (close, model_close);
         self.text.push_str(s.kind.run());
-        let place = format!("\u{3}{id}\u{2}");
-        self.model(&place);
+        self.model_with(|m| m.push_str(&format!("\u{3}{id}\u{2}")));
         self.closed = Some(id);
     }
 
+    /// A space, written before the next content if the line has any.
     fn space(&mut self) {
-        if !self.text.is_empty() || !self.opening.is_empty() {
-            self.space = true;
-        }
+        self.space = true;
     }
 
     fn brk(&mut self) {
@@ -592,63 +704,96 @@ impl Line {
         }
     }
 
-    /// A code span of `value` (collapsed): its fence a backtick longer than
-    /// any run in it, padded with a space each side unless all spaces; one
-    /// right after another, the two joined. In a cell `|` is `\|`; a `\`
-    /// before a `|` has no encoding there, so that value is written as
-    /// text.
+    /// The code span a code span written now joins: the last, if nothing
+    /// has been written since or waits.
+    fn joins(&self) -> Option<CodeAt> {
+        self.last_code.filter(|c| c.end == self.text.len() && self.pending() == 0)
+    }
+
+    /// The most [`Line::code`] of `value` grows the text by: what waits, a
+    /// space and the span, or (joined) the two spans as one less the one
+    /// written.
+    fn code_need(&self, value: &str) -> usize {
+        let cell = self.mode == Mode::Cell;
+        if value.is_empty() {
+            return 0;
+        }
+        match self.joins() {
+            Some(c) => {
+                let both = Shape::of(decoded(&self.text[c.value.0..c.value.1], cell).chain(value.chars()));
+                (both.written(cell) + 1).saturating_sub(c.end - c.start)
+            }
+            None => self.pending() + 1 + Shape::of(value.chars()).written(cell),
+        }
+    }
+
+    /// A code span of `value` (collapsed), its room checked
+    /// ([`Line::code_need`]): its fence a backtick longer than any run in
+    /// it, padded with a space each side unless all spaces; one right after
+    /// another, the two joined. In a cell `|` is `\|`; a `\` before a `|`
+    /// has no encoding there, so that value is written as text.
     fn code(&mut self, value: &str) {
         if value.is_empty() {
             return;
         }
-        // After a code span with only emphasis runs since (closers written,
-        // openers waiting), a space after the closers: a run cut later
-        // would leave the two fences touching, one run.
-        let runs_since = self.last_code.as_ref().is_some_and(|&(_, end, ..)| self.text[end..].bytes().all(|b| b == b'*'));
-        if runs_since
-            && self.breaks == 0
-            && !self.space
-            && !self.opening.contains(&Opening::Link)
-            && (self.last_code.as_ref().is_some_and(|&(_, end, ..)| end < self.text.len()) || !self.opening.is_empty())
-        {
-            self.text.push(' ');
-            self.model(" ");
-        }
-        self.content();
-        let joined;
-        let value = match self.last_code.take() {
-            Some((start, end, model_at, prev)) if end == self.text.len() => {
-                self.text.truncate(start);
+        let cell = self.mode == Mode::Cell;
+        let prev = match self.joins() {
+            // Its value copied out, as its bytes are written again.
+            Some(c) => {
+                let mut prev = String::with_capacity(c.value.1 - c.value.0);
+                prev.extend(decoded(&self.text[c.value.0..c.value.1], cell));
+                self.text.truncate(c.start);
                 if let Some(m) = &mut self.model {
-                    m.truncate(model_at);
+                    m.truncate(c.model_at);
                 }
-                joined = prev + value;
-                joined.as_str()
+                prev
             }
-            _ => value,
+            None => {
+                // After a code span with only emphasis runs since (closers
+                // written, openers waiting), a space after the closers: a
+                // run cut later would leave the two fences touching, one
+                // run.
+                if let Some(c) = self.last_code
+                    && self.text[c.end..].bytes().all(|b| b == b'*')
+                    && self.breaks == 0
+                    && !self.space
+                    && !self.opening.contains(&Opening::Link)
+                    && (c.end < self.text.len() || !self.opening.is_empty())
+                {
+                    self.text.push(' ');
+                    self.model(" ");
+                }
+                self.content();
+                String::new()
+            }
         };
-        if self.mode == Mode::Cell && value.contains("\\|") {
+        self.last_code = None;
+        let shape = Shape::of(prev.chars().chain(value.chars()));
+        if shape.as_text(cell) {
+            self.text(&prev);
             return self.text(value);
         }
         let (start, model_at) = (self.text.len(), self.model.as_ref().map_or(0, String::len));
-        let run = value.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-        let pad = if value.bytes().all(|b| b == b' ') { "" } else { " " };
-        for _ in 0..=run {
-            self.text.push('`');
-        }
+        let pad = if shape.spaces { "" } else { " " };
+        self.text.extend(std::iter::repeat_n('`', shape.run + 1));
         self.text.push_str(pad);
-        for c in value.chars() {
-            if c == '|' && self.mode == Mode::Cell {
+        let at = self.text.len();
+        for c in prev.chars().chain(value.chars()) {
+            if c == '|' && cell {
                 self.text.push('\\');
             }
             self.text.push(c);
         }
+        let value_at = (at, self.text.len());
         self.text.push_str(pad);
-        for _ in 0..=run {
-            self.text.push('`');
-        }
-        self.model(&format!("⟨c⟩{value}⟨/c⟩"));
-        self.last_code = Some((start, self.text.len(), model_at, value.to_string()));
+        self.text.extend(std::iter::repeat_n('`', shape.run + 1));
+        self.model_with(|m| {
+            m.push_str("⟨c⟩");
+            m.push_str(&prev);
+            m.push_str(value);
+            m.push_str("⟨/c⟩");
+        });
+        self.last_code = Some(CodeAt { start, end: self.text.len(), value: value_at, model_at });
     }
 
     fn link_open(&mut self) {
@@ -656,27 +801,39 @@ impl Line {
         self.opening.push(Opening::Link);
     }
 
+    /// The most [`Line::link_close`] of `dest` grows the text by.
+    fn link_need(&self, dest: &str) -> usize {
+        let text = if self.link == Some(None) { self.pending() + escaped_len(dest) } else { 0 };
+        text + dest_len(dest) + 3
+    }
+
     /// A link's end, `](dest)`: one with no text, its destination's.
-    fn link_close(&mut self, dest: &str, written: &str) {
+    fn link_close(&mut self, dest: &str) {
         if self.link == Some(None) {
             self.content();
             self.text(dest);
         }
         self.text.push_str("](");
-        self.text.push_str(written);
+        write_dest(dest, &mut self.text);
         self.text.push(')');
-        self.model(&format!("⟨/a {dest}⟩"));
+        self.model_with(|m| m.push_str(&format!("⟨/a {dest}⟩")));
         self.link = None;
     }
 
-    fn image(&mut self, alt: &str, dest: &str, written: &str) {
+    /// The most an image of `alt` (collapsed) and `dest` grows the text
+    /// by: written as one, or (no destination) its `alt` as text.
+    fn image_need(&self, alt: &str, dest: Option<&str>) -> usize {
+        self.pending() + escaped_len(alt) + dest.map_or(0, |d| dest_len(d) + 5)
+    }
+
+    fn image(&mut self, alt: &str, dest: &str) {
         self.content();
         self.text.push_str("![");
         escape(alt, &mut self.text);
         self.text.push_str("](");
-        self.text.push_str(written);
+        write_dest(dest, &mut self.text);
         self.text.push(')');
-        self.model(&format!("⟨img {dest}⟩{alt}⟨/img⟩"));
+        self.model_with(|m| m.push_str(&format!("⟨img {dest}⟩{alt}⟨/img⟩")));
     }
 
     /// Each strong's em directly inside it, and each such em's strong
@@ -745,7 +902,7 @@ impl Line {
         cut.sort_unstable();
         let mut sums = Vec::with_capacity(cut.len() + 1);
         sums.push(0);
-        let mut out = String::with_capacity(self.text.len());
+        let mut out = String::with_capacity(self.text.len().saturating_sub(cut.iter().map(|&(_, n)| n).sum()));
         let mut at = 0;
         for &(p, n) in &cut {
             out.push_str(&self.text[at..p]);
@@ -795,6 +952,7 @@ impl Line {
             }
         }
         drop.into_iter().for_each(|id| self.spans[id].plain = true);
+        std::mem::drop(text);
         let text = self.render().0;
         let model = self.model.take().map(|m| self.resolve(&m));
         (text, model)
@@ -867,8 +1025,8 @@ struct List {
     style: Style,
     /// The containers it is in: an item is its own only there.
     at: usize,
-    /// Its model's line, if it writes an item ([`convert_with`]).
-    model: String,
+    /// Where it starts, if numbered (its model's line, [`convert_with`]).
+    start: Option<u64>,
     next: u64,
     /// Whether it wrote an item: one that didn't is no block.
     wrote: bool,
@@ -904,8 +1062,9 @@ impl Writer {
 
     /// A model line at the containers' depth (a quote one, an item two:
     /// its list and itself), after the line of each quote it is the first
-    /// thing in (a quote with nothing in it writes nothing).
-    fn model(&mut self, line: String) {
+    /// thing in (a quote with nothing in it writes nothing). None is made
+    /// without a model.
+    fn model(&mut self, line: impl FnOnce() -> String) {
         let Some(m) = &mut self.model else { return };
         let mut depth = 0;
         for b in &mut self.boxes {
@@ -919,7 +1078,7 @@ impl Writer {
                 Container::Item { .. } => depth += 2,
             }
         }
-        m.push(format!("{}{line}", "  ".repeat(depth)));
+        m.push(format!("{}{}", "  ".repeat(depth), line()));
     }
 
     /// Room for `n` bytes more within [`HTML_MD_MAX`].
@@ -927,12 +1086,16 @@ impl Writer {
         if self.out.len() + self.held + n > HTML_MD_MAX { Err(Long) } else { Ok(()) }
     }
 
-    /// A line of a block: each container's prefix (its marker on its
-    /// first), then `content`; one with no content, its prefix's trailing
-    /// spaces dropped.
     fn line(&mut self, content: &str) -> Result<(), Long> {
+        self.line_of(content.len(), |out| out.push_str(content))
+    }
+
+    /// A line of a block: each container's prefix (its marker on its
+    /// first), then the `len` bytes `write` writes; one with none, its
+    /// prefix's trailing spaces dropped.
+    fn line_of(&mut self, len: usize, write: impl FnOnce(&mut String)) -> Result<(), Long> {
         let prefix: usize = self.boxes.iter().map(|b| if let Container::Item { marker, .. } = b { marker.len() } else { 2 }).sum();
-        self.room(prefix + content.len() + 1)?;
+        self.room(prefix + len + 1)?;
         for b in &mut self.boxes {
             match b {
                 Container::Item { marker, started: started @ false } => {
@@ -947,10 +1110,12 @@ impl Writer {
                 }
             }
         }
-        if content.is_empty() {
+        if len == 0 {
             self.out.truncate(self.out.trim_end_matches(' ').len());
         }
-        self.out.push_str(content);
+        let at = self.out.len();
+        write(&mut self.out);
+        debug_assert_eq!(self.out.len() - at, len, "a line's length");
         self.out.push('\n');
         Ok(())
     }
@@ -1012,6 +1177,30 @@ enum Frame {
     Enter(u32),
     /// An element's end, and what its start did.
     Exit(u32, Undo),
+    /// A table's rows, after its captions.
+    Rows(u32),
+    /// A table's part: a row group or a row.
+    Part(u32),
+    Cell(u32),
+    CellEnd,
+    RowEnd,
+    TableEnd,
+}
+
+/// A row's cells: their text, and their models ([`convert_with`]).
+type Row = (Vec<String>, Vec<String>);
+
+/// A table while its rows are walked (one at a time: in a cell a table is
+/// text).
+#[derive(Default)]
+struct Table {
+    rows: Vec<Row>,
+    row: Row,
+    /// Whether its first row has a `th`; that row's alignments.
+    th: bool,
+    aligns: Vec<&'static str>,
+    /// What the writer held before it.
+    held: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1044,9 +1233,10 @@ struct Conv<'a> {
     strong: u32,
     em: u32,
     link: bool,
-    /// Inside a heading, link, emphasis or bold line: a block is a space,
-    /// not a paragraph boundary.
+    /// Inside a heading, link, emphasis, bold line or cell: a block is a
+    /// space, not a paragraph boundary.
     flat: u32,
+    table: Option<Table>,
     #[cfg(test)]
     probe: Probe,
     #[cfg(test)]
@@ -1064,6 +1254,7 @@ impl<'a> Conv<'a> {
             em: 0,
             link: false,
             flat: 0,
+            table: None,
             #[cfg(test)]
             probe: Probe::default(),
             #[cfg(test)]
@@ -1101,44 +1292,75 @@ impl<'a> Conv<'a> {
         })
     }
 
-    /// `root`'s children, walked: blocks and leaves into the writer (or,
-    /// in a cell, everything into its line).
-    fn walk(&mut self, root: u32) -> Result<(), Long> {
+    /// `id`'s children as frames (`frame` of each, if any), the first on
+    /// top.
+    fn push_children(&self, stack: &mut Vec<Frame>, id: u32, frame: impl Fn(u32) -> Option<Frame>) {
+        let at = stack.len();
+        stack.extend(self.children(id).filter_map(frame));
+        stack[at..].reverse();
+    }
+
+    /// The tree, walked: blocks and leaves into the writer, a cell's
+    /// content into its line. One loop: a frame's step pushes the frames
+    /// of what it contains.
+    fn walk(&mut self) -> Result<(), Long> {
         #[cfg(test)]
         {
             self.walking += 1;
             self.probe.walks = self.probe.walks.max(self.walking);
         }
         let a = self.a;
-        let mut stack: Vec<Frame> = self.children(root).map(Frame::Enter).collect();
-        stack.reverse();
+        let mut stack: Vec<Frame> = Vec::new();
+        self.push_children(&mut stack, 0, |c| Some(Frame::Enter(c)));
         while let Some(f) = stack.pop() {
             match f {
-                Frame::Enter(id) => {
-                    let undo = match &a.nodes[id as usize].data {
-                        Data::Text(t) => {
-                            // As written: each byte, a punctuation one
-                            // escaped (whitespace runs only shrink).
-                            self.room(t.len() + t.bytes().filter(u8::is_ascii_punctuation).count())?;
-                            self.line().text(t);
-                            #[cfg(test)]
-                            self.observe();
-                            continue;
+                Frame::Enter(id) => match &a.nodes[id as usize].data {
+                    Data::Text(t) => {
+                        // As written: each byte, a punctuation one escaped
+                        // (whitespace runs only shrink).
+                        self.room(escaped_len(t))?;
+                        self.line().text(t);
+                    }
+                    Data::Element(e) => {
+                        if let Some(undo) = self.enter(id, e, &mut stack)? {
+                            stack.push(Frame::Exit(id, undo));
+                            self.push_children(&mut stack, id, |c| Some(Frame::Enter(c)));
                         }
-                        Data::Element(e) => self.enter(id, e)?,
-                        _ => None,
-                    };
-                    let Some(undo) = undo else {
-                        #[cfg(test)]
-                        self.observe();
-                        continue;
-                    };
-                    stack.push(Frame::Exit(id, undo));
-                    let at = stack.len();
-                    stack.extend(self.children(id).map(Frame::Enter));
-                    stack[at..].reverse();
-                }
+                    }
+                    _ => {}
+                },
                 Frame::Exit(id, undo) => self.exit(id, undo)?,
+                Frame::Rows(id) => {
+                    debug_assert!(self.table.is_none(), "a table in a table's rows");
+                    self.table = Some(Table { held: self.w.held, ..Table::default() });
+                    stack.push(Frame::TableEnd);
+                    self.push_children(&mut stack, id, |c| Some(Frame::Part(c)));
+                }
+                Frame::Part(id) => {
+                    let Data::Element(e) = &a.nodes[id as usize].data else { continue };
+                    match e.name.local {
+                        local_name!("thead") | local_name!("tbody") | local_name!("tfoot") => {
+                            self.push_children(&mut stack, id, |c| Some(Frame::Part(c)));
+                        }
+                        local_name!("tr") => {
+                            stack.push(Frame::RowEnd);
+                            self.push_children(&mut stack, id, |c| match &a.nodes[c as usize].data {
+                                Data::Element(e) if matches!(e.name.local, local_name!("td") | local_name!("th")) => Some(Frame::Cell(c)),
+                                _ => None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Frame::Cell(id) => self.cell(id, &mut stack),
+                Frame::CellEnd => self.cell_end(),
+                Frame::RowEnd => {
+                    if let Some(t) = &mut self.table {
+                        let row = std::mem::take(&mut t.row);
+                        t.rows.push(row);
+                    }
+                }
+                Frame::TableEnd => self.table_end()?,
             }
             #[cfg(test)]
             self.observe();
@@ -1152,7 +1374,7 @@ impl<'a> Conv<'a> {
 
     /// An element's start: what its end undoes, or none (its content
     /// written already, or dropped).
-    fn enter(&mut self, id: u32, e: &Elem) -> Result<Option<Undo>, Long> {
+    fn enter(&mut self, id: u32, e: &Elem, stack: &mut Vec<Frame>) -> Result<Option<Undo>, Long> {
         let k = kind(e);
         let flat = self.flat > 0;
         Ok(Some(match k {
@@ -1175,41 +1397,44 @@ impl<'a> Conv<'a> {
                 Undo::Em(span)
             }
             Kind::Code => {
-                let v = collapse(&self.text_of(id, false)?);
-                self.room(2 * v.len() + 2)?;
-                self.line().code(&v);
+                let v = self.gather(id, false)?;
+                let need = self.line().code_need(&v);
+                self.room(need)?;
+                let line = self.line();
+                let before = line.text.len();
+                line.code(&v);
+                debug_assert!(line.text.len() <= before + need, "a code span over its room");
                 return Ok(None);
             }
+            Kind::Link if self.link => Undo::Nothing,
             Kind::Link => {
-                // Room for it written (≤ twice the value, escaped) before
-                // any copy of the value is made.
-                self.room(2 * attr(e, &local_name!("href")).map_or(0, str::len) + 3)?;
-                let dest = attr(e, &local_name!("href")).map(preprocess);
-                if self.link || dest.as_deref().and_then(destination).is_none() {
-                    Undo::Nothing
-                } else {
-                    self.room(1)?;
+                // Its value copied only once its room is checked.
+                let href = attr(e, &local_name!("href"));
+                self.room(href.map_or(0, str::len))?;
+                if href.map(preprocess).is_some_and(|d| writable(&d)) {
                     self.link = true;
                     self.flat += 1;
                     self.line().link_open();
                     Undo::Link
+                } else {
+                    Undo::Nothing
                 }
             }
             Kind::Image => {
-                let len = |n: &LocalName| attr(e, n).map_or(0, str::len);
-                self.room(2 * (len(&local_name!("alt")) + len(&local_name!("src"))) + 5)?;
-                let alt = collapse(attr(e, &local_name!("alt")).unwrap_or(""));
-                let dest = attr(e, &local_name!("src")).map(preprocess).unwrap_or_default();
-                match destination(&dest).filter(|_| attr(e, &local_name!("src")).is_some()) {
-                    Some(w) => {
-                        self.room(2 * alt.len() + w.len() + 5)?;
-                        self.line().image(&alt, &dest, &w);
-                    }
-                    None => {
-                        self.room(2 * alt.len())?;
-                        self.line().text(&alt);
-                    }
+                // Its values copied only once their room is checked.
+                let (alt, src) = (attr(e, &local_name!("alt")), attr(e, &local_name!("src")));
+                self.room(alt.map_or(0, str::len) + src.map_or(0, str::len))?;
+                let alt = collapse(alt.unwrap_or(""));
+                let dest = src.map(preprocess).filter(|d| writable(d));
+                let need = self.line().image_need(&alt, dest.as_deref());
+                self.room(need)?;
+                let line = self.line();
+                let before = line.text.len();
+                match &dest {
+                    Some(d) => line.image(&alt, d),
+                    None => line.text(&alt),
                 }
+                debug_assert!(line.text.len() <= before + need, "an image over its room");
                 return Ok(None);
             }
             _ if flat => {
@@ -1252,14 +1477,14 @@ impl<'a> Conv<'a> {
                         };
                         list.next = (list.next + 1).min(NUMBER_MAX);
                         let first = !std::mem::replace(&mut list.wrote, true);
-                        (marker, first.then(|| std::mem::take(&mut list.model)))
+                        (marker, first.then_some(list.start))
                     }
                     None => ("- ".into(), None),
                 };
-                if let Some(line) = first {
-                    self.w.model(line);
+                if let Some(start) = first {
+                    self.w.model(|| start.map_or_else(|| "list".into(), |n| format!("list {n}")));
                 }
-                self.w.model("  item".into());
+                self.w.model(|| "  item".into());
                 self.w.push(Container::Item { marker, started: false })?;
                 Undo::Item { orphan }
             }
@@ -1270,13 +1495,13 @@ impl<'a> Conv<'a> {
             }
             Kind::Rule => {
                 self.end_leaf()?;
-                self.w.model("hr".into());
+                self.w.model(|| "hr".into());
                 self.w.block("***")?;
                 return Ok(None);
             }
             Kind::Table => {
                 self.end_leaf()?;
-                self.table(id)?;
+                self.table(id, stack);
                 return Ok(None);
             }
         }))
@@ -1305,8 +1530,7 @@ impl<'a> Conv<'a> {
         } else {
             1
         };
-        let model = if ordered { format!("list {start}") } else { "list".into() };
-        self.w.lists.push(List { style, at: self.w.boxes.len(), model, next: start, wrote: false });
+        self.w.lists.push(List { style, at: self.w.boxes.len(), start: ordered.then_some(start), next: start, wrote: false });
     }
 
     /// A list ended: if it wrote an item, the next list here alternates.
@@ -1360,13 +1584,17 @@ impl<'a> Conv<'a> {
                 self.flat -= 1;
             }
             Undo::Link => {
+                // Its value's room checked at its start.
                 let dest = match &self.a.nodes[id as usize].data {
                     Data::Element(e) => attr(e, &local_name!("href")).map(preprocess).unwrap_or_default(),
                     _ => String::new(),
                 };
-                let written = destination(&dest).unwrap_or_default();
-                self.room(2 * dest.len() + written.len() + 3)?;
-                self.line().link_close(&dest, &written);
+                let need = self.line().link_need(&dest);
+                self.room(need)?;
+                let line = self.line();
+                let before = line.text.len();
+                line.link_close(&dest);
+                debug_assert!(line.text.len() <= before + need, "a link over its room");
                 self.link = false;
                 self.flat -= 1;
             }
@@ -1383,19 +1611,31 @@ impl<'a> Conv<'a> {
         let (text, m) = line.finish();
         let m = m.unwrap_or_default();
         if let Mode::Heading(n) = mode {
-            self.w.model(format!("h{n}: {m}"));
-            let hashes = "#".repeat(n);
-            return self.w.block(&if text.is_empty() { hashes } else { format!("{hashes} {text}") });
+            self.w.model(|| format!("h{n}: {m}"));
+            self.w.begin()?;
+            let len = if text.is_empty() { n } else { n + 1 + text.len() };
+            self.w.line_of(len, |out| {
+                out.extend(std::iter::repeat_n('#', n));
+                if !text.is_empty() {
+                    out.push(' ');
+                    out.push_str(&text);
+                }
+            })?;
+            self.w.end();
+            return Ok(());
         }
         if text.is_empty() {
             return Ok(());
         }
-        self.w.model(format!("p: {m}"));
+        self.w.model(|| format!("p: {m}"));
         self.w.begin()?;
         let mut lines = text.split(BREAK).peekable();
         while let Some(l) = lines.next() {
             if lines.peek().is_some() {
-                self.w.line(&format!("{l}\\"))?;
+                self.w.line_of(l.len() + 1, |out| {
+                    out.push_str(l);
+                    out.push('\\');
+                })?;
             } else {
                 self.w.line(l)?;
             }
@@ -1404,22 +1644,16 @@ impl<'a> Conv<'a> {
         Ok(())
     }
 
-    /// The text of `id`'s subtree (none of a dropped element's): a `br` a
-    /// newline in `pre` (else a space); in `pre` C0 controls but tabs and
-    /// newlines dropped, and DEL.
-    fn text_of(&self, id: u32, pre: bool) -> Result<String, Long> {
-        let mut out = String::new();
+    /// The text of `id`'s subtree (none of a dropped element's) into `g`.
+    fn gather_into(&self, id: u32, g: &mut Gather) {
         let mut stack: Vec<u32> = self.children(id).collect();
         stack.reverse();
         while let Some(n) = stack.pop() {
             match &self.a.nodes[n as usize].data {
-                Data::Text(t) => {
-                    self.room(out.len() + t.len())?;
-                    out.extend(t.chars().filter(|&c| !c.is_ascii_control() || matches!(c, '\n' | '\t') || !pre));
-                }
+                Data::Text(t) => t.chars().for_each(|c| g.push(c)),
                 Data::Element(e) => match kind(e) {
                     Kind::Drop => {}
-                    Kind::Break => out.push(if pre { '\n' } else { ' ' }),
+                    Kind::Break => g.push(if g.pre { '\n' } else { ' ' }),
                     _ => {
                         let at = stack.len();
                         stack.extend(self.children(n));
@@ -1429,6 +1663,16 @@ impl<'a> Conv<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// The text of `id`'s subtree ([`Gather`]): measured, its room
+    /// checked, then made to size.
+    fn gather(&self, id: u32, pre: bool) -> Result<String, Long> {
+        let mut g = Gather { pre, len: 0, gap: false, out: None };
+        self.gather_into(id, &mut g);
+        self.room(g.len)?;
+        let mut out = String::with_capacity(g.len);
+        self.gather_into(id, &mut Gather { pre, len: 0, gap: false, out: Some(&mut out) });
         Ok(out)
     }
 
@@ -1436,20 +1680,22 @@ impl<'a> Conv<'a> {
     /// run longer than any in it (three at least), its info string `x`
     /// from a `code` child's `language-x` class.
     fn pre(&mut self, id: u32) -> Result<(), Long> {
-        let text = self.text_of(id, true)?;
+        let text = self.gather(id, true)?;
         let body = text.strip_suffix('\n').unwrap_or(&text);
         let run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0).max(2) + 1;
-        let fence = "`".repeat(run);
         let lang = self.info(id).unwrap_or_default();
-        self.w.model(format!("code {lang}: {}", body.replace('\n', "⏎")));
+        self.w.model(|| format!("code {lang}: {}", body.replace('\n', "⏎")));
         self.w.begin()?;
-        self.w.line(&format!("{fence}{lang}"))?;
+        self.w.line_of(run + lang.len(), |out| {
+            out.extend(std::iter::repeat_n('`', run));
+            out.push_str(&lang);
+        })?;
         if !text.is_empty() {
             for l in body.split('\n') {
                 self.w.line(l)?;
             }
         }
-        self.w.line(&fence)?;
+        self.w.line_of(run, |out| out.extend(std::iter::repeat_n('`', run)))?;
         self.w.end();
         Ok(())
     }
@@ -1474,93 +1720,130 @@ impl<'a> Conv<'a> {
             .map(str::to_string)
     }
 
-    /// A table: its caption a paragraph, then a pipe table of its rows (its
-    /// own, through `thead`, `tbody` and `tfoot`): the first row the header
-    /// if it has a `th` (else an empty one), each row padded to the widest,
-    /// the first row's `align`s the delimiter row's.
-    fn table(&mut self, id: u32) -> Result<(), Long> {
-        let mut rows: Vec<(Vec<String>, Vec<String>)> = Vec::new();
-        let (mut th, mut aligns) = (false, Vec::new());
-        let mut stack: Vec<u32> = self.children(id).collect();
-        stack.reverse();
-        let held = self.w.held;
-        while let Some(n) = stack.pop() {
+    /// A table: its captions, each a paragraph, then a pipe table of its
+    /// rows (its own, through `thead`, `tbody` and `tfoot`): frames, its
+    /// rows' under its captions'.
+    fn table(&self, id: u32, stack: &mut Vec<Frame>) {
+        stack.push(Frame::Rows(id));
+        // Its captions, found last first, so the first is on top.
+        let mut parts: Vec<u32> = self.children(id).collect();
+        while let Some(n) = parts.pop() {
             let Data::Element(e) = &self.a.nodes[n as usize].data else { continue };
             match e.name.local {
-                local_name!("caption") => {
-                    self.walk(n)?;
-                    self.end_leaf()?;
-                }
-                local_name!("thead") | local_name!("tbody") | local_name!("tfoot") => {
-                    let at = stack.len();
-                    stack.extend(self.children(n));
-                    stack[at..].reverse();
-                }
-                local_name!("tr") => {
-                    let mut row = (Vec::new(), Vec::new());
-                    for c in self.children(n).collect::<Vec<_>>() {
-                        let Data::Element(cell) = &self.a.nodes[c as usize].data else { continue };
-                        if !matches!(cell.name.local, local_name!("td") | local_name!("th")) {
-                            continue;
-                        }
-                        if rows.is_empty() {
-                            th |= cell.name.local == local_name!("th");
-                            let align = attr(cell, &local_name!("align")).map_or("", str::trim);
-                            aligns.push(match align {
-                                a if a.eq_ignore_ascii_case("left") => ":---",
-                                a if a.eq_ignore_ascii_case("center") => ":---:",
-                                a if a.eq_ignore_ascii_case("right") => "---:",
-                                _ => "---",
-                            });
-                        }
-                        let (text, m) = self.cell(c)?;
-                        self.w.held += text.len() + 3;
-                        row.0.push(text);
-                        row.1.push(m);
-                    }
-                    rows.push(row);
-                }
+                local_name!("caption") => stack.push(Frame::Enter(n)),
+                local_name!("thead") | local_name!("tbody") | local_name!("tfoot") => parts.extend(self.children(n)),
                 _ => {}
             }
         }
+    }
+
+    /// A cell's start: its content into a line of its own (blocks spaces,
+    /// `br` a space, `|` in code `\|`); a first row's cell, its alignment.
+    fn cell(&mut self, id: u32, stack: &mut Vec<Frame>) {
+        if let Data::Element(e) = &self.a.nodes[id as usize].data
+            && let Some(t) = &mut self.table
+            && t.rows.is_empty()
+        {
+            t.th |= e.name.local == local_name!("th");
+            let align = attr(e, &local_name!("align")).map_or("", str::trim);
+            t.aligns.push(match align {
+                a if a.eq_ignore_ascii_case("left") => ":---",
+                a if a.eq_ignore_ascii_case("center") => ":---:",
+                a if a.eq_ignore_ascii_case("right") => "---:",
+                _ => "---",
+            });
+        }
+        self.cell = Some(Line::new(Mode::Cell, self.w.model.is_some()));
+        self.flat += 1;
+        stack.push(Frame::CellEnd);
+        self.push_children(stack, id, |c| Some(Frame::Enter(c)));
+    }
+
+    /// A cell's end: its line held, with its separator, until the table's.
+    fn cell_end(&mut self) {
+        self.flat -= 1;
+        let (text, m) = self.cell.take().map(Line::finish).unwrap_or_default();
+        self.w.held += text.len() + 3;
+        if let Some(t) = &mut self.table {
+            t.row.0.push(text);
+            t.row.1.push(m.unwrap_or_default());
+        }
+    }
+
+    /// A table's end: its rows written, each padded to the widest, the
+    /// first the header if it has a `th` (else an empty one), the first
+    /// row's `align`s the delimiter row's.
+    fn table_end(&mut self) -> Result<(), Long> {
+        let Some(Table { rows, th, mut aligns, held, .. }) = self.table.take() else { return Ok(()) };
         self.w.held = held;
         let cols = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
         if cols == 0 {
             return Ok(());
         }
         aligns.resize(cols, "---");
-        if !th {
-            rows.insert(0, (Vec::new(), Vec::new()));
-        }
-        self.w.model(format!("table: {}", aligns.join(" ")));
+        self.w.model(|| format!("table: {}", aligns.join(" ")));
         self.w.begin()?;
-        for (i, (mut cells, mut models)) in rows.into_iter().enumerate() {
-            cells.resize(cols, String::new());
-            models.resize(cols, String::new());
-            self.w.model("  row".into());
-            for m in models {
-                self.w.model(format!("    cell: {m}"));
+        let header = (!th).then(Row::default);
+        for (i, (cells, models)) in header.into_iter().chain(rows).enumerate() {
+            self.w.model(|| "  row".into());
+            for k in 0..cols {
+                self.w.model(|| format!("    cell: {}", models.get(k).map_or("", String::as_str)));
             }
-            self.w.line(&format!("| {} |", cells.join(" | ")))?;
+            write_row(&mut self.w, cols, |k| cells.get(k).map_or("", String::as_str))?;
             if i == 0 {
-                self.w.line(&format!("| {} |", aligns.join(" | ")))?;
+                write_row(&mut self.w, cols, |k| aligns[k])?;
             }
         }
         self.w.end();
         Ok(())
     }
+}
 
-    /// A cell's content as one line: blocks spaces, `br` a space, `|` in
-    /// code `\|`.
-    fn cell(&mut self, id: u32) -> Result<(String, String), Long> {
-        self.cell = Some(Line::new(Mode::Cell, self.w.model.is_some()));
-        self.flat += 1;
-        let walked = self.walk(id);
-        self.flat -= 1;
-        let line = self.cell.take();
-        walked?;
-        let (text, m) = line.map(Line::finish).unwrap_or_default();
-        Ok((text, m.unwrap_or_default()))
+/// A table's row of `cols` cells, `cell` of each: `| a | b |`.
+fn write_row<'c>(w: &mut Writer, cols: usize, cell: impl Fn(usize) -> &'c str) -> Result<(), Long> {
+    let len = (0..cols).map(|k| cell(k).len()).sum::<usize>() + 3 * cols + 1;
+    w.line_of(len, |out| {
+        out.push('|');
+        for k in 0..cols {
+            out.push(' ');
+            out.push_str(cell(k));
+            out.push_str(" |");
+        }
+    })
+}
+
+/// A subtree's text as gathered ([`Conv::gather`]): for a `pre` as
+/// written (a `br` a newline; C0 controls but tabs and newlines dropped,
+/// and DEL), else collapsed (a `br` a space; whitespace runs a space, none
+/// at the ends; controls dropped). Measured (no `out`) or written.
+struct Gather<'s> {
+    pre: bool,
+    len: usize,
+    gap: bool,
+    out: Option<&'s mut String>,
+}
+
+impl Gather<'_> {
+    fn put(&mut self, c: char) {
+        self.len += c.len_utf8();
+        if let Some(out) = &mut self.out {
+            out.push(c);
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        if self.pre {
+            if !c.is_ascii_control() || matches!(c, '\n' | '\t') {
+                self.put(c);
+            }
+        } else if space(c) {
+            self.gap = self.len > 0;
+        } else if !c.is_ascii_control() {
+            if std::mem::take(&mut self.gap) {
+                self.put(' ');
+            }
+            self.put(c);
+        }
     }
 }
 

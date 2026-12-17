@@ -16,8 +16,9 @@
 //! - **The gate** forwards a token to the builder only while the arena is
 //!   unpoisoned. Characters it holds and forwards as one run, before the
 //!   next other token (and before the tokenizer's CDATA question), so the
-//!   builder's pending table text is an entry a run, not a line; over
-//!   [`HTML_RUNS_MAX`] runs since its last tag or comment, it poisons.
+//!   builder's pending table text is an entry a run (one run, leaving a
+//!   column group, two), not a line; over [`HTML_RUNS_MAX`] runs since its
+//!   last tag or comment, it poisons.
 //!   Before a start tag it refuses one of more than [`HTML_TAG_ATTRS_MAX`]
 //!   attributes, and debits the attribute comparisons a formatting tag
 //!   costs ([`HTML_CMP_MAX`]). The feed ([`parse`]) refuses a NUL, unread
@@ -59,9 +60,12 @@ pub const HTML_TAG_ATTRS_MAX: usize = 256;
 pub const HTML_CMP_MAX: u64 = 1 << 28;
 
 /// The most runs of text the gate forwards since it last forwarded a tag
-/// or comment: a bound on the builder's pending table text, an entry a run
-/// (a tag or comment flushes it; an error, a NUL character or a doctype
-/// ends a run without flushing it).
+/// or comment: a bound on the builder's pending table text, ≤ one entry
+/// more than its runs (a tag or comment flushes it; an error, a NUL
+/// character or a doctype ends a run without flushing it). The one more:
+/// a run that ends a column group is split, its first non-whitespace
+/// segment and the rest two entries sharing its buffer (html5ever's
+/// `InColumnGroup`); once in table text a run is not split again.
 pub const HTML_RUNS_MAX: usize = 16_384;
 
 /// The most nodes an arena makes, its poisoned token's tail included
@@ -1097,7 +1101,10 @@ pub fn decoded(len: usize) -> usize {
 ///   open elements (≤ the list and 2·[`HTML_DEPTH_MAX`] + 64), an id each.
 /// - **The tokenizer's held tag:** ≤ [`PENDING_MAX`] + [`PIECE`]
 ///   attributes (a piece's overshoot past the check).
-/// - **Pending table text:** ≤ [`HTML_RUNS_MAX`] entries, a block each.
+/// - **Pending table text:** ≤ [`HTML_RUNS_MAX`] + 1 entries (a run
+///   split as a column group ends: its two share a buffer), so ≤ 3·R
+///   slots as the vector doubles (its old R and new 2R as the R + 1st is
+///   pushed) and a block a run.
 /// - **A comparison:** two cloned vectors of ≤ [`HTML_TAG_ATTRS_MAX`]
 ///   attributes and the sort's scratch.
 /// - **The source:** the queue's pieces, a buffer each.
@@ -1130,11 +1137,14 @@ pub fn reserve(len: usize) -> usize {
 
 /// `synaps-desktop --html-survival [--piece N] FILE`: `FILE` built into
 /// the counting tree in this build (`panic = "abort"`), fed `N` bytes a
-/// piece (else [`PIECE`]). Prints `tree NODES depth D attrs A made M runs
-/// R charged C ms T` or `source OVER made M runs R charged C ms T` (M: the
-/// nodes the arena made; R: the most runs between tags; C: the attribute
-/// bytes charged) and exits 0; an error is 2; a crash is the
-/// process's (`scripts/html-survival.py`).
+/// piece (else [`PIECE`]), then converted to Markdown
+/// ([`crate::html_md`]), both on a thread of the smallest stack a parse
+/// runs on ([`crate::render_policy::SMALLEST_STACK_KIB`]). Prints `tree
+/// NODES depth D attrs A made M runs R charged C ms T md W md_ms U` (W:
+/// the Markdown's bytes, or `Long`) or `source OVER made M runs R charged
+/// C ms T` (M: the nodes the arena made; R: the most runs between tags; C:
+/// the attribute bytes charged) and exits 0; an error is 2; a crash is
+/// the process's (`scripts/html-survival.py`).
 pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
     const USAGE: &str = "usage: synaps-desktop --html-survival [--piece N] FILE";
     let (mut piece, mut file) = (PIECE, None);
@@ -1166,18 +1176,30 @@ pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
             return 2;
         }
     };
-    let t = std::time::Instant::now();
-    let arena = parse_with(&text, false, || piece);
-    let ms = t.elapsed().as_millis();
-    let tail = format!("made {} runs {} charged {} ms {ms}", arena.nodes.len(), arena.runs, arena.charges.attrs);
-    match arena.over() {
-        Some(o) => println!("source {o:?} {tail}"),
-        None => {
-            let l = arena.live();
-            println!("tree {} depth {} attrs {} {tail}", l.nodes, l.depth, l.attrs);
+    let work = move || {
+        let t = std::time::Instant::now();
+        let arena = parse_with(&text, false, || piece);
+        let ms = t.elapsed().as_millis();
+        let tail = format!("made {} runs {} charged {} ms {ms}", arena.nodes.len(), arena.runs, arena.charges.attrs);
+        if let Some(o) = arena.over() {
+            return format!("source {o:?} {tail}");
         }
+        let l = arena.live();
+        let t = std::time::Instant::now();
+        let md = match crate::html_md::convert(&arena) {
+            Ok(md) => md.len().to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        format!("tree {} depth {} attrs {} {tail} md {md} md_ms {}", l.nodes, l.depth, l.attrs, t.elapsed().as_millis())
+    };
+    let stack = crate::render_policy::SMALLEST_STACK_KIB << 10;
+    match std::thread::Builder::new().name("html-survival".into()).stack_size(stack).spawn(work).map(|t| t.join()) {
+        Ok(Ok(line)) => {
+            println!("{line}");
+            0
+        }
+        _ => 2,
     }
-    0
 }
 
 #[cfg(test)]
