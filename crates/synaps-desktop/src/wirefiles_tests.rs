@@ -2257,11 +2257,15 @@ fn a_path_matched_in_place_is_its_key() {
 fn a_message_text_is_kept_once_shared_and_charged() {
     let (mut wire, l) = wired(&[]);
     let text: Arc<str> = Arc::from("one\ntwo\n");
-    let key = TextKey::of(7, &text);
+    let key = TextKey::of(None, 7, &text);
     assert_eq!((key.row, key.len), (7, 8));
-    assert_eq!(key, TextKey::of(7, "one\ntwo\n"), "its text's, not its string's");
-    assert_ne!(key, TextKey::of(7, "one\ntwO\n"), "another text");
-    assert_ne!(key, TextKey::of(8, "one\ntwo\n"), "another row");
+    assert_eq!(key, TextKey::of(None, 7, "one\ntwo\n"), "its text's, not its string's");
+    assert_ne!(key, TextKey::of(None, 7, "one\ntwO\n"), "another text");
+    assert_ne!(key, TextKey::of(None, 8, "one\ntwo\n"), "another row");
+    // A worker's view's row of the same id and text: its own (R192-02).
+    let theirs = TextKey::of(Some(3), 7, "one\ntwo\n");
+    assert_ne!(key, theirs, "a worker's row");
+    assert_ne!(theirs, TextKey::of(Some(4), 7, "one\ntwo\n"), "another view's");
     // Another payload admitted, not yet held: its reservation stays its own.
     assert_eq!(wire.store.admit(10, Prov::ReadResult), Admission::Keep);
     let before = wire.store.used();
@@ -2277,6 +2281,13 @@ fn a_message_text_is_kept_once_shared_and_charged() {
     assert!(wire.keep_text(&l, key, text.clone(), None));
     assert_eq!(wire.store.used(), before + 8);
     assert_eq!(wire.text_version(&l, &key).map(|v| v.content), Some(Content::Kept(id)));
+    // The worker's row of that id, that text: kept apart, a version of its
+    // own; the session's as it was.
+    assert!(wire.keep_text(&l, theirs, text.clone(), None));
+    let w = wire.text_version(&l, &theirs).expect("kept");
+    assert!(matches!(w.content, Content::Kept(other) if other != id), "{:?}", w.content);
+    assert_ne!(w.chain, v.chain);
+    assert_eq!(wire.text_version(&l, &key).map(|v| v.content), Some(Content::Kept(id)));
     // Another lineage's index: none.
     assert!(!wire.keep_text(&lineage("s2", 0), key, text, None));
     assert_eq!(wire.text_version(&lineage("s2", 0), &key), None);
@@ -2291,7 +2302,7 @@ fn a_message_text_is_kept_whole_whatever_its_length_and_one_with_no_room_is_said
     let mut wire = Wire { store: SourceStore::with_caps(100, 50, 20), ..Wire::default() };
     wire.history(&l, CWD, &[]);
     let long: Arc<str> = Arc::from("0123456789\n0123456789\n0123456789\n");
-    let key = TextKey::of(1, &long);
+    let key = TextKey::of(None, 1, &long);
     assert!(wire.keep_text(&l, key, long.clone(), None));
     let v = wire.text_version(&l, &key).unwrap();
     assert_eq!((v.completeness, v.len, text(&wire, &v)), (Completeness::Complete, 33, long.to_string()), "all of it");
@@ -2312,7 +2323,7 @@ fn a_message_text_is_kept_whole_whatever_its_length_and_one_with_no_room_is_said
     let big = wire.store.hold(vec![Arc::from("x".repeat(90))], &l);
     assert!(wire.store.open(big, true));
     let other: Arc<str> = Arc::from("a".repeat(15));
-    let k2 = TextKey::of(2, &other);
+    let k2 = TextKey::of(None, 2, &other);
     assert!(wire.keep_text(&l, k2, other.clone(), None));
     assert_eq!(wire.text_version(&l, &k2).map(|v| v.content), Some(Content::NotKept(Refused::NoRoom, 15)));
     wire.store.close(big, true);
@@ -2328,7 +2339,7 @@ fn a_message_text_is_kept_whole_whatever_its_length_and_one_with_no_room_is_said
 fn texts_kept_are_capped_and_carried_through_their_lineages_replace() {
     let (mut wire, l) = wired(&[]);
     let texts: Vec<Arc<str>> = (0..=TEXTS_MAX).map(|i| Arc::from(format!("text {i}"))).collect();
-    let keys: Vec<TextKey> = texts.iter().enumerate().map(|(i, t)| TextKey::of(i as u64, t)).collect();
+    let keys: Vec<TextKey> = texts.iter().enumerate().map(|(i, t)| TextKey::of(None, i as u64, t)).collect();
     for (k, t) in keys.iter().zip(&texts) {
         assert!(wire.keep_text(&l, *k, t.clone(), None));
     }

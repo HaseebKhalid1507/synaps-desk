@@ -57,6 +57,7 @@ fn tab(o: &OpenFiles, session: &str, raw: &str) -> FileTab {
         mode: FileMode::Source,
         own: false,
         anchor: None,
+        col: None,
         sel: None,
     }
 }
@@ -755,7 +756,16 @@ fn doc_tab(o: &OpenFiles, session: &str, block: u32) -> FileTab {
     let lineage = o.lineage(session).expect("folded");
     let h = attachments();
     let c = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0).remove(block as usize);
-    FileTab { lineage, target: Target::Doc(c.key), raw: c.name().into(), mode: FileMode::Source, own: false, anchor: None, sel: None }
+    FileTab {
+        lineage,
+        target: Target::Doc(c.key),
+        raw: c.name().into(),
+        mode: FileMode::Source,
+        own: false,
+        anchor: None,
+        col: None,
+        sel: None,
+    }
 }
 
 /// P2b: each document is held once, by its key: the round's history
@@ -992,6 +1002,7 @@ fn open_documents_keep_their_text_across_a_resync_at_a_full_ledger() {
         mode: FileMode::Source,
         own: true,
         anchor: None,
+        col: None,
         sel: None,
     };
     let ids: Vec<_> = keys.iter().map(|k| o.wire.doc(&l, k).unwrap().text).collect();

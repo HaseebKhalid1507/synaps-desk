@@ -14,6 +14,11 @@
 //!   visibly (`␛`, `⟮RLO⟯`: a Trojan Source defence), a line longer than
 //!   [`LINE_DRAW_MAX`] chars is drawn that far, then `…+N`. A NUL byte is
 //!   binary: not drawn as text ([`Layout::binary`]).
+//! - **Parts** ([`Layout::parted`], a message's text in a tab: what a
+//!   plain-text row left out, Shady #192 R192-01): there, such a line is
+//!   drawn whole, in parts of at most [`LINE_DRAW_MAX`] chars, one a row,
+//!   each ending where a grapheme cluster starts; where each part starts
+//!   is found once, so a row is still found without reading its line.
 //! - **Highlighting** (syntect, the two-face set the kit brings): the
 //!   language from the extension, then the first line. A version up to
 //!   [`HL_MAX`] is prepared off the UI thread ([`prepare`]): its parse
@@ -121,25 +126,89 @@ struct Run {
     numbered: bool,
     /// The offset (from `bytes.start`) of every [`INDEX_STRIDE`]th line.
     index: Vec<u32>,
-    /// Its widest line as drawn (at least its columns, [`drawn_cols`]):
-    /// `(columns, k)`.
+    /// Its widest row as drawn (at least its columns, [`drawn_cols`]):
+    /// `(columns, row)`, its row from its first.
     widest: (usize, u64),
+    /// Its lines drawn in parts ([`Layout::parted`]), in order.
+    long: Vec<Long>,
+}
+
+/// A line drawn in parts, a row each: its index in its run, the rows its
+/// run's earlier such lines add before it, where it starts (bytes from its
+/// run's), and where each part starts and the last ends (bytes from its
+/// start: 0 first, its length last).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Long {
+    k: u64,
+    added: usize,
+    at: u32,
+    bounds: Vec<u32>,
+}
+
+impl Long {
+    /// Its rows: its parts.
+    fn parts(&self) -> usize {
+        self.bounds.len() - 1
+    }
+
+    /// Its first row in its run.
+    fn row(&self) -> usize {
+        self.k as usize + self.added
+    }
+}
+
+/// Where a line is parted (bytes from its start, its first 0 and its
+/// length last): every [`LINE_DRAW_MAX`] chars, back to where a grapheme
+/// cluster starts ([`crate::plain::grapheme_floor`]: a part always moves
+/// on). Not longer: one part.
+fn part_bounds(l: &str) -> Vec<u32> {
+    let mut out = vec![0];
+    let mut at = 0usize;
+    while let Some((i, _)) = l[at..].char_indices().nth(LINE_DRAW_MAX) {
+        at = crate::plain::grapheme_floor(l, at, at + i);
+        out.push(at as u32);
+    }
+    out.push(l.len() as u32);
+    out.shrink_to_fit();
+    out
 }
 
 impl Run {
-    fn new(text: &str, first: u64, count: u64, bytes: Range<usize>, numbered: bool) -> Self {
+    /// `parted`: its lines longer than [`LINE_DRAW_MAX`] chars drawn in
+    /// parts (a whole text's: never a numbered run).
+    fn new(text: &str, first: u64, count: u64, bytes: Range<usize>, numbered: bool, parted: bool) -> Self {
         let mut index = Vec::with_capacity(count as usize / INDEX_STRIDE + 1);
         index.push(0);
         let body = text.get(bytes.clone()).unwrap_or("");
         let mut line = 0usize;
         let (mut from, mut widest) = (0usize, (0usize, 0u64));
-        // As drawn: after a read's number.
+        let (mut long, mut added) = (Vec::new(), 0usize);
+        // As drawn: after a read's number; a parted line's widest part.
         let cols = |l: &str| drawn_cols(if numbered { l.split_once('\t').map_or("", |(_, l)| l) } else { l });
-        for (i, _) in body.match_indices('\n') {
-            let c = cols(&body[from..i]);
-            if c > widest.0 {
-                widest = (c, line as u64);
+        let mut see = |at: usize, l: &str, k: usize| {
+            let row = (k + added) as u64;
+            if !parted || numbered || l.len() <= LINE_DRAW_MAX {
+                let c = cols(l);
+                if c > widest.0 {
+                    widest = (c, row);
+                }
+                return;
             }
+            let bounds = part_bounds(l);
+            for (p, w) in bounds.windows(2).enumerate() {
+                let c = drawn_cols(&l[w[0] as usize..w[1] as usize]);
+                if c > widest.0 {
+                    widest = (c, row + p as u64);
+                }
+            }
+            if bounds.len() > 2 {
+                let more = bounds.len() - 2;
+                long.push(Long { k: k as u64, added, at: at as u32, bounds });
+                added += more;
+            }
+        };
+        for (i, _) in body.match_indices('\n') {
+            see(from, &body[from..i], line);
             line += 1;
             from = i + 1;
             if line as u64 >= count {
@@ -150,10 +219,51 @@ impl Run {
             }
         }
         // The last line, with no newline after it.
-        if (line as u64) < count && cols(&body[from..]) > widest.0 {
-            widest = (cols(&body[from..]), line as u64);
+        if (line as u64) < count {
+            see(from, &body[from..], line);
         }
-        Run { first, count, bytes, numbered, index, widest }
+        long.shrink_to_fit();
+        Run { first, count, bytes, numbered, index, widest, long }
+    }
+
+    /// Rows it draws: a row a line, a part a row.
+    fn rows(&self) -> usize {
+        self.count as usize + self.long.last().map_or(0, |l| l.added + l.parts() - 1)
+    }
+
+    /// Its parted line `k`, if it is.
+    fn long(&self, k: u64) -> Option<&Long> {
+        self.long.binary_search_by_key(&k, |l| l.k).ok().map(|i| &self.long[i])
+    }
+
+    /// Row `r` of it (from 0): its line (from 0) and part.
+    fn at(&self, r: usize) -> (u64, usize) {
+        let i = self.long.partition_point(|l| l.row() <= r);
+        match i.checked_sub(1).map(|i| &self.long[i]) {
+            Some(l) if r < l.row() + l.parts() => (l.k, r - l.row()),
+            Some(l) => ((r - l.added - (l.parts() - 1)) as u64, 0),
+            None => (r as u64, 0),
+        }
+    }
+
+    /// The row its line `k` (from 0) starts on, from its first.
+    fn row_of(&self, k: u64) -> usize {
+        let i = self.long.partition_point(|l| l.k < k);
+        k as usize + i.checked_sub(1).map_or(0, |i| self.long[i].added + self.long[i].parts() - 1)
+    }
+
+    /// Row `r`'s text: a line's, or its part's (found without reading the
+    /// line), and its line and part.
+    fn row<'a>(&self, text: &'a str, r: usize) -> (u64, usize, &'a str) {
+        let (k, p) = self.at(r);
+        match self.long(k) {
+            Some(l) => {
+                let body = text.get(self.bytes.clone()).unwrap_or("");
+                let at = l.at as usize;
+                (k, p, body.get(at + l.bounds[p] as usize..at + l.bounds[p + 1] as usize).unwrap_or(""))
+            }
+            None => (k, 0, self.line(text, k)),
+        }
     }
 
     /// Its line `k` (from 0): the bytes after its number, if numbered.
@@ -179,16 +289,19 @@ enum Seg {
 impl Seg {
     fn rows(&self) -> usize {
         match self {
-            Seg::Lines(r) => r.count as usize,
+            Seg::Lines(r) => r.rows(),
             Seg::Gap(_) => 1,
         }
     }
 }
 
-/// One row as drawn: a line (its number in the file and its text) or a gap.
+/// One row as drawn: a line (its number in the file and its text; a
+/// parted line's first part), a parted line's next part (from 1), or a
+/// gap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Row<'a> {
     Line { n: u64, text: &'a str },
+    More { n: u64, part: usize, text: &'a str },
     Gap(Gap),
 }
 
@@ -218,11 +331,22 @@ impl Layout {
     /// A whole text (a write's payload, a projection, a Raw view): its
     /// lines from 1 (a final newline ends the last; it starts none).
     pub(crate) fn whole(text: &str) -> Self {
+        Layout::whole_as(text, false)
+    }
+
+    /// A whole text, its lines longer than [`LINE_DRAW_MAX`] chars drawn in
+    /// parts, a row each (a message's text: Shady #192 R192-01). Never
+    /// highlighted ([`Layout::parted`]).
+    pub(crate) fn whole_parted(text: &str) -> Self {
+        Layout::whole_as(text, false)
+    }
+
+    fn whole_as(text: &str, parted: bool) -> Self {
         if text.contains('\0') {
             return Layout { binary: true, ..Default::default() };
         }
         let count = text.match_indices('\n').count() as u64 + u64::from(!text.is_empty() && !text.ends_with('\n'));
-        let segs = if count == 0 { Vec::new() } else { vec![Seg::Lines(Run::new(text, 1, count, 0..text.len(), false))] };
+        let segs = if count == 0 { Vec::new() } else { vec![Seg::Lines(Run::new(text, 1, count, 0..text.len(), false, parted))] };
         Layout::of(segs, false)
     }
 
@@ -270,7 +394,7 @@ impl Layout {
                 let why = if segs.is_empty() { GapWhy::NotRead } else { GapWhy::NotSent };
                 hole(&mut segs, next, Some(s.first - 1), why);
             }
-            segs.push(Seg::Lines(Run::new(text, s.first, s.count, s.bytes.clone(), true)));
+            segs.push(Seg::Lines(Run::new(text, s.first, s.count, s.bytes.clone(), true, false)));
             next = s.last() + 1;
         }
         let why = if lines.cut { GapWhy::NotKept } else { GapWhy::NotRead };
@@ -297,10 +421,56 @@ impl Layout {
         let s = self.starts.partition_point(|&st| st <= ix).checked_sub(1)?;
         let k = ix - self.starts[s];
         match &self.segs[s] {
-            Seg::Lines(r) if (k as u64) < r.count => Some(Row::Line { n: r.first + k as u64, text: r.line(text, k as u64) }),
+            Seg::Lines(r) if k < r.rows() => {
+                let (line, part, text) = r.row(text, k);
+                let n = r.first + line;
+                Some(if part == 0 { Row::Line { n, text } } else { Row::More { n, part, text } })
+            }
             Seg::Gap(g) if k == 0 => Some(Row::Gap(*g)),
             _ => None,
         }
+    }
+
+    /// Line `n` of `text`, whole (all its parts; a read's without its
+    /// number), if it has it.
+    pub(crate) fn line<'a>(&self, text: &'a str, n: u64) -> Option<&'a str> {
+        self.runs().find(|r| (r.first..r.first + r.count).contains(&n)).map(|r| r.line(text, n - r.first))
+    }
+
+    /// Whether line `n` is a whole text's last and a line end ends it (a
+    /// read's lines don't say: never).
+    pub(crate) fn terminated(&self, text: &str, n: u64) -> bool {
+        match self.segs.as_slice() {
+            [Seg::Lines(r)] => !r.numbered && n == r.first + r.count - 1 && text.get(r.bytes.clone()).is_some_and(|b| b.ends_with('\n')),
+            _ => false,
+        }
+    }
+
+    /// Whether it draws a line in parts ([`Layout::whole_parted`]): rows
+    /// aren't lines, so it isn't highlighted.
+    pub(crate) fn parted(&self) -> bool {
+        self.runs().any(|r| !r.long.is_empty())
+    }
+
+    /// The row byte `col` of line `n` is drawn on (its part's), if it is;
+    /// and its row's text before it, as far as its line has it.
+    pub(crate) fn row_at<'a>(&self, text: &'a str, n: u64, col: usize) -> Option<(usize, &'a str)> {
+        self.segs.iter().zip(&self.starts).find_map(|(s, &st)| match s {
+            Seg::Lines(r) if (r.first..r.first + r.count).contains(&n) => {
+                let k = n - r.first;
+                let line = r.line(text, k);
+                let (part, from) = match r.long(k) {
+                    Some(l) => {
+                        let p = l.bounds.partition_point(|&b| b as usize <= col).clamp(1, l.parts()) - 1;
+                        (p, l.bounds[p] as usize)
+                    }
+                    None => (0, 0),
+                };
+                let to = line.floor_char_boundary(col.min(line.len())).max(from);
+                Some((st + r.row_of(k) + part, &line[from..to]))
+            }
+            _ => None,
+        })
     }
 
     /// Its widest row as drawn, a line's or a gap's words (at least its
@@ -318,10 +488,10 @@ impl Layout {
             .unwrap_or_default()
     }
 
-    /// The row line `n` is drawn on, if it is.
+    /// The row line `n` is drawn on (its first part's), if it is.
     pub(crate) fn row_of_line(&self, n: u64) -> Option<usize> {
         self.segs.iter().zip(&self.starts).find_map(|(s, &st)| match s {
-            Seg::Lines(r) if (r.first..r.first + r.count).contains(&n) => Some(st + (n - r.first) as usize),
+            Seg::Lines(r) if (r.first..r.first + r.count).contains(&n) => Some(st + r.row_of(n - r.first)),
             _ => None,
         })
     }
@@ -362,18 +532,37 @@ impl Layout {
         })
     }
 
-    /// What it holds (view state, §9.1): its index, segs and starts.
+    /// What it holds (view state, §9.1): its index, segs and starts, and
+    /// its parted lines' bounds.
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.segs.capacity() * std::mem::size_of::<Seg>()
             + self.starts.capacity() * std::mem::size_of::<usize>()
-            + self.runs().map(|r| r.index.capacity() * 4).sum::<usize>()
+            + self
+                .runs()
+                .map(|r| {
+                    r.index.capacity() * 4
+                        + r.long.capacity() * std::mem::size_of::<Long>()
+                        + r.long.iter().map(|l| l.bounds.capacity() * 4).sum::<usize>()
+                })
+                .sum::<usize>()
     }
 
     /// At most what a layout of a `len`-byte text holds: an index offset
     /// per [`INDEX_STRIDE`] one-byte lines, and a few segs.
     pub(crate) fn estimate(len: usize) -> usize {
         std::mem::size_of::<Self>() + 8 * (std::mem::size_of::<Seg>() + std::mem::size_of::<usize>()) + (len / INDEX_STRIDE + 2) * 4
+    }
+
+    /// At most what [`Layout::whole_parted`] of a `len`-byte text holds:
+    /// [`Layout::estimate`], and for each line parted (longer than
+    /// [`LINE_DRAW_MAX`] bytes) its entry and bounds: two, and one a part
+    /// after its first (a part is at least [`LINE_DRAW_MAX`] chars, less a
+    /// cluster's [`crate::plain::GRAPHEME_BACK`] bytes and a char).
+    pub(crate) fn estimate_parted(len: usize) -> usize {
+        let longs = len / (LINE_DRAW_MAX + 1);
+        let parts = len / (LINE_DRAW_MAX - crate::plain::GRAPHEME_BACK - 4);
+        Layout::estimate(len) + longs * std::mem::size_of::<Long>() + (parts + 2 * longs) * 4
     }
 }
 

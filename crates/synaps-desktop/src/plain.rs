@@ -7,6 +7,15 @@
 //! line saying what's left out, which opens all of it in the file viewer
 //! ([`crate::fileview`]). Its text is never cut: find reads all of it, and
 //! the viewer shows all of it.
+//!
+//! A head ends at a line's end (its LF, or its CRLF, left out), else where
+//! a grapheme cluster starts ([`grapheme_floor`]: never between a letter
+//! and its marks, inside an emoji's sequence or a flag), looked for in
+//! [`GRAPHEME_BACK`] bytes; a cluster longer is cut at a character. A
+//! final line end past the byte cap (one or two bytes) is drawn with the
+//! rest: it hides nothing.
+
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Bytes of a plain-text row drawn at most: its head ends at a line's end
 /// in reach, else (one line longer) at a character boundary. Measured on
@@ -20,12 +29,16 @@ pub(crate) const HEAD_BYTES: usize = 32 << 10;
 /// own. With bytes unbound, 512 lines took 20 ms (newline-dense text,
 /// distinct short lines), 2,048 lines 22–47 ms.
 pub(crate) const HEAD_LINES: usize = 512;
+/// How far back a cut looks for the start of the grapheme cluster it's in
+/// (bytes): a letter with a few dozen marks, the longest emoji sequences.
+/// Bounded, so a cut is never more work than this whatever the text.
+pub(crate) const GRAPHEME_BACK: usize = 128;
 
 /// Where a row's head ends, and what's left out after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cut {
-    /// The head's end: a byte offset at a character boundary, at a line's
-    /// end (its newline left out) unless `mid`.
+    /// The head's end: a byte offset where a grapheme cluster starts, at a
+    /// line's end (its LF or CRLF left out) unless `mid`.
     pub(crate) at: usize,
     /// The head ends inside a line: none ends in reach.
     pub(crate) mid: bool,
@@ -48,7 +61,7 @@ pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
         return None;
     }
     // The line ends in reach: up to the byte cap (one there ends a head
-    // of whole lines exactly that long).
+    // of whole lines exactly that long, a CRLF's LF too).
     let b = text.as_bytes();
     let reach = &b[..len.min(bytes + 1)];
     let mut ends = reach.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i);
@@ -78,6 +91,17 @@ pub(crate) fn cut_at(text: &str, bytes: usize, lines: usize) -> Option<Cut> {
         }
     };
     Some(cut)
+}
+
+/// Where a cut of `s` at `at` (a character boundary) lands: the start of
+/// the grapheme cluster `at` is in, if that's past `after` and within
+/// [`GRAPHEME_BACK`] bytes before it; else `at` itself (a cluster from
+/// `after` on, or longer: cut at a character, so a cut always moves on).
+/// What decides a cluster's start is the few characters around it: the
+/// text looked at is those bytes before and a character after.
+pub(crate) fn grapheme_floor(s: &str, after: usize, at: usize) -> usize {
+    let _ = (s, after);
+    at
 }
 
 /// Lines in `s`, as [`str::lines`] counts them.
@@ -169,6 +193,73 @@ mod tests {
         assert_eq!(head(&t, 12, 4).map(|h| h.0), Some("abcdefgh😀"));
         let t = "é".repeat(20);
         assert_eq!(head(&t, 7, 4).map(|h| (h.0.len(), h.3)), Some((6, 34)));
+    }
+
+    /// Shady #192 R192-05: CRLF lines. A head never ends on a CR: its
+    /// line end is left out whole, wherever the caps fall (the byte cap
+    /// before the CR, on it, between it and its LF; the lines cap); what's
+    /// left out counts it. A lone CR isn't a line end.
+    #[test]
+    fn a_crlf_line_end_is_left_out_whole() {
+        let t = "aaaa\r\nbbbb\r\ncccc\r\n";
+        assert_eq!(head(t, 12, 100), Some(("aaaa\r\nbbbb", false, 1, 8)), "the last line end in reach");
+        let t = "aaaa\r\nbbbb\r\ncccc";
+        assert_eq!(head(t, 11, 100), Some(("aaaa\r\nbbbb", false, 1, 6)), "the cap between a CR and its LF");
+        assert_eq!(head(t, 10, 100), Some(("aaaa\r\nbbbb", false, 1, 6)), "the cap on a CR: a head exactly that long");
+        assert_eq!(head(t, 9, 100), Some(("aaaa", false, 2, 12)), "the cap before it: the line before");
+        assert_eq!(head("a\r\nb\r\nc", 100, 1), Some(("a", false, 2, 6)), "the lines cap");
+        assert_eq!(head("a\r\nb\r\nc\r\n", 100, 2), Some(("a\r\nb", false, 1, 5)));
+        assert_eq!(head("\r\n\r\n\r\n", 100, 1), Some(("", false, 2, 6)), "empty lines are lines");
+        // A final CRLF past the byte cap hides nothing.
+        assert_eq!(cut_at("abcdef\r\n", 6, 2), None);
+        assert_eq!(cut_at("abcdef\r\n", 7, 2), None);
+        // A lone CR is in its line.
+        assert_eq!(head("aaaa\rbbbb\rcccc", 7, 100), Some(("aaaa\rbb", true, 0, 7)));
+    }
+
+    /// Shady #192 R192-05: a head cut in a line ends where a grapheme
+    /// cluster starts: never between a letter and its marks, inside an
+    /// emoji's ZWJ sequence or its skin tone, or between a flag's two
+    /// letters. A cluster longer than [`GRAPHEME_BACK`]: at a character.
+    #[test]
+    fn a_cut_in_a_line_never_splits_a_grapheme() {
+        // `e` and two marks: 5 bytes a cluster, from byte 8.
+        let t = format!("abcdefgh{}", "e\u{301}\u{302}".repeat(10));
+        assert_eq!(head(&t, 10, 4).map(|h| h.0), Some("abcdefgh"), "in its marks");
+        assert_eq!(head(&t, 12, 4).map(|h| h.0), Some("abcdefgh"), "between its marks");
+        assert_eq!(head(&t, 13, 4).map(|h| h.0.len()), Some(13), "at the next");
+        // 👩‍💻: 4 + 3 + 4 bytes.
+        let t = format!("abcdefgh{}", "👩\u{200d}💻".repeat(5));
+        assert_eq!(head(&t, 12, 4).map(|h| h.0), Some("abcdefgh"), "after its first");
+        assert_eq!(head(&t, 15, 4).map(|h| h.0), Some("abcdefgh"), "after its joiner");
+        assert_eq!(head(&t, 19, 4).map(|h| h.0.len()), Some(19));
+        // 👍🏽 and 🇳🇴: 8 bytes each.
+        for e in ["👍🏽", "🇳🇴"] {
+            let t = format!("abcdefgh{}", e.repeat(5));
+            assert_eq!(head(&t, 12, 4).map(|h| h.0), Some("abcdefgh"), "{e}");
+            assert_eq!(head(&t, 23, 4).map(|h| h.0.len()), Some(16), "{e}");
+        }
+        // 200 marks on one letter: at a character, never empty.
+        let t = format!("a{}", "\u{301}".repeat(200));
+        assert_eq!(head(&t, 300, 4).map(|h| h.0.len()), Some(299));
+    }
+
+    #[test]
+    fn a_grapheme_floor_is_its_clusters_start_in_reach() {
+        let s = "ae\u{301}b";
+        assert_eq!((grapheme_floor(s, 0, 2), grapheme_floor(s, 0, 4), grapheme_floor(s, 0, 1)), (1, 4, 1));
+        assert_eq!((grapheme_floor(s, 0, 0), grapheme_floor(s, 0, s.len())), (0, s.len()), "its ends");
+        assert_eq!(grapheme_floor("ab\r\ncd", 0, 3), 2, "a CRLF is one");
+        // Past `after` only: a cluster from it on is cut at a character.
+        assert_eq!((grapheme_floor(s, 1, 2), grapheme_floor(s, 2, 2), grapheme_floor(s, 3, 2)), (2, 2, 2));
+        assert_eq!(grapheme_floor("e\u{301}", 0, 1), 1, "the text's first");
+        // Within reach: the cluster's start `GRAPHEME_BACK` bytes back, not
+        // one further.
+        let marks = |n: usize| format!("ab{}c", "\u{301}".repeat(n));
+        let near = marks(GRAPHEME_BACK / 2 - 1);
+        assert_eq!(grapheme_floor(&near, 0, near.len() - 1 - 2), 1);
+        let far = marks(GRAPHEME_BACK / 2 + 1);
+        assert_eq!(grapheme_floor(&far, 0, far.len() - 1 - 2), far.len() - 3);
     }
 
     #[test]

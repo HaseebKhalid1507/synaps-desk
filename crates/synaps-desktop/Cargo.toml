@@ -87,6 +87,11 @@ markdown = "1.0.0"
 # marks): the middle's line diff, Myers with a deadline. Already in the
 # tree through the kit, the same version and features.
 similar = { version = "2.7", features = ["unicode"] }
+# A plain-text row's head, and a text tab's long line's parts, end where a
+# grapheme cluster starts (`src/plain.rs`): never between a letter and its
+# marks, or inside an emoji's sequence. Already in the tree (similar's
+# `unicode`, above), the same version.
+unicode-segmentation = "1.13"
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the
