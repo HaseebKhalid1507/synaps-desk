@@ -128,6 +128,7 @@ mod motion;
 mod motion_portal;
 mod named;
 mod notify;
+mod opener;
 mod openfiles;
 mod oplog;
 mod overlay;

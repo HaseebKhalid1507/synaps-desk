@@ -34,6 +34,7 @@ use crate::app::{AppView, mono};
 use crate::diff::Diff;
 use crate::filetext::{self, Layout, Row, Tone};
 use crate::fonts::{self, TextPx as _};
+use crate::opener;
 use crate::openfiles::{Look, Now};
 use crate::tabs::{FileMode, FileTab, Kind};
 use crate::theme::{Metrics, Palette};
@@ -61,6 +62,9 @@ pub(crate) struct FileWords {
     pub(crate) marks: Option<Arc<Diff>>,
     /// Changes: its path's calls.
     pub(crate) walk: Option<Arc<FileView>>,
+    /// Its external open (§7.8), if its bytes are the file: the action's
+    /// words, and what goes beside it.
+    pub(crate) open: Option<(&'static str, Option<String>)>,
     /// The mode it draws ([`AppView::md_shows`]; Changes its own).
     pub(crate) shows: FileMode,
 }
@@ -98,6 +102,8 @@ pub(crate) struct FileViews {
     pub(crate) changes: crate::filechanges::ChangesViews,
     /// Markdown file tabs' rendered views, and their jobs.
     pub(crate) md: crate::filemd::MdFiles,
+    /// External opens: copies, and each tab's last line (§7.8).
+    pub(crate) opener: crate::opener::Opener,
 }
 
 /// The row at the top of a list scrolled by `scroll` (rows `row_h` high).
@@ -639,7 +645,17 @@ impl AppView {
         } else {
             says
         };
-        FileWords { says, lines, body, raw_ok, marks, walk: None, shows: shows.mode }
+        // Its external open (§7.8): the file's bytes only; a projection
+        // says what it is; a refusal's line, until the next open.
+        let open = look.version.as_ref().filter(|v| look.now != Now::Closed && opener::wire(v).is_ok()).and_then(|v| {
+            if opener::extension(&f.raw).is_some_and(|e| opener::NEVER.contains(&e.as_str())) {
+                return None;
+            }
+            lines.extend(opener::caveat(v));
+            Some(opener::action(&f.raw, false))
+        });
+        lines.extend(self.file_views.opener.said.get(&tab).cloned());
+        FileWords { says, lines, body, raw_ok, marks, walk: None, shows: shows.mode, open }
     }
 
     /// The file tab on screen in this pane (`w` × `h`): its caption (its
@@ -660,8 +676,10 @@ impl AppView {
         };
         // What it draws now is what it keeps (§9.1).
         self.file_views.changes.begin(tab);
-        let FileWords { says, lines, body, raw_ok, marks, walk, shows } = self.file_words(tab, &f);
-        let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, marks, p, m, cx);
+        let FileWords { says, lines, body, raw_ok, marks, walk, shows, open } = self.file_words(tab, &f);
+        let asked = (self.file_views.opener.asking == Some(tab)).then(|| open.as_ref().and_then(|(_, w)| w.clone())).flatten();
+        let consent = asked.map(|w| self.open_consent(tab, w, p, m, cx));
+        let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, marks, open, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
             .into_iter()
@@ -698,6 +716,7 @@ impl AppView {
             .bg(p.code)
             .debug_selector(move || format!("file-tab {tab}"))
             .child(caption)
+            .children(consent)
             .children(banners)
             .children(list)
             .into_any_element()
@@ -714,6 +733,7 @@ impl AppView {
         says: String,
         raw_ok: bool,
         marks: Option<Arc<Diff>>,
+        open: Option<(&'static str, Option<String>)>,
         p: &Palette,
         m: &Metrics,
         cx: &Context<Self>,
@@ -743,6 +763,24 @@ impl AppView {
             .cursor_pointer()
             .debug_selector(|| "file-copy-path".into())
             .on_click(move |_: &ClickEvent, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())));
+        // Its external open (§7.8): at once, or (HTML) its warning first,
+        // in a row of its own under the caption.
+        let open = open.map(|(words, warning)| {
+            mono(words, m.meta, p.dim)
+                .id("file-open")
+                .flex_none()
+                .cursor_pointer()
+                .debug_selector(move || format!("file-open {words}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if warning.is_some() {
+                        this.file_views.opener.asking = Some(tab);
+                    } else {
+                        this.file_open_external(tab, cx);
+                    }
+                    cx.notify();
+                }))
+        });
         // Its last change's marks: a chip to the next, and Mark seen.
         let marks = marks.map(|d| self.marks_chip(tab, &d, p, m, cx));
         let copy_lines = f.sel.map(|_| {
@@ -757,12 +795,17 @@ impl AppView {
                     }
                 }))
         });
+        // One line when it fits, as tall as ever (`cap_h`); narrower,
+        // what doesn't fit wraps under it (its height follows, the rows
+        // below take what's left).
         h_flex()
-            .h(px(m.mono_line + 16.))
             .flex_none()
             .w_full()
+            .flex_wrap()
+            .min_h(px(m.mono_line + 16.))
             .px(px(16.))
-            .gap(px(12.))
+            .gap_x(px(12.))
+            .gap_y(px(4.))
             .items_center()
             .bg(p.chrome)
             .border_b_1()
@@ -777,14 +820,122 @@ impl AppView {
                     .child(mono(dir, m.meta, p.dim).flex_shrink(1.).min_w_0().overflow_hidden().text_ellipsis())
                     .child(mono(name, m.meta, p.ink).flex_none().debug_selector(|| "file-name".into())),
             )
-            .child(mono(says, m.meta, p.dim).flex_1().min_w_0().overflow_hidden().text_ellipsis().debug_selector(|| "file-says".into()))
+            .child(
+                mono(says, m.meta, p.dim)
+                    .flex_grow(1.)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .debug_selector(|| "file-says".into()),
+            )
             .children(marks)
             .when(crate::filemd::markdown(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
             .child(mode(FileMode::Changes, "Changes"))
             .children(copy_lines)
+            .children(open)
             .child(copy_path)
+    }
+
+    /// An active HTML open's consent (§7.8), under the caption: its whole
+    /// warning (wrapping), then the open and Cancel.
+    fn open_consent(&self, tab: u64, warning: String, p: &Palette, m: &Metrics, cx: &mut Context<Self>) -> AnyElement {
+        let button = |words: &'static str, color: Hsla, go: bool| {
+            mono(words, m.meta, color)
+                .id(words)
+                .flex_none()
+                .cursor_pointer()
+                .debug_selector(move || format!("file-open-{}", if go { "go" } else { "cancel" }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.file_views.opener.asking = None;
+                    if go {
+                        this.file_open_external(tab, cx);
+                    }
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .w_full()
+            .px(px(16.))
+            .py(px(6.))
+            .gap(px(6.))
+            .bg(p.chrome)
+            .border_b_1()
+            .border_color(p.hair)
+            .debug_selector(|| "file-open-confirm".into())
+            .child(mono(warning, m.meta, p.ink).w_full().whitespace_normal().debug_selector(|| "file-open-warning".into()))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x(px(16.))
+                    .gap_y(px(4.))
+                    .child(button("Open in browser", p.ink, true))
+                    .child(button("Cancel", p.dim, false)),
+            )
+            .into_any_element()
+    }
+
+    /// Tab `tab`'s file opened outside the desk (§7.8): its bytes, if they
+    /// are the file, copied on a background thread (typed by their
+    /// content, private, exclusive), then handed to the system; or the
+    /// line saying why not.
+    pub(crate) fn file_open_external(&mut self, tab: u64, cx: &mut Context<Self>) {
+        let Some(f) = self.file_tab_mut(tab).map(|f| f.clone()) else { return };
+        let look = self.model.open_files.look(tab, &f, true);
+        let Some(v) = look.version else { return };
+        let said = &mut self.file_views.opener.said;
+        if let Err(why) = opener::wire(&v) {
+            said.insert(tab, why.words());
+            cx.notify();
+            return;
+        }
+        said.remove(&tab);
+        let store = &mut self.model.open_files.wire.store;
+        let (text, id) = match v.content {
+            Content::Kept(id) => match store.borrow(id).and_then(|p| p.first().cloned()) {
+                Some(t) => (t, Some(id)),
+                None => {
+                    store.give_back(id);
+                    self.file_views.opener.said.insert(tab, opener::Refused::NotKept.words());
+                    cx.notify();
+                    return;
+                }
+            },
+            _ => (Arc::from(""), None),
+        };
+        let (name, root, temps) = (f.raw.clone(), self.file_views.opener.root.clone(), self.file_views.opener.temps.clone());
+        let job = cx
+            .background_spawn(async move { opener::export(&temps, root.as_deref(), &name, text.as_bytes(), std::time::SystemTime::now()) });
+        cx.spawn(async move |this, cx| {
+            let done = job.await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(id) = id {
+                    v.model.open_files.wire.store.give_back(id);
+                }
+                match done {
+                    Ok(path) => v.launch(&path, cx),
+                    Err(why) => {
+                        v.file_views.opener.said.insert(tab, why.words());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `path` handed to the system's default app (no shell); tests note it.
+    fn launch(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            let _ = cx;
+            self.file_views.opener.launched.push(path.to_path_buf());
+        }
+        #[cfg(not(test))]
+        cx.open_with_system(path);
     }
 
     /// The rows of `text` (laid out as `layout`) in `room`: a

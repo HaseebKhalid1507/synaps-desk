@@ -26,3 +26,10 @@ priority = 100
 [[profile.ci.overrides]]
 filter = 'test(/^(ui_tests|split_tests|split_motion_tests|test_kit::(held|hang|cards_d)_tests)::/)'
 priority = 50
+
+# The opener's tests keep their output when they pass: each link case
+# says it made its link (`opener_tests.rs`, `link`), so a green Windows
+# lane shows they ran rather than passed over (Shady #185).
+[[profile.ci.overrides]]
+filter = 'test(/^opener::tests::/)'
+success-output = "final"

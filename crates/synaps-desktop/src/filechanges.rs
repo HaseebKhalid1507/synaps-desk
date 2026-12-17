@@ -512,7 +512,7 @@ impl AppView {
             says = if says.is_empty() { CHANGING.into() } else { format!("{says} · {CHANGING}") };
         }
         let raw_ok = look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_)));
-        FileWords { says, lines, body: None, raw_ok, marks: None, walk: Some(look.walk.clone()), shows: FileMode::Changes }
+        FileWords { says, lines, body: None, raw_ok, marks: None, walk: Some(look.walk.clone()), shows: FileMode::Changes, open: None }
     }
 
     /// A tab's caption chip for its last change's marks (`d`): how many,
