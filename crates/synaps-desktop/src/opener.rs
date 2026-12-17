@@ -655,13 +655,15 @@ pub(crate) fn sweep(root: &Path, own: Option<&Path>, now: SystemTime) -> Swept {
     swept
 }
 
-/// The document an open is for: its file (lineage and path) and its
-/// version (the calls it came from).
+/// The document an open is for: its file (lineage and path), its version
+/// (the calls it came from) and its bytes (their handle in the store:
+/// never reused, so history correcting a call's bytes is another).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Doc {
     pub(crate) lineage: crate::wirefiles::Lineage,
     pub(crate) key: crate::wirefiles::PathKey,
     pub(crate) chain: Vec<Arc<str>>,
+    pub(crate) content: Content,
 }
 
 /// The window's opener: its folder for copies, its copies (the instance's

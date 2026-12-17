@@ -653,7 +653,8 @@ impl AppView {
             }
             lines.extend(opener::caveat(v));
             let (words, warning) = opener::action(&f.raw, false);
-            Some((words, warning, opener::Doc { lineage: f.lineage.clone(), key: f.key.clone(), chain: v.chain.clone() }))
+            let doc = opener::Doc { lineage: f.lineage.clone(), key: f.key.clone(), chain: v.chain.clone(), content: v.content };
+            Some((words, warning, doc))
         });
         lines.extend(self.file_views.opener.said.get(&tab).cloned());
         FileWords { says, lines, body, raw_ok, marks, walk: None, shows: shows.mode, open }
@@ -894,7 +895,7 @@ impl AppView {
     fn open_doc(&mut self, tab: u64) -> Option<opener::Doc> {
         let f = self.file_tab_mut(tab).map(|f| f.clone())?;
         let v = self.model.open_files.look(tab, &f, true).version?;
-        Some(opener::Doc { lineage: f.lineage, key: f.key, chain: v.chain })
+        Some(opener::Doc { lineage: f.lineage, key: f.key, chain: v.chain, content: v.content })
     }
 
     /// Tab `tab`'s file opened outside the desk (§7.8): its bytes, if they
