@@ -2400,7 +2400,7 @@ impl Wire {
                 // Read anew: its source (still charged) its own job's.
                 Ok((src, keep)) => {
                     self.store.wait(keep);
-                    let input = DocInput { src, keep, need: keep, expect: None, after: None, ..i };
+                    let input = DocInput { src, keep, need: keep, expect: None, ..i };
                     d.job = Some(self.doc_jobs.push(input));
                     self.queue_docs();
                 }

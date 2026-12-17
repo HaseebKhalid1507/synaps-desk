@@ -1089,15 +1089,15 @@ fn a_document_the_work_budget_refuses_says_so() {
     use crate::wirefiles::Held;
     use synaps_client::transcript::capture::Refused;
     // Base64 (its input 400 B, its scratch 300) then raw text (500 B):
-    // each taken with room for its scratch beside it, but the second
-    // leaves the first none as it starts.
+    // each taken with room for its scratch beside it (the second exactly),
+    // but the second leaves the first none as it starts.
     let mut h = text_docs(&["ab\n".repeat(100)], true);
     h.extend(text_docs(&["c".repeat(500)], false));
     let keys = doc_keys(&h);
     let mut o = OpenFiles::default();
-    o.wire.work = crate::work::Work::with_cap(1000);
+    o.wire.work = crate::work::Work::with_cap(900);
     o.attached(&mut attached("s", "c1", &h, &[]));
-    assert_eq!((o.wire.store.waiting(), o.wire.work.held()), (800, 900));
+    assert_eq!((o.wire.store.waiting(), o.wire.work.held(), o.wire.work.refused), (800, 900, 0));
     assert_eq!(o.wire.run_doc_jobs(), 1, "the first refused as it starts, never read");
     let l = o.lineage("s").unwrap();
     let d = o.wire.doc(&l, &keys[0]).unwrap();
@@ -1111,6 +1111,7 @@ fn a_document_the_work_budget_refuses_says_so() {
     let d = o.wire.doc(&o.lineage("s").unwrap(), &keys[0]).unwrap();
     assert_eq!((d.text, d.reading()), (Held::Refused(Refused::NoRoom, 300), false));
     assert_eq!((o.wire.store.waiting(), o.wire.store.used(), o.wire.work.held(), o.wire.work.queued()), (0, 0, 0, 0));
+    assert_eq!(o.wire.work.refused, 1);
 }
 
 /// Round 1's survivors: past the payload max, its job keeps an excerpt
@@ -1173,8 +1174,10 @@ fn a_document_replaced_while_it_is_read_is_its_newest() {
         o.history("s", &mut HistoryUpdate::Replace { messages: h2.clone() });
         o.history("s", &mut HistoryUpdate::Replace { messages: h3.clone() });
         assert!(o.wire.doc(&l, &keys[0]).unwrap().reading(), "running {running}: still being read");
+        assert_eq!(o.wire.store.waiting(), N, "running {running}: one reservation for its text");
         if let Some(job) = first {
             land_doc_job(&mut o, job);
+            assert_eq!(o.wire.store.waiting(), N, "the replaced one's reservation the newest's");
         }
         o.wire.run_doc_jobs();
         let d = o.wire.doc(&l, &keys[0]).unwrap();
