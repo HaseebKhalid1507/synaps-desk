@@ -656,6 +656,9 @@ fn the_node_cap_is_exact() {
     assert_eq!(at(most).over(), None);
     assert_eq!(at(most).charges.nodes, 3 + 2 * most);
     assert_eq!(at(most + 1).over(), Some(Over::Nodes));
+    // The cap itself: one node more than `most`'s, built.
+    let full = parse(&format!("{}<br>", "<p>x".repeat(most)));
+    assert_eq!((full.charges.nodes, full.over()), (HTML_NODES_MAX, None));
 }
 
 /// Tags of 255, 256 and 257 attributes: the last is refused before it is
@@ -875,6 +878,11 @@ fn a_call_rcdom_panics_on_poisons_instead() {
     let mut a = Arena::new(false);
     a.append(&99, NodeOrText::AppendText(StrTendril::from_slice("x")));
     assert_eq!(a.over(), Some(Over::Broken));
+    // The first id never made.
+    let mut a = Arena::new(false);
+    let next = a.nodes.len() as u32;
+    a.append(&next, NodeOrText::AppendText(StrTendril::from_slice("x")));
+    assert_eq!(a.over(), Some(Over::Broken));
     let mut a = Arena::new(false);
     let div = a.create_element(QualName::new(None, ns!(html), local_name!("div")), vec![], ElementFlags::default());
     let span = a.create_element(QualName::new(None, ns!(html), local_name!("span")), vec![], ElementFlags::default());
@@ -1052,8 +1060,9 @@ fn the_survival_entry_answers() {
     let path = f.to_string_lossy().into_owned();
     assert_eq!(survival_main([path.clone()].into_iter()), 0);
     assert_eq!(survival_main(["--piece".into(), "1".into(), path.clone()].into_iter()), 0);
-    assert_eq!(survival_main(["--piece".into(), "0".into(), path].into_iter()), 2);
+    assert_eq!(survival_main(["--piece".into(), "0".into(), path.clone()].into_iter()), 2);
     assert_eq!(survival_main(["--nope".to_string()].into_iter()), 2);
+    assert_eq!(survival_main([path.clone(), path].into_iter()), 2, "one file, last");
     assert_eq!(survival_main(std::iter::empty()), 2);
     let _ = std::fs::remove_file(&f);
     assert_eq!(survival_main([f.to_string_lossy().into_owned()].into_iter()), 2);
