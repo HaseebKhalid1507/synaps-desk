@@ -262,7 +262,16 @@ pub(crate) struct MdReveal {
 /// `r`, a range of the searched `text`, in what a markdown view drew of it:
 /// through its row's plan ([`crate::render_policy::Plan::map`]: the
 /// allowlist may have rewritten its text), where its parse is of that text.
-fn rendered_range(rendered: &gpui_kit::base::text::RenderedText, text: &str, r: Range<usize>, plan: Option<&Plan>) -> Option<Range<usize>> {
+fn rendered_range(
+    rendered: &gpui_kit::base::text::RenderedText,
+    text: &str,
+    r: Range<usize>,
+    plan: Option<&Plan>,
+    linked: Option<&crate::filelinks::Linked>,
+) -> Option<Range<usize>> {
+    // Through its links to files first ([`crate::filelinks`]): the text its
+    // plan was made of.
+    let (text, r) = linked.map_or((text, r.clone()), |l| (&*l.text, l.layer.map(r)));
     let (text, r) = plan.map_or((text, r.clone()), |p| (p.source(text), p.map(r)));
     let common = common_prefix(rendered.source(), text);
     (r.end <= common).then(|| rendered.range_for_source(r)).flatten()
@@ -1577,7 +1586,10 @@ impl AppView {
                     .map(|h| h.range.start as usize..h.range.end as usize)
             });
             let plan = self.panes.cur.texts.borrow().plan_of(m.id).cloned();
-            let ready = hit.clone().is_some_and(|r| rendered_range(&view.read(cx).rendered_text(), &text, r, plan.as_ref()).is_some());
+            let linked = self.panes.cur.links.borrow().of(m.id, &text);
+            let ready = hit
+                .clone()
+                .is_some_and(|r| rendered_range(&view.read(cx).rendered_text(), &text, r, plan.as_ref(), linked.as_ref()).is_some());
             match hit {
                 // Its parse has the match: handed over at the next frame's
                 // start ([`Self::find_md_handoff`]).
@@ -1604,8 +1616,10 @@ impl AppView {
         let Some(view) = self.markdown_row(m.id) else { return false };
         let hit = s.hits.per.get(e).and_then(|f| f.hits().iter().find(|h| h.field == m.field && h.range.start == m.start).cloned());
         let plan = self.panes.cur.texts.borrow().plan_of(m.id).cloned();
+        let linked = self.panes.cur.links.borrow().of(m.id, text);
         hit.is_some_and(|h| {
-            rendered_range(&view.read(cx).rendered_text(), text, h.range.start as usize..h.range.end as usize, plan.as_ref()).is_none()
+            let r = h.range.start as usize..h.range.end as usize;
+            rendered_range(&view.read(cx).rendered_text(), text, r, plan.as_ref(), linked.as_ref()).is_none()
         })
     }
 
@@ -1647,8 +1661,9 @@ impl AppView {
         let Some(view) = self.markdown_row(md.id) else { return };
         self.panes.cur.search.md_line.set(None);
         let plan = self.panes.cur.texts.borrow().plan_of(md.id).cloned();
+        let linked = self.panes.cur.links.borrow().of(md.id, &md.text);
         let ok = view.update(cx, |v, cx| {
-            let r = rendered_range(&v.rendered_text(), &md.text, md.source.clone(), plan.as_ref())?;
+            let r = rendered_range(&v.rendered_text(), &md.text, md.source.clone(), plan.as_ref(), linked.as_ref())?;
             v.reveal_range(r, cx).ok()
         });
         if ok.is_some() {
@@ -1728,6 +1743,7 @@ impl AppView {
         let text = marks.as_ref().and_then(|m| m.entry.field(Slot::Body)).map(|(_, t)| t.clone()).unwrap_or_default();
         let ranges: Vec<(Range<usize>, bool)> = marks.map(|m| m.of(Slot::Body)).unwrap_or_default();
         let plan = self.panes.cur.texts.borrow().plan_of(id).cloned();
+        let linked = self.panes.cur.links.borrow().of(id, &text);
         view.update(cx, |v, cx| {
             let rendered = v.rendered_text();
             // Only where its parse is of the text searched: a parse still to
@@ -1735,7 +1751,7 @@ impl AppView {
             let lit: Vec<RangeHighlight> = ranges
                 .iter()
                 .filter_map(|(r, c)| {
-                    let r = rendered_range(&rendered, &text, r.clone(), plan.as_ref())?;
+                    let r = rendered_range(&rendered, &text, r.clone(), plan.as_ref(), linked.as_ref())?;
                     Some(RangeHighlight::new(r, if *c { cur } else { other }))
                 })
                 .collect();

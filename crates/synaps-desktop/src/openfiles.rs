@@ -31,7 +31,12 @@ use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
 
 use crate::tabs::FileTab;
 use crate::viewcache::ViewCache;
-use crate::wirefiles::{Attempt, Content, FileView, Held as Payload, Lineage, PathKey, SourceId, Version, Wire};
+use crate::wirefiles::{Attempt, Content, FileView, Held as Payload, Lineage, PathKey, Sighting, SourceId, Version, Wire};
+
+/// Go To's FILES rows at most (§5): the newest sightings first, one row a
+/// path. Every row is a query's to match, none drawn past the palette's
+/// cap ([`crate::palette::SHOWN_MAX`]).
+pub(crate) const GOTO_FILES_MAX: usize = 2048;
 
 /// The endpoint every lineage of a window has: a window is one daemon's.
 const ENDPOINT: &str = "daemon";
@@ -115,6 +120,13 @@ pub(crate) struct OpenFiles {
     held: HashMap<u64, Held>,
     /// The sessions shown in a pane (their rows are live).
     shown_sessions: HashSet<Arc<str>>,
+    /// Go To's FILES as last made, and the [`OpenFiles::wire_gen`] it was
+    /// ([`OpenFiles::goto_files`]).
+    goto: std::cell::RefCell<Option<(u64, Arc<[Sighting]>)>>,
+    /// Times Go To's FILES was made (tests: never in a frame the wire
+    /// didn't change).
+    #[cfg(test)]
+    pub(crate) goto_made: std::cell::Cell<u32>,
 }
 
 impl Default for OpenFiles {
@@ -130,6 +142,9 @@ impl Default for OpenFiles {
             looked: HashMap::new(),
             held: HashMap::new(),
             shown_sessions: HashSet::new(),
+            goto: Default::default(),
+            #[cfg(test)]
+            goto_made: Default::default(),
         }
     }
 }
@@ -144,6 +159,37 @@ impl OpenFiles {
     pub(crate) fn lineage(&self, session: &str) -> Option<Lineage> {
         let s = self.sessions.get(session)?;
         Some(Lineage { endpoint: self.endpoint.clone(), session: session.into(), history_gen: s.lineage_gen })
+    }
+
+    /// Whether `raw` (as session `session`'s calls would spell it) is a
+    /// path of its index: a transcript link's test (§5, §7.2). Nothing is
+    /// probed: a key is a path the wire carried a call of.
+    pub(crate) fn is_key(&self, session: &str, raw: &str) -> bool {
+        let (Some(lineage), Some(cwd)) = (self.lineage(session), self.cwd(session)) else { return false };
+        self.wire.has(&lineage, &PathKey::new(&cwd, raw))
+    }
+
+    /// Go To's FILES (§5): every path key of the sessions folded here, one
+    /// row a path (its newest sighting, whichever session), newest first,
+    /// at most [`GOTO_FILES_MAX`]. Made only when asked (the palette open)
+    /// and the wire changed since it was last made: never in a frame
+    /// that changed nothing.
+    pub(crate) fn goto_files(&self) -> Arc<[Sighting]> {
+        if let Some((g, rows)) = &*self.goto.borrow()
+            && *g == self.wire_gen
+        {
+            return rows.clone();
+        }
+        let mut all = self.wire.sightings();
+        all.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.key.cmp(&b.key)));
+        let mut seen = HashSet::new();
+        all.retain(|s| seen.insert(s.key.clone()));
+        all.truncate(GOTO_FILES_MAX);
+        let rows: Arc<[Sighting]> = all.into();
+        *self.goto.borrow_mut() = Some((self.wire_gen, rows.clone()));
+        #[cfg(test)]
+        self.goto_made.set(self.goto_made.get() + 1);
+        rows
     }
 
     /// `session`'s folder, if its history was folded here.

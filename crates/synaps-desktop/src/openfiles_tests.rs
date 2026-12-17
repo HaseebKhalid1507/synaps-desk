@@ -11,7 +11,7 @@ use synaps_client::protocol::{Attached, DaemonFrame, SessionEvent, decode_event,
 use super::*;
 use crate::tabs::{FileMode, FileTab};
 use crate::viewcache::ViewKey;
-use crate::wirefiles::{Kind, Stale, Status};
+use crate::wirefiles::{Carried, Kind, Stale, Status};
 
 const CWD: &str = "/w";
 
@@ -617,4 +617,103 @@ fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
     corrected(&mut o, "w4", json!({"path": "/w/a", "content": "six\n", "note": "hooked"}), 7);
     let look = o.look(1, &t, true);
     assert_eq!((look.change, text(&o, look.version.as_ref().unwrap())), (None, "six\n".to_string()));
+}
+
+// ── P2a: Go To's FILES, transcript links' keys ───────────────────────
+
+/// A read of `path` (`m` minutes in) whose result is `lines` lines from
+/// line 1, of `total` (a whole read if they're all).
+fn read_call(m: u32, id: &str, path: &str, lines: u32, total: u32) -> [Value; 2] {
+    let mut text: String = (1..=lines).map(|n| format!("{n}\tline {n}\n")).collect();
+    if lines < total {
+        text.push_str(&format!("\n... ({} more lines)", total - lines));
+    }
+    [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "read", "input": {"path": path}}], "_synaps_at": at(m)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}], "_synaps_at": at(m)}),
+    ]
+}
+
+/// Every session's paths, one row a path (its newest sighting, whichever
+/// session), newest first by time; what each newest content carried.
+#[test]
+fn go_tos_files_are_every_sessions_paths_newest_first_one_row_a_path() {
+    let mut o = OpenFiles::default();
+    let mut h = write_call(1, "w1", "/w/old.rs", "x\n").to_vec();
+    h.extend(read_call(2, "r0", "/w/empty.rs", 0, 0));
+    h.extend(read_call(3, "r1", "/w/part.rs", 2, 10));
+    h.extend(read_call(5, "r2", "/w/whole.rs", 3, 3));
+    h.extend(write_call(7, "w2", "/w/both.rs", "s\n"));
+    o.attached(&attached("s", "c1", &h, &[]));
+    let mut t = write_call(4, "w3", "/w/both.rs", "t\n").to_vec();
+    t.extend(write_call(9, "w4", "/w/newest.rs", "n\n"));
+    o.attached(&attached("t", "c2", &t, &[]));
+    let rows = o.goto_files();
+    let got: Vec<(&str, &str, Carried)> = rows.iter().map(|s| (s.key.as_str(), &*s.lineage.session, s.carried)).collect();
+    assert_eq!(
+        got,
+        [
+            ("/w/newest.rs", "t", Carried::Complete),
+            ("/w/both.rs", "s", Carried::Complete),
+            ("/w/whole.rs", "s", Carried::Complete),
+            ("/w/part.rs", "s", Carried::Partial),
+            ("/w/empty.rs", "s", Carried::Complete),
+            ("/w/old.rs", "s", Carried::Complete),
+        ]
+    );
+    assert_eq!(o.goto_made.get(), 1);
+    // Asked again, the wire as it was: the same list, not made again.
+    assert!(Arc::ptr_eq(&rows, &o.goto_files()));
+    assert_eq!(o.goto_made.get(), 1);
+    // A failed write carries nothing; the read before it is the newest
+    // that carried content.
+    let failed = [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": "w5", "name": "write", "input": {"path": "/w/part.rs", "content": "y"}}], "_synaps_at": at(20)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "w5", "content": "Error: denied", "is_error": true}], "_synaps_at": at(20)}),
+    ];
+    o.history("s", &HistoryUpdate::Append { base_len: h.len(), messages: failed.to_vec() });
+    let rows = o.goto_files();
+    assert_eq!(o.goto_made.get(), 2, "the wire changed: made again");
+    assert_eq!((rows[0].key.as_str(), rows[0].carried), ("/w/part.rs", Carried::Partial));
+    // A call with no time of its own is as new as the newest before it.
+    let mut bare = write_call(0, "w6", "/w/bare.rs", "b\n");
+    for m in &mut bare {
+        m.as_object_mut().expect("a message").remove("_synaps_at");
+    }
+    o.history("s", &HistoryUpdate::Append { base_len: h.len() + 2, messages: bare.to_vec() });
+    assert_eq!(o.goto_files()[0].key.as_str(), "/w/bare.rs");
+    // A session closed: its paths go.
+    o.listed(&HashSet::from(["s"]), &HashSet::new());
+    assert!(o.goto_files().iter().all(|s| &*s.lineage.session == "s"));
+}
+
+/// The list is at most GOTO_FILES_MAX rows, the newest; made in one pass.
+#[test]
+fn go_tos_files_are_bounded_and_made_in_one_pass() {
+    let mut o = OpenFiles::default();
+    let n = GOTO_FILES_MAX + 300;
+    let h: Vec<Value> =
+        (0..n).flat_map(|k| write_call(1 + (k / 60) as u32 % 59, &format!("w{k}"), &format!("/w/f{k:05}.rs"), "x\n")).collect();
+    o.attached(&attached("s", "c1", &h, &[]));
+    let t = std::time::Instant::now();
+    let rows = o.goto_files();
+    let took = t.elapsed();
+    eprintln!("GOTO {} paths, {} rows: {:?}", n, rows.len(), took);
+    assert_eq!(rows.len(), GOTO_FILES_MAX);
+    assert_eq!(rows[0].key.as_str(), format!("/w/f{:05}.rs", n - 1), "the newest first");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
+/// A key is a path the session's index holds a call of, as its calls
+/// would spell it; nothing else, no other session's, none once replaced.
+#[test]
+fn a_key_is_a_path_the_wire_carried_a_call_of() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &write_call(1, "w1", "/w/src/a.rs", "x\n"), &[]));
+    o.attached(&attached("t", "c2", &write_call(1, "w2", "/w/src/b.rs", "x\n"), &[]));
+    assert!(o.is_key("s", "src/a.rs") && o.is_key("s", "/w/src/a.rs") && o.is_key("s", "./src//a.rs"));
+    assert!(!o.is_key("s", "src/b.rs"), "another session's");
+    assert!(!o.is_key("s", "src/c.rs") && !o.is_key("nobody", "src/a.rs"));
+    o.history("s", &HistoryUpdate::Replace { messages: Vec::new() });
+    assert!(!o.is_key("s", "src/a.rs"), "its lineage's history replaced");
 }

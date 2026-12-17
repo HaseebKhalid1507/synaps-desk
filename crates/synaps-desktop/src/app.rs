@@ -2701,6 +2701,8 @@ pub struct AppView {
     /// The window's turns at a long Markdown parse ([`crate::render_policy::Turns`]),
     /// and the views holding one while they parse ([`turns::Lent`]).
     pub(crate) md_turns: crate::render_policy::Turns,
+    /// This frame's reads of short rows' links ([`crate::filelinks::Frame`]).
+    pub(crate) links_frame: crate::filelinks::Frame,
     pub(crate) md_lent: std::cell::RefCell<Vec<crate::turns::Lent>>,
     /// The image viewers' zoom settles ([`crate::zoom::SETTLE`] after the
     /// last change of a scale): their decode boxes move then, not before.
@@ -3481,6 +3483,7 @@ impl AppView {
             pictures: Default::default(),
             link_refused: None,
             md_turns: Default::default(),
+            links_frame: Default::default(),
             md_lent: Default::default(),
             zoom_settle: None,
             ran: Default::default(),
@@ -10951,6 +10954,8 @@ impl Render for AppView {
         // The images this frame draws are this frame's (`images::Store::frame`);
         // those it let go of to stay under its cap leave the atlas.
         self.images.get_mut().frame();
+        // Rows' links are read in this frame up to its caps afresh.
+        self.links_frame.begin();
         // The Markdown views' images, from the store (`render_policy`).
         self.pump_pictures(cx);
         self.drop_gone(Some(window), cx);

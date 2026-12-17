@@ -42,6 +42,8 @@ mod effect_tests;
 mod entry_tests;
 #[path = "filechanges_ui_tests.rs"]
 mod filechanges_ui_tests;
+#[path = "filefind_ui_tests.rs"]
+mod filefind_ui_tests;
 #[path = "filemd_ui_tests.rs"]
 mod filemd_ui_tests;
 #[path = "fileview_ui_tests.rs"]

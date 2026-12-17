@@ -135,6 +135,9 @@ pub struct Pane {
     pub(crate) hold_back: Rc<Cell<bool>>,
     /// The markdown rows' text views, and whose parse is pending ([`turns::TextRows`]).
     pub(crate) texts: Rc<RefCell<turns::Views>>,
+    /// The markdown rows' links to files (file-viewer DESIGN §5), by item
+    /// id ([`crate::filelinks::Links`]).
+    pub(crate) links: Rc<RefCell<crate::filelinks::Links>>,
     /// The transcript's own scrolling (fluid.md §3.2).
     pub(crate) scroller: crate::scroll::Scroller,
     /// The list's view (top, bottom) as its last layout left it.
@@ -529,6 +532,7 @@ impl Pane {
             scroll_carry: None,
             hold_back: Rc::new(Cell::new(false)),
             texts,
+            links: Default::default(),
             scroller: crate::scroll::Scroller::default(),
             list_box: Cell::new((0., 0.)),
             list_gen: 0,

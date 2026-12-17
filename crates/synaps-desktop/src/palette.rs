@@ -39,6 +39,10 @@ pub(crate) enum Group {
     Workers,
     /// Before HISTORY: never under the shown rows' cap ([`SHOWN_MAX`]).
     Views,
+    /// Every path key of the sessions folded here, newest sighting first
+    /// (file-viewer DESIGN §5): its first [`FILES_IDLE`] when nothing is
+    /// typed, so HISTORY still shows; all of them to a query.
+    Files,
     History,
     Commands,
     /// Change theme…'s list (PLAN §1.10's pickers): Follow the Synaps
@@ -58,6 +62,7 @@ impl Group {
             Group::Workers => label::WORKERS,
             Group::History => label::HISTORY,
             Group::Views => label::VIEWS,
+            Group::Files => label::FILES,
             Group::Commands => label::COMMANDS,
         }
     }
@@ -123,6 +128,11 @@ pub(crate) enum Act {
     Card(crate::presence::Key),
     /// A row of Change theme…'s or Change accent…'s list.
     Choose(Choose),
+    /// A path key of a session's index: its file tab (§5).
+    File {
+        session: std::sync::Arc<str>,
+        key: crate::wirefiles::PathKey,
+    },
 }
 
 /// What a row of Change theme…'s or Change accent…'s list chooses.
@@ -178,6 +188,8 @@ pub(crate) enum Lead {
     Chips([u32; 3]),
     /// An accent's colour.
     Swatch(u32),
+    /// A file's: what the newest call that carried its content carried.
+    File(crate::wirefiles::Carried),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,6 +381,20 @@ pub(crate) fn reply_note(name: &str, reply: &CommandReply) -> String {
 /// Rows shown at most (the rest are a query away): history can list
 /// thousands, and every shown row is drawn each frame.
 pub(crate) const SHOWN_MAX: usize = 120;
+
+/// FILES' rows shown when nothing is typed: the newest sightings (the
+/// rest are a query away, as HISTORY's past the cap).
+pub(crate) const FILES_IDLE: u32 = 8;
+
+/// A FILES row's glyph: what its newest content was (§5): whole, in part,
+/// none kept.
+pub(crate) fn carried_glyph(c: crate::wirefiles::Carried) -> &'static str {
+    match c {
+        crate::wirefiles::Carried::Complete => "●",
+        crate::wirefiles::Carried::Partial => "◐",
+        crate::wirefiles::Carried::Nothing => "○",
+    }
+}
 
 /// How well `q` (lowercase, non-empty) matches `text`: a prefix best, then
 /// a word's start, then anywhere, then its letters in order (tighter,
@@ -600,7 +626,7 @@ impl Palette {
             .enumerate()
             .filter_map(|(i, e)| {
                 if q.is_empty() {
-                    return Some((i, 0, Default::default()));
+                    return (e.group != Group::Files || e.rank < FILES_IDLE).then(|| (i, 0, Default::default()));
                 }
                 if let Some((name, _)) = self.arg
                     && e.act == Act::Engine(name)
@@ -757,11 +783,12 @@ pub(crate) fn capture_keys(d: Stateful<Div>, cx: &Context<AppView>) -> Stateful<
         RenameSession,
         ToggleFavourite,
     );
-    on(d, cx, |this, _: &Enter, window, cx| {
+    on(d, cx, |this, a: &Enter, window, cx| {
         // Its repeats go nowhere once it has closed (a held Enter on a
         // session would send the composer's draft): as a menu's pick.
         this.menu_picked = true;
-        this.palette_pick(window, cx);
+        // Ctrl/Cmd+Enter: a file in a tab of its own (§5).
+        this.palette_pick_as(a.secondary, window, cx);
     })
 }
 
@@ -948,6 +975,8 @@ impl AppView {
         let (m, l) = (&self.model, &self.model.lives[self.panes.cur.live]);
         (m.rail_gen, l.input_gate().is_ok(), l.transcript.pending_prompts().len(), self.halt_shown(), l.transcript.busy()).hash(&mut h);
         (m.tabs.len(), m.tabs.active(), l.active.as_ref().map(|a| &a.session_id), m.presence.rev()).hash(&mut h);
+        // FILES: the wire's generation, not its rows (never walked here).
+        m.open_files.wire_gen.hash(&mut h);
         for r in &self.tray.rows {
             (r.id, r.live as u8, &r.step, r.watchable).hash(&mut h);
         }
@@ -1053,6 +1082,7 @@ impl AppView {
             e.key = key;
             goto.push(e);
         }
+        goto.extend(self.files_entries(now));
         // COMMANDS: the app's actions, then the engine's.
         let l = &m.lives[self.panes.cur.live];
         let attached = l.active.is_some();
@@ -1141,8 +1171,16 @@ impl AppView {
         (goto, commands)
     }
 
-    /// Enter on (or a click at) the selected row.
+    /// Enter on (or a click at) the selected row (tests: the keys and the
+    /// rows pick through [`AppView::palette_pick_as`]).
+    #[cfg(test)]
     pub(crate) fn palette_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_pick_as(false, window, cx);
+    }
+
+    /// [`AppView::palette_pick`]; a file's row (`own`: Ctrl/Cmd+Enter, a
+    /// Ctrl/Cmd or middle click) in a tab of its own (§5).
+    pub(crate) fn palette_pick_as(&mut self, own: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.palette.as_ref() else { return };
         let Some(e) = p.selected().cloned() else { return };
         // Change theme… and Change accent…: their lists, in place.
@@ -1239,8 +1277,39 @@ impl AppView {
                 }
             }
             Act::Choose(c) => self.choose(c, window, cx),
+            Act::File { session, key } => {
+                if !self.open_key(&session, &key, own, None, cx) {
+                    self.panes.cur.watch_note = Some(crate::wirefiles::EVICTED.into());
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// FILES' rows (§5): every path key of the sessions folded here,
+    /// newest sighting first, made only when the wire changed
+    /// ([`crate::openfiles::OpenFiles::goto_files`]).
+    fn files_entries(&self, now: i64) -> Vec<Entry> {
+        let rows = self.model.open_files.goto_files();
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, s) in rows.iter().enumerate() {
+            let path = s.key.as_str().strip_prefix('?').unwrap_or(s.key.as_str());
+            let (folder, name) = match path.rfind(['/', '\\']) {
+                Some(k) if k + 1 < path.len() => path.split_at(k + 1),
+                _ => ("", path),
+            };
+            let act = Act::File { session: s.lineage.session.clone(), key: s.key.clone() };
+            let mut e = Entry::new(Group::Files, act, crate::fileview::shown(name));
+            let mut meta: Vec<String> = Vec::new();
+            meta.extend((!folder.is_empty()).then(|| crate::fileview::shown(&crate::named::home_short(folder))));
+            meta.extend(s.at.as_deref().map(|t| crate::named::relative(t, now)).filter(|a| !a.is_empty()));
+            e.meta = meta.join(" · ").into();
+            e.mono = true;
+            e.lead = Lead::File(s.carried);
+            e.rank = i as u32;
+            out.push(e);
+        }
+        out
     }
 
     /// Change theme…'s (or Change accent…'s) list in place of the commands:
@@ -1778,6 +1847,13 @@ impl AppView {
                             .children(c.map(|c| div().size(px(10.)).bg(rgb(c)).border_1().border_color(p.hair)))
                             .into_any_element(),
                         Lead::Swatch(c) => div().flex_none().size(px(10.)).bg(rgb(c)).into_any_element(),
+                        Lead::File(c) => div()
+                            .flex_none()
+                            .w(px(10.))
+                            .flex()
+                            .justify_center()
+                            .child(mono(carried_glyph(c), size::META, p.dim_k))
+                            .into_any_element(),
                     };
                     let title = if e.off.is_some() { p.dim_k } else { p.prose_k };
                     // Matched letters: the accent as card text; on a row that
@@ -1823,12 +1899,25 @@ impl AppView {
                                 }),
                         )
                         .when_some(e.key.clone(), |d, k| d.child(mono(k, size::META, p.dim_k).flex_none()))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        .debug_selector(move || format!("palette-row {k}"))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             if let Some(pal) = this.palette.as_mut() {
                                 pal.sel = k;
                             }
-                            this.palette_pick(window, cx);
+                            // A file's: Ctrl/Cmd in a tab of its own (§5).
+                            let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                            this.palette_pick_as(own, window, cx);
+                        }))
+                        .on_aux_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            if !ev.is_middle_click() {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if let Some(pal) = this.palette.as_mut() {
+                                pal.sel = k;
+                            }
+                            this.palette_pick_as(true, window, cx);
                         }))
                         .into_any_element()
                 }

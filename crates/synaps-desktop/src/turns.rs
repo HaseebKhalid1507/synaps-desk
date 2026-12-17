@@ -340,6 +340,14 @@ impl Views {
         self.kept.get(&id).and_then(|k| k.view.view.as_ref()).map(|v| v.0.clone())
     }
 
+    /// Whether row `id` is at rest with `text`: kept with it, no plan of
+    /// its being made, and its view's parse of it landed (`parsed`, given
+    /// the row: none, or its view has the source). A long row's links are
+    /// read only then ([`crate::filelinks`]): never ahead of its plan.
+    pub(crate) fn at_rest(&self, id: u64, text: &str, parsed: impl FnOnce(&MdRow) -> bool) -> bool {
+        self.kept.get(&id).is_some_and(|k| *k.text == *text && k.view.job.is_none() && parsed(&k.view))
+    }
+
     /// Item `id`'s plan, if its row was drawn with this text.
     pub(crate) fn plan_of(&self, id: u64) -> Option<&Plan> {
         self.kept.get(&id).map(|k| &k.view.plan)
@@ -536,6 +544,12 @@ impl Views {
             _ => false,
         }
     }
+}
+
+/// Whether `row`'s view has parsed what it was handed for `text` (or it
+/// has none).
+fn md_landed(row: &MdRow, text: &str, cx: &App) -> bool {
+    row.view.as_ref().is_none_or(|(v, _)| v.read(cx).rendered_text().source() == row.plan.source(text))
 }
 
 /// Whether a row of `kind` is drawn as Markdown: a user's message always,
@@ -1963,6 +1977,42 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (Md, Pixels) {
         let now = Instant::now();
+        // Its code nodes that are keys of the pane's session's index made
+        // links (file-viewer DESIGN §5, [`crate::filelinks`]): the view is
+        // handed that text. Not the reply being written, nothing in safe
+        // mode; a short one's in the frame, so many a frame. A long one's
+        // are read off the frame with a turn: only once its plan is at rest
+        // with what it was handed (its plan's and its view's parse's
+        // landing draw the frames that read them).
+        let linked = self.files_session_of().and_then(|s| {
+            let of = &self.model.open_files;
+            let shown = self.model.lives[self.panes.cur.live].shown();
+            let live = shown.busy() && item + 1 == shown.items().len();
+            let mut links = self.panes.cur.links.borrow_mut();
+            let rest = text.len() <= render_policy::PLAN_SYNC_MAX || {
+                let had = links.of(id, text).map(|l| l.text);
+                let handed: &str = had.as_deref().unwrap_or(text);
+                self.panes.cur.texts.borrow().at_rest(id, handed, |row| md_landed(row, handed, cx))
+            };
+            let (linked, job) =
+                links.linked(id, text, s, of.wire_gen, !live && rest, &self.md_turns, &self.links_frame, |raw| of.is_key(s, raw));
+            drop(links);
+            if let Some((job, turn)) = job {
+                self.links_off(job, turn, cx);
+            }
+            linked
+        });
+        // A short row's read waited (a frame reads so much): a frame for
+        // it, asked for once a frame.
+        if self.links_frame.ask() {
+            #[cfg(test)]
+            crate::wakes::note(|| "links wait a frame".to_string());
+            let this = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let text = linked.as_ref().map_or(text, |l| &l.text);
         // A view whose last text's parse has not landed: the source it
         // has, not yet all committed.
         let busy = |row: &MdRow, fed: &str| row.view.as_ref().is_some_and(|(v, _)| v.read(cx).rendered_text().source() != fed);
@@ -2081,9 +2131,19 @@ impl AppView {
         let wait = rows.wait(ix, id, now, |k| k.view.as_ref().is_none_or(|(v, _)| !v.read(cx).rendered_text().source().is_empty()));
         let h = if wait { text_lines(text, rows.cpl) * m.body_line } else { 0. };
         let this = cx.entity().downgrade();
-        let tv = render_policy::text_view(&view, made_tagless, &self.pictures, move |url, _, cx| {
+        let files = self.files_session();
+        let tv = render_policy::text_view(&view, made_tagless, &self.pictures, move |clicked, _, cx| {
             let _ = this.update(cx, |v, cx| {
-                v.link_refused = Some(url);
+                match clicked {
+                    render_policy::Clicked::Refused(url) => v.link_refused = Some(url),
+                    // A path: its file tab if it is a key of the pane's
+                    // session's index (§5, §7.2), else not opened.
+                    render_policy::Clicked::File { url, path, own } => {
+                        if !files.as_deref().is_some_and(|s| v.open_spelled(s, &path, own, cx)) {
+                            v.link_refused = Some(url);
+                        }
+                    }
+                }
                 cx.notify();
             });
         });
@@ -2109,6 +2169,25 @@ impl AppView {
             let planned = made.await;
             drop(turn);
             let landed = rows.upgrade().is_some_and(|rows| rows.borrow_mut().landed(id, seq, planned));
+            if landed | turns.wanted() {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    /// A row's links read off the frame ([`crate::filelinks::Job`]), with
+    /// its turn: the pane's, once landed, drawn again.
+    fn links_off(&self, job: crate::filelinks::Job, turn: render_policy::Turn, cx: &mut Context<Self>) {
+        let links = Rc::downgrade(&self.panes.cur.links);
+        let turns = self.md_turns.clone();
+        #[cfg(test)]
+        crate::wakes::note(|| format!("links of {} off the frame", job.id));
+        let made = cx.background_spawn(async move { job.run() });
+        cx.spawn(async move |this, cx| {
+            let done = made.await;
+            drop(turn);
+            let landed = links.upgrade().is_some_and(|l| l.borrow_mut().landed(done));
             if landed | turns.wanted() {
                 let _ = this.update(cx, |_, cx| cx.notify());
             }

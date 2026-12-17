@@ -23,7 +23,10 @@
 //! - **Links** ([`Link::of`]): a handler always, so the kit never opens a
 //!   link itself (`App::open_url` takes any scheme). A primary click on
 //!   `http(s)` opens the browser (its tooltip the URL, its host in ASCII);
-//!   any other scheme is not opened: a line says so, with Copy link (D12).
+//!   a path (a relative link, or the desk's own [`crate::filelinks`] link)
+//!   opens its file tab if it is a key of the session's index (a middle
+//!   or Ctrl/Cmd click, a tab of its own); anything else is not opened: a
+//!   line says so, with Copy link (D12).
 //! - **Survival** ([`survive`]): the desk's own Markdown entry, headless,
 //!   for the release-profile corpus run (`--md-survival`,
 //!   `scripts/md-survival.py`).
@@ -216,6 +219,17 @@ impl Turns {
         t.free.set(t.free.get() - 1);
         t.peak.set(t.peak.get().max(t.cap - t.free.get()));
         Some(Turn(self.clone()))
+    }
+
+    /// A turn, if another is still free after it: what a row's links take
+    /// ([`crate::filelinks`]), never the last, so they never hold up a plan
+    /// or a view's parse. None: none, and one is wanted.
+    pub(crate) fn spare(&self) -> Option<Turn> {
+        if self.0.free.get() < 2 {
+            self.0.wanted.set(true);
+            return None;
+        }
+        self.take()
     }
 
     /// Whether a turn was wanted when none was free (asked once: a frame
@@ -939,6 +953,10 @@ impl AppView {
 pub(crate) enum Link {
     /// `http(s)`: the system browser, with this URL.
     Open(String),
+    /// A path, as spelled (a relative link, an absolute path, the desk's
+    /// own link to a code span's): its file tab if it is a key of the
+    /// session's index, else not opened (file-viewer DESIGN §5, §7.2).
+    File(String),
     /// A `#fragment`: nothing (the transcript has no anchors).
     Nothing,
     /// Anything else: not opened; a line says so, with Copy link.
@@ -946,22 +964,34 @@ pub(crate) enum Link {
 }
 
 impl Link {
-    /// What a click on `url` does. A relative link or a path opens a file
-    /// tab from P1; here, as any scheme but `http(s)`, it is not opened.
+    /// What a click on `url` does.
     pub(crate) fn of(url: &str) -> Link {
         let url = url.trim();
         if url.starts_with('#') {
             return Link::Nothing;
         }
+        if let Some(rest) = url.strip_prefix(crate::filelinks::SCHEME) {
+            return crate::filelinks::decode(rest).filter(|p| !p.is_empty()).map_or_else(|| Link::Refused(url.to_string()), Link::File);
+        }
         match url::Url::parse(url) {
             Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) => Link::Open(u.to_string()),
+            // A drive (`C:\x`, `c:/x`) is a path's, not a scheme.
+            Ok(u) if u.scheme().len() == 1 => Link::File(url.to_string()),
+            // No scheme: a relative link or a path, its escapes read.
+            Err(url::ParseError::RelativeUrlWithoutBase) if !url.is_empty() => {
+                Link::File(crate::filelinks::decode(url).unwrap_or_else(|| url.to_string()))
+            }
             _ => Link::Refused(url.to_string()),
         }
     }
 
     /// A link's tooltip: the URL, its host in ASCII (punycode), so a
-    /// look-alike host shows as what it is. Not a URL: as written.
+    /// look-alike host shows as what it is; a file's, its path. Not a URL:
+    /// as written.
     pub(crate) fn tooltip(url: &str) -> String {
+        if let Link::File(path) = Link::of(url) {
+            return crate::fileview::shown(&path);
+        }
         match url::Url::parse(url.trim()) {
             Ok(u) => u.to_string(),
             Err(_) => url.to_string(),
@@ -979,27 +1009,49 @@ pub(crate) fn primary(ev: &ClickEvent) -> bool {
     }
 }
 
+/// A link click the view's owner acts on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Clicked {
+    /// Not opened: a line says so, with Copy link.
+    Refused(String),
+    /// A path ([`Link::File`]): its file tab if it is a key, else refused
+    /// (`url`, as written). `own`: a middle or Ctrl/Cmd click.
+    File { url: String, path: String, own: bool },
+}
+
 /// A Markdown view as the desk draws it: [`extensions`], the image
-/// resolver, the link handler (a refused link handed to `refused`), the
-/// links' tooltip.
+/// resolver, the link handler (what its owner acts on handed to `on`),
+/// the links' tooltip.
 pub(crate) fn text_view(
     view: &Entity<TextViewState>,
     tagless: bool,
     pictures: &Arc<Pictures>,
-    refused: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    on: impl Fn(Clicked, &mut Window, &mut App) + Send + Sync + 'static,
 ) -> TextView {
     let pictures = pictures.clone();
     let view = TextView::new(view);
     let view = if tagless { view } else { view.markdown_extensions(extensions()) };
     view.image_source(move |uri| pictures.resolve(uri))
         .on_link_click(move |url, ev, window, cx| {
+            let link = Link::of(url);
+            if let Link::File(path) = link {
+                // A file's: as a tool row's path (§5), the left button in
+                // the file tab, the middle one or Ctrl/Cmd in its own.
+                let middle = ev.is_middle_click();
+                if !middle && !primary(ev) {
+                    return;
+                }
+                let own = middle || crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                on(Clicked::File { url: url.to_string(), path, own }, window, cx);
+                return;
+            }
             if !primary(ev) {
                 return;
             }
-            match Link::of(url) {
+            match link {
                 Link::Open(u) => cx.open_url(&u),
-                Link::Nothing => {}
-                Link::Refused(u) => refused(u, window, cx),
+                Link::Nothing | Link::File(_) => {}
+                Link::Refused(u) => on(Clicked::Refused(u), window, cx),
             }
         })
         .link_tooltip(|url, window, cx| crate::overlay::tip(Link::tooltip(url), window, cx))

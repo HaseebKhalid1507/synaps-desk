@@ -242,15 +242,34 @@ fn only_http_and_https_open() {
         "mailto:a@b.c",
         "data:text/html,<b>x</b>",
         "x-custom:thing",
-        "relative/path.md",
-        "./a.md",
-        "/abs/path",
+        "synaps-file:%zz",
+        "synaps-file:",
         "http://",
         "",
     ] {
         assert!(matches!(Link::of(u), Link::Refused(_)), "{u}: {:?}", Link::of(u));
     }
     assert_eq!(Link::of("#section"), Link::Nothing);
+}
+
+/// A path (a relative link, an absolute path, a drive's, the desk's own
+/// link to a code span) is a file's: opened only if it is a key of the
+/// session's index, which the click asks (file-viewer DESIGN §5, §7.2).
+#[test]
+fn a_path_is_a_files_link() {
+    for (u, path) in [
+        ("relative/path.md", "relative/path.md"),
+        ("./a.md", "./a.md"),
+        ("/abs/path", "/abs/path"),
+        (r"C:\x\a.rs", r"C:\x\a.rs"),
+        ("dir%20with%20space/a.md", "dir with space/a.md"),
+        ("synaps-file:src/a.rs%3A12", "src/a.rs:12"),
+        ("synaps-file:dir%20(x)/b.rs", "dir (x)/b.rs"),
+    ] {
+        assert_eq!(Link::of(u), Link::File(path.into()), "{u}");
+    }
+    assert_eq!(Link::tooltip("synaps-file:src/a.rs%3A12"), "src/a.rs:12");
+    assert_eq!(Link::tooltip("synaps-file:a%E2%80%AEb.rs"), "ab.rs", "its bidi marks dropped");
 }
 
 #[test]
