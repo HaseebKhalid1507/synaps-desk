@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use synaps_client::history::{Hashed, HistoryUpdate, first_generation, messages_hash};
+use synaps_client::history::{Hashed, HistoryUpdate, ImageBodies, ImagePlace, first_generation, messages_hash};
 use synaps_client::{AttachMode, Client, ClientOptions, CreateOptions, Cwd, Endpoint, Error, Event, Identity, Status};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixListener;
@@ -417,53 +417,58 @@ async fn the_reader_hands_over_what_it_hashed() {
     let held: Vec<Value> = frame["conversation"]["api_messages"].as_array().unwrap().clone();
     conn.send(frame).await;
     let hash = wait(&events, "attached", |e| match e {
-        Event::Attached { attached, .. } => Some(attached.hashed),
+        Event::Attached { attached, .. } => Some(attached.hashed.clone()),
         _ => None,
     })
     .await;
     assert_eq!(
         hash,
-        Some(Hashed { len: held.len(), onto: messages_hash(&[]), hash: messages_hash(&held), first: first_generation(&held) })
+        Some(Hashed {
+            len: held.len(),
+            onto: messages_hash(&[]),
+            hash: messages_hash(&held),
+            first: first_generation(&held),
+            images: ImageBodies::default()
+        })
     );
     assert!(hash.unwrap().first.is_some());
 
     // Append-shaped: its prefix's hash, then the whole history's.
     let mut grown = held.clone();
-    grown.push(json!({"content": "and 3+3?", "role": "user"}));
+    // With an image: its body read there too.
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}});
+    grown.push(json!({"content": [image, {"type": "text", "text": "and 3+3?"}], "role": "user"}));
     conn.event(10, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": grown}})).await;
     let up = wait(&events, "append", |e| match e {
-        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
         _ => None,
     })
     .await;
     assert!(matches!(up.0, HistoryUpdate::Append { .. }), "{:?}", up.0);
-    assert_eq!(up.1, Some(Hashed { len: grown.len(), onto: messages_hash(&held), hash: messages_hash(&grown), first: None }));
+    let images = ImageBodies::of(&grown[held.len()..], held.len());
+    let body = images.get(ImagePlace { message: held.len(), block: 0, part: None }, "aGVsbG8=").cloned();
+    assert_eq!(body.map(|b| (b.data, b.hash)), Some(("aGVsbG8=".into(), synaps_client::transcript::image_hash("aGVsbG8="))));
+    assert_eq!(up.1, Some(Hashed { len: grown.len(), onto: messages_hash(&held), hash: messages_hash(&grown), first: None, images }));
 
     // A rewrite: a replacement, fed onto nothing.
     let other = vec![json!({"content": "another", "role": "user"})];
     conn.event(11, json!({"ev": "stream", "event": {"kind": "session", "session": "message_history", "messages": other}})).await;
     let up = wait(&events, "replace", |e| match e {
-        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
         _ => None,
     })
     .await;
     assert_eq!(up.0, HistoryUpdate::Replace { messages: other.clone() });
-    assert_eq!(up.1, Some(Hashed { len: 1, onto: messages_hash(&[]), hash: messages_hash(&other), first: first_generation(&other) }));
+    assert_eq!(up.1, Some(Hashed::of(&other)));
 
     // /clear (an empty digest): the empty history's.
     conn.event(12, json!({"ev": "conversation", "digest": {"messages_len": 0, "messages_hash": messages_hash(&[])}})).await;
     let up = wait(&events, "clear", |e| match e {
-        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
         _ => None,
     })
     .await;
-    assert_eq!(
-        up,
-        (
-            HistoryUpdate::Replace { messages: vec![] },
-            Some(Hashed { len: 0, onto: messages_hash(&[]), hash: messages_hash(&[]), first: None })
-        )
-    );
+    assert_eq!(up, (HistoryUpdate::Replace { messages: vec![] }, Some(Hashed::of(&[]))));
 
     // A resync's: the history asked for, fed onto nothing.
     let resumed = vec![json!({"content": "What is 2+2?", "role": "user"})];
@@ -473,7 +478,7 @@ async fn the_reader_hands_over_what_it_hashed() {
     let id = q["id"].as_u64().unwrap();
     conn.event(14, json!({"ev": "query_result", "id": id, "value": resumed})).await;
     let up = wait(&events, "resync", |e| match e {
-        Event::History { update, hashed, .. } => Some((update.clone(), *hashed)),
+        Event::History { update, hashed, .. } => Some((update.clone(), hashed.clone())),
         _ => None,
     })
     .await;

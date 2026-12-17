@@ -2106,7 +2106,10 @@ impl Model {
                 let held = self.held_views(lid);
                 self.lives[lid].watch.hold(held);
                 self.lives[lid].watch.on_reconnect(std::time::Instant::now(), self.daemon.as_ref().map(|d| d.pid));
-                if let Err(e) = self.lives[lid].transcript.load_attached(&attached) {
+                // Its stats first: the transcript takes its rows' text out
+                // of its history.
+                self.lives[lid].stats.on_attached(&attached);
+                if let Err(e) = self.lives[lid].transcript.take_attached(&mut attached) {
                     self.lives[lid].last_error = Some(e.to_string());
                 }
                 // A card's answer out when the link dropped (or the tab was
@@ -2114,7 +2117,6 @@ impl Model {
                 let now = std::time::Instant::now();
                 self.memos.on(&attached.meta.id, cards_spec::memo::Event::Attached, now);
                 self.memos.observe(&attached.meta.id, &self.lives[lid].transcript, now);
-                self.lives[lid].stats.on_attached(&attached);
                 // Last: its documents' sources go to their jobs (R187-01).
                 self.open_files.attached(&mut attached);
                 effects.push(Effect::ListSessions);
@@ -2195,14 +2197,19 @@ impl Model {
                 }
             }
             Event::History { attach_seq, session_id, mut update, hashed, .. } if self.lives[lid].current(attach_seq) => {
-                // Its hash, the client's reader's (off the UI thread).
-                if self.lives[lid].transcript.apply_hashed(&update, hashed).is_err() {
-                    effects.push(Effect::Resync(attach_seq));
-                } else {
-                    self.lives[lid].stats.on_history(&update);
-                    if let Some(a) = self.lives[lid].active.as_ref() {
-                        self.memos.observe(&a.session_id, &self.lives[lid].transcript, std::time::Instant::now());
+                let l = &mut self.lives[lid];
+                if l.transcript.takes(&update) {
+                    // Its stats first: the transcript takes its rows' text
+                    // out of it. Its hash, the client's reader's (off the
+                    // UI thread).
+                    l.stats.on_history(&update);
+                    if l.transcript.take_hashed(&mut update, hashed).is_ok()
+                        && let Some(a) = l.active.as_ref()
+                    {
+                        self.memos.observe(&a.session_id, &l.transcript, std::time::Instant::now());
                     }
+                } else {
+                    effects.push(Effect::Resync(attach_seq));
                 }
                 // Last: its documents' sources go to their jobs (R187-01).
                 self.open_files.history(&session_id, &mut update);
