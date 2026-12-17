@@ -9,7 +9,7 @@ use synaps_client::history::HistoryUpdate;
 use synaps_client::protocol::{Attached, DaemonFrame, SessionEvent, decode_event, decode_frame};
 
 use super::*;
-use crate::tabs::{FileMode, FileTab};
+use crate::tabs::{FileMode, FileTab, Target};
 use crate::viewcache::ViewKey;
 use crate::wirefiles::{Carried, Kind, Stale, Status};
 
@@ -50,7 +50,15 @@ fn write_call(m: u32, id: &str, path: &str, content: &str) -> [Value; 2] {
 
 fn tab(o: &OpenFiles, session: &str, raw: &str) -> FileTab {
     let lineage = o.lineage(session).expect("folded");
-    FileTab { lineage, key: PathKey::new(CWD, raw), raw: raw.into(), mode: FileMode::Source, own: false, anchor: None, sel: None }
+    FileTab {
+        lineage,
+        target: Target::Path(PathKey::new(CWD, raw)),
+        raw: raw.into(),
+        mode: FileMode::Source,
+        own: false,
+        anchor: None,
+        sel: None,
+    }
 }
 
 fn text(o: &OpenFiles, v: &Version) -> String {
@@ -283,10 +291,10 @@ fn versions_are_kept_while_their_lineage_is_current() {
     o.attached(&attached("u", "c9", &write_call(3, "w9", "/w/a", "nine\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     let before = o.look(1, &t, true).version.unwrap().status;
-    assert_eq!(before, o.wire.view_key(&t.lineage, &t.key).newest().unwrap().status);
+    assert_eq!(before, o.wire.view_key(&t.lineage, t.path().unwrap()).newest().unwrap().status);
     o.listed(&HashSet::from(["s"]), &HashSet::new());
     let after = o.look(1, &t, true).version.unwrap().status;
-    assert_eq!(after, o.wire.view_key(&t.lineage, &t.key).newest().unwrap().status, "the wire's, found again");
+    assert_eq!(after, o.wire.view_key(&t.lineage, t.path().unwrap()).newest().unwrap().status, "the wire's, found again");
 }
 
 /// The generation a path's versions are found at only goes forward: a
@@ -412,7 +420,7 @@ fn a_session_unlisted_is_seen_at_once_by_the_others() {
     let status = |o: &mut OpenFiles| o.look(1, &tu, true).version.unwrap().status;
     let fresh = |o: &mut OpenFiles| {
         let l = o.lineage("u").unwrap();
-        o.wire.view_key(&l, &tu.key).newest().unwrap().status.clone()
+        o.wire.view_key(&l, tu.path().unwrap()).newest().unwrap().status.clone()
     };
     assert_eq!(status(&mut o), fresh(&mut o));
     o.listed(&HashSet::from(["u"]), &HashSet::new());
@@ -504,7 +512,7 @@ fn a_look_says_a_change_is_under_way_and_carries_the_paths_calls() {
     assert!(look.changing);
     assert_eq!(text(&o, look.version.as_ref().unwrap()), "one\n", "the content as it was");
     assert_eq!(look.walk.entries.len(), 2);
-    assert!(Arc::ptr_eq(&look.walk, &o.walk(&t.lineage, &t.key)), "found once");
+    assert!(Arc::ptr_eq(&look.walk, &o.walk(&t.lineage, t.path().unwrap())), "found once");
     o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(3));
     let look = o.look(1, &t, true);
     assert!(!look.changing);
@@ -716,4 +724,97 @@ fn a_key_is_a_path_the_wire_carried_a_call_of() {
     assert!(!o.is_key("s", "src/c.rs") && !o.is_key("nobody", "src/a.rs"));
     o.history("s", &HistoryUpdate::Replace { messages: Vec::new() });
     assert!(!o.is_key("s", "src/a.rs"), "its lineage's history replaced");
+}
+
+// ── documents (P2b) ───────────────────────────────────────────────────
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            out.push(if k <= c.len() { A[((v >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A user message with a text document (its title a path's spelling) and
+/// a PDF, sent at 14:00.
+fn attachments() -> Vec<Value> {
+    let pdf = b64(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n");
+    vec![json!({"role": "user", "_synaps_at": at(0), "content": [
+        {"type": "text", "text": "read these"},
+        {"type": "document", "title": "notes.txt", "source": {"type": "text", "media_type": "text/plain", "data": "one\ntwo\n"}},
+        {"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}},
+    ]})]
+}
+
+fn doc_tab(o: &OpenFiles, session: &str, block: u32) -> FileTab {
+    let lineage = o.lineage(session).expect("folded");
+    let h = attachments();
+    let c = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0).remove(block as usize);
+    FileTab { lineage, target: Target::Doc(c.key), raw: c.name().into(), mode: FileMode::Source, own: false, anchor: None, sel: None }
+}
+
+/// P2b: each document is held once, by its key: the round's history
+/// appended over what the attach folded, and the turn's replay, add
+/// nothing; the ledger holds its text once.
+#[test]
+fn a_document_is_held_once_across_the_attach_the_history_and_live() {
+    let mut o = OpenFiles::default();
+    let h = attachments();
+    o.attached(&attached("s", "c1", &h, &[json!({"kind": "llm", "llm": "response_start"})]));
+    let l = o.lineage("s").unwrap();
+    assert_eq!(o.wire.doc_count(&l), 2);
+    let used = o.wire.store.used();
+    assert_eq!(used, "one\ntwo\n".len(), "the text document's text, once; the PDF's bytes not kept");
+    // The round's history, over what's folded: nothing again.
+    let mut more = h.clone();
+    more.push(json!({"role": "assistant", "content": "done", "_synaps_at": at(1)}));
+    o.history("s", &HistoryUpdate::Append { base_len: 0, messages: more });
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"})), &at(2));
+    assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (2, used));
+    // A resync: the same lineage folded anew, the same documents.
+    o.history("s", &HistoryUpdate::Replace { messages: h });
+    let l = o.lineage("s").unwrap();
+    assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (2, used));
+}
+
+/// P2b: a document is never matched to a path: its title isn't a key,
+/// FILES lists none, and a path's tab never finds it.
+#[test]
+fn a_document_is_never_a_path() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &attachments(), &[]));
+    assert_eq!(o.wire.doc_count(&o.lineage("s").unwrap()), 2, "its documents are here");
+    assert!(!o.is_key("s", "notes.txt"));
+    assert!(!o.is_key("s", "/w/notes.txt"));
+    assert!(o.goto_files().is_empty());
+    let path = tab(&o, "s", "notes.txt");
+    let look = o.look(1, &path, true);
+    assert_eq!((look.version, look.doc), (None, None));
+}
+
+/// P2b: a text document's tab shows its text, `attachment · sent 14:00`;
+/// a PDF's has no version (never a text view), only the document.
+#[test]
+fn a_text_document_is_its_text_and_a_pdf_never_text() {
+    let mut o = OpenFiles::default();
+    o.attached(&attached("s", "c1", &attachments(), &[]));
+    let look = o.look(1, &doc_tab(&o, "s", 0), true);
+    let v = look.version.clone().expect("its text");
+    assert_eq!((v.kind, v.status.clone(), text(&o, &v)), (Kind::Document, Status::Latest, "one\ntwo\n".to_string()));
+    let clock = |a: &str| Some(a[11..16].to_string());
+    assert_eq!(crate::wirefiles::caption(&v, &clock), "attachment · sent 14:00");
+    assert_eq!(o.holds(), 1, "its tab holds its text");
+    let look = o.look(2, &doc_tab(&o, "s", 1), true);
+    assert_eq!(look.version, None);
+    let d = look.doc.expect("the document");
+    assert_eq!(
+        (d.chip.kind, d.chip.name(), d.text),
+        (synaps_client::transcript::docs::DocKind::Pdf, "spec.pdf", crate::wirefiles::Held::None)
+    );
+    assert_eq!(o.holds(), 1, "a PDF's tab holds nothing");
 }

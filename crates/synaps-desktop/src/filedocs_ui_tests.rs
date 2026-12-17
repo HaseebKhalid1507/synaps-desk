@@ -1,0 +1,189 @@
+//! Documents in the window (P2b, DESIGN §5, §3.4, §7.8): a chip for every
+//! document under its message or its call, as images sit; a click opens
+//! one in the file tab, Ctrl/Cmd or a middle click in a tab of its own; a
+//! text document shows its text, `attachment · sent 14:00`; a PDF gets
+//! the info card, never a text view.
+
+use gpui_kit::{
+    AnyWindowHandle, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext,
+};
+use serde_json::{Value, json};
+
+use super::answer_tests::attachment;
+use super::images_ui_tests::{bounds, open};
+use super::settle;
+use crate::app::AppView;
+use crate::demo::IMAGES;
+use crate::tabs::{Kind, Target};
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            out.push(if k <= c.len() { A[((v >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A user message with a text document and a PDF (sent 14:00), and a
+/// call whose result carries a text document.
+fn history() -> Vec<Value> {
+    let pdf = b64(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< >>\nendobj\n");
+    vec![
+        json!({"role": "user", "_synaps_at": "2026-12-12T14:00:00Z", "content": [
+            {"type": "text", "text": "read these"},
+            {"type": "document", "title": "notes.txt", "source": {"type": "text", "media_type": "text/plain", "data": "one\ntwo\nthree\n"}},
+            {"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}},
+        ]}),
+        json!({"role": "assistant", "_synaps_at": "2026-12-12T14:01:00Z", "content": [
+            {"type": "tool_use", "id": "toolu_doc", "name": "fetch_report", "input": {}},
+        ]}),
+        json!({"role": "user", "_synaps_at": "2026-12-12T14:01:00Z", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_doc", "content": [
+                {"type": "text", "text": "fetched"},
+                {"type": "document", "title": "report.txt", "source": {"type": "text", "media_type": "text/plain", "data": "all good\n"}},
+            ]},
+        ]}),
+    ]
+}
+
+type Window = (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_client::Event>);
+
+/// The images demo with [`history`] in place of its own.
+fn docs(cx: &mut TestAppContext) -> Window {
+    let (w, view, e) = open(cx, IMAGES, 2400.);
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: history() };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    (w, view, e)
+}
+
+/// The rows with chips: each row's id and its chips' names.
+fn chip_rows(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<(u64, Vec<String>)> {
+    view.read_with(cx, |v, _| {
+        v.model.lives[v.panes.cur.live]
+            .transcript
+            .items()
+            .iter()
+            .filter_map(|i| Some((i.id, i.docs.as_deref()?.iter().map(|c| c.name().to_string()).collect())))
+            .collect()
+    })
+}
+
+/// The session's tab on screen again.
+fn back(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Session && t.session.as_deref() == Some(IMAGES)).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str, button: MouseButton, modifiers: Modifiers) {
+    let position = bounds(cx, w, sel.into()).unwrap_or_else(|| panic!("{sel} drawn")).center();
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    vcx.simulate_event(MouseMoveEvent { position, pressed_button: None, modifiers });
+    vcx.simulate_event(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false });
+    vcx.simulate_event(MouseUpEvent { button, position, modifiers, click_count: 1 });
+    vcx.run_until_parked();
+    settle(cx, w, 8);
+}
+
+/// Every file tab: its name, whether it's a document's, and whether it's
+/// a tab of its own.
+fn tabs(cx: &mut TestAppContext, view: &Entity<AppView>) -> Vec<(String, bool, bool)> {
+    view.read_with(cx, |v, _| {
+        v.model
+            .tabs
+            .iter()
+            .filter_map(|t| t.file.as_ref())
+            .map(|f| (f.raw.to_string(), matches!(f.target, Target::Doc(_)), f.own))
+            .collect()
+    })
+}
+
+/// The tab on screen's caption words.
+fn says(cx: &mut TestAppContext, view: &Entity<AppView>) -> String {
+    view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().expect("a tab");
+        let f = t.file.expect("a file tab");
+        v.file_words(t.id, &f).says
+    })
+}
+
+#[gpui_kit::test]
+fn a_chip_for_every_document_under_its_message_and_its_call(cx: &mut TestAppContext) {
+    let (w, view, _e) = docs(cx);
+    let rows = chip_rows(cx, &view);
+    assert_eq!(rows.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), [vec!["notes.txt", "spec.pdf"], vec!["report.txt"]]);
+    for (id, names) in &rows {
+        for n in 0..names.len() {
+            assert!(bounds(cx, w, format!("doc-chip {id} {n}")).is_some(), "row {id}'s chip {n} drawn");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_chip_opens_its_document_and_ctrl_or_middle_a_tab_of_its_own(cx: &mut TestAppContext) {
+    let (w, view, _e) = docs(cx);
+    let user = chip_rows(cx, &view)[0].0;
+    let tool = chip_rows(cx, &view)[1].0;
+    // A click: the reusable file tab, its text.
+    press(cx, w, &format!("doc-chip {user} 0"), MouseButton::Left, Modifiers::none());
+    assert_eq!(tabs(cx, &view), [("notes.txt".to_string(), true, false)]);
+    assert!(says(cx, &view).starts_with("attachment · sent "), "{}", says(cx, &view));
+    assert!(bounds(cx, w, "file-line 1".into()).is_some(), "its text's first line");
+    assert!(bounds(cx, w, "doc-card".into()).is_none());
+    // A click on another: the same tab, now that one.
+    back(cx, w, &view);
+    press(cx, w, &format!("doc-chip {tool} 0"), MouseButton::Left, Modifiers::none());
+    assert_eq!(tabs(cx, &view), [("report.txt".to_string(), true, false)]);
+    // Ctrl/Cmd: a tab of its own.
+    back(cx, w, &view);
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    press(cx, w, &format!("doc-chip {user} 0"), MouseButton::Left, ctrl);
+    assert_eq!(tabs(cx, &view), [("report.txt".to_string(), true, false), ("notes.txt".to_string(), true, true)]);
+    // Middle: a tab of its own, as well.
+    back(cx, w, &view);
+    press(cx, w, &format!("doc-chip {user} 1"), MouseButton::Middle, Modifiers::none());
+    let t = tabs(cx, &view);
+    assert_eq!(t.len(), 3);
+    assert_eq!(t[2], ("spec.pdf".to_string(), true, true));
+}
+
+#[gpui_kit::test]
+fn a_pdf_gets_the_info_card_never_a_text_view(cx: &mut TestAppContext) {
+    let (w, view, _e) = docs(cx);
+    let user = chip_rows(cx, &view)[0].0;
+    press(cx, w, &format!("doc-chip {user} 1"), MouseButton::Left, Modifiers::none());
+    assert_eq!(tabs(cx, &view), [("spec.pdf".to_string(), true, false)]);
+    assert!(bounds(cx, w, "doc-card".into()).is_some(), "its info card");
+    assert!(bounds(cx, w, "doc-card why".into()).is_some());
+    assert!(bounds(cx, w, "file-line 1".into()).is_none(), "no text view");
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap());
+    assert!(bounds(cx, w, format!("file-rows {tab}")).is_none(), "no rows");
+    // Its words: its kind from its bytes, why no preview.
+    let (look, words) = view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().unwrap();
+        let f = t.file.unwrap();
+        let look = v.model.open_files.look(t.id, &f, true);
+        let words = v.file_words(t.id, &f);
+        (look, words)
+    });
+    assert_eq!(look.version, None, "no version: nothing for a text view");
+    assert!(words.body.is_none(), "no text to draw");
+    let d = look.doc.expect("the document");
+    assert_eq!(d.chip.kind, synaps_client::transcript::docs::DocKind::Pdf);
+    // Copy name: its name, never a path.
+    press(cx, w, "doc-copy-name", MouseButton::Left, Modifiers::none());
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("spec.pdf"));
+}

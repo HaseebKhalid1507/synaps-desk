@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use synaps_client::protocol::SessionMeta;
+use synaps_client::transcript::docs::DocKey;
 
 use crate::wirefiles::{Lineage, PathKey};
 
@@ -165,8 +166,17 @@ pub enum FileMode {
     Rendered,
 }
 
-/// What a file tab shows (DESIGN §6): a path of a session's history, by
-/// its lineage and key. It holds no content and no source, not even a
+/// What a file tab is of (DESIGN §6): a path of its lineage's index, or a
+/// document its history carried (P2b). A document is never matched to a
+/// path: its title is a name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Path(PathKey),
+    Doc(DocKey),
+}
+
+/// What a file tab shows (DESIGN §6): a path of a session's history, or a
+/// document of it, by its lineage and target. It holds no content and no source, not even a
 /// handle: its version is found on the wire when it is drawn (the
 /// window's [`crate::wirefiles::Wire`], [`crate::fileview`]), so tabs keep
 /// nothing past the ledger's caps (the [`ImageTab`] rule, Shady #155
@@ -174,8 +184,9 @@ pub enum FileMode {
 #[derive(Clone)]
 pub struct FileTab {
     pub lineage: Lineage,
-    pub key: PathKey,
-    /// As the call spelled it: the tab's name and the path it says.
+    pub target: Target,
+    /// As the call spelled it: the tab's name and the path it says. A
+    /// document's: its title (a name, never a path).
     pub raw: Arc<str>,
     pub mode: FileMode,
     /// Opened in a tab of its own (a middle or Ctrl/Cmd click): a left
@@ -189,15 +200,31 @@ pub struct FileTab {
 }
 
 impl FileTab {
-    /// The same file: its lineage and its path.
+    /// The same file: its lineage and its target.
     pub fn same(&self, o: &FileTab) -> bool {
-        (&self.lineage, &self.key) == (&o.lineage, &o.key)
+        (&self.lineage, &self.target) == (&o.lineage, &o.target)
+    }
+
+    /// Its path's key; a document's tab has none.
+    pub fn path(&self) -> Option<&PathKey> {
+        match &self.target {
+            Target::Path(k) => Some(k),
+            Target::Doc(_) => None,
+        }
+    }
+
+    /// Its document's key, if it's a document's tab.
+    pub fn doc(&self) -> Option<DocKey> {
+        match self.target {
+            Target::Doc(k) => Some(k),
+            Target::Path(_) => None,
+        }
     }
 }
 
 impl PartialEq for FileTab {
     fn eq(&self, o: &Self) -> bool {
-        (&self.lineage, &self.key, &self.raw, self.mode, self.own) == (&o.lineage, &o.key, &o.raw, o.mode, o.own)
+        (&self.lineage, &self.target, &self.raw, self.mode, self.own) == (&o.lineage, &o.target, &o.raw, o.mode, o.own)
     }
 }
 
@@ -205,7 +232,10 @@ impl Eq for FileTab {}
 
 impl std::fmt::Debug for FileTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FileTab({} {} {:?} own={})", self.lineage.session, self.key.as_str(), self.mode, self.own)
+        match &self.target {
+            Target::Path(k) => write!(f, "FileTab({} {} {:?} own={})", self.lineage.session, k.as_str(), self.mode, self.own),
+            Target::Doc(k) => write!(f, "FileTab({} doc {}#{} {:?} own={})", self.lineage.session, k.message, k.block, self.mode, self.own),
+        }
     }
 }
 
@@ -2616,7 +2646,15 @@ mod tests {
 
     fn file(session: &str, raw: &str, own: bool) -> FileTab {
         let lineage = Lineage { endpoint: "unix:/d.sock".into(), session: session.into(), history_gen: 0 };
-        FileTab { lineage, key: PathKey::new("/w", raw), raw: raw.into(), mode: FileMode::Source, own, anchor: None, sel: None }
+        FileTab {
+            lineage,
+            target: Target::Path(PathKey::new("/w", raw)),
+            raw: raw.into(),
+            mode: FileMode::Source,
+            own,
+            anchor: None,
+            sel: None,
+        }
     }
 
     fn files(t: &Tabs) -> Vec<(String, String, bool)> {

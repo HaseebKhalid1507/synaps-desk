@@ -30,8 +30,9 @@ use serde_json::Value;
 use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
 use synaps_client::transcript::ToolOutcome;
 use synaps_client::transcript::capture::{
-    self, Admission, Admit, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
+    self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
 };
+use synaps_client::transcript::docs::{DocChip, DocKey, DocKind};
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
 use crate::diff::{self, Hunk};
@@ -54,6 +55,10 @@ pub(crate) const FILE_PAYLOAD_MAX: usize = 8 << 20;
 /// Path keys one lineage's index holds; past it, it forgets them all and
 /// learns again (`images::NOTES_MAX` style).
 pub(crate) const PATHS_MAX: usize = 4096;
+/// Documents one lineage's index holds at most (P2b: attachments, tool
+/// results' documents; what each is, a text document's text in the
+/// ledger). Past it, the oldest goes (its chip then opens to [`EVICTED`]).
+pub(crate) const DOCS_MAX: usize = 1024;
 
 /// A read's text is lines (§3.4): a caption's tooltip says so.
 pub(crate) const LINES_NOT_BYTES: &str = "A read sends lines, not bytes: CRLF line endings and a missing final newline don't show.";
@@ -788,6 +793,18 @@ pub(crate) struct Files {
     forgot: u32,
     /// Folding a live event (its calls are heard live).
     live_now: bool,
+    /// Its history's documents (P2b), each once: never a path's.
+    docs: HashMap<DocKey, Doc>,
+}
+
+/// A document a lineage's history carried (§3.1 `DocId`, §3.4
+/// `Document`): what it is, and its text if it is text and was kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Doc {
+    pub(crate) chip: DocChip,
+    pub(crate) text: Held,
+    /// Its message's time.
+    pub(crate) at: Option<Arc<str>>,
 }
 
 impl Files {
@@ -802,6 +819,7 @@ impl Files {
             projections: HashMap::new(),
             forgot: 0,
             live_now: false,
+            docs: HashMap::new(),
         }
     }
 
@@ -1016,7 +1034,31 @@ impl Files {
                 c.res = Some(Res { outcome: r.outcome, ran: r.ran, live: r.live, view, text, said: r.said, binary: r.binary, at: r.at });
             }
             FileEvent::Dropped { call } => self.remove(&call, store),
+            FileEvent::Doc(d) => self.doc(d, store),
         }
+    }
+
+    /// A document the history carried: held once by its key (a message
+    /// folded again in this lineage is the same document), the oldest
+    /// let go past [`DOCS_MAX`].
+    fn doc(&mut self, d: DocCapture, store: &mut SourceStore) {
+        let text = Held::of(d.payload, store, &self.lineage);
+        let key = d.chip.key;
+        if let Some(old) = self.docs.insert(key, Doc { chip: d.chip, text, at: d.at }).and_then(|o| o.text.id()) {
+            store.drop_row(old);
+        }
+        while self.docs.len() > DOCS_MAX {
+            let Some(oldest) = self.docs.keys().min().copied() else { break };
+            if let Some(id) = self.docs.remove(&oldest).and_then(|o| o.text.id()) {
+                store.drop_row(id);
+            }
+        }
+    }
+
+    /// Documents held (tests).
+    #[cfg(test)]
+    pub(crate) fn doc_count(&self) -> usize {
+        self.docs.len()
     }
 
     fn insert(&mut self, key: Arc<str>, call: Call, store: &mut SourceStore) {
@@ -1093,6 +1135,9 @@ pub(crate) enum Kind {
     ReadSnapshot,
     WritePayload,
     EditProjection,
+    /// An attachment's or a tool result's text document (P2b): its bytes
+    /// as received.
+    Document,
 }
 
 /// How much of that source it is.
@@ -1983,6 +2028,24 @@ impl Wire {
         self.files.get(&lineage.session_key()).is_some_and(|f| f.lineage == *lineage && f.has(key))
     }
 
+    /// Document `key` of `lineage`'s history, if it's here and held: never
+    /// found by a path.
+    pub(crate) fn doc(&self, lineage: &Lineage, key: &DocKey) -> Option<Doc> {
+        let f = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage)?;
+        let mut d = f.docs.get(key)?.clone();
+        // What the ledger let go of is gone.
+        if d.text.id().is_some_and(|id| !self.store.contains(id)) {
+            d.text = Held::None;
+        }
+        Some(d)
+    }
+
+    /// Documents `lineage`'s index holds (tests).
+    #[cfg(test)]
+    pub(crate) fn doc_count(&self, lineage: &Lineage) -> usize {
+        self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map_or(0, Files::doc_count)
+    }
+
     /// History messages `lineage`'s index has folded, if it's here.
     pub(crate) fn folded(&self, lineage: &Lineage) -> Option<u64> {
         self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage).map(|f| f.fold.folded())
@@ -2108,6 +2171,36 @@ pub(crate) fn spans(l: &ReadLines) -> String {
         .join(", ")
 }
 
+/// A text document's version (§3.4 `Document`): complete as received,
+/// latest (nothing on the wire changes a document), its text if kept.
+/// `None` for any other kind: a PDF never reaches a text view.
+pub(crate) fn doc_version(d: &Doc) -> Option<Version> {
+    if d.chip.kind != DocKind::Text {
+        return None;
+    }
+    let (completeness, content) = match d.text {
+        Held::Kept(id) => (Completeness::Complete, Content::Kept(id)),
+        Held::Excerpt(id, _) => (Completeness::Excerpt, Content::Kept(id)),
+        Held::Refused(why, len) => (Completeness::Complete, Content::NotKept(why, len)),
+        Held::None if d.chip.len == 0 => (Completeness::Complete, Content::Empty),
+        Held::None => (Completeness::Complete, Content::Gone),
+    };
+    let k = d.chip.key;
+    Some(Version {
+        kind: Kind::Document,
+        completeness,
+        status: Status::Latest,
+        chain: vec![Arc::from(format!("doc@{}#{}:{:016x}", k.message, k.block, k.hash))],
+        at: d.at.clone(),
+        content,
+        lines: None,
+        len: d.chip.len,
+        confirmed: None,
+        seeds: false,
+        edit: None,
+    })
+}
+
 /// A version's caption (§3.4): what it is, never "current" or "on disk".
 pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -2137,11 +2230,18 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
             parts.push("reconstructed from tool inputs".into());
             parts.push("disk state unverified".into());
         }
+        // `attachment · sent 14:00`: its message's time.
+        Kind::Document => {
+            parts.push("attachment".into());
+            if let Some(t) = hhmm(v.at.as_ref(), clock) {
+                parts.push(format!("sent {t}"));
+            }
+        }
     }
     if v.completeness == Completeness::Excerpt {
         parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));
     }
-    if let Some(t) = hhmm(v.at.as_ref(), clock) {
+    if let Some(t) = hhmm(v.at.as_ref(), clock).filter(|_| v.kind != Kind::Document) {
         parts.push(t);
     }
     if let Some(t) = hhmm(v.confirmed.as_ref(), clock) {

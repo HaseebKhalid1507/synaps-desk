@@ -2352,6 +2352,8 @@ impl AppView {
                             .when(!row.text.is_empty(), |d| d.pt(px(crate::images::GAP)))
                             .child(self.render_images(s, id, max_w, true, &p, &m, cx))
                     }))
+                    // Its documents (attached), as chips under them (P2b).
+                    .children(row.docs.as_ref().map(|d| self.doc_chips(d, id, &p, &m, cx)))
                     .child(glyph::bar_at(bar, fx.draw(born, Duration::ZERO, motion::BASE)))
                     .into_any_element()
             }
@@ -3191,6 +3193,11 @@ impl AppView {
         let body = body.map(|b| revealed(b, reveal, sink).debug_selector(move || format!("reveal {id}")));
         // Its images (a read's), under its card's row, open or not.
         let images = row.images.as_ref().filter(|_| !think).map(|s| self.work_images(s, id, lay, m, p, cx));
+        // Its result's documents, as chips (P2b).
+        let docs = row.docs.as_ref().filter(|_| !think).map(|d| {
+            let g = crate::cards::Geo::of(m);
+            div().w_full().px(px(g.pad)).pb(px(g.pad)).child(self.doc_chips(d, id, p, m, cx))
+        });
         v_flex()
             .relative()
             .w_full()
@@ -3200,6 +3207,7 @@ impl AppView {
             .child(head)
             .children(body)
             .children(images)
+            .children(docs)
             .into_any_element()
     }
 

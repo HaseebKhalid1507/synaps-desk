@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::docs::{self, DocChip};
 use super::reads::{ReadRequest, ReadView, read_view};
 use super::{ToolOutcome, message_at, tool_outcome};
 use crate::protocol::LlmEvent;
@@ -97,13 +98,16 @@ pub enum Provenance {
     /// A `bash` or `powershell` command that touched a file (what Changes
     /// shows of it: its effect isn't on the wire).
     ShellCommand,
+    /// A text document's text: an attachment's, a tool result's
+    /// ([`super::docs`]).
+    Document,
 }
 
 impl Provenance {
     /// Text whose first part means something alone: an excerpt of it is
     /// kept rather than nothing. Edits and ops are all or nothing.
     pub fn excerpts(self) -> bool {
-        matches!(self, Provenance::ReadResult | Provenance::WriteContent | Provenance::ShellCommand)
+        matches!(self, Provenance::ReadResult | Provenance::WriteContent | Provenance::ShellCommand | Provenance::Document)
     }
 }
 
@@ -330,6 +334,20 @@ pub enum FileEvent<'a> {
     Dropped {
         call: Arc<str>,
     },
+    /// A document in a history message (an attachment, a tool result's):
+    /// each once, as its message is folded.
+    Doc(DocCapture),
+}
+
+/// A document the history carried ([`super::docs`]): what it is, and
+/// what was kept of it (a text document's text, admitted; nothing of any
+/// other).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocCapture {
+    pub chip: DocChip,
+    pub payload: Payload,
+    /// Its message's time (RFC 3339).
+    pub at: Option<Arc<str>>,
 }
 
 /// What kind of call a key is.
@@ -536,6 +554,12 @@ impl FileFold {
                 self.stamped.clone_from(&at);
             }
             let Some(blocks) = m.get("content").and_then(Value::as_array) else { continue };
+            // Its documents, each once: as its message is folded.
+            for (n, (b, call)) in docs::documents(blocks).into_iter().enumerate() {
+                let chip = docs::chip(b, step, n as u32, call);
+                let payload = docs::payload(b, &chip, admit);
+                out.push(FileEvent::Doc(DocCapture { chip, payload, at: at.clone() }));
+            }
             let mut place = 0u32;
             for b in blocks {
                 match b.get("type").and_then(Value::as_str) {
