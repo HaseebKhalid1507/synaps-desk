@@ -164,10 +164,6 @@ impl ImageBodies {
     pub fn get(&self, place: ImagePlace, data: &str) -> Option<&ImageBody> {
         self.0.as_ref()?.get(&place).filter(|b| b.is(data))
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
 }
 
 /// An `image` block's base64 data, if it has one.
@@ -551,6 +547,30 @@ mod tests {
         let before = generations_here();
         assert_eq!(first_generation(&m[1..]), Some(Generation::of(&m[1])));
         assert_eq!(generations_here() - before, 1);
+    }
+
+    /// An image's body is a block's when its length and its ends are the
+    /// block's data's: one that differs at either end, or in length, is
+    /// another's (a body that differs only inside, past both ends, isn't
+    /// told apart: the place and the mirror's hash say it's this one).
+    #[test]
+    fn an_image_body_is_the_data_it_was_read_from() {
+        let data: String = (0..200u8).map(|i| char::from(b'A' + i % 26)).collect();
+        let body = ImageBody { data: Arc::from(data.as_str()), hash: crate::transcript::image_hash(&data) };
+        assert!(body.is(&data));
+        let at = |k: usize| {
+            let mut d = data.clone().into_bytes();
+            d[k] = b'z';
+            String::from_utf8(d).unwrap()
+        };
+        assert!(!body.is(&at(0)), "its head");
+        assert!(!body.is(&at(IMAGE_ENDS - 1)));
+        assert!(!body.is(&at(199)), "its tail");
+        assert!(!body.is(&at(200 - IMAGE_ENDS)));
+        assert!(body.is(&at(100)), "inside: not compared");
+        assert!(!body.is(&data[..199]) && !body.is(&format!("{data}A")), "its length");
+        let short = ImageBody { data: Arc::from("aGk="), hash: 0 };
+        assert!(short.is("aGk=") && !short.is("aGl=") && !short.is("aGk"));
     }
 
     /// N1: under distrust no history is append-shaped: a same-length or a

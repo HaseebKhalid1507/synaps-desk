@@ -1386,8 +1386,14 @@ fn a_compaction_summary_is_drawn_as_nothing() {
 fn a_handover_the_mirror_refuses_is_refused_whole() {
     use serde_json::json;
     let image = |data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+    // A prompt's own image, and a read's (in its result's content).
+    let read = json!({"type": "tool_use", "id": "toolu_r", "name": "read", "input": {"path": "a.png"}});
+    let result =
+        json!({"type": "tool_result", "tool_use_id": "toolu_r", "content": [{"type": "text", "text": "an image"}, image("cmVzdWx0")]});
     let m = vec![
         json!({"role": "user", "content": [image("aGVsbG8="), {"type": "text", "text": "a"}]}),
+        json!({"role": "assistant", "content": [read]}),
+        json!({"role": "user", "content": [result]}),
         json!({"role": "assistant", "content": "b"}),
     ];
     let other = vec![json!({"role": "user", "content": [image("b3RoZXI="), {"type": "text", "text": "z"}]})];
@@ -1396,17 +1402,18 @@ fn a_handover_the_mirror_refuses_is_refused_whole() {
         Hashed { len: 3, first: theirs.first, images: theirs.images.clone(), ..good.clone() },
         Hashed { onto: 7, first: theirs.first, images: theirs.images.clone(), ..good.clone() },
     ];
-    let source = |t: &Transcript| match &t.items()[0].images.as_deref().expect("its image")[0].source {
+    let source_at = |t: &Transcript, row: usize| match &t.items()[row].images.as_deref().expect("its image")[0].source {
         ImageSource::Base64 { data, hash, .. } => (data.clone(), *hash),
         s => panic!("{s:?}"),
     };
+    let source = |t: &Transcript| source_at(t, 0);
     for h in bad.clone() {
         let mut t = Transcript::new();
         let (before, gens, bytes) = (hashed_here(), generations_here(), image_bytes_here());
         t.apply_hashed(&HistoryUpdate::Replace { messages: m.clone() }, Some(h.clone())).unwrap();
         assert!(hashed_here() > before, "{h:?}: hashed here");
         assert_eq!(generations_here() - gens, 1, "{h:?}: its first's generation too");
-        assert_eq!(image_bytes_here() - bytes, 8, "{h:?}: and its image");
+        assert_eq!(image_bytes_here() - bytes, 16, "{h:?}: and its images");
         assert_eq!(source(&t), (Arc::from("aGVsbG8="), synaps_client::transcript::image_hash("aGVsbG8=")));
     }
     // Taken: none of it worked out here; the image's body is the reader's.
@@ -1417,18 +1424,21 @@ fn a_handover_the_mirror_refuses_is_refused_whole() {
     let (data, hash) = source(&t);
     let given = good.images.get(synaps_client::history::ImagePlace { message: 0, block: 0, part: None }, "aGVsbG8=").unwrap();
     assert!(Arc::ptr_eq(&data, &given.data) && hash == given.hash, "shared, not copied");
+    let (data, hash) = source_at(&t, 1);
+    let given = good.images.get(synaps_client::history::ImagePlace { message: 2, block: 0, part: Some(1) }, "cmVzdWx0").unwrap();
+    assert!(Arc::ptr_eq(&data, &given.data) && hash == given.hash, "the read's too");
     // Taken, but a body that is another image's (another place's, or of
     // another history): that image's worked out here.
     let mut t = Transcript::new();
     let bytes = image_bytes_here();
     t.apply_hashed(&HistoryUpdate::Replace { messages: m.clone() }, Some(Hashed { images: theirs.images.clone(), ..good.clone() }))
         .unwrap();
-    assert_eq!(image_bytes_here() - bytes, 8);
+    assert_eq!(image_bytes_here() - bytes, 16);
     assert_eq!(source(&t).1, synaps_client::transcript::image_hash("aGVsbG8="));
     let mut t = Transcript::new();
     t.apply_hashed(&HistoryUpdate::Replace { messages: m.clone() }, Some(Hashed { images: ImageBodies::of(&m, 1), ..good.clone() }))
         .unwrap();
-    assert_eq!(image_bytes_here() - bytes, 16, "another place's");
+    assert_eq!(image_bytes_here() - bytes, 32, "another place's");
 
     // An attach's, refused: the same.
     let mut a = attached("attached_history.json");
@@ -1515,4 +1525,30 @@ fn a_history_taken_is_folded_as_one_read_its_text_moved() {
     assert!(!took.takes(&kept));
     assert!(matches!(took.take_hashed(&mut kept, None), Err(TranscriptError::OutOfSync { .. })));
     assert_eq!(kept, stale);
+}
+
+/// Text blocks since a message's last other row are its row's text,
+/// joined with a blank line where the text before left any: the same
+/// read or taken (one block lends its string; more are joined).
+#[test]
+fn text_blocks_join_as_before_read_or_taken() {
+    use serde_json::json;
+    let text = |t: &str| json!({"type": "text", "text": t});
+    let cases = [
+        (vec![text("a"), text("b")], "a\n\nb"),
+        (vec![text(""), text("x")], "x"),
+        (vec![text("x"), text("")], "x\n\n"),
+        (vec![text("  ")], ""),
+        (vec![text("one")], "one"),
+    ];
+    for (blocks, want) in cases {
+        let m = vec![json!({"role": "assistant", "content": blocks})];
+        let mut read = Transcript::new();
+        read.apply_hashed(&HistoryUpdate::Replace { messages: m.clone() }, None).unwrap();
+        let mut took = Transcript::new();
+        took.take_hashed(&mut HistoryUpdate::Replace { messages: m.clone() }, None).unwrap();
+        let rows = |t: &Transcript| t.items().iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        let want: Vec<String> = if want.is_empty() { vec![] } else { vec![want.to_string()] };
+        assert_eq!((rows(&read), rows(&took)), (want.clone(), want), "{m:?}");
+    }
 }
