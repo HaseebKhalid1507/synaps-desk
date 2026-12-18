@@ -520,18 +520,30 @@ impl SourceStore {
     /// room in both. Refused, nothing is evicted. What it allows is
     /// reserved, for [`SourceStore::hold_output`].
     pub(crate) fn admit_output(&mut self, need: usize) -> bool {
+        self.admit_output_after(need, None)
+    }
+
+    /// [`SourceStore::admit_output`], `first` (an evictable output: its
+    /// lineage's oldest entry, past `OUTPUTS_MAX`) evicted before any
+    /// other; refused, not even it.
+    fn admit_output_after(&mut self, need: usize, first: Option<SourceId>) -> bool {
         let mut evictable: Vec<(u64, SourceId, usize)> = self
             .sources
             .iter()
             .filter(|(_, s)| s.output && s.class(&self.shown_sessions).is_some())
-            .map(|(id, s)| (s.age, *id, s.bytes))
+            .map(|(id, s)| (if Some(*id) == first { 0 } else { s.age }, *id, s.bytes))
             .collect();
         evictable.sort_unstable();
+        if let Some(f) = first
+            && evictable.first().is_none_or(|e| e.1 != f)
+        {
+            return false;
+        }
         let fits = |outputs: usize, used: usize| outputs + need <= OUTPUT_BYTES && used + need <= self.budget;
         let (mut outputs, mut used) = (self.outputs, self.used());
         let mut plan = Vec::new();
         for (_, id, bytes) in evictable {
-            if fits(outputs, used) {
+            if fits(outputs, used) && (first.is_none() || !plan.is_empty()) {
                 break;
             }
             plan.push(id);
@@ -2509,6 +2521,7 @@ impl Wire {
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
         self.retained.append(lineage.retained_id(), at, messages.len(), proof);
         self.capture_history(lineage, at, messages);
+        self.sweep_outputs();
         self.drop_doc_inputs();
         self.queue_docs();
     }
@@ -2522,6 +2535,7 @@ impl Wire {
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
         f.sweep(&mut self.store);
         self.retained_fold(lineage, messages, proof);
+        self.sweep_outputs();
         self.drop_doc_inputs();
         self.queue_docs();
     }
@@ -2591,7 +2605,10 @@ impl Wire {
         let framing = framing::parse(text, lane);
         let kept = desk_cut(text);
         let need = kept + ENTRY_COST;
-        let admitted = self.room_for_entry(id, call) && self.store.admit_output(need);
+        let admitted = match self.cap_victim(id, call) {
+            Ok(first) => self.store.admit_output_after(need, first),
+            Err(()) => false,
+        };
         if !admitted {
             self.churn.refused += 1;
             self.retained.settle(id, call, form, false);
@@ -2610,25 +2627,15 @@ impl Wire {
         self.sweep_outputs();
     }
 
-    /// Room for another entry in lineage `id` (`OUTPUTS_MAX`): its oldest
-    /// evictable entry goes; `false`, none is evictable. A call's own entry
-    /// (an upgrade) needs none.
-    fn room_for_entry(&mut self, id: LineageId, call: &str) -> bool {
-        let Some(entries) = self.outputs.get(&id) else { return true };
+    /// What another entry in lineage `id` costs past `OUTPUTS_MAX`: its
+    /// oldest evictable entry, evicted first if it's admitted; `Err`, none
+    /// is evictable (refused). A call's own entry (an upgrade) costs none.
+    fn cap_victim(&self, id: LineageId, call: &str) -> Result<Option<SourceId>, ()> {
+        let Some(entries) = self.outputs.get(&id) else { return Ok(None) };
         if entries.len() < OUTPUTS_MAX || entries.contains_key(call) {
-            return true;
+            return Ok(None);
         }
-        let oldest = entries
-            .iter()
-            .filter(|(_, o)| self.store.evictable(o.source))
-            .min_by_key(|(_, o)| o.source)
-            .map(|(c, o)| (c.clone(), o.source));
-        let Some((c, source)) = oldest else { return false };
-        self.store.evict(source);
-        self.outputs.get_mut(&id).expect("present").remove(&c);
-        self.retained.evicted(id, &c);
-        self.churn.evicted += 1;
-        true
+        entries.values().map(|o| o.source).filter(|&s| self.store.evictable(s)).min().map(Some).ok_or(())
     }
 
     /// Entries whose copies the ledger let go: evicted, never retried (T5).
@@ -2863,6 +2870,7 @@ impl Wire {
         if let SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id, result }) } = ev {
             self.live(lineage, tool_id, result, seq);
         }
+        self.sweep_outputs();
     }
 
     /// A live final `result` of `call`, with its envelope's `seq`.
@@ -2893,6 +2901,7 @@ impl Wire {
                 self.live(lineage, &tool_id, &result, Some(env.seq));
             }
         }
+        self.sweep_outputs();
         self.drop_doc_inputs();
         self.queue_docs();
     }

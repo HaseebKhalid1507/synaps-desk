@@ -231,3 +231,63 @@ fn another_conversation_starts_a_fresh_index_and_closes_the_old(cx: &mut TestApp
     assert_eq!((ix.folded(), ix.digest(), ix.frontier()), (h1.len(), Some(messages_hash(&h1)), Pos::end(&h1)));
     view.read_with(cx, |v, _| assert!(v.model.open_files.wire.retained.index(old).is_none(), "the old lineage's index closed"));
 }
+
+/// The window's retained outputs now.
+fn churn(cx: &mut TestAppContext, view: &Entity<AppView>) -> crate::wirefiles::Churn {
+    view.read_with(cx, |v, _| v.model.open_files.wire.churn)
+}
+
+fn outputs(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, usize) {
+    view.read_with(cx, |v, _| (v.model.open_files.wire.outputs.values().map(|e| e.len()).sum(), v.model.open_files.wire.store.outputs()))
+}
+
+/// Shady r4's gate 2, its capture half, through the real hooks: the
+/// attach captures its results once; a consumed history (an unchanged
+/// resync in an open turn, a same-life reconnect) admits, copies and
+/// evicts nothing; an extension and an append capture only what's new;
+/// a rewrite admits nothing, not even its new call; a live final is
+/// captured as Live. Nothing hashed on the UI thread.
+#[gpui_kit::test]
+fn the_hooks_capture_each_result_once(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let (seq, sid) = attachment(cx, &view);
+    let h0 = history(0..3);
+    assert_eq!(apply(cx, &view, vec![attached(seq, &sid, "conv-1", &h0, 7)]), 0);
+    let first = churn(cx, &view);
+    assert_eq!((first.admitted, first.refused, first.evicted), (3, 0, 0), "each eligible result once");
+    let held = outputs(cx, &view);
+    turn(cx, w, &view);
+    assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h0.clone() }, whole(&h0))]), 0);
+    assert_eq!(apply(cx, &view, vec![attached(seq, &sid, "conv-1", &h0, 7)]), 0);
+    assert_eq!((churn(cx, &view), outputs(cx, &view)), (first, held), "a consumed history changes nothing");
+    let h1 = history(0..5);
+    assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h1.clone() }, whole(&h1))]), 0);
+    assert_eq!(churn(cx, &view).admitted, 5, "the extension's two");
+    let more = history(5..6);
+    let event = update(seq, &sid, HistoryUpdate::Append { base_len: h1.len(), messages: more.clone() }, appended(&h1, &more));
+    assert_eq!(apply(cx, &view, vec![event]), 0);
+    assert_eq!(churn(cx, &view).admitted, 6, "the append's one");
+    let mut h3 = h1.clone();
+    h3.extend(more);
+    h3[0] = json!({"role": "user", "content": "a different first prompt"});
+    h3.extend(history(6..7));
+    assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h3.clone() }, whole(&h3))]), 0);
+    assert_eq!(churn(cx, &view).admitted, 6, "a rewrite admits nothing");
+    // A live final, through the session's events.
+    let id = "toolu_live";
+    heard(
+        cx,
+        w,
+        &view,
+        vec![
+            llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": id, "input": {"command": "x"}})),
+            llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "live line\n".repeat(800)})),
+        ],
+    );
+    assert_eq!(churn(cx, &view).admitted, 7);
+    let form = view.read_with(cx, |v, _| {
+        let l = v.model.open_files.lineage(&sid).unwrap();
+        v.model.open_files.wire.output(&l, id).map(|o| o.form)
+    });
+    assert_eq!(form, Some(synaps_client::retained::receipts::Form::Live));
+}
