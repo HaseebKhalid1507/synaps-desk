@@ -182,9 +182,14 @@ fn a_page_goes_to_the_viewports_top() {
         assert!(about(p.origin.1 + (t - GAP) * p.scale, 0.), "{p:?}");
         assert_eq!(c.current(p, room.port), 7);
     }
-    // The last page can't go to the top: the column's end stays at the bottom.
+    // In a pane taller than a page, the last page can't go to the top:
+    // the column's end stays at the bottom. (In this one it can: a page is
+    // taller than the pane.)
+    let tall = c.room((900., 2000.));
+    let p = placed(&tall, c.to_page(&tall, opened(&tall), 29));
+    assert!(about(p.origin.1 + c.size().1 * p.scale, 2000.), "{p:?}");
     let p = placed(&room, c.to_page(&room, opened(&room), 29));
-    assert!(about(p.origin.1 + c.size().1 * p.scale, 600.), "{p:?}");
+    assert!(about(p.origin.1 + (c.page(29).1 - GAP) * p.scale, 0.), "{p:?}");
     let none = c.to_page(&room, opened(&room), 99);
     assert!(near(placed(&room, none).origin.1, 0.), "no such page: the top");
 }
