@@ -2,6 +2,14 @@
 
 Commit hashes are this repository's (`synaps-desk`). PR numbers other than synaps-desk#N are those of the archived `synaps-desktop` repository this history was rewritten from.
 
+## Since 637995b
+
+Shady's synaps-desk#197 round-2 caveats, and R197-03's test. No daemon or protocol change; nothing new on the wire.
+
+- R197-04: the `Messages` query a turn's end sends (R197-01's) arms no other. Its reply, landing while the next turn runs, no longer makes that turn's end ask again, so rapid turns after one resync cost one extra fetch, not one per turn. A lag, a digest that disagrees or a `Client::resync` (one in flight or not) is fresh: the reply after it arms that turn's end once, as before; so does a swap's.
+- R197-05: a reply of the history folded already that a call an ended turn left forces to fold (R197-01's exception to rule 1) keeps every row the running turn made since the last fold as it was (its prompt, thinking, text and calls: same ids and revs, still streaming), not its calls alone; the live log hears them again as it heard them, each response's start where it was. A reply past that history still keeps the running turn's calls alone (rule 5).
+- Tests: `transcript::resync_tests` (`a_forced_fold_of_the_same_history_keeps_the_running_turns_rows`; R197-03's `a_reconnect_starts_past_an_old_connections_gap`) and `tests/fake_daemon.rs` (`a_turns_reconciliation_arms_no_other`).
+
 ## Since 0add823
 
 A history replaced while a turn runs (a resync), and the events the daemon drops for a connection, keep what a call has (Shady, synaps-desk#196 R196-02). No daemon or protocol change.

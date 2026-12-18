@@ -1961,7 +1961,10 @@ impl Transcript {
     /// 1. While this conversation's turn runs, the history folded already,
     ///    again, changes no row: every row after it is the open round's,
     ///    unless a call a turn that ended left is among them (no running
-    ///    turn's: rule 4 has it; Shady #197 R197-01).
+    ///    turn's: rule 4 has it; Shady #197 R197-01). Then it folds, and
+    ///    every row the running turn made since the last fold (its prompt,
+    ///    thinking, text and calls) is kept as it was, as rule 4 keeps a
+    ///    call: that history holds none of them (Shady #197 R197-05).
     /// 2. A call it holds with its result is the history's: that result
     ///    replaces what came live.
     /// 3. A call it holds without its result (the daemon sends none; an
@@ -1978,9 +1981,10 @@ impl Transcript {
     ///    of a turn a resync's reply landed in ([`crate::Client`]), whose
     ///    digest may agree with the reply already (a lag dropped a retried
     ///    response's reset and the checkpoint without its call).
-    /// 5. The open round's other live rows (text, thinking) are kept by 1;
-    ///    else the history's word stands (they come back with its
-    ///    checkpoint): nothing tells them from a round it holds.
+    /// 5. The open round's other live rows (a prompt, text, thinking) are
+    ///    kept by 1, the history folded already; a history past it has the
+    ///    word on them (they come back with their checkpoint): nothing
+    ///    tells them from a round it holds.
     ///
     /// None of it carries across a swapped conversation (a clear, a
     /// resume, a compaction): the history has the word.
@@ -1989,9 +1993,7 @@ impl Transcript {
         if open && again && !self.ended_calls() {
             return;
         }
-        // A response started since the last fold (each fold ends one).
-        let response = self.response_start.is_some();
-        let kept = if open { self.take_open_calls(&held_calls(messages.all())) } else { Vec::new() };
+        let (kept, response) = if open { self.take_open_rows(&held_calls(messages.all()), again) } else { (Vec::new(), None) };
         // This turn's notes (after the last fold) go at the end; after a
         // conversation swap they are the only ones that still apply.
         let live_from = self.history_end.min(self.items.len());
@@ -2014,7 +2016,7 @@ impl Transcript {
         if !swapped {
             self.carry_calls();
         }
-        self.keep_open_calls(kept, response);
+        self.keep_open_rows(kept, response);
         if !self.busy {
             self.settle();
         }
@@ -2025,10 +2027,22 @@ impl Transcript {
 
     /// [`Transcript::replace_history`]'s rule 4: the running turn's live
     /// calls (since the last fold) that `calls` doesn't hold, taken out
-    /// whole, in order.
-    fn take_open_calls(&mut self, calls: &HashSet<String>) -> Vec<Item> {
-        let (from, turn_from) = (self.history_end.min(self.items.len()), self.turn_from);
-        self.items.extract_if(from.., |it| it.id > turn_from && it.tool.as_ref().is_some_and(|t| !calls.contains(&t.tool_id))).collect()
+    /// whole, in order; with `all` (rule 1's fold of the history folded
+    /// already), every row it made since. And, a response started since
+    /// the last fold (each fold ends one), how many of them came before it.
+    fn take_open_rows(&mut self, calls: &HashSet<String>, all: bool) -> (Vec<Item>, Option<usize>) {
+        let (from, turn_from, start) = (self.history_end.min(self.items.len()), self.turn_from, self.response_start);
+        let (mut at, mut before) = (from, 0);
+        let kept = self
+            .items
+            .extract_if(from.., |it| {
+                let take = it.id > turn_from && !it.is_note() && it.tool.as_ref().map_or(all, |t| !calls.contains(&t.tool_id));
+                before += usize::from(take && start.is_some_and(|s| at < s));
+                at += 1;
+                take
+            })
+            .collect();
+        (kept, start.map(|_| before))
     }
 
     /// A live call (since the last fold) a turn that ended left: made
@@ -2061,26 +2075,42 @@ impl Transcript {
         }
     }
 
-    /// Rule 4, after the fold: the open round's calls `kept`, back as they
-    /// were after the history's rows (above the events not delivered yet),
-    /// its response's (`response`) if one was open; the live log hears them
-    /// again as it heard them, a round after the history.
-    fn keep_open_calls(&mut self, kept: Vec<Item>, response: bool) {
+    /// Rules 4 and 1, after the fold: the running turn's rows `kept`, back
+    /// as they were after the history's rows (above the events not
+    /// delivered yet), its open response from the `response`th of them on,
+    /// if one was open; the live log hears them again as it heard them, a
+    /// round after the history: a prompt, a response, its text and
+    /// thinking, its calls.
+    fn keep_open_rows(&mut self, kept: Vec<Item>, response: Option<usize>) {
         if kept.is_empty() {
             return;
         }
-        let from = self.live_end();
-        if response {
-            self.response_start = Some(from);
+        let (from, n) = (self.live_end(), kept.len());
+        if let Some(k) = response {
+            self.response_start = Some(from + k);
         }
-        self.live_log.response();
+        // A response heard since the last prompt.
+        let mut heard = false;
         // No call's row is at `from` or after (the fold's are all before
         // the events not delivered yet): no index moves.
-        for (at, it) in (from..).zip(kept) {
-            let (row, t) = (it.id, it.tool.clone().unwrap_or_default());
-            self.tools.insert(t.tool_id.clone(), at);
+        for (k, it) in kept.into_iter().enumerate() {
+            let (at, row, kind, t) = (from + k, it.id, it.kind, it.tool.clone());
             self.items.insert(at, it);
             self.mark(at);
+            if response == Some(k) || (!heard && kind != ItemKind::User) {
+                self.live_log.response();
+                heard = true;
+            }
+            let Some(t) = t else {
+                if kind == ItemKind::User {
+                    self.live_log.user(&self.blocks, &self.items[at].text, Some(row));
+                    heard = false;
+                } else {
+                    self.live_log.content(&self.blocks);
+                }
+                continue;
+            };
+            self.tools.insert(t.tool_id.clone(), at);
             self.live_log.started(&self.blocks, row, &t.tool_id, &t.name);
             if t.status != Some(ToolStatus::Streaming) {
                 let input = self.items[at].kept_input.take();
@@ -2090,6 +2120,10 @@ impl Transcript {
             if t.landed {
                 self.live_log.result(&self.blocks, &t.tool_id, &t.result);
             }
+        }
+        // An open response nothing came in yet.
+        if response == Some(n) {
+            self.live_log.response();
         }
     }
 

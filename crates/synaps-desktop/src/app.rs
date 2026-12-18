@@ -53,6 +53,10 @@ pub(crate) struct RowCache {
     /// What the well leaves out of its call's output: after its first
     /// [`RESULT_LINES`] lines, or where the client cut it ([`crate::plain::well`]).
     pub(crate) result_cut: Option<crate::plain::Cut>,
+    /// A lag's gap ([`synaps_client::transcript::ToolCall::gap`]): the
+    /// client wrote none of the call's output after the daemon dropped
+    /// events, until its result; its well says so ([`crate::turns::GAP_WORDS`]).
+    pub(crate) gap: bool,
     pub(crate) preview: Option<Arc<Preview>>,
     /// A file tool's committed counts (the ledger's: `None` until it
     /// succeeded), and as shown.
@@ -9642,6 +9646,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         arg: SharedString::default(),
         result: SharedString::default(),
         result_cut: None,
+        gap: false,
         preview: None,
         delta: None,
         counts: turns::Counts::default(),
@@ -9684,7 +9689,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
                 },
             };
             let (shown, cut) = crate::plain::well(&t.result, t.whole, RESULT_LINES);
-            (r.result, r.result_cut) = (shown.into(), cut);
+            (r.result, r.result_cut, r.gap) = (shown.into(), cut, t.gap);
             r.card = turns::Card::of(t, r.preview.as_deref(), &r.arg, input.as_ref());
             // A card's close (synaps-cards design §2.3): the card it
             // closed, by its question, not by an id.

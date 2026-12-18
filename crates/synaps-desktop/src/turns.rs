@@ -2997,7 +2997,8 @@ impl AppView {
             // No worker yet: when it comes, its spawn row's bar draws.
             self.fx.col(self.panes.cur.id).change(Tag::Block, id, 0, self.fx.col(self.panes.cur.id).birth(id));
         }
-        let has_body = if think { !row.text.is_empty() } else { row.preview.is_some() || !row.result.is_empty() };
+        // A gapped call with no output yet has a well too: its line alone.
+        let has_body = if think { !row.text.is_empty() } else { row.preview.is_some() || !row.result.is_empty() || row.gap };
         let open = has_body && self.is_open(item, row);
         let target = if think {
             div()
@@ -3603,6 +3604,12 @@ pub(crate) fn revealed(body: AnyElement, shown: Option<f32>, sink: std::rc::Rc<s
         })
 }
 
+/// A gapped call's line in its well ([`crate::app::RowCache::gap`]): the
+/// daemon dropped events for this connection while the call ran, and the
+/// client wrote none of its output after that until its result. "May": a
+/// dropped event need not have been its output.
+pub(crate) const GAP_WORDS: &str = "output after this point may be missing (connection lagged)";
+
 fn well(
     row: &RowCache,
     failed: bool,
@@ -3630,6 +3637,8 @@ fn well(
     let more_el = |t: SharedString| div().px(px(inset)).pt(px(2.)).font_family(fonts::SANS).text_px(m.meta).text_color(p.dim_o).child(t);
     let more = |n: usize| more_el(format!("{n} more lines").into());
     let left_out = |c: &crate::plain::Cut| more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}"));
+    // A lag's gap: the line under what the well holds, until its result.
+    let gap = |d: Div| d.when(row.gap, |d| d.child(more_el(GAP_WORDS.into()).debug_selector(move || format!("well-gap {id}"))));
     // Find's: the call's input, on top while it holds the current match.
     let col = col.children(find.input.take());
     match (&row.preview, &row.card.numbered) {
@@ -3656,7 +3665,7 @@ fn well(
                         ),
                 );
             }
-            col.child(lines.when(pv.more > 0, |d| d.child(more(pv.more))))
+            col.child(gap(lines.when(pv.more > 0, |d| d.child(more(pv.more)))))
         }
         (None, Some(numbered)) if !failed => {
             let mut lines = v_flex().py(px(pad));
@@ -3672,7 +3681,7 @@ fn well(
                 );
             }
             let cut = row.card.more.clone().map(|t| SharedString::from(t.trim_start_matches("… ").to_string()));
-            col.child(lines.children(cut.map(more_el)))
+            col.child(gap(lines.children(cut.map(more_el))))
         }
         _ if !streamed.is_empty() => {
             // Streaming (§8 #4): line by line, a new one's clip growing
@@ -3707,25 +3716,22 @@ fn well(
                     None => text.into_any_element(),
                 }
             });
-            col.child(
-                v_flex()
-                    .px(px(inset))
-                    .py(px(pad))
-                    .whitespace_normal()
-                    .text_color(if failed { p.err_o } else { p.res })
-                    .children(lines)
-                    .when_some(row.result_cut.as_ref(), |d, c| d.child(left_out(c))),
-            )
-        }
-        _ => col.child(
-            v_flex()
+            col.child(gap(v_flex()
                 .px(px(inset))
                 .py(px(pad))
                 .whitespace_normal()
                 .text_color(if failed { p.err_o } else { p.res })
-                .child(find.out(row.result.clone(), None))
-                .when_some(row.result_cut.as_ref(), |d, c| d.child(left_out(c))),
-        ),
+                .children(lines)
+                .when_some(row.result_cut.as_ref(), |d, c| d.child(left_out(c)))))
+        }
+        // A gapped call's with no output yet: its line alone.
+        _ => col.child(gap(v_flex()
+            .px(px(inset))
+            .py(px(pad))
+            .whitespace_normal()
+            .text_color(if failed { p.err_o } else { p.res })
+            .when(!row.result.is_empty(), |d| d.child(find.out(row.result.clone(), None)))
+            .when_some(row.result_cut.as_ref(), |d, c| d.child(left_out(c))))),
     }
 }
 
