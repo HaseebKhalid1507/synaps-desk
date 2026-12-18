@@ -201,7 +201,11 @@ fn a_lineages_receipts_grow_by_doubling_and_shrink_as_they_retire() {
     // the count, never below the floor.
     let ix = w.indexes.get_mut(&L).unwrap();
     let mut seen = Vec::new();
-    while ix.retire_one() {
+    // Bounded: a retirement that removes nothing must fail here, not hang.
+    for _ in 0..=RECEIPTS_MAX {
+        if !ix.retire_one() {
+            break;
+        }
         let (len, cap) = (ix.len(), ix.receipts.capacity());
         if [513, 512, 511, 256, 255, 9, 8, 0].contains(&len) {
             seen.push((len, cap));
@@ -420,9 +424,12 @@ fn a_replace_proves_its_prefix_or_rebases_and_admits_nothing() {
         let ix = d.w().indexes.get_mut(&L).unwrap();
         let i = ix.find(call_key(&call(1))).unwrap();
         ix.update(i, |r| r.flags &= !ENTRY);
-        while ix.receipt(&call(1)).is_some() {
-            assert!(ix.retire_one());
+        for _ in 0..12 {
+            if ix.receipt(&call(1)).is_some() {
+                assert!(ix.retire_one());
+            }
         }
+        assert!(ix.receipt(&call(1)).is_none());
     }
     d.w().total = d.w().indexes[&L].len();
     // Same length, unprovable: call 2 removed, retired call 1 at a later

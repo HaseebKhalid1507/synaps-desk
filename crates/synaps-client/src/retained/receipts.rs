@@ -171,8 +171,8 @@ pub enum Proof {
 }
 
 const NONE_MSG: u32 = u32::MAX;
-const CONFLICT: u8 = 1 << 0;
-const ENTRY: u8 = 1 << 1;
+const CONFLICT: u8 = 0b01;
+const ENTRY: u8 = 0b10;
 /// The fingerprint a form gets when it's first seen in a rebase.
 const REBASED_FP: u64 = 1;
 

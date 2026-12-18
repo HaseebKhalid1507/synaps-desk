@@ -32,12 +32,13 @@ fn the_ceiling_holds_31_finals_and_the_default_269() {
     let ceiling = l.len();
     // The default size, over two lineages (256 entries each).
     let mut l = OutputLedger::default();
+    // Bounded, so a ledger that never evicts fails here rather than hangs.
     let mut n = 0;
-    while let Admit::Admitted { evicted, .. } = l.admit(n % 2, DEFAULT, usize::MAX) {
-        if !evicted.is_empty() {
-            break;
+    for _ in 0..1_000 {
+        match l.admit(n % 2, DEFAULT, usize::MAX) {
+            Admit::Admitted { evicted, .. } if evicted.is_empty() => n += 1,
+            _ => break,
         }
-        n += 1;
     }
     assert_eq!(n, 269);
     eprintln!("measured: {ceiling} ceiling finals ({CEILING} B), {n} default finals ({DEFAULT} B) in {OUTPUT_BYTES} B");
@@ -74,12 +75,13 @@ fn an_output_evicts_only_outputs_oldest_first_and_never_what_is_held() {
     let size = OUTPUT_BYTES / 4 - ENTRY_COST;
     let size = size.min(OUTPUT_PAYLOAD_MAX);
     let mut t = Vec::new();
-    while let Admit::Admitted { token, evicted } = l.admit(1, size, usize::MAX) {
-        if !evicted.is_empty() {
-            break;
+    for _ in 0..100 {
+        match l.admit(1, size, usize::MAX) {
+            Admit::Admitted { token, evicted } if evicted.is_empty() => t.push(token),
+            _ => break,
         }
-        t.push(token);
     }
+    assert_eq!(t.len(), 7);
     // 0 on screen, 1 borrowed, 2 in a tab with its row, 3 in a tab
     // without it (an orphan tab: evictable, as a file's is).
     l.hold(t[1], Hold::Shown);
