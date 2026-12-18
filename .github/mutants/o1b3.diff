@@ -1,0 +1,531 @@
+diff --git a/crates/synaps-desktop/src/app.rs b/crates/synaps-desktop/src/app.rs
+index 88a2e801..2f8b6ee1 100644
+--- a/crates/synaps-desktop/src/app.rs
++++ b/crates/synaps-desktop/src/app.rs
+@@ -83,6 +83,11 @@ pub(crate) struct RowCache {
+     /// A file tool's first path, as its call spelled it, and the line a
+     /// read started at: its target opens it ([`crate::fileview`]).
+     pub(crate) file: Option<(Arc<str>, Option<u64>)>,
++    /// A landed call whose well is cut (`retained-output.md` §8): its id
++    /// (its retained output's key), its tab's title (its label, never a
++    /// path), and whether its row holds all of it (a small final, copied
++    /// on a click: T9). A running call's has none.
++    pub(crate) retained: Option<(Arc<str>, Arc<str>, bool)>,
+ }
+ 
+ impl RowCache {
+@@ -94,6 +99,7 @@ impl RowCache {
+             + self.head.as_ref().map_or(0, |h| h.0.len())
+             + self.arg.len()
+             + self.result.len()
++            + self.retained.as_ref().map_or(0, |(c, l, _)| c.len() + l.len())
+             + self.card.bytes()
+             + self.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
+     }
+@@ -9659,6 +9665,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
+         images: None,
+         docs: item.docs.clone(),
+         file: None,
++        retained: None,
+     };
+     r.retime(item);
+     match item.kind {
+@@ -9691,6 +9698,12 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
+             };
+             let (shown, cut) = crate::plain::well(&t.result, t.whole, RESULT_LINES);
+             (r.result, r.result_cut, r.gap) = (shown.into(), cut, t.gap);
++            // Landed and cut: its Open retained output (§8), titled by its
++            // label (`cargo test (bash output)`), never a path.
++            r.retained = (t.landed && r.result_cut.is_some()).then(|| {
++                let label = format!("{} ({} output)", one_line(&r.arg, 60), t.name);
++                (Arc::from(t.tool_id.as_str()), Arc::from(label), t.whole.is_none())
++            });
+             r.card = turns::Card::of(t, r.preview.as_deref(), &r.arg, input.as_ref());
+             // A card's close (synaps-cards design §2.3): the card it
+             // closed, by its question, not by an id.
+diff --git a/crates/synaps-desktop/src/fileview.rs b/crates/synaps-desktop/src/fileview.rs
+index 4c44c17c..c0282d24 100644
+--- a/crates/synaps-desktop/src/fileview.rs
++++ b/crates/synaps-desktop/src/fileview.rs
+@@ -41,7 +41,7 @@ use crate::openfiles::{Look, Now};
+ use crate::tabs::{FileMode, FileTab, Kind, Target};
+ use crate::theme::{Metrics, Palette};
+ use crate::viewcache::{self, FileJob, Hl, Tones, ViewKey};
+-use crate::wirefiles::{self, Attempt, Content, Doc, FileView, Held, PathKey};
++use crate::wirefiles::{self, Attempt, Content, Doc, FileView, Held, OutputKey, PathKey};
+ use synaps_client::transcript::docs::{DocChip, DocKind, Unread};
+ 
+ /// What a tab whose lineage was replaced says (§3.6), with its time.
+@@ -567,6 +567,42 @@ impl AppView {
+         true
+     }
+ 
++    /// Row `id`'s call's retained output in the file tab
++    /// (`retained-output.md` §8, §9): by its call, never a path; a small
++    /// final's (its row holds all of it) copied first, on this click (T9).
++    /// A worker view's are O2's. `false`: no such row, or no index of its
++    /// session.
++    pub(crate) fn open_output(&mut self, id: u64, own: bool, cx: &mut Context<Self>) -> bool {
++        let live = &self.model.lives[self.panes.cur.live];
++        if live.watch.focus_key().is_some() {
++            return false;
++        }
++        let Some(session) = live.active.as_ref().map(|a| a.session_id.clone()) else { return false };
++        let Some(lineage) = self.model.open_files.lineage(&session) else { return false };
++        let Some((call, raw, small)) = self.panes.cur.rows.iter().find(|r| r.id_is(id)).and_then(|r| r.retained.clone()) else {
++            return false;
++        };
++        if small {
++            let items = self.model.lives[self.panes.cur.live].shown().items();
++            let Some(result) = items.iter().find(|i| i.id == id).and_then(|i| Some(i.tool.as_ref()?.result.clone())) else {
++                return false;
++            };
++            if !self.model.open_files.wire.open_row(&lineage, &call, &result) {
++                return false;
++            }
++            self.model.open_files.wire_gen += 1;
++        }
++        let label = shown(&raw);
++        let target = Target::Output(OutputKey { call });
++        let tab = FileTab { lineage, target, raw, mode: FileMode::Source, own, anchor: None, col: None, sel: None };
++        if self.model.tabs.open_file(tab, &label) {
++            self.model.rail_gen += 1;
++            self.reconcile(None);
++        }
++        cx.notify();
++        true
++    }
++
+     /// A row's documents as chips (P2b, §5): name, size and kind, under
+     /// its words as its images sit. A click opens one in the file tab,
+     /// Ctrl/Cmd or a middle click in a tab of its own.
+@@ -880,9 +916,9 @@ impl AppView {
+         let of = &mut self.model.open_files;
+         let text = of.wire.store.get(id)?.first()?.clone();
+         let key = ViewKey { source: id, raw };
+-        // A message's text: its long lines in parts (all of it readable,
+-        // R192-01). A file's: as §7.1 draws them.
+-        let parted = matches!(f.target, Target::Text(_));
++        // A message's text, a retained output: their long lines in parts
++        // (all of it readable, R192-01). A file's: as §7.1 draws them.
++        let parted = matches!(f.target, Target::Text(_) | Target::Output(_));
+         let estimate = if parted { Layout::estimate_parted(text.len()) } else { Layout::estimate(text.len()) };
+         let layout = of.views.layout(key, estimate, || match lines {
+             Some(l) => Layout::read(&text, l),
+@@ -1114,7 +1150,19 @@ impl AppView {
+             return self.changes_words(&look);
+         }
+         let shows = self.md_shows(tab, f, look.version.as_ref());
+-        let says = look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default();
++        // A retained output's: its own caption, or why it isn't kept
++        // (`retained-output.md` §6), from its entry and its receipt.
++        let (output, not_kept) = match &f.target {
++            Target::Output(k) if look.now == Now::Current => {
++                let (says, why) = self.model.open_files.wire.output_words(&f.lineage, &k.call);
++                (Some(says), why)
++            }
++            _ => (None, None),
++        };
++        let says = match output {
++            Some(says) => says,
++            None => look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default(),
++        };
+         // Its honest lines (§3.6): one banner each.
+         let mut lines: Vec<String> = Vec::new();
+         match (look.now, &look.version, &look.attempt) {
+@@ -1133,6 +1181,7 @@ impl AppView {
+                 }
+             }
+             (Now::Current, None, Some((_, a))) => lines.extend(wirefiles::attempt_line(a, &f.raw)),
++            (Now::Current, None, None) if not_kept.is_some() => lines.extend(not_kept.map(String::from)),
+             // A document or a message's text no longer held: never "not on
+             // the wire" (R192-04).
+             (Now::Current, None, None) if f.path().is_none() => lines.push(wirefiles::EVICTED.into()),
+diff --git a/crates/synaps-desktop/src/opener.rs b/crates/synaps-desktop/src/opener.rs
+index a9d7559f..afd42920 100644
+--- a/crates/synaps-desktop/src/opener.rs
++++ b/crates/synaps-desktop/src/opener.rs
+@@ -226,9 +226,10 @@ fn raster(bytes: &[u8]) -> Option<Type> {
+ }
+ 
+ /// Whether version `v`'s bytes are the file (complete, a write, a
+-/// projection or a document, kept; a message's text is no file).
++/// projection or a document, kept; a message's text or a retained output
++/// is no file: no external open, `retained-output.md` §9).
+ pub(crate) fn wire(v: &Version) -> Result<(), Refused> {
+-    if matches!(v.kind, Kind::ReadSnapshot | Kind::Message) || v.completeness != Completeness::Complete {
++    if matches!(v.kind, Kind::ReadSnapshot | Kind::Message | Kind::Output) || v.completeness != Completeness::Complete {
+         return Err(Refused::NotTheFile);
+     }
+     match v.content {
+diff --git a/crates/synaps-desktop/src/openfiles.rs b/crates/synaps-desktop/src/openfiles.rs
+index 731afeb6..73e916a3 100644
+--- a/crates/synaps-desktop/src/openfiles.rs
++++ b/crates/synaps-desktop/src/openfiles.rs
+@@ -376,6 +376,13 @@ impl OpenFiles {
+                     look.version = self.wire.text_version(&file.lineage, key);
+                     look.versions = usize::from(look.version.is_some());
+                 }
++                // A call's retained output (`retained-output.md` §9): its
++                // entry's copy, by its call, while it's kept; else none,
++                // and its tab says why.
++                Target::Output(key) => {
++                    look.version = self.wire.output_version(&file.lineage, key);
++                    look.versions = usize::from(look.version.is_some());
++                }
+             }
+         } else if now == Now::Replaced {
+             look.version = self.held.get(&tab).and_then(|h| h.version.clone());
+diff --git a/crates/synaps-desktop/src/tabs.rs b/crates/synaps-desktop/src/tabs.rs
+index 0070a40a..ce990686 100644
+--- a/crates/synaps-desktop/src/tabs.rs
++++ b/crates/synaps-desktop/src/tabs.rs
+@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
+ use synaps_client::protocol::SessionMeta;
+ use synaps_client::transcript::docs::DocKey;
+ 
+-use crate::wirefiles::{Lineage, PathKey, TextKey};
++use crate::wirefiles::{Lineage, OutputKey, PathKey, TextKey};
+ 
+ /// Tabs Ctrl+Shift+T can bring back (closed ones, newest last).
+ pub const CLOSED_MAX: usize = 10;
+@@ -167,14 +167,16 @@ pub enum FileMode {
+ }
+ 
+ /// What a file tab is of (DESIGN §6): a path of its lineage's index, a
+-/// document its history carried (P2b), or a message's text (a plain-text
+-/// row too long to draw whole, [`crate::plain`]). A document or a text is
++/// document its history carried (P2b), a message's text (a plain-text
++/// row too long to draw whole, [`crate::plain`]), or a call's retained
++/// output (`retained-output.md` §9). A document, a text or an output is
+ /// never matched to a path: its title is a name.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ pub enum Target {
+     Path(PathKey),
+     Doc(DocKey),
+     Text(TextKey),
++    Output(OutputKey),
+ }
+ 
+ /// What a file tab shows (DESIGN §6): a path of a session's history, or a
+@@ -216,7 +218,7 @@ impl FileTab {
+     pub fn path(&self) -> Option<&PathKey> {
+         match &self.target {
+             Target::Path(k) => Some(k),
+-            Target::Doc(_) | Target::Text(_) => None,
++            Target::Doc(_) | Target::Text(_) | Target::Output(_) => None,
+         }
+     }
+ 
+@@ -224,7 +226,7 @@ impl FileTab {
+     pub fn doc(&self) -> Option<DocKey> {
+         match self.target {
+             Target::Doc(k) => Some(k),
+-            Target::Path(_) | Target::Text(_) => None,
++            Target::Path(_) | Target::Text(_) | Target::Output(_) => None,
+         }
+     }
+ }
+@@ -243,6 +245,7 @@ impl std::fmt::Debug for FileTab {
+             Target::Path(k) => write!(f, "FileTab({} {} {:?} own={})", self.lineage.session, k.as_str(), self.mode, self.own),
+             Target::Doc(k) => write!(f, "FileTab({} doc {}#{} {:?} own={})", self.lineage.session, k.message, k.block, self.mode, self.own),
+             Target::Text(k) => write!(f, "FileTab({} text {}:{} {:?} own={})", self.lineage.session, k.row, k.len, self.mode, self.own),
++            Target::Output(k) => write!(f, "FileTab({} output {} {:?} own={})", self.lineage.session, k.call, self.mode, self.own),
+         }
+     }
+ }
+diff --git a/crates/synaps-desktop/src/turns.rs b/crates/synaps-desktop/src/turns.rs
+index 5a42dac5..e3a9b8b4 100644
+--- a/crates/synaps-desktop/src/turns.rs
++++ b/crates/synaps-desktop/src/turns.rs
+@@ -2257,6 +2257,41 @@ impl AppView {
+         v_flex().w_full().child(line).child(self.plain_text(id, row, p, m, cx)).into_any_element()
+     }
+ 
++    /// A landed call's cut well's Open retained output
++    /// (`retained-output.md` §8): beside what the well leaves out, in the
++    /// well's own face, the action's colour; its row's session attached and
++    /// its own (a worker view's outputs are O2's). A click opens its tab
++    /// ([`AppView::open_output`]), Ctrl/Cmd or a middle click its own tab.
++    fn output_open(&self, id: u64, row: &RowCache, p: &Palette, m: &Metrics, cx: &Context<Self>) -> Option<AnyElement> {
++        row.retained.as_ref()?;
++        let live = &self.model.lives[self.panes.cur.live];
++        if live.active.is_none() || live.watch.focus_key().is_some() {
++            return None;
++        }
++        let open = div()
++            .id(("retained-open", id))
++            .debug_selector(move || format!("retained-open {id}"))
++            .flex_none()
++            .pt(px(2.))
++            .font_family(fonts::SANS)
++            .text_px(m.meta)
++            .text_color(p.you)
++            .cursor_pointer()
++            .child("Open retained output")
++            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
++                cx.stop_propagation();
++                let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
++                this.open_output(id, own, cx);
++            }))
++            .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
++                if ev.is_middle_click() {
++                    cx.stop_propagation();
++                    this.open_output(id, true, cx);
++                }
++            }));
++        Some(open.into_any_element())
++    }
++
+     /// Row `id`'s text drawn as plain text (its Markdown's while pending or
+     /// refused, a row of the plain rows mode, thinking), find's matches
+     /// lit: whole, or its head ([`crate::plain`]) and a line saying what's
+@@ -3243,7 +3278,8 @@ impl AppView {
+                     .into_any_element()
+             } else {
+                 let failed = matches!(st, Some(ToolStatus::Failed | ToolStatus::Denied));
+-                well(row, failed, id, &streamed, p, m, self.find_well(id, item, p, m)).into_any_element()
++                let open = self.output_open(id, row, p, m, cx);
++                well(row, failed, id, &streamed, p, m, self.find_well(id, item, p, m), open).into_any_element()
+             }
+         });
+         let body = body.map(|b| revealed(b, reveal, sink).debug_selector(move || format!("reveal {id}")));
+@@ -3611,6 +3647,7 @@ pub(crate) fn revealed(body: AnyElement, shown: Option<f32>, sink: std::rc::Rc<s
+ /// dropped event need not have been its output.
+ pub(crate) const GAP_WORDS: &str = "output after this point may be missing (connection lagged)";
+ 
++#[allow(clippy::too_many_arguments)]
+ fn well(
+     row: &RowCache,
+     failed: bool,
+@@ -3619,6 +3656,7 @@ fn well(
+     p: &Palette,
+     m: &Metrics,
+     mut find: crate::find_view::WellMarks<'_>,
++    mut open: Option<AnyElement>,
+ ) -> Div {
+     let g = crate::cards::Geo::of(m);
+     let inset = (10. * m.r).round();
+@@ -3637,7 +3675,16 @@ fn well(
+     let pad = (6. * m.r).round();
+     let more_el = |t: SharedString| div().px(px(inset)).pt(px(2.)).font_family(fonts::SANS).text_px(m.meta).text_color(p.dim_o).child(t);
+     let more = |n: usize| more_el(format!("{n} more lines").into());
+-    let left_out = |c: &crate::plain::Cut| more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}"));
++    // What's left out, and beside it a landed call's Open retained output
++    // (`retained-output.md` §8).
++    let mut left_out = |c: &crate::plain::Cut| {
++        h_flex()
++            .w_full()
++            .flex_wrap()
++            .items_start()
++            .child(more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}")))
++            .children(open.take())
++    };
+     // A lag's gap: the line under the output the well holds, until its
+     // result (a read's numbered lines too: its output, if they streamed;
+     // Shady #198 R198-03). Never under a diff: a preview is the call's
+diff --git a/crates/synaps-desktop/src/wirefiles.rs b/crates/synaps-desktop/src/wirefiles.rs
+index 5facc8f6..3cda8cd0 100644
+--- a/crates/synaps-desktop/src/wirefiles.rs
++++ b/crates/synaps-desktop/src/wirefiles.rs
+@@ -88,6 +88,24 @@ pub(crate) const NOT_KEPT_HISTORY: &str = "no longer in the session's history an
+ /// A read the strict parser didn't recognize (its raw text stays).
+ pub(crate) const UNRECOGNIZED: &str = "not a recognized file-line result";
+ 
++// A retained output's tab, its words (`retained-output.md` §6): only what's
++// known, never "complete" or "full output".
++/// Refused by the ledger: no room.
++pub(crate) const OUTPUT_REFUSED: &str = "not kept: no room among retained outputs";
++/// Evicted (never "open it again from its row": that captures nothing).
++pub(crate) const OUTPUT_EVICTED: &str = "no longer kept by this desk";
++/// First seen in a rebasing replace (T11).
++pub(crate) const OUTPUT_REBASED: &str = "not kept: it came with a rewritten history";
++/// A read's result that isn't a snapshot (§2: a read's Open is the file's).
++pub(crate) const OUTPUT_READ: &str = "not available here: a read's result opens as a file, and this one couldn't be read as one";
++/// No receipt says more: behind the frontier or a fence, declined, or
++/// never seen eligible. Nothing more is claimed.
++pub(crate) const OUTPUT_NOT_KEPT: &str = "not kept by this desk";
++/// History chosen, Live refused (T4).
++pub(crate) const OUTPUT_UPGRADE_REFUSED: &str = "the live representation wasn't kept: no room";
++/// Two different results for one call (T2).
++pub(crate) const OUTPUT_CONFLICT: &str = "the daemon sent two different results for this call; showing the first";
++
+ // ── identity ──────────────────────────────────────────────────────────
+ 
+ /// A session's history as one generation: `history_gen` moves when the
+@@ -1106,6 +1124,14 @@ impl TextKey {
+     }
+ }
+ 
++/// A call's retained output, as its tab names it (`retained-output.md`
++/// §9): its call's id, in the tab's lineage. Never a row id, never a path.
++/// (A worker view's, with its generation, is O2's.)
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct OutputKey {
++    pub(crate) call: Arc<str>,
++}
++
+ /// A message's text kept for its tab: what the ledger holds of it, its
+ /// message's time, and when it was kept.
+ #[derive(Clone, Debug)]
+@@ -1601,6 +1627,9 @@ pub(crate) enum Kind {
+     /// A message's text, as its row has it (a plain-text row's Open in
+     /// viewer): never a file's.
+     Message,
++    /// A call's retained output (`retained-output.md`): a bounded copy of
++    /// its final result as one lane delivered it. Never a file's.
++    Output,
+ }
+ 
+ /// How much of that source it is.
+@@ -2727,13 +2756,58 @@ impl Wire {
+         }
+     }
+ 
+-    /// `call`'s retained output in `lineage`, if it's kept (O1b-3's tab
+-    /// reads it; tests now).
+-    #[cfg(test)]
++    /// `call`'s retained output in `lineage`, if it's kept (its tab's).
+     pub(crate) fn output(&self, lineage: &Lineage, call: &str) -> Option<&Output> {
+         self.outputs.get(&lineage.retained_id())?.get(call).filter(|o| self.store.contains(o.source))
+     }
+ 
++    /// A retained output's tab's version (§9): its copy while it's kept,
++    /// else none (its tab says why: [`Wire::output_words`]). No file's:
++    /// no external open, no path.
++    pub(crate) fn output_version(&self, lineage: &Lineage, key: &OutputKey) -> Option<Version> {
++        let o = self.output(lineage, &key.call)?;
++        Some(Version {
++            kind: Kind::Output,
++            completeness: Completeness::Complete,
++            status: Status::Latest,
++            chain: vec![key.call.clone()],
++            at: None,
++            content: Content::Kept(o.source),
++            lines: None,
++            len: o.kept,
++            confirmed: None,
++            seeds: false,
++            edit: None,
++        })
++    }
++
++    /// What `call`'s retained output's tab says (§6): its caption while
++    /// it's kept, else why it isn't, from its receipt (O(1): no text read).
++    pub(crate) fn output_words(&self, lineage: &Lineage, call: &str) -> (String, Option<&'static str>) {
++        let r = self.retained.index(lineage.retained_id()).and_then(|ix| ix.receipt(call));
++        if let Some(o) = self.output(lineage, call) {
++            let upgrade = o.form == Form::History && r.is_some_and(|r| r.state(Form::Live) == receipts::State::Refused);
++            return (output_caption(o, r.is_some_and(receipts::Receipt::conflict), upgrade), None);
++        }
++        let files = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage);
++        let read = files.and_then(|f| f.calls.get(call)).is_some_and(Call::is_read);
++        (String::new(), Some(output_state(r, read)))
++    }
++
++    /// A small final opened by a click (T9, §8): its row holds all of it
++    /// (`result`), copied once as a `Row` form under output accounting,
++    /// unless the call has a retained form already (its tab shows that).
++    /// Refused, only another click tries again. `false`: no index of
++    /// `lineage`.
++    pub(crate) fn open_row(&mut self, lineage: &Lineage, call: &str, result: &str) -> bool {
++        let Some(f) = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return false };
++        let ok = call.len() <= CALL_ID_MAX && !f.calls.get(call).is_some_and(Call::is_read);
++        if self.output(lineage, call).is_none() {
++            self.capture(lineage, call, At::Row, ResultText::str(result), ok);
++        }
++        true
++    }
++
+     /// Whether a job's result for `(lineage, call)` at version `source`
+     /// lands (T7): only on that very version while it's `call`'s entry. A
+     /// version is never reused, so one replaced, evicted or of a closed
+@@ -3283,6 +3357,8 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
+         }
+         // `message text · 14:00`.
+         Kind::Message => parts.push("message text".into()),
++        // Its tab says its own ([`output_caption`]).
++        Kind::Output => parts.push("retained output".into()),
+     }
+     if v.completeness == Completeness::Excerpt {
+         parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));
+@@ -3296,6 +3372,79 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
+     parts.join(" · ")
+ }
+ 
++/// A retained output's caption (§6): its source, its extent as its
++/// framing says it, the command's own stop, this desk's cut, and what its
++/// receipt adds (the live representation refused beside History, T4; two
++/// results, T2). Parts joined by ` · `; exact counts where a cut is said.
++pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
++    use synaps_client::transcript::framing::{Extent, Scope};
++    let g = |n: usize| grouped(n as u64);
++    let mut parts: Vec<String> = vec![
++        match o.form {
++            Form::Live => "final result as the daemon reported it",
++            Form::History => "the model's copy",
++            Form::Row => "the call's whole result, as its row holds it",
++        }
++        .into(),
++    ];
++    match &o.framing.extent {
++        Extent::NoneRecognised => parts.push(size(o.received)),
++        Extent::Unknown => parts.push(format!("{} bytes retained · original extent unknown", g(o.kept))),
++        Extent::Cut(c) => parts.push(match c.scope {
++            Scope::AfterHook => format!("first {} of {} bytes", g(c.kept), g(c.of)),
++            Scope::HistoryCutInput => format!("first {} bytes · original extent unknown", g(c.kept)),
++            Scope::Preview => {
++                format!("first {} of {} bytes the daemon previewed · the output may have been longer", g(c.kept), g(c.of))
++            }
++            Scope::Journal => format!("first {} bytes of what the journal got", g(c.kept)),
++        }),
++        Extent::HeadTail(h) => {
++            parts.push(format!(
++                "head and tail · lines {}–{} of {} partly or wholly omitted · the daemon recorded a spill file; not read by this desk",
++                g(*h.omitted.start()),
++                g(*h.omitted.end()),
++                g(h.lines)
++            ));
++            if let Some(c) = h.spill_cap {
++                parts.push(format!("it recorded keeping the first {} bytes in it", g(c)));
++            }
++        }
++    }
++    if let Some(n) = o.framing.stopped {
++        parts.push(format!("the command was stopped at its output limit ({} bytes)", g(n)));
++    }
++    if o.kept < o.received {
++        parts.push(format!("this desk kept the first {} bytes", g(o.kept)));
++    }
++    if upgrade_refused {
++        parts.push(OUTPUT_UPGRADE_REFUSED.into());
++    }
++    if conflict {
++        parts.push(OUTPUT_CONFLICT.into());
++    }
++    parts.join(" · ")
++}
++
++/// Why a call's retained output isn't kept (§6), as its receipt `r` says:
++/// a read's never is one; evicted, refused, or first seen rebased; else
++/// nothing more is known.
++fn output_state(r: Option<&receipts::Receipt>, read: bool) -> &'static str {
++    use receipts::State;
++    if read {
++        return OUTPUT_READ;
++    }
++    let states = r.map(|r| [Form::Live, Form::History, Form::Row].map(|f| r.state(f))).unwrap_or([State::Unseen; 3]);
++    if states.contains(&State::Evicted) {
++        OUTPUT_EVICTED
++    } else if states.contains(&State::Refused) {
++        OUTPUT_REFUSED
++    } else if states.contains(&State::Rebased) {
++        OUTPUT_REBASED
++    } else {
++        OUTPUT_NOT_KEPT
++    }
++}
++
+ /// A stale version's line (§3.6), `None` when it is the latest.
+ pub(crate) fn stale_line(v: &Version, clock: Clock<'_>) -> Option<String> {
+     let Status::Stale(why) = &v.status else { return None };
