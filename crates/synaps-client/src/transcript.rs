@@ -334,7 +334,7 @@ pub fn tool_outcome_ends(head: &str, tail: &str, whole: bool, is_error: bool) ->
 /// before its first LF may go on from before it, so it's never one.
 fn last_lines(tail: &str, whole: bool) -> impl Iterator<Item = &str> {
     let t = tail.trim_end();
-    let t = if whole { Some(t) } else { t.find('\n').map(|i| &t[i + 1..]) };
+    let t = if whole { Some(t) } else { t.split_once('\n').map(|(_, rest)| rest) };
     t.into_iter().flat_map(|t| t.rsplit('\n'))
 }
 

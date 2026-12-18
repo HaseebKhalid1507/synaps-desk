@@ -3619,13 +3619,16 @@ fn an_outputs_card_says_what_is_known() {
         ]
     );
     // History: "g" open at a gap; "n" started after it; "q" short live
-    // (T3); "h" never heard live.
+    // (T3), and "r" as long as its row keeps, no longer; "h" never heard
+    // live.
     started(&mut wire, "g");
     started(&mut wire, "q");
+    started(&mut wire, "r");
     final_of(&mut wire, &l, "q", "short", Some(101));
+    final_of(&mut wire, &l, "r", &"r".repeat(PREVIEW_MAX), Some(102));
     wire.lagged(&l);
     started(&mut wire, "n");
-    let calls = ["g", "n", "q", "h"];
+    let calls = ["g", "n", "q", "r", "h"];
     let messages: Vec<Value> = calls.iter().flat_map(|c| [bash_call(c), bash_result(c, &long(2))]).collect();
     wire.history(&l, CWD, &messages);
     let said = |wire: &Wire, call: &str| {
@@ -3636,6 +3639,7 @@ fn an_outputs_card_says_what_is_known() {
     assert_eq!(said(&wire, "g"), Some(format!("{LIVE_UNAVAILABLE} · {LIVE_GAP}")));
     assert_eq!(said(&wire, "n"), Some(LIVE_UNAVAILABLE.into()), "started after the gap");
     assert_eq!(said(&wire, "q"), Some(LIVE_SHORT.into()));
+    assert_eq!(said(&wire, "r"), Some(LIVE_SHORT.into()), "its row's whole: short");
     assert_eq!(said(&wire, "h"), None, "never heard live: nothing claimed");
     assert_eq!(wire.heard.len(), 0, "each let go when its History came");
     // Refused beside its History (T4), cancelled with its output, cut by
@@ -3669,6 +3673,11 @@ fn an_outputs_card_says_what_is_known() {
             None
         )
     );
+    // Another cut than the history's: no history note.
+    let after_hook = Framing { extent: Extent::Cut(Cut { kept: 30_000, of: 1_204_113, scope: Scope::AfterHook }), stopped: None };
+    let facts = output_card(&Output { form: Form::Live, framing: after_hook, ..o.clone() }, None).facts;
+    assert!(facts.iter().all(|(k, _)| *k != "Note" && *k != "Live result"), "{facts:?}");
+    assert!(facts.contains(&("Extent", "first 30,000 of 1,204,113 bytes".to_string())));
     // A row's: nothing of a live result; failed, denied, stopped.
     for (of, words) in [(ToolOutcome::Failed, "failed"), (ToolOutcome::Denied, "denied"), (ToolOutcome::Unknown, "stopped at output limit")]
     {
@@ -3698,7 +3707,7 @@ fn the_heard_table_is_bounded() {
     assert_eq!(wire.heard.len(), HEARD_CALLS_MAX);
     let bytes = wire.heard.bytes();
     eprintln!("MEASURE heard: {bytes} B for {HEARD_CALLS_MAX} calls");
-    assert!(bytes <= 12 << 10, "{bytes}");
+    assert!(bytes <= 12 << 10 && bytes >= HEARD_CALLS_MAX * CALL_ID_MAX, "{bytes}");
     // The first went: its History says nothing of its live result.
     wire.lagged(&a);
     wire.history(&a, CWD, &[bash_call("first"), bash_result("first", &long(1))]);
