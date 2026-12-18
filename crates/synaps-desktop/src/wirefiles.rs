@@ -71,6 +71,12 @@ pub(crate) const DOCS_MAX: usize = 1024;
 /// ([`crate::work::FILE_WORK_BYTES`]); past either, a document isn't
 /// taken and says no room.
 pub(crate) const DOC_JOBS_MAX: usize = DOCS_MAX;
+/// Every wire PDF's base64 a window holds (`p3b-source.md` §2), its pinned
+/// ones included, inside [`FILE_SOURCE_BYTES`]: a ceiling, not a
+/// reservation. A PDF's admission evicts only PDFs.
+pub(crate) const PDF_SOURCE_BYTES: usize = 16 << 20;
+/// Charged beside a PDF's capacity: its `Arc`'s header, its record, its keys.
+pub(crate) const PDF_ENTRY_COST: usize = 1 << 10;
 /// Messages' texts one lineage keeps for tabs ([`Wire::keep_text`]: a
 /// plain-text row's Open in viewer) at most: past it, the one kept
 /// longest goes (its tab then says it's no longer kept). Their bytes are
@@ -273,11 +279,19 @@ impl SourceId {
     }
 }
 
-/// A retained source: its text (an edit's two strings are two parts) and
-/// who holds it, by class.
+/// What a source holds: text (an edit's two strings are two parts), or a
+/// wire PDF's base64 as the wire sent it (`p3b-source.md` §1), opaque to
+/// text and lent whole ([`SourceStore::lend_pdf`]).
+#[derive(Debug)]
+enum Body {
+    Text(Box<[Arc<str>]>),
+    Pdf(Arc<String>),
+}
+
+/// A retained source: its body and who holds it, by class.
 #[derive(Debug)]
 struct Source {
-    parts: Box<[Arc<str>]>,
+    body: Body,
     bytes: usize,
     owner: Lineage,
     /// A row holds it (a call's payload in a live or cached session).
@@ -296,11 +310,59 @@ struct Source {
     output: bool,
 }
 
+/// A job's hold on a wire PDF's base64 (`p3b-source.md` §5): the source's
+/// own allocation, shared, which pins it while the lend lives. Dropped on
+/// any thread, it lets go of the bytes first and then wakes its window's
+/// sweep ([`SourceStore::sweep`]): never blocking, a wake already pending
+/// is enough, and a window gone has no one to wake. Only
+/// [`SourceStore::lend_pdf`] makes one; it isn't cloned.
+#[derive(Debug)]
+pub(crate) struct Lend {
+    src: Option<Arc<String>>,
+    wake: async_channel::Sender<()>,
+}
+
+impl Lend {
+    /// The PDF's base64.
+    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
+    pub(crate) fn text(&self) -> &str {
+        self.src.as_deref().map_or("", String::as_str)
+    }
+}
+
+impl Drop for Lend {
+    fn drop(&mut self) {
+        drop(self.src.take());
+        let _ = self.wake.try_send(());
+    }
+}
+
 impl Source {
-    /// Its eviction class, lowest first; `None`: never evicted (on screen,
-    /// borrowed, or a row's payload open in a tab).
+    /// Never let go of while it is: on screen, borrowed by a text job, or a
+    /// PDF lent (a clone of its `Arc` alive anywhere). The one pin every
+    /// removal path tests ([`SourceStore::evict`] itself).
+    fn pinned(&self) -> bool {
+        self.shown > 0 || self.jobs > 0 || matches!(&self.body, Body::Pdf(b) if Arc::strong_count(b) > 1)
+    }
+
+    fn is_pdf(&self) -> bool {
+        matches!(self.body, Body::Pdf(_))
+    }
+
+    /// Its type's place in a file's admission (§3), lowest first: PDFs,
+    /// then retained outputs, then files.
+    fn rank(&self) -> u8 {
+        match self.body {
+            Body::Pdf(_) => 0,
+            Body::Text(_) if self.output => 1,
+            Body::Text(_) => 2,
+        }
+    }
+
+    /// Its eviction class, lowest first; `None`: never evicted (pinned, or
+    /// a row's payload open in a tab).
     fn class(&self, shown_sessions: &HashSet<(Arc<str>, Arc<str>)>) -> Option<u8> {
-        if self.shown > 0 || self.jobs > 0 {
+        if self.pinned() {
             return None;
         }
         match (self.rows, self.tabs > 0) {
@@ -343,6 +405,14 @@ pub(crate) struct SourceStore {
     /// (R203-03): whatever evicted it (an output's admission, a file's, a
     /// text's, a tab closed).
     output_evicted: bool,
+    /// Bytes held by PDFs (inside `held`), and their ceiling.
+    pdfs: usize,
+    pdf_budget: usize,
+    /// PDFs let go of since the window last asked ([`SourceStore::take_dead_pdfs`]).
+    dead_pdfs: Vec<SourceId>,
+    /// A lend's release wakes the window ([`Lend`]): one wake pending at most.
+    wake: async_channel::Sender<()>,
+    woken: async_channel::Receiver<()>,
     budget: usize,
     keep: usize,
     payload_max: usize,
@@ -357,6 +427,7 @@ impl Default for SourceStore {
 impl SourceStore {
     /// A ledger with these caps (the constants in a window; smaller in tests).
     pub(crate) fn with_caps(budget: usize, keep: usize, payload_max: usize) -> Self {
+        let (wake, woken) = async_channel::bounded(1);
         SourceStore {
             sources: HashMap::new(),
             held: 0,
@@ -367,6 +438,11 @@ impl SourceStore {
             peak: 0,
             outputs: 0,
             output_evicted: false,
+            pdfs: 0,
+            pdf_budget: PDF_SOURCE_BYTES,
+            dead_pdfs: Vec::new(),
+            wake,
+            woken,
             budget,
             keep,
             payload_max,
@@ -377,6 +453,30 @@ impl SourceStore {
     #[cfg(test)]
     pub(crate) fn set_payload_max(&mut self, n: usize) {
         self.payload_max = n;
+    }
+
+    /// Tests: its PDFs' cap.
+    #[cfg(test)]
+    pub(crate) fn set_pdf_max(&mut self, n: usize) {
+        self.pdf_budget = n;
+    }
+
+    /// Bytes held by PDFs (tests).
+    #[cfg(test)]
+    pub(crate) fn pdfs(&self) -> usize {
+        self.pdfs
+    }
+
+    /// Bytes held (tests): what `used` is past a fold's reservations.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+
+    /// Each source's bytes, summed (tests: what `held` must be).
+    #[cfg(test)]
+    pub(crate) fn summed(&self) -> usize {
+        self.sources.values().map(|s| s.bytes).sum()
     }
 
     /// Bytes held (reservations included).
@@ -428,9 +528,12 @@ impl SourceStore {
         self.sources.values().filter(|s| !s.rows).map(|s| s.bytes).sum()
     }
 
-    /// A source's text, while it is kept.
+    /// A source's text, while it is kept (a PDF has none).
     pub(crate) fn get(&self, id: SourceId) -> Option<&[Arc<str>]> {
-        self.sources.get(&id).map(|s| &*s.parts)
+        match &self.sources.get(&id)?.body {
+            Body::Text(parts) => Some(parts),
+            Body::Pdf(_) => None,
+        }
     }
 
     pub(crate) fn contains(&self, id: SourceId) -> bool {
@@ -496,28 +599,109 @@ impl SourceStore {
 
     /// The next source to let go of among those `among` allows: orphans
     /// not open; orphans open in background tabs; cached sessions' row
-    /// payloads not open; the shown sessions' not open. Oldest first in
-    /// each. Never what is on screen or borrowed.
+    /// payloads not open; the shown sessions' not open. Within each, PDFs,
+    /// then retained outputs, then files, oldest first. Never what is
+    /// pinned.
     fn victim(&self, among: impl Fn(&Source) -> bool) -> Option<SourceId> {
-        // Within each class, retained outputs go first (§7): the class
-        // comes first, so a file orphan goes before a shown session's
-        // unopened output.
+        // Within each class, PDFs and then retained outputs go first
+        // (`p3b-source.md` §3, retained output §7): the class comes first,
+        // so a file orphan goes before a shown session's unopened output.
         self.sources
             .iter()
             .filter(|(_, s)| among(s))
-            .filter_map(|(id, s)| Some(((s.class(&self.shown_sessions)?, !s.output, s.age), *id)))
+            .filter_map(|(id, s)| Some(((s.class(&self.shown_sessions)?, s.rank(), s.age), *id)))
             .min()
             .map(|(_, id)| id)
     }
 
+    /// The one place a source leaves the ledger: never a pinned one.
     fn evict(&mut self, id: SourceId) {
-        if let Some(s) = self.sources.remove(&id) {
-            self.held -= s.bytes;
-            if s.output {
-                self.outputs -= s.bytes;
-                self.output_evicted = true;
-            }
+        if self.sources.get(&id).is_none_or(Source::pinned) {
+            return;
         }
+        let Some(s) = self.sources.remove(&id) else { return };
+        self.held -= s.bytes;
+        if s.output {
+            self.outputs -= s.bytes;
+            self.output_evicted = true;
+        }
+        if s.is_pdf() {
+            self.pdfs -= s.bytes;
+            self.dead_pdfs.push(id);
+        }
+    }
+
+    /// A wire PDF's base64, taken from its message (`p3b-source.md` §4):
+    /// admitted by its capacity and [`PDF_ENTRY_COST`], within
+    /// [`PDF_SOURCE_BYTES`] and the whole ledger, making room by evicting
+    /// only PDFs, ones nothing pins, oldest first, and only when that makes
+    /// room in both; then held as that same allocation, nothing copied.
+    /// Refused, nothing is evicted and `src` is dropped here.
+    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
+    pub(crate) fn admit_pdf(&mut self, src: String, owner: &Lineage) -> Result<SourceId, Refused> {
+        let need = src.capacity() + PDF_ENTRY_COST;
+        let mut evictable: Vec<(u64, SourceId, usize)> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| s.is_pdf() && s.class(&self.shown_sessions).is_some())
+            .map(|(id, s)| (s.age, *id, s.bytes))
+            .collect();
+        evictable.sort_unstable();
+        let fits = |pdfs: usize, used: usize| pdfs + need <= self.pdf_budget && used + need <= self.budget;
+        let (mut pdfs, mut used) = (self.pdfs, self.used());
+        let mut plan = Vec::new();
+        for (_, id, bytes) in evictable {
+            if fits(pdfs, used) {
+                break;
+            }
+            plan.push(id);
+            (pdfs, used) = (pdfs - bytes, used - bytes);
+        }
+        if !fits(pdfs, used) {
+            return Err(Refused::NoRoom);
+        }
+        for id in plan {
+            self.evict(id);
+        }
+        self.reserved += need;
+        self.pdfs += need;
+        self.peak = self.peak.max(self.used());
+        Ok(self.hold_charged(Body::Pdf(Arc::new(src)), need, owner, false))
+    }
+
+    /// A job's lend of PDF `id`'s base64 ([`Lend`]): `None` if it isn't
+    /// kept, or isn't a PDF.
+    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
+    pub(crate) fn lend_pdf(&self, id: SourceId) -> Option<Lend> {
+        match &self.sources.get(&id)?.body {
+            Body::Pdf(src) => Some(Lend { src: Some(src.clone()), wake: self.wake.clone() }),
+            Body::Text(_) => None,
+        }
+    }
+
+    /// What a lend's release wakes (the window waits on it).
+    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
+    pub(crate) fn woken(&self) -> async_channel::Receiver<()> {
+        self.woken.clone()
+    }
+
+    /// A release's sweep (`p3b-source.md` §5): every source nothing holds
+    /// any more (no row, never opened, so no tab, and not pinned) goes,
+    /// then the orphans are trimmed.
+    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
+    pub(crate) fn sweep(&mut self) {
+        let free: Vec<SourceId> = self.sources.iter().filter(|(_, s)| !s.rows && !s.opened && !s.pinned()).map(|(id, _)| *id).collect();
+        for id in free {
+            self.evict(id);
+        }
+        self.trim_orphans();
+    }
+
+    /// The PDFs let go of since the last call, on any path: each one's
+    /// Gone is the window's to post (`p3b-source.md` §6).
+    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
+    pub(crate) fn take_dead_pdfs(&mut self) -> Vec<SourceId> {
+        std::mem::take(&mut self.dead_pdfs)
     }
 
     /// Bytes held by retained outputs, whatever holds them (tests).
@@ -592,7 +776,7 @@ impl SourceStore {
     /// A row's payload, admitted: held from now on, its reservation spent.
     pub(crate) fn hold(&mut self, parts: Vec<Arc<str>>, owner: &Lineage) -> SourceId {
         let bytes = parts.iter().map(|p| p.len()).sum();
-        self.hold_charged(parts, bytes, owner, false)
+        self.hold_charged(Body::Text(parts.into()), bytes, owner, false)
     }
 
     /// A retained output admitted ([`SourceStore::admit_output`]): its
@@ -600,27 +784,16 @@ impl SourceStore {
     /// reservation spent.
     pub(crate) fn hold_output(&mut self, text: Arc<str>, charged: usize, owner: &Lineage) -> SourceId {
         self.outputs += charged;
-        self.hold_charged(vec![text], charged, owner, true)
+        self.hold_charged(Body::Text(Box::new([text])), charged, owner, true)
     }
 
-    fn hold_charged(&mut self, parts: Vec<Arc<str>>, bytes: usize, owner: &Lineage, output: bool) -> SourceId {
+    fn hold_charged(&mut self, body: Body, bytes: usize, owner: &Lineage, output: bool) -> SourceId {
         let id = SourceId(self.next);
         self.next += 1;
         self.reserved = self.reserved.saturating_sub(bytes);
         self.held += bytes;
         self.peak = self.peak.max(self.used());
-        let source = Source {
-            parts: parts.into(),
-            bytes,
-            owner: owner.clone(),
-            rows: true,
-            tabs: 0,
-            shown: 0,
-            jobs: 0,
-            opened: false,
-            age: id.0,
-            output,
-        };
+        let source = Source { body, bytes, owner: owner.clone(), rows: true, tabs: 0, shown: 0, jobs: 0, opened: false, age: id.0, output };
         self.sources.insert(id, source);
         id
     }
@@ -636,7 +809,7 @@ impl SourceStore {
     pub(crate) fn drop_row(&mut self, id: SourceId) {
         let Some(s) = self.sources.get_mut(&id) else { return };
         s.rows = false;
-        if s.tabs == 0 && !s.opened && s.jobs == 0 {
+        if s.tabs == 0 && !s.opened && !s.pinned() {
             self.evict(id);
         }
         self.trim_orphans();
@@ -700,8 +873,10 @@ impl SourceStore {
     /// A job borrows its text: charged until [`SourceStore::give_back`].
     pub(crate) fn borrow(&mut self, id: SourceId) -> Option<Box<[Arc<str>]>> {
         let s = self.sources.get_mut(&id)?;
+        let Body::Text(parts) = &s.body else { return None };
+        let parts = parts.clone();
         s.jobs += 1;
-        Some(s.parts.clone())
+        Some(parts)
     }
 
     /// `job` runs with the text of `ids`, each borrowed for it ([`borrow`]):
@@ -739,7 +914,7 @@ impl SourceStore {
     pub(crate) fn give_back(&mut self, id: SourceId) {
         let Some(s) = self.sources.get_mut(&id) else { return };
         s.jobs = s.jobs.saturating_sub(1);
-        if !s.rows && s.tabs == 0 && !s.opened && s.jobs == 0 {
+        if !s.rows && s.tabs == 0 && !s.opened && !s.pinned() {
             self.evict(id);
         }
         self.trim_orphans();
@@ -3518,3 +3693,7 @@ pub(crate) fn attempt_line(a: &Attempt, path: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "wirefiles_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wirefiles_pdf_tests.rs"]
+mod pdf_tests;

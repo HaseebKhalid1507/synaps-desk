@@ -100,6 +100,113 @@ fn base64_is_read_strictly_and_counted_as_its_decoded() {
     assert_eq!(docs::decoded_len(&"A".repeat(DOC_ENCODED_MAX + 4)), Err(Unread::OverMax(DOC_ENCODED_MAX + 4)));
 }
 
+/// `data` through a [`docs::Decoder`], `pull` bytes at a time: its bytes,
+/// or its error, and whether it said it was done at its end.
+fn pulled(data: &str, pull: usize) -> (Result<Vec<u8>, Unread>, bool) {
+    let mut d = match docs::Decoder::new(data) {
+        Ok(d) => d,
+        Err(e) => return (Err(e), false),
+    };
+    let (mut out, mut buf) = (Vec::new(), vec![0u8; pull]);
+    loop {
+        match d.pull(&mut buf) {
+            Err(e) => {
+                // It stays.
+                assert_eq!(d.pull(&mut buf), Err(e));
+                return (Err(e), d.done());
+            }
+            Ok(0) => return (Ok(out), d.done()),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                // Fewer than it has room for only at its end.
+                if n < pull {
+                    assert_eq!(d.pull(&mut buf), Ok(0), "{pull} at a time: {n}, then more");
+                    return (Ok(out), d.done());
+                }
+            }
+        }
+    }
+}
+
+/// `seed`'s stream of pseudo-random numbers (xorshift).
+fn rng(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    }
+}
+
+#[test]
+fn a_decoder_reads_as_decode_does_at_every_pull_size() {
+    let mut next = rng(0x5eed_1b1b);
+    let mut inputs: Vec<String> = [0usize, 1, 2, 3, 4, 5, 1000, 3001, 4095, 4096, 4097]
+        .iter()
+        .map(|&len| b64(&(0..len).map(|_| next() as u8).collect::<Vec<_>>()))
+        .collect();
+    inputs.extend(
+        ["aGVsbG8", "aGVs bG8=", "aGV=bG8=", "a===", "====", "aGVsbG8===", "aGVsbG8-", "aGVs\nbG8=", "QR==", "QUJ="].map(String::from),
+    );
+    // Damaged: a character anywhere made `=`, a space or a `-`, or the
+    // padding of a valid one moved.
+    for _ in 0..200 {
+        let good = b64(&(0..(next() % 3000) as usize + 1).map(|_| next() as u8).collect::<Vec<_>>());
+        let mut b = good.into_bytes();
+        let at = next() as usize % b.len();
+        b[at] = b"= -A"[next() as usize % 4];
+        inputs.push(String::from_utf8(b).expect("ascii"));
+    }
+    for data in &inputs {
+        let (want, _) = decoded(data, usize::MAX);
+        let want = want.map(|_| decoded(data, usize::MAX).1);
+        let sizes: Vec<usize> =
+            if data.len() > 64 { (1..=64).chain([1000, 1023, 1024, 1025, 3000, 4096]).collect() } else { (1..=4096).collect() };
+        for pull in sizes {
+            let (got, done) = pulled(data, pull);
+            assert_eq!(got, want, "{} chars, {pull} at a time", data.len());
+            assert_eq!(done, want.is_ok(), "{} chars, {pull} at a time: done at its end, only", data.len());
+        }
+    }
+    // Every pull size from 1 to 4 KiB, on input that crosses each.
+    let big = b64(&(0..5000).map(|_| next() as u8).collect::<Vec<_>>());
+    let want = decoded(&big, usize::MAX).1;
+    for pull in 1..=4096 {
+        assert_eq!(pulled(&big, pull), (Ok(want.clone()), true), "{pull} at a time");
+    }
+    // Its encoded length is checked first, as `decode`'s is.
+    let over = "A".repeat(DOC_ENCODED_MAX + 4);
+    assert_eq!(docs::Decoder::new(&over).err(), Some(Unread::OverMax(DOC_ENCODED_MAX + 4)));
+    assert_eq!(docs::Decoder::new("").err(), Some(Unread::NoData));
+}
+
+#[test]
+fn a_decoder_keeps_at_most_two_bytes_and_counts_what_it_decodes() {
+    let bytes: Vec<u8> = (0..30u8).collect();
+    let data = b64(&bytes);
+    let mut d = docs::Decoder::new(&data).expect("valid");
+    let before = docs::decoded_here();
+    let mut one = [0u8; 1];
+    let mut out = Vec::new();
+    // A group of three into room for one: two carried, then handed on.
+    for _ in 0..3 {
+        assert_eq!(d.pull(&mut one), Ok(1));
+        out.push(one[0]);
+    }
+    assert!(!d.done());
+    let mut two = [0u8; 2];
+    assert_eq!(d.pull(&mut two), Ok(2));
+    out.extend_from_slice(&two);
+    let mut rest = vec![0u8; 64];
+    let n = d.pull(&mut rest).expect("valid");
+    out.extend_from_slice(&rest[..n]);
+    assert_eq!(out, bytes);
+    assert!(d.done());
+    assert_eq!(d.pull(&mut rest), Ok(0));
+    assert_eq!(d.pull(&mut []), Ok(0));
+    assert_eq!(docs::decoded_here() - before, 30, "counted on the thread that decodes");
+}
+
 #[test]
 fn base64_over_its_max_is_never_decoded() {
     let over = "A".repeat(DOC_ENCODED_MAX + 4);

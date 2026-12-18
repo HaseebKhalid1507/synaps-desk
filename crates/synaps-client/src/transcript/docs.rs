@@ -147,6 +147,23 @@ fn sextet(c: u8) -> Option<u32> {
 /// decoded. Its whole decoded length, counted as it's decoded, or why it
 /// isn't read.
 pub fn decode(data: &str, max: usize, mut out: impl FnMut(&[u8])) -> Result<usize, Unread> {
+    let quads = quads(data)?;
+    let last = quads.len() - 1;
+    let mut n = 0usize;
+    for (i, q) in quads.iter().enumerate() {
+        let (group, len) = quad(q, i == last)?;
+        let got = &group[..len];
+        let room = max.saturating_sub(n);
+        out(&got[..got.len().min(room)]);
+        n += got.len();
+    }
+    DECODED.with(|c| c.set(c.get() + n as u64));
+    Ok(n)
+}
+
+/// Standard padded base64 `data` as its groups of four, its encoded length
+/// checked first: none, when it can't be read.
+fn quads(data: &str) -> Result<&[[u8; 4]], Unread> {
     let b = data.as_bytes();
     if b.len() > DOC_ENCODED_MAX {
         return Err(Unread::OverMax(b.len()));
@@ -157,26 +174,68 @@ pub fn decode(data: &str, max: usize, mut out: impl FnMut(&[u8])) -> Result<usiz
     if !b.len().is_multiple_of(4) {
         return Err(Unread::BadBase64);
     }
-    let last = b.len() / 4 - 1;
-    let mut n = 0usize;
-    for (i, q) in b.as_chunks::<4>().0.iter().enumerate() {
-        let pad = if i == last { q.iter().rev().take_while(|&&c| c == b'=').count() } else { 0 };
-        if pad > 2 {
-            return Err(Unread::BadBase64);
-        }
-        let mut v = 0u32;
-        for &c in &q[..4 - pad] {
-            v = (v << 6) + sextet(c).ok_or(Unread::BadBase64)?;
-        }
-        v <<= 6 * pad as u32;
-        let group = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
-        let got = &group[..3 - pad];
-        let room = max.saturating_sub(n);
-        out(&got[..got.len().min(room)]);
-        n += got.len();
+    Ok(b.as_chunks::<4>().0)
+}
+
+/// One group of four decoded: its bytes, and how many of them are its
+/// (padding only in the `last` group, at most two).
+fn quad(q: &[u8; 4], last: bool) -> Result<([u8; 3], usize), Unread> {
+    let pad = if last { q.iter().rev().take_while(|&&c| c == b'=').count() } else { 0 };
+    if pad > 2 {
+        return Err(Unread::BadBase64);
     }
-    DECODED.with(|c| c.set(c.get() + n as u64));
-    Ok(n)
+    let mut v = 0u32;
+    for &c in &q[..4 - pad] {
+        v = (v << 6) + sextet(c).ok_or(Unread::BadBase64)?;
+    }
+    v <<= 6 * pad as u32;
+    Ok(([(v >> 16) as u8, (v >> 8) as u8, v as u8], 3 - pad))
+}
+
+/// [`decode`], resumable (P3b-1b): standard padded base64 read as strictly,
+/// handed on in pulls of any size, so a PDF's base64 streams to its helper
+/// one chunk at a time and is never decoded whole. It keeps its place and
+/// at most two bytes of a group a pull had no room for; nothing else.
+#[derive(Debug)]
+pub struct Decoder<'a> {
+    quads: &'a [[u8; 4]],
+    /// The next group to decode.
+    next: usize,
+    /// A group's bytes a pull had no room for, and how many.
+    carry: [u8; 2],
+    held: usize,
+}
+
+impl<'a> Decoder<'a> {
+    /// A decoder of `data`, its encoded length checked as [`decode`] does.
+    pub fn new(data: &'a str) -> Result<Self, Unread> {
+        Ok(Decoder { quads: quads(data)?, next: 0, carry: [0; 2], held: 0 })
+    }
+
+    /// The next decoded bytes into `buf`, as many as fit: fewer only at
+    /// its end (0 once it's there). An error is [`decode`]'s, and it stays.
+    pub fn pull(&mut self, buf: &mut [u8]) -> Result<usize, Unread> {
+        let mut n = self.held.min(buf.len());
+        buf[..n].copy_from_slice(&self.carry[..n]);
+        self.carry.copy_within(n.., 0);
+        self.held -= n;
+        while n < buf.len() && self.next < self.quads.len() {
+            let (group, len) = quad(&self.quads[self.next], self.next + 1 == self.quads.len())?;
+            self.next += 1;
+            let take = len.min(buf.len() - n);
+            buf[n..n + take].copy_from_slice(&group[..take]);
+            n += take;
+            self.held = len - take;
+            self.carry[..self.held].copy_from_slice(&group[take..len]);
+        }
+        DECODED.with(|c| c.set(c.get() + n as u64));
+        Ok(n)
+    }
+
+    /// Every group decoded and every byte handed on.
+    pub fn done(&self) -> bool {
+        self.next == self.quads.len() && self.held == 0
+    }
 }
 
 /// Standard padded base64 `data`'s decoded length from its length and its

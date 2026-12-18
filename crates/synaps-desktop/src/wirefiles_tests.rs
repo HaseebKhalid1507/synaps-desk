@@ -1591,9 +1591,14 @@ fn a_calls_history_copy_replaces_its_live_times() {
 fn audit(s: &SourceStore) {
     assert_eq!(s.held, s.sources.values().map(|x| x.bytes).sum::<usize>(), "held");
     for (id, x) in &s.sources {
-        assert_eq!(x.bytes, x.parts.iter().map(|p| p.len()).sum::<usize>(), "{id:?}'s bytes");
-        for p in x.parts.iter() {
-            assert!(Arc::strong_count(p) <= 1 + x.jobs as usize, "{id:?}: held outside the ledger");
+        match &x.body {
+            Body::Text(parts) => {
+                assert_eq!(x.bytes, parts.iter().map(|p| p.len()).sum::<usize>(), "{id:?}'s bytes");
+                for p in parts.iter() {
+                    assert!(Arc::strong_count(p) <= 1 + x.jobs as usize, "{id:?}: held outside the ledger");
+                }
+            }
+            Body::Pdf(b) => assert_eq!(x.bytes, b.capacity() + PDF_ENTRY_COST, "{id:?}'s bytes"),
         }
     }
 }
