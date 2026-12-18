@@ -342,6 +342,10 @@ impl Layout {
     }
 
     fn whole_as(text: &str, parted: bool) -> Self {
+        #[cfg(test)]
+        if parted {
+            PARTED_HERE.set(PARTED_HERE.get() + 1);
+        }
         if text.contains('\0') {
             return Layout { binary: true, ..Default::default() };
         }
@@ -565,6 +569,18 @@ impl Layout {
     pub(crate) fn estimate_parted(len: usize) -> usize {
         Layout::estimate(len) + len / 32
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: the parted layouts built on this thread ([`Layout::whole_parted`]):
+/// a UI thread that builds none never indexed a retained output.
+#[cfg(test)]
+pub(crate) fn parted_here() -> u64 {
+    PARTED_HERE.get()
 }
 
 // ── a line as drawn ───────────────────────────────────────────────────
