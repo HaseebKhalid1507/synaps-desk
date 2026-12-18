@@ -160,6 +160,9 @@ mod pdf_sandbox;
 mod pdf_survival;
 #[cfg(all(test, feature = "pdf", target_os = "linux"))]
 mod pdf_test_roles;
+// P3b: the viewer's pages, as numbers.
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_view;
 mod phosphor;
 mod plain;
 mod presence;

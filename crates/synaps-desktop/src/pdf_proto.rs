@@ -343,6 +343,13 @@ pub(crate) fn parse_request(kind: u8, p: &[u8]) -> Result<Request, &'static str>
 }
 
 /// Render arguments the helper answers `bad_request` to.
+/// A page side the parent takes from a Doc reply (points): finite,
+/// positive, at most [`PAGE_PT_MAX`]. Positive is all: a sub-point page is
+/// a page.
+pub(crate) fn side_ok(v: f32) -> bool {
+    v.is_finite() && v > 0.0 && v <= PAGE_PT_MAX
+}
+
 pub(crate) fn render_args_ok(r: &RenderReq) -> bool {
     r.scale.is_finite() && r.scale > 0.0 && r.scale <= SCALE_MAX && (1..=BOX_MAX).contains(&r.box_w) && (1..=BOX_MAX).contains(&r.box_h)
 }
@@ -631,8 +638,7 @@ impl Decoder {
         let flags = u32_at(&self.fixed, 16);
         let sizes: Vec<(f32, f32)> =
             tail.as_chunks::<8>().0.iter().map(|c| (f32::from_bits(u32_at(c, 0)), f32::from_bits(u32_at(c, 4)))).collect();
-        let ok = |v: f32| v.is_finite() && v > 0.0 && v <= PAGE_PT_MAX;
-        let refused = sizes.iter().position(|&(w, h)| !(ok(w) && ok(h))).map(|i| i as u32);
+        let refused = sizes.iter().position(|&(w, h)| !(side_ok(w) && side_ok(h))).map(|i| i as u32);
         Ok(Reply::Doc { flags, sizes, refused })
     }
 }
