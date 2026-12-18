@@ -1322,11 +1322,12 @@ fn a_cancel_during_quit_is_cancelled_and_never_counted() {
         let pid = s.helper().unwrap().pid();
         let epoch = s.wake.epoch();
         let wake = s.wake.clone();
+        // The clock before the canceller: its 150 ms are all inside it.
+        let t = Instant::now();
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             wake.cancel();
         });
-        let t = Instant::now();
         let quit = s.helper.take().unwrap().quit(&s.cfg, &s.wake, &s.reaper, &s.slot);
         let took = t.elapsed();
         canceller.join().unwrap();
@@ -1336,11 +1337,12 @@ fn a_cancel_during_quit_is_cancelled_and_never_counted() {
         s.wake.clear();
         assert!(s.open(&doc(100 + n as u32, vec![1])).is_ok(), "round {n}: not paused");
         let wake = s.wake.clone();
+        // The clock before the canceller: its 150 ms are all inside it.
+        let t = Instant::now();
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             wake.cancel();
         });
-        let t = Instant::now();
         s.retire();
         let took = t.elapsed();
         canceller.join().unwrap();
