@@ -2849,3 +2849,345 @@ fn a_first_folds_room_is_the_output_sub_budget() {
     attach_proven(&mut wire, &l, &h, &[]);
     assert_eq!(wire.churn.admitted, 31, "the newest 31, as with no file");
 }
+
+// ── capture's seams (Shady's #203 review: R203-01–04, T2, T10) ─────────
+
+const MIB: usize = 1 << 20;
+
+/// A user message with `id`'s result as text parts.
+fn parts_result(id: &str, parts: &[&str]) -> Value {
+    let content: Vec<Value> = parts.iter().map(|t| json!({"type": "text", "text": t})).collect();
+    json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": content}]})
+}
+
+/// `id`'s live final `text`, at envelope `seq`.
+fn final_of(wire: &mut Wire, l: &Lineage, id: &str, text: &str, seq: Option<u64>) {
+    wire.event(l, CWD, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": text})), &at(1), seq);
+}
+
+/// `n` live finals of `len` bytes (calls `{tag}{i}`, from `seq` on), each
+/// retained and pinned by a tab.
+fn pinned_finals(wire: &mut Wire, l: &Lineage, tag: &str, n: usize, len: usize, seq: u64) -> Vec<SourceId> {
+    (0..n)
+        .map(|i| {
+            let id = format!("{tag}{i}");
+            final_of(wire, l, &id, &"p".repeat(len), Some(seq + i as u64));
+            let s = wire.output(l, &id).expect("kept").source;
+            assert!(wire.store.open(s, false));
+            s
+        })
+        .collect()
+}
+
+/// R203-01: a result in text parts is read where it lies, never joined to
+/// be judged. Its first capture copies what it keeps, once; seen again,
+/// in conflict (T2) or refused for room, it copies nothing; past
+/// `OUTPUT_PAYLOAD_MAX`, only its desk cut, and its framing's tail
+/// assembled (at most `FRAMING_SCAN_MAX`). `capture_work` counts payload
+/// bytes copied, not JSON hashed.
+#[test]
+fn text_parts_copy_only_what_is_admitted() {
+    use synaps_client::retained::{ENTRY_COST, OUTPUT_PAYLOAD_MAX};
+    use synaps_client::transcript::framing::FRAMING_SCAN_MAX;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    // Kept whole: one copy, assembled once (it spans its parts); its
+    // framing's tail is its last part's own.
+    let (a, b) = (long(1), long(2));
+    wire.history(&l, CWD, &[bash_call("m1"), parts_result("m1", &[&a, &b])]);
+    let joined = format!("{a}\n{b}");
+    let o = wire.output(&l, "m1").expect("retained").clone();
+    assert_eq!((o.form, o.received, o.kept), (Form::History, joined.len(), joined.len()));
+    assert_eq!(&*wire.store.get(o.source).unwrap()[0], joined.as_str());
+    let n = joined.len() as u64;
+    assert_eq!(wire.capture_work, CaptureWork { copied: n, scratch: n, scratch_max: n, candidates: 0 });
+
+    // Again, then another text twice (T2): nothing copied.
+    let (work, churn) = (wire.capture_work, wire.churn);
+    wire.history(&l, CWD, &[parts_result("m1", &[&a, &b])]);
+    wire.history(&l, CWD, &[parts_result("m1", &[&a, "changed"])]);
+    wire.history(&l, CWD, &[parts_result("m1", &[&a, "changed again"])]);
+    assert_eq!((wire.capture_work, wire.churn), (work, churn), "a duplicate or a conflict copies nothing");
+    assert!(wire.retained.index(1).unwrap().receipt("m1").unwrap().conflict());
+
+    // No room: seven pinned finals and the pinned first beside them.
+    assert!(wire.store.open(o.source, false));
+    pinned_finals(&mut wire, &l, "p", 7, MIB - ENTRY_COST, 10);
+    let big = "z".repeat(520_000);
+    let (work, churn) = (wire.capture_work, wire.churn);
+    wire.history(&l, CWD, &[bash_call("r1"), parts_result("r1", &[&big, &big])]);
+    assert!(wire.output(&l, "r1").is_none());
+    assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn });
+    assert_eq!(wire.capture_work, work, "refused: nothing copied");
+
+    // Past the cap: its desk cut, straight from the part that holds it.
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let head = "a line of the first part\n".repeat(OUTPUT_PAYLOAD_MAX / 25 + 1000);
+    wire.history(&l, CWD, &[bash_call("o1"), parts_result("o1", &[&head, "tail"])]);
+    let o = wire.output(&l, "o1").expect("retained").clone();
+    assert_eq!(o.received, head.len() + 5);
+    assert!(o.kept <= OUTPUT_PAYLOAD_MAX && o.kept < o.received);
+    let tail = FRAMING_SCAN_MAX as u64;
+    assert_eq!(wire.capture_work, CaptureWork { copied: o.kept as u64, scratch: tail, scratch_max: tail, candidates: 0 });
+}
+
+/// R203-04 (§4 rule 2): a first fold reads from the history's end and
+/// stops at the newest `ATTACH_ELIGIBLE` eligible results. A long prefix
+/// of eligible results (half in text parts) before the same tail changes
+/// neither what's selected nor the work: none of it is read as a
+/// candidate or copied. In the message the frontier lands in, a result
+/// before it is behind it: fingerprinted, never copied.
+#[test]
+fn a_first_fold_reads_only_the_newest_candidates() {
+    use synaps_client::retained::ATTACH_ELIGIBLE;
+    let fold = |h: &[Value]| {
+        let l = lineage("s1", 1);
+        let mut wire = Wire::default();
+        attach_proven(&mut wire, &l, h, &[]);
+        let mut kept: Vec<String> = wire.outputs[&1].keys().map(|k| k.to_string()).collect();
+        kept.sort();
+        (kept, wire.retained.index(1).unwrap().frontier(), wire.churn, wire.capture_work)
+    };
+    let tail = calls_history(1000..1000 + ATTACH_ELIGIBLE);
+    let mut prefixed: Vec<Value> = (0..200)
+        .flat_map(|i| {
+            let id = format!("old{i}");
+            let result = if i % 2 == 0 { bash_result(&id, &long(i)) } else { parts_result(&id, &[&long(i), &long(i + 1)]) };
+            [bash_call(&id), result]
+        })
+        .collect();
+    prefixed.extend(tail.iter().cloned());
+    let (kept, frontier, churn, work) = fold(&tail);
+    assert_eq!(kept.len(), ATTACH_ELIGIBLE);
+    assert_eq!(frontier, Pos { msg: 1, block: 0 });
+    assert_eq!(work.candidates, ATTACH_ELIGIBLE as u64);
+    assert_eq!(work.scratch, 0);
+    let (kept2, frontier2, churn2, work2) = fold(&prefixed);
+    assert_eq!(kept2, kept, "the same newest, selected");
+    assert_eq!(frontier2, Pos { msg: 401, block: 0 }, "at the same call");
+    assert_eq!((churn2, work2), (churn, work), "the prefix: not a candidate, nothing copied");
+
+    // The frontier mid-message: the result before it there is behind it.
+    let x = json!({"type": "tool_result", "tool_use_id": "x", "content": [{"type": "text", "text": long(7)}, {"type": "text", "text": long(8)}]});
+    let mut mid = vec![
+        calls(1, json!([call("x", "bash", json!({"command": "x"})), call("t0", "bash", json!({"command": "x"}))])),
+        results(2, json!([x, ok("t0", &long(0))])),
+    ];
+    mid.extend(calls_history(1..ATTACH_ELIGIBLE));
+    let (kept3, frontier3, _, work3) = fold(&mid);
+    assert_eq!(frontier3, Pos { msg: 1, block: 1 });
+    assert!(kept3.len() == ATTACH_ELIGIBLE && !kept3.contains(&"x".to_string()));
+    let copied = long(0).len() + (1..ATTACH_ELIGIBLE).map(|i| long(i).len()).sum::<usize>();
+    assert_eq!(work3, CaptureWork { copied: copied as u64, scratch: 0, scratch_max: 0, candidates: ATTACH_ELIGIBLE as u64 });
+}
+
+/// R203-02 (T4 under pressure): Live is admitted with its History still
+/// held and charged, the History never a victim that pays for it. With
+/// no other victim and no room for both, Live is refused, History stays
+/// chosen and held, and the refusal isn't retried; with another victim,
+/// that one goes, both are charged at once, and History is let go once
+/// nothing holds it. The sub-budget and the whole ledger each bind;
+/// History unpinned, pinned by a tab, borrowed by a job.
+#[test]
+fn an_upgrade_never_evicts_its_own_history() {
+    use synaps_client::retained::ENTRY_COST;
+    use synaps_client::retained::receipts::State;
+    let h_text = "h".repeat(MIB - ENTRY_COST); // 1 MiB charged
+    let l_text = "l".repeat(MIB - ENTRY_COST + 1); // 1 MiB + 1
+    for whole in [false, true] {
+        for hold in ["none", "tab", "job"] {
+            for other in [false, true] {
+                let case = format!("whole ledger {whole}, held by {hold}, another victim {other}");
+                let l = lineage("s1", 1);
+                let mut wire = Wire::default();
+                if whole {
+                    wire.store = SourceStore::with_caps(if other { 3 * MIB } else { 2 * MIB }, FILE_KEEP_BYTES, FILE_PAYLOAD_MAX);
+                }
+                attach_proven(&mut wire, &l, &[], &[]);
+                if !whole {
+                    pinned_finals(&mut wire, &l, "p", if other { 5 } else { 6 }, MIB - ENTRY_COST, 1);
+                }
+                wire.history(&l, CWD, &[bash_call("x"), bash_result("x", &h_text)]);
+                let history = wire.output(&l, "x").expect("its History").source;
+                match hold {
+                    "tab" => assert!(wire.store.open(history, false)),
+                    "job" => assert!(wire.store.borrow(history).is_some()),
+                    _ => {}
+                }
+                // Another victim, newer than the History: oldest first
+                // would take the History.
+                let y = other.then(|| {
+                    final_of(&mut wire, &l, "y", &"y".repeat(MIB - ENTRY_COST), Some(50));
+                    wire.output(&l, "y").expect("kept").source
+                });
+                let (churn, used) = (wire.churn, wire.store.used());
+                final_of(&mut wire, &l, "x", &l_text, Some(100));
+                if let Some(y) = y {
+                    assert_eq!(wire.output(&l, "x").map(|o| o.form), Some(Form::Live), "{case}");
+                    assert!(!wire.store.contains(y), "{case}: the other victim went");
+                    assert_eq!(
+                        wire.churn,
+                        Churn { admitted: churn.admitted + 1, refused: churn.refused, evicted: churn.evicted + 1 },
+                        "{case}"
+                    );
+                    assert_eq!(wire.store.peak(), used + 1, "{case}: both charged at once");
+                    assert_eq!(wire.store.contains(history), hold != "none", "{case}: let go once nothing holds it");
+                } else {
+                    assert_eq!(wire.output(&l, "x").map(|o| (o.form, o.source)), Some((Form::History, history)), "{case}");
+                    assert!(wire.store.contains(history), "{case}");
+                    let state = wire.retained.index(1).unwrap().receipt("x").unwrap().state(Form::Live);
+                    assert_eq!(state, State::Refused, "{case}");
+                    assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn }, "{case}");
+                    assert_eq!(wire.store.used(), used, "{case}: nothing evicted");
+                    let (churn, work) = (wire.churn, wire.capture_work);
+                    final_of(&mut wire, &l, "x", &l_text, Some(100));
+                    assert_eq!((wire.churn, wire.capture_work), (churn, work), "{case}: a refusal isn't retried");
+                }
+            }
+        }
+    }
+}
+
+/// R203-03: the ledger's own admission (a text kept for a tab, a file a
+/// fold takes) evicting an output reconciles its entry and receipt at
+/// once: the receipt is retirable, and the next output at `OUTPUTS_MAX`
+/// takes the slot it freed: no second eviction, no false refusal.
+#[test]
+fn a_file_or_text_eviction_frees_its_entry_before_the_next_output() {
+    use synaps_client::retained::receipts::State;
+    use synaps_client::retained::{ENTRY_COST, OUTPUTS_MAX};
+    const SMALL: usize = 4097;
+    const E: usize = 20_000;
+    const SLACK: usize = 70_000;
+    const TEXT: usize = 80_000;
+    for pinned in [true, false] {
+        for by_fold in [false, true] {
+            let case = format!("pinned {pinned}, by a fold {by_fold}");
+            let l = lineage("s1", 1);
+            let used = (OUTPUTS_MAX - 1) * (SMALL + ENTRY_COST) + E + ENTRY_COST;
+            let mut wire = Wire { store: SourceStore::with_caps(used + SLACK, FILE_KEEP_BYTES, FILE_PAYLOAD_MAX), ..Wire::default() };
+            attach_proven(&mut wire, &l, &[], &[]);
+            // The evictable one oldest, then OUTPUTS_MAX - 1 small ones.
+            let mut h = vec![bash_call("e"), bash_result("e", &"e".repeat(E))];
+            for i in 0..OUTPUTS_MAX - 1 {
+                let id = format!("s{i}");
+                h.extend([bash_call(&id), bash_result(&id, &"s".repeat(SMALL))]);
+            }
+            wire.history(&l, CWD, &h);
+            assert_eq!((wire.outputs[&1].len(), wire.store.used()), (OUTPUTS_MAX, used), "{case}");
+            let e = wire.output(&l, "e").unwrap().source;
+            if pinned {
+                for i in 0..OUTPUTS_MAX - 1 {
+                    let s = wire.output(&l, &format!("s{i}")).unwrap().source;
+                    assert!(wire.store.open(s, false));
+                }
+            }
+            let churn = wire.churn;
+            let text = "t".repeat(TEXT);
+            if by_fold {
+                // A file written, and a new result, in one fold.
+                wire.history(
+                    &l,
+                    CWD,
+                    &[
+                        calls(1, json!([call("w1", "write", write("/w/a.txt", &text))])),
+                        results(2, json!([ok("w1", "ok")])),
+                        bash_call("n"),
+                        bash_result("n", &"n".repeat(SMALL)),
+                    ],
+                );
+            } else {
+                assert!(wire.keep_text(&l, TextKey::of(None, 1, &text), text.as_str().into(), None));
+                assert!(!wire.store.contains(e), "{case}");
+                let ix = wire.retained.index(1).unwrap();
+                assert_eq!((ix.retirable(), ix.receipt("e").unwrap().state(Form::History)), (1, State::Evicted), "{case}: at once");
+                assert_eq!(wire.churn, Churn { evicted: churn.evicted + 1, ..churn }, "{case}");
+                assert_eq!(wire.outputs[&1].len(), OUTPUTS_MAX - 1, "{case}");
+                final_of(&mut wire, &l, "n", &"n".repeat(SMALL), Some(1));
+            }
+            assert!(!wire.store.contains(e), "{case}");
+            assert!(wire.output(&l, "n").is_some(), "{case}: the freed slot, taken");
+            assert_eq!(wire.churn, Churn { admitted: churn.admitted + 1, refused: churn.refused, evicted: churn.evicted + 1 }, "{case}");
+            assert_eq!(wire.outputs[&1].len(), OUTPUTS_MAX, "{case}");
+            assert_eq!(wire.retained.index(1).unwrap().retirable(), 1, "{case}");
+        }
+    }
+}
+
+/// T2 through Wire: a form seen again with another fingerprint is a
+/// conflict, marked: the first stays chosen with its source and bytes,
+/// and no repeat admits, copies or evicts. History in text parts, and
+/// Live.
+#[test]
+fn a_conflict_through_wire_keeps_the_first() {
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let (a, b) = (long(1), long(2));
+    wire.history(&l, CWD, &[bash_call("h"), parts_result("h", &[&a, &b])]);
+    final_of(&mut wire, &l, "v", &long(3), Some(5));
+    let kept = |w: &Wire| (w.output(&l, "h").cloned(), w.output(&l, "v").cloned(), w.store.used(), w.churn, w.capture_work);
+    let before = kept(&wire);
+    assert!(before.0.is_some() && before.1.is_some());
+    for round in 0..3u64 {
+        wire.history(&l, CWD, &[parts_result("h", &[&a, &format!("{b} {round}")])]);
+        final_of(&mut wire, &l, "v", &format!("{} {round}", long(3)), Some(6 + round));
+        let ix = wire.retained.index(1).unwrap();
+        assert!(ix.receipt("h").unwrap().conflict() && ix.receipt("v").unwrap().conflict());
+        assert_eq!(kept(&wire), before, "round {round}: nothing admitted, copied or evicted");
+    }
+}
+
+/// T10 through Wire: at `RECEIPTS_MAX` with none retirable (Live finals
+/// have no position), a new Live is declined: nothing admitted, copied
+/// or evicted; the fence moves to its `seq`, and its replay is behind it,
+/// as one with no `seq` is never captured. The checkpoint's History (its
+/// positions make the old receipts retirable) gets a receipt and its own
+/// attempt; the declined Live's replay stays behind the fence; the next
+/// `seq` is past it.
+#[test]
+fn a_declined_live_is_fenced_through_wire() {
+    use synaps_client::retained::RECEIPTS_MAX;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let text = |i: usize| format!("{i:>5}{}", "f".repeat(4100));
+    for i in 0..RECEIPTS_MAX {
+        final_of(&mut wire, &l, &format!("f{i}"), &text(i), Some(1 + i as u64));
+    }
+    let ix = wire.retained.index(1).unwrap();
+    assert_eq!((ix.len(), ix.retirable()), (RECEIPTS_MAX, 0));
+    let s = 5000;
+    let still = |w: &Wire| (w.churn, w.capture_work, w.store.used(), w.outputs.clone());
+    let before = still(&wire);
+    final_of(&mut wire, &l, "new", &long(1), Some(s));
+    let ix = wire.retained.index(1).unwrap();
+    assert!(ix.receipt("new").is_none(), "declined: no receipt");
+    assert_eq!(ix.fence(), Some(s));
+    assert!(still(&wire) == before, "declined: nothing admitted, copied or evicted");
+    // Its replay: behind the fence. With no `seq`: never captured.
+    final_of(&mut wire, &l, "new", &long(1), Some(s));
+    final_of(&mut wire, &l, "noseq", &long(2), None);
+    assert!(still(&wire) == before);
+    assert!(wire.retained.index(1).unwrap().receipt("noseq").is_none());
+    // The checkpoint: every call's History.
+    let h: Vec<Value> = (0..RECEIPTS_MAX)
+        .map(|i| (format!("f{i}"), text(i)))
+        .chain([("new".to_string(), long(1))])
+        .flat_map(|(id, t)| [bash_call(&id), bash_result(&id, &t)])
+        .collect();
+    let churn = wire.churn;
+    wire.history(&l, CWD, &h);
+    assert_eq!(wire.output(&l, "new").map(|o| o.form), Some(Form::History), "its History: its own attempt");
+    assert_eq!(wire.churn.admitted, churn.admitted + 1, "the others' History: seen, never admitted (T3)");
+    // The declined Live's replay: still behind its fence (§4 rule 1).
+    let before = still(&wire);
+    final_of(&mut wire, &l, "new", &long(1), Some(s));
+    assert!(still(&wire) == before);
+    assert_eq!(wire.output(&l, "new").map(|o| o.form), Some(Form::History));
+    // The next `seq`: past the fence.
+    final_of(&mut wire, &l, "next", &long(4), Some(s + 1));
+    assert_eq!(wire.output(&l, "next").map(|o| o.form), Some(Form::Live));
+}

@@ -2417,6 +2417,27 @@ pub(crate) struct Wire {
     /// Retained outputs' admissions (each one copy), refusals and
     /// evictions: a cache that thrashes shows here first (§7).
     pub(crate) churn: Churn,
+    /// The payload work capture did to get there (R203-01, R203-04).
+    pub(crate) capture_work: CaptureWork,
+}
+
+/// What capturing retained outputs copied of their payloads: the bytes
+/// copied into retained outputs, the bytes assembled first as scratch
+/// (and the most at once), and the candidates first folds read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaptureWork {
+    pub(crate) copied: u64,
+    pub(crate) scratch: u64,
+    pub(crate) scratch_max: u64,
+    pub(crate) candidates: u64,
+}
+
+impl CaptureWork {
+    /// `n` bytes assembled as scratch.
+    fn scratch(&mut self, n: usize) {
+        self.scratch += n as u64;
+        self.scratch_max = self.scratch_max.max(n as u64);
+    }
 }
 
 /// How many retained outputs were admitted (and copied), refused and
@@ -2560,7 +2581,12 @@ impl Wire {
             let mut eligible: Vec<(Pos, usize)> = Vec::new();
             for (p, call) in tool_results(messages) {
                 let block = &messages[p.msg as usize]["content"][p.block as usize];
-                if let Some(t) = result_text(block).filter(|t| self.eligible(lineage, call, t)) {
+                let text = result_text(block);
+                if let Some(std::borrow::Cow::Owned(s)) = &text {
+                    self.capture_work.scratch(s.len());
+                }
+                if let Some(t) = text.filter(|t| self.eligible(lineage, call, t)) {
+                    self.capture_work.candidates += 1;
                     eligible.push((p, desk_cut(&t)));
                 }
             }
@@ -2586,6 +2612,9 @@ impl Wire {
             let Some(msg) = u32::try_from(base).ok().and_then(|b| b.checked_add(p.msg)) else { continue };
             let block = &messages[p.msg as usize]["content"][p.block as usize];
             let text = result_text(block);
+            if let Some(std::borrow::Cow::Owned(s)) = &text {
+                self.capture_work.scratch(s.len());
+            }
             let eligible = text.as_deref().is_some_and(|t| self.eligible(lineage, call, t));
             self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.as_deref().unwrap_or(""), eligible);
         }
@@ -2619,6 +2648,7 @@ impl Wire {
             return;
         }
         self.churn.admitted += 1;
+        self.capture_work.copied += kept as u64;
         let source = self.store.hold_output(text[..kept].into(), need, lineage);
         self.retained.settle(id, call, form, true);
         let entry = Output { source, form, framing, received: text.len(), kept };

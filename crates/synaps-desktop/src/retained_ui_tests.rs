@@ -193,14 +193,20 @@ fn a_missing_or_mismatched_handoff_rebases_the_next_replace(cx: &mut TestAppCont
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Append { base_len: h0.len(), messages: more.clone() }, wrong)]);
     let ix = index(cx, &view, &sid);
     assert_eq!((ix.folded(), ix.digest(), ix.frontier()), (h1.len(), None, OLDEST));
+    let work = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.open_files.wire.capture_work.copied);
+    let (churn0, copied0) = (churn(cx, &view), work(cx));
     // Its next replace, of the very history it holds: rebased.
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h1.clone() }, whole(&h1))]);
     let ix = index(cx, &view, &sid);
     assert_eq!((ix.digest(), ix.frontier()), (Some(messages_hash(&h1)), Pos::end(&h1)), "rebased, then proven again");
+    assert_eq!((churn(cx, &view), work(cx)), (churn0, copied0), "a rebase admits and copies nothing");
     // Proven again: an extension is one.
     let h2 = history(0..5);
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h2.clone() }, whole(&h2))]);
     assert_eq!(index(cx, &view, &sid).frontier(), Pos::end(&h1));
+    assert_eq!(churn(cx, &view), (churn0.0 + 1, churn0.1, churn0.2), "the extension's new result");
+    let (churn1, copied1) = (churn(cx, &view), work(cx));
+    assert!(copied1 > copied0);
     // No handoff at all (made by hand): unproven, and the next replace of
     // the same history rebases.
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h2.clone() }, None)]);
@@ -209,6 +215,7 @@ fn a_missing_or_mismatched_handoff_rebases_the_next_replace(cx: &mut TestAppCont
     let h3 = history(0..6);
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h3.clone() }, whole(&h3))]);
     assert_eq!(index(cx, &view, &sid).frontier(), Pos::end(&h3), "no extension without a proven index");
+    assert_eq!((churn(cx, &view), work(cx)), (churn1, copied1), "the rebases admit and copy nothing, not even round 5");
 }
 
 /// The index lives as its lineage does: another conversation (a clear, a
