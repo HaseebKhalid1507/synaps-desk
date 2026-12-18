@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# The vendored Markdown parser and its fuzz target are not members: the
-# parser is a patched dependency (below), the fuzz target its own workspace.
-exclude = ["vendor/markdown", "fuzz/markdown"]
+# The vendored Markdown parser and the fuzz targets are not members: the
+# parser is a patched dependency (below), each fuzz target its own workspace.
+exclude = ["vendor/markdown", "fuzz/markdown", "fuzz/pdf_proto"]
 
 [workspace.package]
 version = "0.0.1"

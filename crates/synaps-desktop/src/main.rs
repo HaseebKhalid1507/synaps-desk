@@ -29,6 +29,10 @@
 //! else the settings file's `spinner`, else Lock.
 //! `--b5-desk` (first): the B5 eval's desk on stdin and stdout, no window
 //! ([`b5_desk`]).
+//! With the `pdf` feature (Linux; off by default, P3a): `--pdf-helper`
+//! (first of all) is the PDF helper, re-executed by its parent
+//! (`pdf_host`); `--pdf-survival FILE...` runs documents through it,
+//! headless (`pdf_survival`).
 
 // serde_json's `json!` in the synthetic transport and its tests nests deep.
 #![recursion_limit = "256"]
@@ -139,6 +143,23 @@ mod pace;
 mod palette;
 mod palettes;
 mod pane;
+// The PDF helper and its parent (file-viewer p3-pdf-spike.md, P3a): built
+// only with the `pdf` feature, Linux only, until every applicable gate
+// (G1–G7) passes.
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_alloc;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_helper;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_host;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_proto;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_sandbox;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_survival;
+#[cfg(all(test, feature = "pdf", target_os = "linux"))]
+mod pdf_test_roles;
 mod phosphor;
 mod plain;
 mod presence;
@@ -224,6 +245,17 @@ use gpui_kit::*;
 use synaps_client::{Client, ClientOptions, Endpoint, Identity};
 
 fn main() {
+    // The PDF helper, before anything else: no thread, no runtime, no
+    // settings, no logging (p3-pdf-spike.md §3.3). Exactly one argument.
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    if std::env::args_os().len() == 2 && std::env::args_os().nth(1).is_some_and(|a| a == "--pdf-helper") {
+        std::process::exit(pdf_helper::main());
+    }
+    // PDFs through the real re-executed desk, headless (`scripts/pdf-survival.py`).
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    if std::env::args().nth(1).as_deref() == Some("--pdf-survival") {
+        std::process::exit(pdf_survival::main(std::env::args().skip(2)));
+    }
     if std::env::args().nth(1).as_deref() == Some("--b5-desk") {
         std::process::exit(b5_desk::main(std::env::args().skip(2)));
     }
