@@ -1020,7 +1020,10 @@ impl Helper {
     /// The Failed path: SIGKILL to the group now, then the reaper owns it,
     /// its slot and its charges. Nothing here waits for the process.
     fn kill(mut self, reaper: &Arc<Reaper>, slot: &Slot, mut charges: Vec<Charge>) -> bool {
-        self.exit.kill_group();
+        // A leader reaped elsewhere (ECHILD) no longer owns its number.
+        if self.exit.look() != Look::Gone {
+            self.exit.kill_group();
+        }
         self.drain_stderr();
         let refused = self.allocator_refused();
         charges.push(self.charge);
@@ -1030,29 +1033,44 @@ impl Helper {
     }
 
     /// Quit: one deadline for writing `Q` and observing the exit. Past it,
-    /// the Failed path. `Ok(())`: exited and released here.
-    fn quit(mut self, cfg: &Config, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot) -> Result<(), Failure> {
+    /// or on a cancel, the Failed path. `Ok(())`: exited and released here.
+    fn quit(mut self, cfg: &Config, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot) -> Result<(), PdfError> {
         let deadline = Instant::now() + cfg.quit_time;
         let q = proto::quit_req();
         // SAFETY: five bytes to our pipe (it has room: one request in flight).
         let wrote = unsafe { libc::write(self.stdin.as_raw_fd(), q.as_ptr().cast(), q.len()) } == q.len() as isize;
         loop {
-            if wrote && self.exit.look() == Look::Exited {
+            match self.exit.look() {
+                // Reaped elsewhere (ECHILD): its number may be anyone's
+                // now. Never signalled; nothing left for the reaper.
+                Look::Gone => {
+                    drop(self.charge);
+                    slot.set(SlotPhase::Free);
+                    return Ok(());
+                }
                 // The group first, while the unreaped leader pins its
                 // number (R199-03); then reap.
-                self.exit.kill_group();
-                let _ = self.exit.reap();
-                drop(self.charge);
-                slot.set(SlotPhase::Free);
-                return Ok(());
+                Look::Exited if wrote => {
+                    self.exit.kill_group();
+                    let _ = self.exit.reap();
+                    drop(self.charge);
+                    slot.set(SlotPhase::Free);
+                    return Ok(());
+                }
+                _ => {}
             }
-            if Instant::now() >= deadline || wake.cancelled() {
-                self.kill(reaper, slot, Vec::new());
-                return Err(Failure::Deadline(Phase::Quit));
-            }
-            let mut fds = [pollfd(wake.r, libc::POLLIN)];
-            // SAFETY: one valid pollfd; a short wait, the exit polled after.
-            unsafe { libc::poll(fds.as_mut_ptr(), 1, 2) };
+            let failure = if wake.cancelled() {
+                Failure::Cancelled
+            } else if Instant::now() >= deadline {
+                Failure::Deadline(Phase::Quit)
+            } else {
+                let mut fds = [pollfd(wake.r, libc::POLLIN)];
+                // SAFETY: one valid pollfd; a short wait, the exit polled after.
+                unsafe { libc::poll(fds.as_mut_ptr(), 1, 2) };
+                continue;
+            };
+            let allocator = self.kill(reaper, slot, Vec::new());
+            return Err(PdfError::Helper { failure, allocator });
         }
     }
 }
@@ -1204,12 +1222,13 @@ impl Supervisor {
         let _ = self.close_in_helper(doc, gen_);
     }
 
-    /// Idle retirement and window close: Quit under one deadline.
+    /// Idle retirement, CPU recycling and `Job::Retire`: Quit under one
+    /// deadline. An overrun is a helper failure.
     pub(crate) fn retire(&mut self) {
         if let Some(h) = self.helper.take() {
             self.last_ended = Some(h.id);
-            if h.quit(&self.cfg, &self.wake, &self.reaper, &self.slot).is_err() {
-                self.note_failure();
+            if let Err(e) = h.quit(&self.cfg, &self.wake, &self.reaper, &self.slot) {
+                self.note_failure(e);
             }
         }
     }
@@ -1233,11 +1252,18 @@ impl Supervisor {
         }
     }
 
-    /// Counted for the respawn cap; [`Self::ensure_helper`] drops the ones
-    /// past the window before it reads them (every failure ends a helper,
-    /// so a spawn comes between any two).
-    fn note_failure(&mut self) {
-        self.failures.push_back(Instant::now());
+    /// A helper failed, now: wherever it happened (Hello, Open, Render,
+    /// Close, Quit), the one place it is counted for the respawn cap and
+    /// the queue's boundary is set (R199-02). A cancel isn't one: it set
+    /// its own boundary when it was asked for. [`Self::ensure_helper`]
+    /// drops the counts past the window before it reads them (every
+    /// failure ends a helper, so a spawn comes between any two).
+    fn note_failure(&mut self, e: PdfError) -> PdfError {
+        if !matches!(e, PdfError::Helper { failure: Failure::Cancelled, .. }) {
+            self.failures.push_back(Instant::now());
+            self.wake.fail_queued(e.clone());
+        }
+        e
     }
 
     /// The helper failed: everyone is told now, the process goes to the reaper.
@@ -1245,10 +1271,7 @@ impl Supervisor {
         let Some(h) = self.helper.take() else { return PdfError::Helper { failure, allocator: false } };
         self.last_ended = Some(h.id);
         let allocator = h.kill(&self.reaper, &self.slot, charges);
-        if failure != Failure::Cancelled {
-            self.note_failure();
-        }
-        PdfError::Helper { failure, allocator }
+        self.note_failure(PdfError::Helper { failure, allocator })
     }
 
     /// Between requests: CPU recycling (§2).
@@ -1309,10 +1332,7 @@ impl Supervisor {
                     self.disabled = Some(why.clone());
                     return Err(PdfError::Disabled(why.clone()));
                 }
-                if f != Failure::Cancelled {
-                    self.note_failure();
-                }
-                Err(PdfError::Helper { failure: f, allocator: false })
+                Err(self.note_failure(PdfError::Helper { failure: f, allocator: false }))
             }
         }
     }
@@ -1482,25 +1502,22 @@ impl Service {
                         sup.wake.clear();
                         // Work sent before a failure fails with it, unrun:
                         // no wait for the reaper, no replacement helper.
+                        // The boundary is set where a helper fails
+                        // (`note_failure`), never from a reply: a
+                        // remembered failure is an answer, not a new one.
                         let stale = sup.wake.stale(epoch);
                         match job {
                             Job::Open(d, reply) => {
                                 let r = match stale {
                                     Some(e) => Err(e),
-                                    None => {
-                                        let r = sup.open(&d);
-                                        bounded(&sup.wake, r)
-                                    }
+                                    None => sup.open(&d),
                                 };
                                 let _ = reply.send(r);
                             }
                             Job::Render { doc, page, scale, box_w, box_h, reply } => {
                                 let r = match stale {
                                     Some(e) => Err(e),
-                                    None => {
-                                        let r = sup.render(&doc, page, scale, box_w, box_h);
-                                        bounded(&sup.wake, r)
-                                    }
+                                    None => sup.render(&doc, page, scale, box_w, box_h),
                                 };
                                 let _ = reply.send(r);
                             }
@@ -1537,17 +1554,6 @@ impl Service {
         self.wake.fail_queued(PdfError::Helper { failure: Failure::Cancelled, allocator: false });
         self.wake.cancel();
     }
-}
-
-/// A helper failure is a boundary for the work queued behind it (a cancel
-/// set its own when it was asked for).
-fn bounded<T>(wake: &Wake, r: Result<T, PdfError>) -> Result<T, PdfError> {
-    if let Err(e @ PdfError::Helper { failure, .. }) = &r
-        && *failure != Failure::Cancelled
-    {
-        wake.fail_queued(e.clone());
-    }
-    r
 }
 
 impl Drop for Service {
