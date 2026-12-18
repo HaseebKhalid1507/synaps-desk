@@ -55,5 +55,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// No marker recognized ([`ToolOutcome::Ok`]): the default, not a
+    /// verified success.
     pub const OK: Outcome = Outcome { of: ToolOutcome::Ok, alone: false };
 }

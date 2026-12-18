@@ -33,7 +33,8 @@ use crate::fileview::{INDEX_NO_ROOM, INDEXING};
 use crate::tabs::{FileMode, FileTab, Target};
 use crate::viewcache::ViewKey;
 use crate::wirefiles::{
-    CANCELLED_OUTPUT, Content, Kind, LIVE_GAP, LIVE_UNAVAILABLE, Lineage, OUTPUT_NOT_KEPT, OUTPUT_REFUSED, OutputCard, OutputKey, SourceId,
+    CANCELLED_OUTPUT, Content, Kind, LIVE_GAP, LIVE_UNAVAILABLE, Lineage, OUTCOME_UNRECOGNIZED, OUTPUT_NOT_KEPT, OUTPUT_REFUSED,
+    OutputCard, OutputKey, SourceId,
 };
 
 /// A history: a prompt, then each `bash` call `id` and its result `out`.
@@ -700,7 +701,7 @@ fn an_outputs_info_card_says_what_is_known(cx: &mut TestAppContext) {
     let bytes = crate::wirefiles::grouped(out.len() as u64);
     let want = [
         ("Source", "the model's copy".to_string()),
-        ("Outcome", "ok".to_string()),
+        ("Outcome", OUTCOME_UNRECOGNIZED.to_string()),
         ("Extent", format!("{bytes} bytes retained · original extent unknown")),
         ("Received", format!("{bytes} bytes")),
         ("Kept", format!("all {bytes} bytes")),

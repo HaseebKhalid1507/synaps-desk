@@ -159,6 +159,9 @@ impl ToolStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ToolOutcome {
+    /// No marker recognized: the classifier's default, not a verified
+    /// success (a marker it can't read, a tool's or a hook's own words,
+    /// reads the same).
     Ok,
     Failed,
     Denied,
@@ -283,9 +286,10 @@ pub const OUTCOME_HEAD: usize = 256;
 /// least, to a char boundary), and `tail`, its end; both are all of it
 /// when `whole`. Its opening words are read from `head`; its last lines
 /// from `tail`, only those `tail` holds whole: a last line that starts
-/// before `tail` (longer than it) reads as no note, so the ends claim no
-/// more than the whole text would, and as much for every line the daemon
-/// writes (each far shorter than any tail).
+/// before `tail` (longer than it) reads as no note: unrecognized, so the
+/// result falls to the default, [`ToolOutcome::Ok`], where the whole text
+/// might say cancelled or stopped. Every line the daemon writes is far
+/// shorter than any tail, so for those the ends read as the whole does.
 pub fn tool_outcome_ends(head: &str, tail: &str, whole: bool, is_error: bool) -> ToolOutcome {
     // `RuntimeError::Tool` and the activation gate's `Unknown tool:` (the
     // TUI's own test), the budget's `Tool call not executed`, and a
@@ -3823,8 +3827,9 @@ mod outcome_tests {
     /// output's: `retained-output.md` §3) classifies as the whole of it
     /// does: every text the daemon writes, alone, after a long output and
     /// before one, `is_error` or not. A note on a last line longer than
-    /// the tail read claims nothing; a cancel's words alone are told from
-    /// a cancel with output.
+    /// the tail read isn't recognized: it reads as the classifier's default,
+    /// `Ok`, which the whole text wouldn't (no success is proven by it); a
+    /// cancel's words alone are told from a cancel with output.
     #[test]
     fn a_result_read_at_its_ends_classifies_as_the_whole() {
         let body = "a line of its output \u{e9}\n".repeat(400);
@@ -3851,7 +3856,7 @@ mod outcome_tests {
         let t = format!("{body}{note}");
         assert_eq!(tool_outcome(&t, false), ToolOutcome::Cancelled, "the whole text's last line");
         let (head, tail) = (&t[..t.floor_char_boundary(OUTCOME_HEAD)], &t[t.len() - 600..]);
-        assert_eq!(tool_outcome_ends(head, tail, false, false), ToolOutcome::Ok, "fewer claims, never more");
+        assert_eq!(tool_outcome_ends(head, tail, false, false), ToolOutcome::Ok, "unrecognized: the default, not a success");
         assert_eq!(
             tool_outcome_ends(head, &t[t.ceil_char_boundary(t.len() - 800)..], false, false),
             ToolOutcome::Cancelled,

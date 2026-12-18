@@ -3518,7 +3518,9 @@ fn an_outputs_caption_says_only_what_is_known() {
 /// §6 (O1b-3b): how its call ended, after its source, in its row's words:
 /// a cancel's with its output until then (§6's own example), a failure, a
 /// denial, a cancel's words alone; the command stopped at its limit once,
-/// its framing's words if it has them; nothing when it ended ok.
+/// its framing's words if it has them; nothing when no marker was
+/// recognized (`ToolOutcome::Ok`, the classifier's default: no success
+/// claimed).
 #[test]
 fn an_outputs_caption_says_how_its_call_ended() {
     use synaps_client::transcript::framing::Extent;
@@ -3612,7 +3614,7 @@ fn an_outputs_card_says_what_is_known() {
         card.facts,
         vec![
             ("Source", "final result as the daemon reported it".to_string()),
-            ("Outcome", "ok".into()),
+            ("Outcome", OUTCOME_UNRECOGNIZED.into()),
             ("Extent", size(long(1).len())),
             ("Received", format!("{n} bytes")),
             ("Kept", format!("all {n} bytes")),

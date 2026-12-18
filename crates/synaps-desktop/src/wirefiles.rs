@@ -124,13 +124,20 @@ pub(crate) const LIVE_GAP: &str = "a connection gap was observed";
 pub(crate) const LIVE_SHORT: &str = "the live result was short enough for its row";
 /// A cancel's, with the output it had until then.
 pub(crate) const CANCELLED_OUTPUT: &str = "cancelled · its output until then";
+/// The card's Outcome when its text's ends held none of the markers it's
+/// read for: `ToolOutcome::Ok`, the bounded classifier's default for an
+/// unrecognized marker. Not proof of a successful exit: a marker it can't
+/// read (a notice longer than its tail, a tool's or a hook's own words)
+/// reads the same, so it says only what wasn't found.
+pub(crate) const OUTCOME_UNRECOGNIZED: &str = "no failure, denial, cancel or output-limit stop recognized";
 
 /// Calls heard live whose History hasn't come, tracked for what its card
 /// says of its live result (§5, §6: T3, T8), window-wide. Each is its
 /// lineage, its id (no longer than `CALL_ID_MAX`: a longer one is never
 /// retained) and what was heard, so the table holds at most 64 × (32 B +
 /// 128 B + an `Arc`'s 16) ≈ 11 KiB. Past it, the oldest goes: its History
-/// says nothing of its live result (fewer claims, never more). Measured:
+/// says nothing of its live result: the cap drops a Live result line,
+/// never adds one. Measured:
 /// `the_heard_table_is_bounded`.
 pub(crate) const HEARD_CALLS_MAX: usize = 64;
 
@@ -3698,10 +3705,11 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
 }
 
 /// A retained output's caption (§6): its source, how its call ended (its
-/// row's words; nothing when it ended ok), its extent as its framing says
-/// it, the command's own stop, this desk's cut, and what its receipt adds
-/// (the live representation refused beside History, T4; two results,
-/// T2). Parts joined by ` · `; exact counts where a cut is said.
+/// row's words; nothing when no marker was recognized), its extent as
+/// its framing says it, the command's own stop, this desk's cut, and what
+/// its receipt adds (the live representation refused beside History, T4;
+/// two results, T2). Parts joined by ` · `; exact counts where a cut is
+/// said.
 pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
     let mut parts: Vec<String> = vec![source_words(o.form).into()];
     parts.extend(outcome_words(o));
@@ -3727,7 +3735,8 @@ fn source_words(form: Form) -> &'static str {
     }
 }
 
-/// How its call ended, in its caption (§6): nothing when it ended ok, nor
+/// How its call ended, in its caption (§6): nothing when no marker was
+/// recognized (the classifier's default, not a success: it claims none), nor
 /// a stop at its limit its framing says already; else [`ended_words`].
 fn outcome_words(o: &Output) -> Option<String> {
     match o.outcome.of {
@@ -3738,12 +3747,13 @@ fn outcome_words(o: &Output) -> Option<String> {
 }
 
 /// How its call ended, as its row says it (`failed`, `denied`,
-/// `cancelled`, `stopped at output limit`; `ok`), a cancel's with its
+/// `cancelled`, `stopped at output limit`; with none of those recognized,
+/// [`OUTCOME_UNRECOGNIZED`], never `ok`), a cancel's with its
 /// output [`CANCELLED_OUTPUT`].
 fn ended_words(o: &Output) -> String {
     match o.outcome.of {
         ToolOutcome::Cancelled if !o.outcome.alone => CANCELLED_OUTPUT.into(),
-        of => crate::glyph::call(Some(of.status()), false, false).1.map_or_else(|| "ok".into(), str::to_lowercase),
+        of => crate::glyph::call(Some(of.status()), false, false).1.map_or_else(|| OUTCOME_UNRECOGNIZED.into(), str::to_lowercase),
     }
 }
 
