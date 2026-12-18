@@ -1,0 +1,575 @@
+diff --git a/crates/synaps-client/src/retained/receipts.rs b/crates/synaps-client/src/retained/receipts.rs
+index 7a7038ed..71ba6e4f 100644
+--- a/crates/synaps-client/src/retained/receipts.rs
++++ b/crates/synaps-client/src/retained/receipts.rs
+@@ -276,23 +276,33 @@ fn call_key(call: &str) -> [u64; 2] {
+     [half(0), half(1)]
+ }
+ 
++/// How much of each end of a form's text its fingerprint reads.
++pub const FINGERPRINT_EDGE: usize = 4 << 10;
++
+ /// A form's fingerprint: its length and its first and last 4 KiB, never 0.
+ /// Bounded work per call per fold; a collision reads as a duplicate.
+ pub fn fingerprint(text: &str) -> u64 {
+-    const EDGE: usize = 4 << 10;
+     let b = text.as_bytes();
++    fingerprint_edges(b.len(), &b[..b.len().min(FINGERPRINT_EDGE)], &b[b.len().saturating_sub(FINGERPRINT_EDGE)..])
++}
++
++/// [`fingerprint`] of a text of `len` bytes from its ends: `head` its
++/// first and `tail` its last `len.min(FINGERPRINT_EDGE)` bytes (a text
++/// read in parts, [`super::text::ResultText`], never joined).
++pub fn fingerprint_edges(len: usize, head: &[u8], tail: &[u8]) -> u64 {
+     let mut h = std::hash::DefaultHasher::new();
+-    b.len().hash(&mut h);
+-    b[..b.len().min(EDGE)].hash(&mut h);
+-    b[b.len().saturating_sub(EDGE)..].hash(&mut h);
++    len.hash(&mut h);
++    head.hash(&mut h);
++    tail.hash(&mut h);
+     h.finish().max(2)
+ }
+ 
+ /// Every `tool_result` in `messages`, with its position and its id. A
+-/// position past `u32`/`u16` isn't one.
+-pub fn tool_results(messages: &[Value]) -> impl Iterator<Item = (Pos, &str)> {
++/// position past `u32`/`u16` isn't one. Either end first: a first fold
++/// reads it from the end (§4 rule 2).
++pub fn tool_results(messages: &[Value]) -> impl DoubleEndedIterator<Item = (Pos, &str)> {
+     messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").flat_map(|(mi, m)| {
+-        m["content"].as_array().into_iter().flatten().enumerate().filter_map(move |(bi, b)| {
++        m["content"].as_array().map_or(&[][..], Vec::as_slice).iter().enumerate().filter_map(move |(bi, b)| {
+             if b["type"] != "tool_result" {
+                 return None;
+             }
+diff --git a/crates/synaps-client/src/retained/text.rs b/crates/synaps-client/src/retained/text.rs
+new file mode 100644
+index 00000000..b2bc3d8a
+--- /dev/null
++++ b/crates/synaps-client/src/retained/text.rs
+@@ -0,0 +1,210 @@
++//! A call's result text as the daemon sent it (`retained-output.md` §2):
++//! a string, or text parts, read as joined by LF. Borrowed, never joined
++//! (Shady, R203-01): its length, fingerprint, desk cut and framing are
++//! read from its parts, so a result that's refused, seen again, fenced or
++//! never a first fold's candidate costs no copy of its payload. Only an
++//! admitted prefix is copied, once; what that and the framing's tail
++//! assemble first when they span parts is scratch, said by each call and
++//! never more than what it reads.
++
++use std::sync::Arc;
++
++use serde_json::Value;
++
++use super::OUTPUT_PAYLOAD_MAX;
++use super::ledger::desk_cut;
++use super::receipts::{FINGERPRINT_EDGE, fingerprint, fingerprint_edges};
++use crate::transcript::framing::{self, FRAMING_SCAN_MAX, Framing, Lane};
++
++/// What joins two text parts.
++const LF: &str = "\n";
++
++/// A result's text, borrowed from its message or its event.
++#[derive(Clone, Copy, Debug)]
++pub struct ResultText<'a> {
++    parts: Parts<'a>,
++    len: usize,
++}
++
++#[derive(Clone, Copy, Debug)]
++enum Parts<'a> {
++    One(&'a str),
++    /// Text parts (each one's `text`), an LF between each two.
++    Many(&'a [Value]),
++}
++
++impl Default for ResultText<'_> {
++    fn default() -> Self {
++        ResultText::str("")
++    }
++}
++
++impl<'a> ResultText<'a> {
++    /// A string's.
++    pub fn str(s: &'a str) -> Self {
++        ResultText { parts: Parts::One(s), len: s.len() }
++    }
++
++    /// A `tool_result`'s `content`, if it's text: a string, or text parts
++    /// only. Its length is counted from its parts; nothing is copied.
++    pub fn of(content: &'a Value) -> Option<Self> {
++        match content {
++            Value::String(s) => Some(ResultText::str(s)),
++            Value::Array(parts) if parts.iter().all(|p| p["type"] == "text") => {
++                let (n, bytes) = parts.iter().filter_map(|p| p["text"].as_str()).fold((0usize, 0usize), |(n, b), t| (n + 1, b + t.len()));
++                Some(ResultText { parts: Parts::Many(parts), len: bytes + n.saturating_sub(1) })
++            }
++            _ => None,
++        }
++    }
++
++    /// Its length, joined.
++    pub fn len(&self) -> usize {
++        self.len
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len == 0
++    }
++
++    /// Its pieces in order: its parts, and the LFs between them.
++    fn pieces(&self) -> impl Iterator<Item = &'a str> + use<'a> {
++        let (one, many) = match self.parts {
++            Parts::One(s) => (Some(s), &[][..]),
++            Parts::Many(parts) => (None, parts),
++        };
++        let texts = many.iter().filter_map(|p| p["text"].as_str());
++        one.into_iter().chain(texts.enumerate().flat_map(|(i, t)| [(i > 0).then_some(LF), Some(t)].into_iter().flatten()))
++    }
++
++    /// Bytes `start..end` (char boundaries), if one piece holds them all.
++    fn within(&self, start: usize, end: usize) -> Option<&'a str> {
++        let mut at = 0;
++        for p in self.pieces() {
++            if start >= at && end <= at + p.len() {
++                return Some(&p[start - at..end - at]);
++            }
++            at += p.len();
++            if at > start {
++                return None;
++            }
++        }
++        None
++    }
++
++    /// Bytes `start..end` (char boundaries) copied, across pieces.
++    fn assemble(&self, start: usize, end: usize) -> String {
++        let mut out = String::with_capacity(end - start);
++        let mut at = 0;
++        for p in self.pieces() {
++            let (a, b) = (start.max(at), end.min(at + p.len()));
++            if a < b {
++                out.push_str(&p[a - at..b - at]);
++            }
++            at += p.len();
++            if at >= end {
++                break;
++            }
++        }
++        out
++    }
++
++    /// Bytes from `start` copied into all of `out`.
++    fn copy_into(&self, start: usize, out: &mut [u8]) {
++        let (mut at, mut put) = (0, 0);
++        for p in self.pieces() {
++            if put == out.len() {
++                break;
++            }
++            let end = at + p.len();
++            if start + put < end {
++                let from = start + put - at;
++                let n = (p.len() - from).min(out.len() - put);
++                out[put..put + n].copy_from_slice(&p.as_bytes()[from..from + n]);
++                put += n;
++            }
++            at = end;
++        }
++    }
++
++    /// The first char boundary at or after `i`, joined.
++    fn ceil_char_boundary(&self, i: usize) -> usize {
++        let mut at = 0;
++        for p in self.pieces() {
++            if i < at + p.len() {
++                return at + p.ceil_char_boundary(i - at);
++            }
++            at += p.len();
++        }
++        self.len
++    }
++
++    /// Its [`fingerprint`], joined, from its two ends: at most
++    /// `2 × FINGERPRINT_EDGE` bytes read, on the stack.
++    pub fn fingerprint(&self) -> u64 {
++        match self.parts {
++            Parts::One(s) => fingerprint(s),
++            Parts::Many(_) => {
++                let n = self.len.min(FINGERPRINT_EDGE);
++                let (mut head, mut tail) = ([0u8; FINGERPRINT_EDGE], [0u8; FINGERPRINT_EDGE]);
++                self.copy_into(0, &mut head[..n]);
++                self.copy_into(self.len - n, &mut tail[..n]);
++                fingerprint_edges(self.len, &head[..n], &tail[..n])
++            }
++        }
++    }
++
++    /// How much of it an output keeps: [`desk_cut`] of it joined, read
++    /// from its first [`OUTPUT_PAYLOAD_MAX`] bytes.
++    pub fn desk_cut(&self) -> usize {
++        match self.parts {
++            Parts::One(s) => desk_cut(s),
++            Parts::Many(_) if self.len <= OUTPUT_PAYLOAD_MAX => self.len,
++            Parts::Many(_) => {
++                let (mut at, mut lf, mut floor) = (0, None, OUTPUT_PAYLOAD_MAX);
++                for p in self.pieces() {
++                    if at >= OUTPUT_PAYLOAD_MAX {
++                        break;
++                    }
++                    let room = OUTPUT_PAYLOAD_MAX - at;
++                    if let Some(i) = p.as_bytes()[..p.len().min(room)].iter().rposition(|&b| b == b'\n') {
++                        lf = Some(at + i);
++                    }
++                    if p.len() > room {
++                        floor = at + p.floor_char_boundary(room);
++                    }
++                    at += p.len();
++                }
++                lf.map_or(floor, |i| i + 1)
++            }
++        }
++    }
++
++    /// Its first `kept` bytes (a char boundary: its desk cut), copied once
++    /// into what's retained, and the scratch that took: none when one piece
++    /// holds them, else `kept` bytes assembled first.
++    pub fn prefix(&self, kept: usize) -> (Arc<str>, usize) {
++        match self.within(0, kept) {
++            Some(p) => (p.into(), 0),
++            None => (self.assemble(0, kept).into(), kept),
++        }
++    }
++
++    /// Its framing, read as `lane`'s from its last [`FRAMING_SCAN_MAX`]
++    /// bytes ([`framing::parse`], joined), and the scratch that took: none
++    /// when one piece holds them, else those bytes assembled.
++    pub fn framing(&self, lane: Lane) -> (Framing, usize) {
++        let from = self.ceil_char_boundary(self.len.saturating_sub(FRAMING_SCAN_MAX));
++        match self.within(from, self.len) {
++            Some(tail) => (framing::parse_at(tail, from, lane), 0),
++            None => {
++                let tail = self.assemble(from, self.len);
++                (framing::parse_at(&tail, from, lane), tail.len())
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "text_tests.rs"]
++mod tests;
+diff --git a/crates/synaps-client/src/transcript/framing.rs b/crates/synaps-client/src/transcript/framing.rs
+index 5ac8104f..3095a5b4 100644
+--- a/crates/synaps-client/src/transcript/framing.rs
++++ b/crates/synaps-client/src/transcript/framing.rs
+@@ -141,7 +141,13 @@ pub struct Framing {
+ /// bytes of its end.
+ pub fn parse(text: &str, lane: Lane) -> Framing {
+     let from = text.ceil_char_boundary(text.len().saturating_sub(FRAMING_SCAN_MAX));
+-    let tail = &text[from..];
++    parse_at(&text[from..], from, lane)
++}
++
++/// [`parse`] of a text's end `tail`, which starts at its byte `from` (a
++/// char boundary, at most [`FRAMING_SCAN_MAX`] bytes from its end): the
++/// same answer for a text read in parts, never joined.
++pub fn parse_at(tail: &str, from: usize, lane: Lane) -> Framing {
+     let extent = extent(tail, from, lane);
+     let stopped = match &extent {
+         Extent::NoneRecognised | Extent::Unknown => stopped(tail),
+diff --git a/crates/synaps-desktop/src/openfiles.rs b/crates/synaps-desktop/src/openfiles.rs
+index 5990079c..731afeb6 100644
+--- a/crates/synaps-desktop/src/openfiles.rs
++++ b/crates/synaps-desktop/src/openfiles.rs
+@@ -495,6 +495,9 @@ impl OpenFiles {
+             }
+             self.shown_sessions = sessions.clone();
+         }
++        // An output a closed tab let go of leaves its entry and receipt
++        // (R203-03).
++        self.wire.sweep_outputs();
+         // Views no tab holds go (a closed tab's, a version no longer
+         // shown: §9.1's after-close), and those of sources let go of.
+         let store = &self.wire.store;
+diff --git a/crates/synaps-desktop/src/wirefiles.rs b/crates/synaps-desktop/src/wirefiles.rs
+index cbf543e7..fe42d9de 100644
+--- a/crates/synaps-desktop/src/wirefiles.rs
++++ b/crates/synaps-desktop/src/wirefiles.rs
+@@ -29,8 +29,8 @@ use chrono::DateTime;
+ use serde_json::Value;
+ use synaps_client::history::PrefixProof;
+ use synaps_client::protocol::{Attached, DaemonLife, LlmEvent, SessionEvent, StreamEvent};
+-use synaps_client::retained::ledger::desk_cut;
+-use synaps_client::retained::receipts::{self, At, Decision, Form, LineageId, Pos, fingerprint, tool_results};
++use synaps_client::retained::receipts::{self, At, Decision, Form, LineageId, Pos, tool_results};
++use synaps_client::retained::text::ResultText;
+ use synaps_client::retained::{CALL_ID_MAX, ENTRY_COST, OUTPUT_BYTES, OUTPUTS_MAX};
+ use synaps_client::transcript::PREVIEW_MAX;
+ use synaps_client::transcript::ToolOutcome;
+@@ -38,7 +38,7 @@ use synaps_client::transcript::capture::{
+     self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
+ };
+ use synaps_client::transcript::docs::{self, DocChip, DocKey, DocKind, Read};
+-use synaps_client::transcript::framing::{self, Framing, Lane};
++use synaps_client::transcript::framing::{Framing, Lane};
+ use synaps_client::transcript::reads::{ReadLines, ReadView};
+ 
+ use crate::diff::{self, Hunk};
+@@ -321,6 +321,10 @@ pub(crate) struct SourceStore {
+     /// Bytes held by retained outputs (inside `held`): pinned, orphaned
+     /// and borrowed ones included.
+     outputs: usize,
++    /// An output was evicted since `Wire` last reconciled its entries
++    /// (R203-03): whatever evicted it (an output's admission, a file's, a
++    /// text's, a tab closed).
++    output_evicted: bool,
+     budget: usize,
+     keep: usize,
+     payload_max: usize,
+@@ -344,6 +348,7 @@ impl SourceStore {
+             shown_sessions: HashSet::new(),
+             peak: 0,
+             outputs: 0,
++            output_evicted: false,
+             budget,
+             keep,
+             payload_max,
+@@ -492,6 +497,7 @@ impl SourceStore {
+             self.held -= s.bytes;
+             if s.output {
+                 self.outputs -= s.bytes;
++                self.output_evicted = true;
+             }
+         }
+     }
+@@ -523,17 +529,19 @@ impl SourceStore {
+     /// through `admit_output_after`, its lineage's cap counted.)
+     #[cfg(test)]
+     pub(crate) fn admit_output(&mut self, need: usize) -> bool {
+-        self.admit_output_after(need, None)
++        self.admit_output_after(need, None, None)
+     }
+ 
+     /// [`SourceStore::admit_output`], `first` (an evictable output: its
+     /// lineage's oldest entry, past `OUTPUTS_MAX`) evicted before any
+-    /// other; refused, not even it.
+-    fn admit_output_after(&mut self, need: usize, first: Option<SourceId>) -> bool {
++    /// other; refused, not even it. `keep` (an upgrade's form it replaces,
++    /// T4) is never a victim: it stays held and charged beside the new
++    /// one (R203-02).
++    fn admit_output_after(&mut self, need: usize, first: Option<SourceId>, keep: Option<SourceId>) -> bool {
+         let mut evictable: Vec<(u64, SourceId, usize)> = self
+             .sources
+             .iter()
+-            .filter(|(_, s)| s.output && s.class(&self.shown_sessions).is_some())
++            .filter(|(id, s)| s.output && Some(**id) != keep && s.class(&self.shown_sessions).is_some())
+             .map(|(id, s)| (if Some(*id) == first { 0 } else { s.age }, *id, s.bytes))
+             .collect();
+         evictable.sort_unstable();
+@@ -2417,6 +2425,27 @@ pub(crate) struct Wire {
+     /// Retained outputs' admissions (each one copy), refusals and
+     /// evictions: a cache that thrashes shows here first (§7).
+     pub(crate) churn: Churn,
++    /// The payload work capture did to get there (R203-01, R203-04).
++    pub(crate) capture_work: CaptureWork,
++}
++
++/// What capturing retained outputs copied of their payloads: the bytes
++/// copied into retained outputs, the bytes assembled first as scratch
++/// (and the most at once), and the candidates first folds read.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct CaptureWork {
++    pub(crate) copied: u64,
++    pub(crate) scratch: u64,
++    pub(crate) scratch_max: u64,
++    pub(crate) candidates: u64,
++}
++
++impl CaptureWork {
++    /// `n` bytes assembled as scratch.
++    fn scratch(&mut self, n: usize) {
++        self.scratch += n as u64;
++        self.scratch_max = self.scratch_max.max(n as u64);
++    }
+ }
+ 
+ /// How many retained outputs were admitted (and copied), refused and
+@@ -2441,15 +2470,17 @@ pub(crate) struct Output {
+     pub(crate) kept: usize,
+ }
+ 
+-/// A `tool_result`'s text, if it's text: a string, or text parts only.
+-fn result_text(block: &Value) -> Option<std::borrow::Cow<'_, str>> {
+-    match &block["content"] {
+-        Value::String(s) => Some(s.as_str().into()),
+-        Value::Array(parts) if parts.iter().all(|p| p["type"] == "text") => {
+-            Some(parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n").into())
+-        }
+-        _ => None,
+-    }
++/// Whether a result of `len` bytes of call `call` (in the session `files`
++/// index) may be retained automatically (§2): longer than its row keeps,
++/// its id not too long, and not a read (its Open is the file's tab).
++fn eligible(files: Option<&Files>, call: &str, len: usize) -> bool {
++    let read = files.and_then(|f| f.calls.get(call)).is_some_and(|c| c.is_read());
++    len > PREVIEW_MAX && call.len() <= CALL_ID_MAX && !read
++}
++
++/// A `tool_result` block's text, read where it lies (R203-01).
++fn result_text(block: &Value) -> Option<ResultText<'_>> {
++    ResultText::of(&block["content"])
+ }
+ 
+ impl Lineage {
+@@ -2555,49 +2586,51 @@ impl Wire {
+                 self.capture_history(lineage, from, &messages[from..]);
+             }
+         } else {
+-            // A first fold: the newest eligible that fit, the frontier at
+-            // the oldest of them, then forward from it (§4 rule 2).
+-            let mut eligible: Vec<(Pos, usize)> = Vec::new();
+-            for (p, call) in tool_results(messages) {
+-                let block = &messages[p.msg as usize]["content"][p.block as usize];
+-                if let Some(t) = result_text(block).filter(|t| self.eligible(lineage, call, t)) {
+-                    eligible.push((p, desk_cut(&t)));
+-                }
+-            }
++            // A first fold (§4 rule 2): one scan from the history's end,
++            // copying nothing, read only as far as the receipts' first
++            // fold takes candidates (the newest `ATTACH_ELIGIBLE` eligible
++            // at most, fewer once their kept sizes outgrow the room). The
++            // frontier at the oldest kept, then forward from it.
+             let room = self.store.output_room();
+-            let frontier = self.retained.first_fold(id, messages, eligible.into_iter().rev(), room, proof);
++            let files = self.files.get(&lineage.session_key());
++            let mut read = 0;
++            let newest = tool_results(messages)
++                .rev()
++                .filter_map(|(p, call)| {
++                    let t = result_text(&messages[p.msg as usize]["content"][p.block as usize])?;
++                    eligible(files, call, t.len()).then(|| (p, t.desk_cut()))
++                })
++                .inspect(|_| read += 1);
++            let frontier = self.retained.first_fold(id, messages, newest, room, proof);
++            self.capture_work.candidates += read;
+             let from = (frontier.msg as usize).min(messages.len());
+             self.capture_history(lineage, from, &messages[from..]);
+         }
+     }
+ 
+-    /// Whether `text`, call `call`'s result in `lineage`, may be retained
+-    /// automatically (§2): longer than its row keeps, its id not too long,
+-    /// and not a read (its Open is the file's tab).
+-    fn eligible(&self, lineage: &Lineage, call: &str, text: &str) -> bool {
+-        let read = self.files.get(&lineage.session_key()).and_then(|f| f.calls.get(call)).is_some_and(|c| c.is_read());
+-        text.len() > PREVIEW_MAX && call.len() <= CALL_ID_MAX && !read
+-    }
+-
+     /// Each `tool_result` of `messages` (the history's from index `base`
+     /// on) seen as History at its place (§4).
+     fn capture_history(&mut self, lineage: &Lineage, base: usize, messages: &[Value]) {
+         for (p, call) in tool_results(messages) {
+             let Some(msg) = u32::try_from(base).ok().and_then(|b| b.checked_add(p.msg)) else { continue };
+-            let block = &messages[p.msg as usize]["content"][p.block as usize];
+-            let text = result_text(block);
+-            let eligible = text.as_deref().is_some_and(|t| self.eligible(lineage, call, t));
+-            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.as_deref().unwrap_or(""), eligible);
++            let text = result_text(&messages[p.msg as usize]["content"][p.block as usize]);
++            let ok = text.is_some_and(|t| eligible(self.files.get(&lineage.session_key()), call, t.len()));
++            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.unwrap_or_default(), ok);
+         }
+     }
+ 
+     /// A form of `call`'s result seen in `lineage`: its receipt decides
+-    /// (§4, §5); an attempt is admitted against the output sub-budget and
+-    /// the whole ledger before one bounded copy is made (§2), else
+-    /// refused, evicting nothing.
+-    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: &str, eligible: bool) {
++    /// (§4, §5) on its bounded fingerprint; an attempt is admitted against
++    /// the output sub-budget and the whole ledger before one bounded copy
++    /// is made (§2), else refused, evicting nothing. Nothing of `text` is
++    /// copied before that (R203-01): its kept prefix after, its framing's
++    /// tail only when it spans parts.
++    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: ResultText<'_>, eligible: bool) {
+         let id = lineage.retained_id();
+-        if self.retained.observe(id, call, at, fingerprint(text), eligible) != Decision::Attempt {
++        // What the ledger evicted since (a file's, a text's admission, a
++        // tab closed) leaves its entry and receipt first (R203-03).
++        self.sweep_outputs();
++        if self.retained.observe(id, call, at, text.fingerprint(), eligible) != Decision::Attempt {
+             return;
+         }
+         let (form, lane) = match at {
+@@ -2605,11 +2638,13 @@ impl Wire {
+             At::History(_) => (Form::History, Lane::History),
+             At::Row => (Form::Row, Lane::Live),
+         };
+-        let framing = framing::parse(text, lane);
+-        let kept = desk_cut(text);
++        let kept = text.desk_cut();
+         let need = kept + ENTRY_COST;
++        // An upgrade (T4): the form it replaces stays held and charged
++        // through the admission, never a victim that pays for it (R203-02).
++        let old = self.outputs.get(&id).and_then(|e| e.get(call)).map(|o| o.source);
+         let admitted = match self.cap_victim(id, call) {
+-            Ok(first) => self.store.admit_output_after(need, first),
++            Ok(first) => self.store.admit_output_after(need, first, old),
+             Err(()) => false,
+         };
+         if !admitted {
+@@ -2619,11 +2654,16 @@ impl Wire {
+             return;
+         }
+         self.churn.admitted += 1;
+-        let source = self.store.hold_output(text[..kept].into(), need, lineage);
++        let (copy, scratch) = text.prefix(kept);
++        let (framing, tail) = text.framing(lane);
++        self.capture_work.copied += kept as u64;
++        self.capture_work.scratch(scratch);
++        self.capture_work.scratch(tail);
++        let source = self.store.hold_output(copy, need, lineage);
+         self.retained.settle(id, call, form, true);
+         let entry = Output { source, form, framing, received: text.len(), kept };
+-        // An upgrade (T4): the form it replaces is let go once nothing
+-        // holds it, charged till then; the new was admitted beside it.
++        // The form it replaces is let go once nothing holds it (a tab or
++        // a job keeps it, charged); the new was admitted beside it.
+         if let Some(old) = self.outputs.entry(id).or_default().insert(call.into(), entry) {
+             self.store.drop_row(old.source);
+         }
+@@ -2642,7 +2682,12 @@ impl Wire {
+     }
+ 
+     /// Entries whose copies the ledger let go: evicted, never retried (T5).
+-    fn sweep_outputs(&mut self) {
++    /// Only when one went since the last sweep: each capture first, each
++    /// fold, event and text kept, and each frame's tabs after.
++    pub(crate) fn sweep_outputs(&mut self) {
++        if !std::mem::take(&mut self.store.output_evicted) {
++            return;
++        }
+         for (&id, entries) in &mut self.outputs {
+             let store = &self.store;
+             let gone: Vec<Arc<str>> = entries.iter().filter(|(_, o)| !store.contains(o.source)).map(|(c, _)| c.clone()).collect();
+@@ -2881,8 +2926,8 @@ impl Wire {
+ 
+     /// A live final `result` of `call`, with its envelope's `seq`.
+     fn live(&mut self, lineage: &Lineage, call: &str, result: &str, seq: Option<u64>) {
+-        let eligible = self.eligible(lineage, call, result);
+-        self.capture(lineage, call, At::Live { seq }, result, eligible);
++        let ok = eligible(self.files.get(&lineage.session_key()), call, result.len());
++        self.capture(lineage, call, At::Live { seq }, ResultText::str(result), ok);
+     }
+ 
+     /// An attach: its snapshot is the whole history, so a re-attach (a
+@@ -2965,6 +3010,9 @@ impl Wire {
+                 store.drop_row(id);
+             }
+         }
++        // An output its room evicted leaves its entry and receipt now
++        // (R203-03).
++        self.sweep_outputs();
+         true
+     }
+ 
