@@ -823,3 +823,16 @@ fn a_missing_or_mismatched_handoff_leaves_the_index_unproven_and_its_next_replac
         assert_eq!(w.replace(L, &msgs, Some(&whole)), Proof::Rebased);
     }
 }
+
+/// The daemon life its Live fences belong to: as set, the same again
+/// changing nothing; none heard yet, 0.
+#[test]
+fn the_window_says_its_daemon_life() {
+    let mut w = Window::new(3);
+    assert_eq!(w.life(), 3);
+    w.set_life(7);
+    assert_eq!(w.life(), 7);
+    w.set_life(7);
+    assert_eq!(w.life(), 7);
+    assert_eq!(Window::default().life(), 0);
+}
