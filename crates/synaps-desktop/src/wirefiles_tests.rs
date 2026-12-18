@@ -2722,9 +2722,9 @@ fn four_sessions_at_the_ceiling_churn_nothing_after_the_first_pass() {
 }
 
 /// What one retained output costs beside its text, measured against
-/// `ENTRY_COST` (§7): its entry (twice, for a map's load), its ledger
-/// record (twice), its id at its cap, its label at its cap (O1b-3's), and
-/// the shared text's header.
+/// `ENTRY_COST` (§7): its entry (twice, for a map's load; its outcome and
+/// what was heard of it live in it, O1b-3b's), its ledger record (twice), its id at its
+/// cap, its label at its cap (O1b-3's), and the shared text's header.
 #[test]
 fn entry_cost_covers_the_real_entry() {
     use synaps_client::retained::{CALL_ID_MAX, ENTRY_COST, LABEL_MAX};
@@ -2732,7 +2732,7 @@ fn entry_cost_covers_the_real_entry() {
     let record = 2 * std::mem::size_of::<(SourceId, Source)>();
     let arcs = 2 * 2 * std::mem::size_of::<usize>();
     let layout = entry + record + CALL_ID_MAX + LABEL_MAX + arcs + std::mem::size_of::<Box<[Arc<str>]>>() + std::mem::size_of::<Arc<str>>();
-    eprintln!("MEASURE entry: {layout} B of {ENTRY_COST} (entry {entry}, record {record})");
+    eprintln!("MEASURE entry: {layout} B of {ENTRY_COST} (entry {entry}, record {record}, Output {})", std::mem::size_of::<Output>());
     assert!(layout <= ENTRY_COST, "{layout}");
 }
 
@@ -3417,7 +3417,7 @@ fn a_live_refused_for_its_scratch_keeps_the_history() {
     let (key, job) = running_job(&mut wire, 1, busy);
     let (churn, work, used) = (wire.churn, wire.capture_work, wire.store.used());
     for _ in 0..2 {
-        wire.capture(&l, "x", At::Live { seq: Some(100) }, text, true);
+        wire.capture(&l, "x", At::Live { seq: Some(100) }, text, true, false);
         assert_eq!(wire.output(&l, "x").map(|o| (o.form, o.source)), Some((Form::History, history)));
         assert!(wire.store.contains(history));
         let state = wire.retained.index(1).unwrap().receipt("x").unwrap().state(Form::Live);
@@ -3438,8 +3438,15 @@ fn a_live_refused_for_its_scratch_keeps_the_history() {
 #[test]
 fn an_outputs_caption_says_only_what_is_known() {
     use synaps_client::transcript::framing::{Cut, Extent, HeadTail, Scope};
-    let o =
-        |form, extent, stopped, received, kept| Output { source: SourceId(1), form, framing: Framing { extent, stopped }, received, kept };
+    let o = |form, extent, stopped, received, kept| Output {
+        source: SourceId(1),
+        form,
+        framing: Framing { extent, stopped },
+        received,
+        kept,
+        outcome: Ended::OK,
+        heard: Heard::Unknown,
+    };
     let cut = |kept, of, scope| Extent::Cut(Cut { kept, of, scope });
     let head_tail = |spill_cap| Extent::HeadTail(HeadTail { of: 1_204_113, lines: 2412, omitted: 81..=2300, spill_cap });
     let spill = "the model's copy · head and tail · lines 81–2,300 of 2,412 partly or wholly omitted · the daemon recorded a spill file; not read by this desk";
@@ -3506,6 +3513,200 @@ fn an_outputs_caption_says_only_what_is_known() {
         assert_eq!(output_caption(&out, conflict, upgrade), says);
         assert!(!says.contains("complete") && !says.contains("full output"));
     }
+}
+
+/// §6 (O1b-3b): how its call ended, after its source, in its row's words:
+/// a cancel's with its output until then (§6's own example), a failure, a
+/// denial, a cancel's words alone; the command stopped at its limit once,
+/// its framing's words if it has them; nothing when it ended ok.
+#[test]
+fn an_outputs_caption_says_how_its_call_ended() {
+    use synaps_client::transcript::framing::Extent;
+    let o = |form, extent, stopped, received, of, alone| Output {
+        source: SourceId(1),
+        form,
+        framing: Framing { extent, stopped },
+        received,
+        kept: received,
+        outcome: Ended { of, alone },
+        heard: Heard::Unknown,
+    };
+    let live = "final result as the daemon reported it";
+    let cases = [
+        (
+            o(Form::History, Extent::Unknown, None, 30_000, ToolOutcome::Cancelled, false),
+            "the model's copy · cancelled · its output until then · 30,000 bytes retained · original extent unknown".to_string(),
+        ),
+        (o(Form::Live, Extent::NoneRecognised, None, 49_152, ToolOutcome::Failed, false), format!("{live} · failed · 48 KiB")),
+        (o(Form::Live, Extent::NoneRecognised, None, 49_152, ToolOutcome::Denied, false), format!("{live} · denied · 48 KiB")),
+        (
+            o(Form::Row, Extent::NoneRecognised, None, 16, ToolOutcome::Cancelled, true),
+            "the call's whole result, as its row holds it · cancelled · 16 B".to_string(),
+        ),
+        (
+            o(Form::Live, Extent::NoneRecognised, Some(30_000), 49_152, ToolOutcome::Unknown, false),
+            format!("{live} · 48 KiB · the command was stopped at its output limit (30,000 bytes)"),
+        ),
+        (
+            o(Form::Live, Extent::NoneRecognised, None, 49_152, ToolOutcome::Unknown, false),
+            format!("{live} · stopped at output limit · 48 KiB"),
+        ),
+        (o(Form::Live, Extent::NoneRecognised, None, 49_152, ToolOutcome::Ok, false), format!("{live} · 48 KiB")),
+    ];
+    for (out, says) in cases {
+        assert_eq!(output_caption(&out, false, false), says);
+    }
+}
+
+/// O1b-3b (§3, §8): what its call's text says of how it ended is kept on
+/// its entry, read at capture from its two ends (`is_error` as its block
+/// or its row says): a History marked an error, a Live cancelled with its
+/// output, a small final's row that failed, a cancel's words alone.
+#[test]
+fn an_entry_keeps_how_its_call_ended() {
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let error = json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": long(1), "is_error": true}]});
+    wire.history(&l, CWD, &[bash_call("e"), error, bash_call("h"), bash_result("h", &long(2))]);
+    final_of(
+        &mut wire,
+        &l,
+        "c",
+        &format!("{}\n\n[Canceled by user before the tool finished; the output above is partial.]", long(3)),
+        Some(100),
+    );
+    assert!(wire.open_row(&l, "f", "a short failure", true));
+    assert!(wire.open_row(&l, "b", "Canceled by user", false));
+    let of = |wire: &Wire, call: &str| wire.output(&l, call).map(|o| (o.form, o.outcome));
+    let ended = |of, alone| Ended { of, alone };
+    assert_eq!(of(&wire, "e"), Some((Form::History, ended(ToolOutcome::Failed, false))));
+    assert_eq!(of(&wire, "h"), Some((Form::History, Ended::OK)));
+    assert_eq!(of(&wire, "c"), Some((Form::Live, ended(ToolOutcome::Cancelled, false))));
+    assert_eq!(of(&wire, "f"), Some((Form::Row, ended(ToolOutcome::Failed, false))));
+    assert_eq!(of(&wire, "b"), Some((Form::Row, ended(ToolOutcome::Cancelled, true))));
+    assert!(wire.output_words(&l, "c").0.contains(&format!(" · {CANCELLED_OUTPUT} · ")));
+}
+
+/// O1b-3b (§6, §8, T3, T4, T8): a retained output's info card, from its
+/// entry and its receipt: its source (Live's with its tooltip); History's,
+/// what became of its live result, only as far as was heard (heard start
+/// and none came, with a connection gap if one came while it was open;
+/// short for its row; refused; never heard live: nothing); how its call
+/// ended; its extent; the history note's own numbers, scoped; and the
+/// bytes received and kept. Never "complete", "full" or "lost".
+#[test]
+fn an_outputs_card_says_what_is_known() {
+    use synaps_client::retained::receipts::State;
+    use synaps_client::transcript::framing::{Cut, Extent, Scope};
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let started = |wire: &mut Wire, id: &str| live(wire, &l, json!({"kind": "llm", "llm": "tool_started", "tool_id": id}));
+    // Live: its tooltip; nothing of a live result.
+    final_of(&mut wire, &l, "v", &long(1), Some(100));
+    let n = grouped(long(1).len() as u64);
+    let card = wire.output_card(&l, "v").expect("kept");
+    assert_eq!(card.tip, Some(LIVE_TIP));
+    assert_eq!(
+        card.facts,
+        vec![
+            ("Source", "final result as the daemon reported it".to_string()),
+            ("Outcome", "ok".into()),
+            ("Extent", size(long(1).len())),
+            ("Received", format!("{n} bytes")),
+            ("Kept", format!("all {n} bytes")),
+        ]
+    );
+    // History: "g" open at a gap; "n" started after it; "q" short live
+    // (T3); "h" never heard live.
+    started(&mut wire, "g");
+    started(&mut wire, "q");
+    final_of(&mut wire, &l, "q", "short", Some(101));
+    wire.lagged(&l);
+    started(&mut wire, "n");
+    let calls = ["g", "n", "q", "h"];
+    let messages: Vec<Value> = calls.iter().flat_map(|c| [bash_call(c), bash_result(c, &long(2))]).collect();
+    wire.history(&l, CWD, &messages);
+    let said = |wire: &Wire, call: &str| {
+        let card = wire.output_card(&l, call).expect("kept");
+        assert_eq!(card.tip, None, "{call}");
+        card.facts.into_iter().find(|(k, _)| *k == "Live result").map(|(_, f)| f)
+    };
+    assert_eq!(said(&wire, "g"), Some(format!("{LIVE_UNAVAILABLE} · {LIVE_GAP}")));
+    assert_eq!(said(&wire, "n"), Some(LIVE_UNAVAILABLE.into()), "started after the gap");
+    assert_eq!(said(&wire, "q"), Some(LIVE_SHORT.into()));
+    assert_eq!(said(&wire, "h"), None, "never heard live: nothing claimed");
+    assert_eq!(wire.heard.len(), 0, "each let go when its History came");
+    // Refused beside its History (T4), cancelled with its output, cut by
+    // the history's cut and by this desk.
+    let o = Output {
+        source: SourceId(1),
+        form: Form::History,
+        framing: Framing { extent: Extent::Cut(Cut { kept: 30_000, of: 30_058, scope: Scope::HistoryCutInput }), stopped: None },
+        received: 2_000_000,
+        kept: 1_048_402,
+        outcome: Ended { of: ToolOutcome::Cancelled, alone: false },
+        heard: Heard::Gap,
+    };
+    let card = output_card(&o, Some(State::Refused));
+    assert_eq!(
+        (card.facts, card.tip),
+        (
+            vec![
+                ("Source", "the model's copy".to_string()),
+                ("Live result", OUTPUT_UPGRADE_REFUSED.into()),
+                ("Outcome", CANCELLED_OUTPUT.into()),
+                ("Extent", "first 30,000 bytes · original extent unknown".into()),
+                (
+                    "Note",
+                    "the daemon's history note: kept 30,000 of 30,058 bytes of the text it was given, which may already have been cut"
+                        .into()
+                ),
+                ("Received", "2,000,000 bytes".into()),
+                ("Kept", "the first 1,048,402 bytes: this desk's cut".into()),
+            ],
+            None
+        )
+    );
+    // A row's: nothing of a live result; failed, denied, stopped.
+    for (of, words) in [(ToolOutcome::Failed, "failed"), (ToolOutcome::Denied, "denied"), (ToolOutcome::Unknown, "stopped at output limit")]
+    {
+        let o = Output { form: Form::Row, outcome: Ended { of, alone: false }, ..o.clone() };
+        let facts = output_card(&o, Some(State::Admitted)).facts;
+        assert_eq!(facts.iter().find(|(k, _)| *k == "Outcome").map(|(_, f)| f.as_str()), Some(words));
+        assert!(facts.iter().all(|(k, f)| *k != "Live result" && !f.contains("complete") && !f.contains("full") && !f.contains("lost")));
+    }
+    assert!(wire.output_card(&l, "never").is_none(), "not kept: its tab says why");
+}
+
+/// The heard table (§5, §6) tracks at most `HEARD_CALLS_MAX` calls,
+/// window-wide, the oldest let go first, never an id too long to retain;
+/// its memory measured against its bound. A closed lineage's go with it.
+#[test]
+fn the_heard_table_is_bounded() {
+    let (a, b) = (lineage("s1", 1), lineage("s2", 2));
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &a, &[], &[]);
+    attach_proven(&mut wire, &b, &[], &[]);
+    let started = |wire: &mut Wire, l: &Lineage, id: &str| live(wire, l, json!({"kind": "llm", "llm": "tool_started", "tool_id": id}));
+    started(&mut wire, &a, "first");
+    for i in 0..200 {
+        started(&mut wire, if i % 2 == 0 { &a } else { &b }, &format!("{i:0>128}"));
+    }
+    started(&mut wire, &a, &"x".repeat(CALL_ID_MAX + 1));
+    assert_eq!(wire.heard.len(), HEARD_CALLS_MAX);
+    let bytes = wire.heard.bytes();
+    eprintln!("MEASURE heard: {bytes} B for {HEARD_CALLS_MAX} calls");
+    assert!(bytes <= 12 << 10, "{bytes}");
+    // The first went: its History says nothing of its live result.
+    wire.lagged(&a);
+    wire.history(&a, CWD, &[bash_call("first"), bash_result("first", &long(1))]);
+    let live_result = wire.output_card(&a, "first").expect("kept").facts.into_iter().find(|(k, _)| *k == "Live result");
+    assert_eq!(live_result, None);
+    // A lineage's index closed: its calls go.
+    wire.close_retained(a.retained_id());
+    assert_eq!(wire.heard.len(), HEARD_CALLS_MAX / 2);
 }
 
 /// §6: why a call's retained output isn't kept, as its receipt says: a
@@ -3597,13 +3798,13 @@ fn a_small_final_is_copied_on_a_click() {
     use synaps_client::retained::ENTRY_COST;
     let l = lineage("s1", 1);
     let mut wire = Wire::default();
-    assert!(!wire.open_row(&l, "s", "small"), "no index");
+    assert!(!wire.open_row(&l, "s", "small", false), "no index");
     attach_proven(&mut wire, &l, &[], &[]);
     let small = "a short line\n".repeat(20);
     wire.history(&l, CWD, &[bash_call("s"), bash_result("s", &small)]);
     assert!(wire.output(&l, "s").is_none(), "short: never captured by itself");
     let (churn, outputs) = (wire.churn, wire.store.outputs());
-    assert!(wire.open_row(&l, "s", &small));
+    assert!(wire.open_row(&l, "s", &small, false));
     let o = wire.output(&l, "s").expect("copied").clone();
     assert_eq!((o.form, o.received, o.kept), (Form::Row, small.len(), small.len()));
     assert_eq!(&*wire.store.get(o.source).unwrap()[0], small.as_str());
@@ -3612,17 +3813,17 @@ fn a_small_final_is_copied_on_a_click() {
     assert_eq!(wire.output_words(&l, "s"), (format!("the call's whole result, as its row holds it · {}", size(small.len())), None));
     // Again: nothing.
     let (churn, work) = (wire.churn, wire.capture_work);
-    assert!(wire.open_row(&l, "s", &small));
+    assert!(wire.open_row(&l, "s", &small, false));
     assert_eq!((wire.churn, wire.capture_work, wire.output(&l, "s").map(|o| o.source)), (churn, work, Some(o.source)));
     // A call with a retained form: that one, nothing copied.
     wire.history(&l, CWD, &[bash_call("k"), bash_result("k", &long(1))]);
     let kept = wire.output(&l, "k").map(|o| (o.form, o.source));
     let churn = wire.churn;
-    assert!(wire.open_row(&l, "k", "its row's preview"));
+    assert!(wire.open_row(&l, "k", "its row's preview", false));
     assert_eq!((wire.output(&l, "k").map(|o| (o.form, o.source)), wire.churn), (kept, churn));
     // A read's: never one.
     wire.history(&l, CWD, &[calls(1, json!([call("r1", "read", read("/w/b"))])), results(2, json!([ok("r1", "short")]))]);
-    assert!(wire.open_row(&l, "r1", "short"));
+    assert!(wire.open_row(&l, "r1", "short", false));
     assert!(wire.output(&l, "r1").is_none());
     assert_eq!(wire.churn, churn);
 
@@ -3632,11 +3833,11 @@ fn a_small_final_is_copied_on_a_click() {
     let pins = pinned_finals(&mut wire, &l, "p", 8, MIB - ENTRY_COST, 1);
     wire.history(&l, CWD, &[bash_call("t"), bash_result("t", &small)]);
     let churn = wire.churn;
-    assert!(wire.open_row(&l, "t", &small));
+    assert!(wire.open_row(&l, "t", &small, false));
     assert!(wire.output(&l, "t").is_none());
     assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn });
     assert_eq!(wire.output_words(&l, "t"), (String::new(), Some(OUTPUT_REFUSED)));
     wire.store.close(pins[0], false);
-    assert!(wire.open_row(&l, "t", &small));
+    assert!(wire.open_row(&l, "t", &small, false));
     assert_eq!(wire.output(&l, "t").map(|o| o.form), Some(Form::Row), "another click: tried again");
 }

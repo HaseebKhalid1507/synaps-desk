@@ -10,6 +10,10 @@
 //! no file, with no Changes and no change between its forms (R205-02); a
 //! small final's click copies its row's result only once it's admitted
 //! (R205-03).
+//!
+//! O1b-3b (§6, §8, T3, T8): its caption says how its call ended and, Live,
+//! what its source can't show (a tooltip); its info card, asked for from
+//! its caption, says what's known of it.
 
 use gpui_kit::{AnyWindowHandle, Entity, ListOffset, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
 use serde_json::{Value, json};
@@ -28,7 +32,9 @@ use crate::demo::IMAGES;
 use crate::fileview::{INDEX_NO_ROOM, INDEXING};
 use crate::tabs::{FileMode, FileTab, Target};
 use crate::viewcache::ViewKey;
-use crate::wirefiles::{Content, Kind, Lineage, OUTPUT_NOT_KEPT, OUTPUT_REFUSED, OutputKey, SourceId};
+use crate::wirefiles::{
+    CANCELLED_OUTPUT, Content, Kind, LIVE_GAP, LIVE_UNAVAILABLE, Lineage, OUTPUT_NOT_KEPT, OUTPUT_REFUSED, OutputCard, OutputKey, SourceId,
+};
 
 /// A history: a prompt, then each `bash` call `id` and its result `out`.
 fn history(calls: &[(&str, &str)]) -> Vec<Value> {
@@ -650,4 +656,113 @@ fn a_small_finals_click_copies_only_what_is_admitted(cx: &mut TestAppContext) {
     assert!(first >= len && first < 2 * len, "admitted: one copy ({first})");
     assert!(again < len / 2, "retained: no copy ({again})");
     assert_eq!(form(cx), Some(Form::Row));
+}
+
+/// O1b-3b (§6, §8, T8): a retained output's caption offers its info card,
+/// opened and closed there, a plain line each: its source, what became of
+/// its live result, how its call ended, its extent and the bytes received
+/// and kept, from its entry and its receipt (nothing hashed, nothing
+/// indexed on the UI thread for it). A call open when the daemon dropped
+/// events says so once its History comes. A Live final cancelled with its
+/// output: its caption says so, and its source says what it can't show in
+/// a tooltip, on the caption and on the card.
+#[gpui_kit::test]
+fn an_outputs_info_card_says_what_is_known(cx: &mut TestAppContext) {
+    let out = "a line of its output\n".repeat(400);
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let sid = attach(cx, w, &view, &history(&[("toolu_a", &out)]));
+    let lineage = lineage_of(cx, &view, &sid);
+    let row = call_row(cx, &view, "toolu_a");
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        v.toggle(row);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    click(cx, w, &view, format!("retained-open {row}"));
+    assert!(drawn(cx, w, "file-info".into()), "its caption offers its card");
+    assert!(!drawn(cx, w, "output-card".into()), "closed until asked for");
+    let card = |cx: &mut TestAppContext| -> OutputCard {
+        view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().expect("a tab");
+            let f = t.file.clone().expect("a file tab");
+            v.file_words(t.id, &f).card.expect("its card")
+        })
+    };
+    let (hashed, parted) = (hashed_here(), crate::filetext::parted_here());
+    press(cx, w, "file-info", MouseButton::Left, Modifiers::default());
+    for key in ["Source", "Outcome", "Extent", "Received", "Kept"] {
+        assert!(drawn(cx, w, format!("output-card {key}")), "{key}");
+    }
+    // Never heard live (an attach's): nothing said of its live result.
+    let c = card(cx);
+    let bytes = crate::wirefiles::grouped(out.len() as u64);
+    let want = [
+        ("Source", "the model's copy".to_string()),
+        ("Outcome", "ok".to_string()),
+        ("Extent", format!("{bytes} bytes retained · original extent unknown")),
+        ("Received", format!("{bytes} bytes")),
+        ("Kept", format!("all {bytes} bytes")),
+    ];
+    assert_eq!((c.facts.as_slice(), c.tip), (&want[..], None), "the model's copy: no tooltip");
+    assert_eq!((hashed_here(), crate::filetext::parted_here()), (hashed, parted), "nothing hashed or indexed here for it");
+    press(cx, w, "file-info", MouseButton::Left, Modifiers::default());
+    assert!(!drawn(cx, w, "output-card".into()), "closed again");
+    back(cx, w, &view);
+
+    // A call open when the daemon dropped events (its live final never
+    // came, T8), and one heard start after: only the first says so.
+    let (attach_seq, _) = attachment(cx, &view);
+    let heard = |cx: &mut TestAppContext, seq: u64, ev: SessionEvent| {
+        view.update(cx, |v, cx| {
+            v.apply_batch(vec![Event::session(attach_seq, sid.clone(), seq, ev, std::sync::Arc::new(Value::Null))], cx)
+        });
+        cx.run_until_parked();
+    };
+    let start = |id: &str| SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolStarted { tool_id: id.into() }) };
+    heard(cx, 2000, start("toolu_g"));
+    heard(cx, 2001, SessionEvent::SystemNotice { text: "event stream lagged; 12 dropped".into() });
+    heard(cx, 2002, start("toolu_n"));
+    let appended: Vec<Value> = history(&[("toolu_g", &out), ("toolu_n", &out)]).into_iter().skip(1).collect();
+    view.update(cx, |v, _| {
+        let base_len = v.model.open_files.wire.folded(&lineage).expect("folded") as usize;
+        v.model.open_files.history(&sid, &mut HistoryUpdate::Append { base_len, messages: appended }, None);
+    });
+    let live_words = |cx: &mut TestAppContext, call: &str| {
+        view.update(cx, |v, cx| {
+            v.model.tabs.open_file(output_tab(lineage.clone(), call), &format!("{call} (bash output)"));
+            cx.notify();
+        });
+        settle(cx, w, 8);
+        card(cx).facts.into_iter().find(|(k, _)| *k == "Live result").map(|(_, f)| f)
+    };
+    assert_eq!(live_words(cx, "toolu_g"), Some(format!("{LIVE_UNAVAILABLE} · {LIVE_GAP}")), "open at the gap");
+    assert_eq!(live_words(cx, "toolu_n"), Some(LIVE_UNAVAILABLE.into()), "heard start after it");
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.heard.len()), 0, "each let go when its History came");
+
+    // A Live final, cancelled with its output: its caption, its tooltip.
+    let partial =
+        format!("{}\n\n[Canceled by user before the tool finished; the output above is partial.]", "a partial line\n".repeat(400));
+    view.update(cx, |v, cx| {
+        v.model.open_files.event(&sid, &live_final("toolu_c", &partial), "2026-12-12T14:02:00Z", Some(3000));
+        v.model.tabs.open_file(output_tab(lineage.clone(), "toolu_c"), "toolu_c (bash output)");
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let (_, says, ..) = tab_words(cx, &view);
+    assert!(says.starts_with(&format!("final result as the daemon reported it · {CANCELLED_OUTPUT} · ")), "{says}");
+    let c = card(cx);
+    assert_eq!(c.tip, Some(crate::wirefiles::LIVE_TIP));
+    assert_eq!(c.facts.iter().find(|(k, _)| *k == "Outcome").map(|(_, f)| f.as_str()), Some(CANCELLED_OUTPUT));
+    assert!(c.facts.iter().all(|(k, _)| *k != "Live result"), "Live: nothing to say of it");
+    let hover = |cx: &mut TestAppContext, sel: &str, tip: &str| {
+        let at = VisualTestContext::from_window(w, cx).debug_bounds(String::leak(sel.to_string())).expect("drawn").center();
+        super::blocks_ui_tests::mouse(cx, w, at, "move");
+        super::wait(cx, w, &view, 800);
+        super::blocks_ui_tests::mouse(cx, w, at, "move");
+        assert!(drawn(cx, w, tip.into()), "{sel}: its tooltip");
+    };
+    hover(cx, "file-says", "file-says-tip");
+    press(cx, w, "file-info", MouseButton::Left, Modifiers::default());
+    hover(cx, "output-card Source", "output-card-tip");
 }

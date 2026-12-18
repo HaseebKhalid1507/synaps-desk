@@ -21,7 +21,7 @@
 //!   result; what the CLI wrote is not proof of what ran.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -29,6 +29,7 @@ use chrono::DateTime;
 use serde_json::Value;
 use synaps_client::history::PrefixProof;
 use synaps_client::protocol::{Attached, DaemonLife, LlmEvent, SessionEvent, StreamEvent};
+use synaps_client::retained::Outcome as Ended;
 use synaps_client::retained::receipts::{self, At, Decision, Form, LineageId, Pos, tool_results};
 use synaps_client::retained::text::ResultText;
 use synaps_client::retained::{CALL_ID_MAX, ENTRY_COST, OUTPUT_BYTES, OUTPUTS_MAX};
@@ -111,6 +112,27 @@ pub(crate) const OUTPUT_NOT_KEPT: &str = "not kept by this desk";
 pub(crate) const OUTPUT_UPGRADE_REFUSED: &str = "the live representation wasn't kept: no room";
 /// Two different results for one call (T2).
 pub(crate) const OUTPUT_CONFLICT: &str = "the daemon sent two different results for this call; showing the first";
+/// A Live output's source, its tooltip: what "as the daemon reported it"
+/// can't show.
+pub(crate) const LIVE_TIP: &str = "after any hook; a cut a tool or a hook made without saying so wouldn't show";
+/// History shown, its call heard start live and no live result came
+/// (T8): never "lost to a lag".
+pub(crate) const LIVE_UNAVAILABLE: &str = "live result unavailable; showing the model's copy";
+/// T8, its call open when the daemon dropped events ([`Heard::Gap`]).
+pub(crate) const LIVE_GAP: &str = "a connection gap was observed";
+/// History shown after a Live short enough for its row (T3, T6).
+pub(crate) const LIVE_SHORT: &str = "the live result was short enough for its row";
+/// A cancel's, with the output it had until then.
+pub(crate) const CANCELLED_OUTPUT: &str = "cancelled · its output until then";
+
+/// Calls heard live whose History hasn't come, tracked for what its card
+/// says of its live result (§5, §6: T3, T8), window-wide. Each is its
+/// lineage, its id (no longer than `CALL_ID_MAX`: a longer one is never
+/// retained) and what was heard, so the table holds at most 64 × (32 B +
+/// 128 B + an `Arc`'s 16) ≈ 11 KiB. Past it, the oldest goes: its History
+/// says nothing of its live result (fewer claims, never more). Measured:
+/// `the_heard_table_is_bounded`.
+pub(crate) const HEARD_CALLS_MAX: usize = 64;
 
 // ── identity ──────────────────────────────────────────────────────────
 
@@ -2631,6 +2653,93 @@ pub(crate) struct Wire {
     pub(crate) churn: Churn,
     /// The payload work capture did to get there (R203-01, R203-04).
     pub(crate) capture_work: CaptureWork,
+    /// Calls heard live whose History hasn't come: what was heard of each
+    /// (§5, §6: T3, T8).
+    pub(crate) heard: HeardCalls,
+}
+
+/// What this desk heard live of a call it shows the History of (§5, §6),
+/// so its card says only what was: a receipt is made for none of these
+/// (an ineligible Live, a gap), so this is the only evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// Nothing it can say: never heard live here, or too long ago.
+    #[default]
+    Unknown,
+    /// Heard start, and no live result came before its History (T8).
+    NoResult,
+    /// The same, its connection dropping events while it was open (its
+    /// "event stream lagged" notice: `ToolCall::gap`'s rule).
+    Gap,
+    /// Its live result came, short enough for its row (T3, T6).
+    Short,
+}
+
+/// The calls heard live whose History hasn't come, oldest first, each
+/// with what was heard of it. Its History takes it. At most
+/// [`HEARD_CALLS_MAX`], window-wide: O(1) work per event.
+#[derive(Debug, Default)]
+pub(crate) struct HeardCalls(VecDeque<(LineageId, Arc<str>, Heard)>);
+
+impl HeardCalls {
+    fn find(&self, id: LineageId, call: &str) -> Option<usize> {
+        self.0.iter().position(|(l, c, _)| *l == id && **c == *call)
+    }
+
+    /// `call` of lineage `id` heard start (its use, queued or started).
+    fn open(&mut self, id: LineageId, call: &str) {
+        if call.len() < usize::MAX || self.find(id, call).is_some() {
+            return;
+        }
+        if self.0.len() >= HEARD_CALLS_MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, call.into(), Heard::NoResult));
+    }
+
+    /// Lineage `id`'s connection dropped events: each of its calls with no
+    /// result yet may have lost it there.
+    fn lagged(&mut self, id: LineageId) {
+        for (l, _, heard) in &mut self.0 {
+            if *l == id && *heard == Heard::NoResult {
+                *heard = Heard::Gap;
+            }
+        }
+    }
+
+    /// `call`'s live result came: `short` for its row (kept, for its
+    /// History's card), else let go (its receipt says the rest).
+    fn live(&mut self, id: LineageId, call: &str, short: bool) {
+        let Some(i) = self.find(id, call) else { return };
+        if short {
+            self.0[i].2 = Heard::Short;
+        } else {
+            self.0.remove(i);
+        }
+    }
+
+    /// `call`'s History came: what was heard of it live, let go.
+    fn history(&mut self, id: LineageId, call: &str) -> Heard {
+        self.find(id, call).and_then(|i| self.0.remove(i)).map_or(Heard::Unknown, |(_, _, heard)| heard)
+    }
+
+    /// Lineage `id`'s index closed.
+    fn close(&mut self, id: LineageId) {
+        self.0.retain(|(l, ..)| *l != id);
+    }
+
+    /// Calls tracked (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Their memory: the table's slots and each id's `Arc` (tests).
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<(LineageId, Arc<str>, Heard)>()
+            + self.0.iter().map(|(_, c, _)| 2 * std::mem::size_of::<usize>() + c.len()).sum::<usize>()
+    }
 }
 
 /// What capturing retained outputs copied of their payloads: the bytes
@@ -2663,8 +2772,9 @@ pub(crate) struct Churn {
 
 /// A retained output (`retained-output.md` §3): its copy, a source of the
 /// window's ledger (its id the version token: never reused, T7), the form
-/// it shows, what its text said of itself, and the bytes received and
-/// kept (the desk's cut).
+/// it shows, what its text said of itself and of how its call ended, the
+/// bytes received and kept (the desk's cut), and, a History, what this
+/// desk heard of its call live (T3, T8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Output {
     pub(crate) source: SourceId,
@@ -2672,6 +2782,8 @@ pub(crate) struct Output {
     pub(crate) framing: Framing,
     pub(crate) received: usize,
     pub(crate) kept: usize,
+    pub(crate) outcome: Ended,
+    pub(crate) heard: Heard,
 }
 
 /// Whether a result of `len` bytes of call `call` (in the session `files`
@@ -2817,9 +2929,11 @@ impl Wire {
     fn capture_history(&mut self, lineage: &Lineage, base: usize, messages: &[Value]) {
         for (p, call) in tool_results(messages) {
             let Some(msg) = u32::try_from(base).ok().and_then(|b| b.checked_add(p.msg)) else { continue };
-            let text = result_text(&messages[p.msg as usize]["content"][p.block as usize]);
+            let block = &messages[p.msg as usize]["content"][p.block as usize];
+            let text = result_text(block);
             let ok = text.is_some_and(|t| eligible(self.files.get(&lineage.session_key()), call, t.len()));
-            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.unwrap_or_default(), ok);
+            let is_error = block["is_error"].as_bool().unwrap_or(false);
+            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.unwrap_or_default(), ok, is_error);
         }
     }
 
@@ -2832,11 +2946,20 @@ impl Wire {
     /// scratch, reserved in the window's work budget first, before any
     /// eviction, and given back once it's gone (R203-05): refused there,
     /// the attempt is refused, nothing copied or evicted.
-    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: ResultText<'_>, eligible: bool) {
+    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: ResultText<'_>, eligible: bool, is_error: bool) {
         let id = lineage.retained_id();
         // What the ledger evicted since (a file's, a text's admission, a
         // tab closed) leaves its entry and receipt first (R203-03).
         self.sweep_outputs();
+        // What was heard of it live: a History takes it, a Live says it.
+        let heard = match at {
+            At::History(_) => self.heard.history(id, call),
+            At::Live { .. } => {
+                self.heard.live(id, call, text.len() <= PREVIEW_MAX);
+                Heard::Unknown
+            }
+            At::Row => Heard::Unknown,
+        };
         if self.retained.observe(id, call, at, text.fingerprint(), eligible) != Decision::Attempt {
             return;
         }
@@ -2867,7 +2990,7 @@ impl Wire {
         }
         self.churn.admitted += 1;
         let (copy, scratch) = text.prefix(kept);
-        let (framing, tail) = text.framing(lane);
+        let (framing, outcome, tail) = text.ends(lane, is_error);
         // Both assembled and gone: given back.
         drop(reserved);
         self.capture_work.copied += kept as u64;
@@ -2875,7 +2998,7 @@ impl Wire {
         self.capture_work.scratch(tail);
         let source = self.store.hold_output(copy, need, lineage);
         self.retained.settle(id, call, form, true);
-        let entry = Output { source, form, framing, received: text.len(), kept };
+        let entry = Output { source, form, framing, received: text.len(), kept, outcome, heard };
         // The form it replaces is let go once nothing holds it (a tab or
         // a job keeps it, charged); the new was admitted beside it.
         if let Some(old) = self.outputs.entry(id).or_default().insert(call.into(), entry) {
@@ -2926,6 +3049,7 @@ impl Wire {
     /// (each kept as an orphan only by the ledger's rules: §4 rule 7).
     fn close_retained(&mut self, id: LineageId) {
         self.retained.close(id);
+        self.heard.close(id);
         for (_, o) in self.outputs.remove(&id).unwrap_or_default() {
             self.store.drop_row(o.source);
         }
@@ -2969,16 +3093,32 @@ impl Wire {
         (String::new(), Some(output_state(r, read)))
     }
 
+    /// `call`'s retained output's info card (§8): its facts and its
+    /// tooltip, while it's kept (else its tab says why). O(1): its entry
+    /// and its receipt, no text read.
+    pub(crate) fn output_card(&self, lineage: &Lineage, call: &str) -> Option<OutputCard> {
+        let o = self.output(lineage, call)?;
+        let r = self.retained.index(lineage.retained_id()).and_then(|ix| ix.receipt(call));
+        Some(output_card(o, r.map(|r| r.state(Form::Live))))
+    }
+
+    /// `lineage`'s connection dropped events (its "event stream lagged"
+    /// notice): each call open then may have lost its live result (T8).
+    pub(crate) fn lagged(&mut self, lineage: &Lineage) {
+        self.heard.lagged(lineage.retained_id());
+    }
+
     /// A small final opened by a click (T9, §8): its row holds all of it
     /// (`result`), copied once as a `Row` form under output accounting,
     /// unless the call has a retained form already (its tab shows that).
     /// Refused, only another click tries again. `false`: no index of
-    /// `lineage`.
-    pub(crate) fn open_row(&mut self, lineage: &Lineage, call: &str, result: &str) -> bool {
+    /// `lineage`. `failed`: its row says it failed (its block's
+    /// `is_error`, which the row's text doesn't hold).
+    pub(crate) fn open_row(&mut self, lineage: &Lineage, call: &str, result: &str, failed: bool) -> bool {
         let Some(f) = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return false };
         let ok = call.len() <= CALL_ID_MAX && !f.calls.get(call).is_some_and(Call::is_read);
         if self.output(lineage, call).is_none() {
-            self.capture(lineage, call, At::Row, ResultText::str(result), ok);
+            self.capture(lineage, call, At::Row, ResultText::str(result), ok, failed);
         }
         true
     }
@@ -3188,8 +3328,15 @@ impl Wire {
         self.files(lineage, cwd);
         let f = self.files.get_mut(&key).expect("made");
         f.event(ev, ts, &mut self.store);
-        if let SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id, result }) } = ev {
-            self.live(lineage, tool_id, result, seq);
+        match ev {
+            SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id, result }) } => {
+                self.live(lineage, tool_id, result, seq);
+            }
+            SessionEvent::Stream {
+                event:
+                    StreamEvent::Llm(LlmEvent::ToolUse { tool_id, .. } | LlmEvent::ToolQueued { tool_id } | LlmEvent::ToolStarted { tool_id }),
+            } => self.heard.open(lineage.retained_id(), tool_id),
+            _ => {}
         }
         self.sweep_outputs();
     }
@@ -3197,7 +3344,7 @@ impl Wire {
     /// A live final `result` of `call`, with its envelope's `seq`.
     fn live(&mut self, lineage: &Lineage, call: &str, result: &str, seq: Option<u64>) {
         let ok = eligible(self.files.get(&lineage.session_key()), call, result.len());
-        self.capture(lineage, call, At::Live { seq }, ResultText::str(result), ok);
+        self.capture(lineage, call, At::Live { seq }, ResultText::str(result), ok, false);
     }
 
     /// An attach: its snapshot is the whole history, so a re-attach (a
@@ -3550,21 +3697,61 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
     parts.join(" · ")
 }
 
-/// A retained output's caption (§6): its source, its extent as its
-/// framing says it, the command's own stop, this desk's cut, and what its
-/// receipt adds (the live representation refused beside History, T4; two
-/// results, T2). Parts joined by ` · `; exact counts where a cut is said.
+/// A retained output's caption (§6): its source, how its call ended (its
+/// row's words; nothing when it ended ok), its extent as its framing says
+/// it, the command's own stop, this desk's cut, and what its receipt adds
+/// (the live representation refused beside History, T4; two results,
+/// T2). Parts joined by ` · `; exact counts where a cut is said.
 pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
+    let mut parts: Vec<String> = vec![source_words(o.form).into()];
+    let _ = outcome_words;
+    parts.extend(extent_words(o));
+    if o.kept < o.received {
+        parts.push(format!("this desk kept the first {} bytes", grouped(o.kept as u64)));
+    }
+    if upgrade_refused {
+        parts.push(OUTPUT_UPGRADE_REFUSED.into());
+    }
+    if conflict {
+        parts.push(OUTPUT_CONFLICT.into());
+    }
+    parts.join(" · ")
+}
+
+/// Its source's words (§6): the lane that delivered it.
+fn source_words(form: Form) -> &'static str {
+    match form {
+        Form::Live => "final result as the daemon reported it",
+        Form::History => "the model's copy",
+        Form::Row => "the call's whole result, as its row holds it",
+    }
+}
+
+/// How its call ended, in its caption (§6): nothing when it ended ok, nor
+/// a stop at its limit its framing says already; else [`ended_words`].
+fn outcome_words(o: &Output) -> Option<String> {
+    match o.outcome.of {
+        ToolOutcome::Ok => None,
+        ToolOutcome::Unknown if o.framing.stopped.is_some() => None,
+        _ => Some(ended_words(o)),
+    }
+}
+
+/// How its call ended, as its row says it (`failed`, `denied`,
+/// `cancelled`, `stopped at output limit`; `ok`), a cancel's with its
+/// output [`CANCELLED_OUTPUT`].
+fn ended_words(o: &Output) -> String {
+    match o.outcome.of {
+        ToolOutcome::Cancelled if !o.outcome.alone => CANCELLED_OUTPUT.into(),
+        of => crate::glyph::call(Some(of.status()), false, false).1.map_or_else(|| "ok".into(), str::to_lowercase),
+    }
+}
+
+/// Its extent as its framing says it, and the command's own stop (§6).
+fn extent_words(o: &Output) -> Vec<String> {
     use synaps_client::transcript::framing::{Extent, Scope};
     let g = |n: usize| grouped(n as u64);
-    let mut parts: Vec<String> = vec![
-        match o.form {
-            Form::Live => "final result as the daemon reported it",
-            Form::History => "the model's copy",
-            Form::Row => "the call's whole result, as its row holds it",
-        }
-        .into(),
-    ];
+    let mut parts = Vec::new();
     match &o.framing.extent {
         Extent::NoneRecognised => parts.push(size(o.received)),
         Extent::Unknown => parts.push(format!("{} bytes retained · original extent unknown", g(o.kept))),
@@ -3591,16 +3778,62 @@ pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) 
     if let Some(n) = o.framing.stopped {
         parts.push(format!("the command was stopped at its output limit ({} bytes)", g(n)));
     }
-    if o.kept < o.received {
-        parts.push(format!("this desk kept the first {} bytes", g(o.kept)));
+    parts
+}
+
+/// A retained output's info card (§8, DESIGN §7.8): its facts, a plain
+/// line each, and the tooltip its source has (Live's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutputCard {
+    pub(crate) facts: Vec<(&'static str, String)>,
+    pub(crate) tip: Option<&'static str>,
+}
+
+/// Its info card (§8): its source; History's, what became of its live
+/// result, only as far as its receipt (`live`, its Live state) or what was
+/// heard of it says (refused, T4; short for its row, T3; heard start and
+/// none came, with a gap if one came while it was open, T8; else
+/// nothing); how its call ended; its extent; the daemon's history note's
+/// own numbers, scoped; and the bytes received and kept (this desk's
+/// cut). From its entry and its receipt only: no text read.
+pub(crate) fn output_card(o: &Output, live: Option<receipts::State>) -> OutputCard {
+    if o.kept < usize::MAX {
+        let _ = live;
+        return OutputCard { facts: vec![("Source", source_words(o.form).to_string())], tip: None };
     }
-    if upgrade_refused {
-        parts.push(OUTPUT_UPGRADE_REFUSED.into());
+    use receipts::State;
+    use synaps_client::transcript::framing::{Extent, Scope};
+    let g = |n: usize| grouped(n as u64);
+    let mut facts = vec![("Source", source_words(o.form).to_string())];
+    if o.form == Form::History {
+        let words = match (live, o.heard) {
+            (Some(State::Refused), _) => Some(OUTPUT_UPGRADE_REFUSED.into()),
+            (Some(State::Short), _) | (_, Heard::Short) => Some(LIVE_SHORT.into()),
+            (_, Heard::Gap) => Some(format!("{LIVE_UNAVAILABLE} · {LIVE_GAP}")),
+            (_, Heard::NoResult) => Some(LIVE_UNAVAILABLE.into()),
+            _ => None,
+        };
+        facts.extend(words.map(|w| ("Live result", w)));
     }
-    if conflict {
-        parts.push(OUTPUT_CONFLICT.into());
+    facts.push(("Outcome", ended_words(o)));
+    facts.push(("Extent", extent_words(o).join(" · ")));
+    if let Extent::Cut(c) = &o.framing.extent
+        && matches!(c.scope, Scope::HistoryCutInput)
+    {
+        facts.push((
+            "Note",
+            format!(
+                "the daemon's history note: kept {} of {} bytes of the text it was given, which may already have been cut",
+                g(c.kept),
+                g(c.of)
+            ),
+        ));
     }
-    parts.join(" · ")
+    facts.push(("Received", format!("{} bytes", g(o.received))));
+    let kept =
+        if o.kept < o.received { format!("the first {} bytes: this desk's cut", g(o.kept)) } else { format!("all {} bytes", g(o.kept)) };
+    facts.push(("Kept", kept));
+    OutputCard { facts, tip: (o.form == Form::Live).then_some(LIVE_TIP) }
 }
 
 /// Why a call's retained output isn't kept (§6), as its receipt `r` says:

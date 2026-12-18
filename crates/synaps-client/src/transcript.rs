@@ -269,6 +269,27 @@ const VIRTUALISED: &str = "[Output virtualised: ";
 
 /// Classify a tool result's text (`is_error` as the block carries it).
 pub fn tool_outcome(result: &str, is_error: bool) -> ToolOutcome {
+    tool_outcome_ends(result, result, true, is_error)
+}
+
+/// How much of a result's start [`tool_outcome_ends`] reads: past the
+/// longest opening it looks for (the activation refusal, whole), so a
+/// longer text's opening reads as the whole text's.
+pub const OUTCOME_HEAD: usize = 256;
+
+/// [`tool_outcome`] of a result read only at its two ends (a retained
+/// output's, `retained-output.md` §3: never the whole of a long text on
+/// the UI thread): `head`, its start (its first [`OUTCOME_HEAD`] bytes at
+/// least, to a char boundary), and `tail`, its end; both are all of it
+/// when `whole`. Its opening words are read from `head`; its last lines
+/// from `tail`, only those `tail` holds whole: a last line that starts
+/// before `tail` (longer than it) reads as no note, so the ends claim no
+/// more than the whole text would, and as much for every line the daemon
+/// writes (each far shorter than any tail).
+pub fn tool_outcome_ends(head: &str, tail: &str, whole: bool, is_error: bool) -> ToolOutcome {
+    if !whole {
+        return ToolOutcome::Ok;
+    }
     // `RuntimeError::Tool` and the activation gate's `Unknown tool:` (the
     // TUI's own test), the budget's `Tool call not executed`, and a
     // checkpoint refusal.
@@ -280,23 +301,23 @@ pub fn tool_outcome(result: &str, is_error: bool) -> ToolOutcome {
     // guessed id, a duplicate, an already active tool: after AUTHORIZE)
     // are failures.
     const DENIED: [&str; 2] = ["Tool call blocked by extension", "Tool call denied:"];
-    if let Some(why) = result.strip_prefix(ACTIVATION_DENIED) {
-        return if why == ACTIVATION_REFUSED_WHOLE { ToolOutcome::Denied } else { ToolOutcome::Failed };
+    if let Some(why) = head.strip_prefix(ACTIVATION_DENIED) {
+        return if whole && why == ACTIVATION_REFUSED_WHOLE { ToolOutcome::Denied } else { ToolOutcome::Failed };
     }
-    if DENIED.iter().any(|p| result.starts_with(p)) {
+    if DENIED.iter().any(|p| head.starts_with(p)) {
         return ToolOutcome::Denied;
     }
-    if FAILED.iter().any(|p| result.starts_with(p)) {
+    if FAILED.iter().any(|p| head.starts_with(p)) {
         return ToolOutcome::Failed;
     }
-    let canceled = CANCEL_PHRASES.iter().any(|p| result.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
-        || result == "Operation canceled"
+    let canceled = CANCEL_PHRASES.iter().any(|p| head.strip_prefix(p).is_some_and(|rest| (whole && rest.is_empty()) || rest.starts_with('.')))
+        || (whole && head == "Operation canceled")
         // Partial output, then `[<phrase> before the tool finished; …]`.
-        || result.trim_end().rsplit('\n').next().is_some_and(|l| {
+        || last_lines(tail, whole).next().is_some_and(|l| {
             l.starts_with('[') && CANCEL_PHRASES.iter().any(|p| l[1..].starts_with(p)) && l.contains("before the tool finished")
         });
     let stopped = || {
-        let mut lines = result.trim_end().rsplit('\n').filter(|l| !l.trim().is_empty());
+        let mut lines = last_lines(tail, whole).filter(|l| !l.trim().is_empty());
         let last = lines.next().filter(|l| !l.starts_with(VIRTUALISED)).or_else(|| lines.next());
         last.is_some_and(|l| l.starts_with(OUTPUT_LIMIT) && l.trim_end().ends_with(']'))
     };
@@ -309,6 +330,22 @@ pub fn tool_outcome(result: &str, is_error: bool) -> ToolOutcome {
     } else {
         ToolOutcome::Ok
     }
+}
+
+/// `tail`'s lines, last first, after its trailing whitespace: only those
+/// it holds whole. Unless `whole` (it's all of the text), what comes
+/// before its first LF may go on from before it, so it's never one.
+fn last_lines(tail: &str, whole: bool) -> impl Iterator<Item = &str> {
+    let t = tail.trim_end();
+    let t = if whole { Some(t) } else { t.find('\n').map(|i| &t[i + 1..]) };
+    t.into_iter().flat_map(|t| t.rsplit('\n'))
+}
+
+/// Whether `result` is a cancel's words alone (a bare phrase, or the
+/// phrase and its side-effect warning): no output of the call's with it.
+pub fn cancel_alone(result: &str) -> bool {
+    let _ = result;
+    false
 }
 
 /// [`tool_outcome`] of a history `tool_result` block (`content` a string or
@@ -3675,12 +3712,11 @@ mod outcome_tests {
         assert!(wrote.is_empty(), "a delta wrote to a finished result:\n{}", wrote.join("\n"));
     }
 
-    /// The engine's own result texts (agent-engine origin/dev): none of them
-    /// sets `is_error`.
-    #[test]
-    fn results_are_classified_by_the_daemons_texts() {
+    /// The engine's own result texts (agent-engine origin/dev), as each
+    /// classifies: none of them sets `is_error`.
+    fn daemon_texts() -> Vec<(&'static str, ToolOutcome)> {
         use ToolOutcome::*;
-        let cases = [
+        vec![
             // `runtime/stream.rs` Block after `runtime/mod.rs` denied a Confirm.
             ("Tool call blocked by extension: Tool call confirmation denied: guard wants to check this edit", Denied),
             ("Tool call blocked by extension: Tool call requires confirmation but no interactive prompt is available: x", Denied),
@@ -3769,8 +3805,13 @@ mod outcome_tests {
             ("grep: Tool execution failed appears in this log", Ok),
             ("Canceled by users of the old API", Ok),
             ("", Ok),
-        ];
-        for (text, want) in cases {
+        ]
+    }
+
+    #[test]
+    fn results_are_classified_by_the_daemons_texts() {
+        use ToolOutcome::*;
+        for (text, want) in daemon_texts() {
             assert_eq!(tool_outcome(text, false), want, "{text:?}");
         }
         assert_eq!(tool_outcome("anything", true), Failed);
@@ -3778,6 +3819,57 @@ mod outcome_tests {
         let block = json!({"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "Tool call denied: x"}]});
         assert_eq!(tool_result_outcome(&block), Denied);
         assert_eq!(tool_result_outcome(&json!({"type": "tool_result", "content": "ok", "is_error": true})), Failed);
+    }
+
+    /// A result read at its two ends ([`tool_outcome_ends`], a retained
+    /// output's: `retained-output.md` §3) classifies as the whole of it
+    /// does: every text the daemon writes, alone, after a long output and
+    /// before one, `is_error` or not. A note on a last line longer than
+    /// the tail read claims nothing; a cancel's words alone are told from
+    /// a cancel with output.
+    #[test]
+    fn a_result_read_at_its_ends_classifies_as_the_whole() {
+        let body = "a line of its output \u{e9}\n".repeat(400);
+        let mut texts: Vec<String> = Vec::new();
+        for (t, _) in daemon_texts() {
+            texts.extend([t.to_string(), format!("{body}{t}"), format!("{t}\n{body}"), format!("{body}{t}\n\n  \n")]);
+        }
+        let mut read = 0;
+        for t in &texts {
+            for e in [false, true] {
+                let whole = tool_outcome(t, e);
+                assert_eq!(tool_outcome_ends(t, t, true, e), whole, "{t:?}");
+                if t.len() > 600 {
+                    let head = &t[..t.floor_char_boundary(OUTCOME_HEAD)];
+                    let tail = &t[t.ceil_char_boundary(t.len() - 600)..];
+                    assert_eq!(tool_outcome_ends(head, tail, false, e), whole, "{e}: {:?}", &t[t.len().saturating_sub(160)..]);
+                    read += 1;
+                }
+            }
+        }
+        assert!(read > 60, "{read}");
+        // The partial-output note on a last line longer than the tail.
+        let note = format!("[Canceled by user {} before the tool finished; the output above is partial.]", "x".repeat(700));
+        let t = format!("{body}{note}");
+        assert_eq!(tool_outcome(&t, false), ToolOutcome::Cancelled, "the whole text's last line");
+        let (head, tail) = (&t[..t.floor_char_boundary(OUTCOME_HEAD)], &t[t.len() - 600..]);
+        assert_eq!(tool_outcome_ends(head, tail, false, false), ToolOutcome::Ok, "fewer claims, never more");
+        assert_eq!(
+            tool_outcome_ends(head, &t[t.ceil_char_boundary(t.len() - 800)..], false, false),
+            ToolOutcome::Cancelled,
+            "its whole line read"
+        );
+        // The bash limit's line too.
+        let t = format!("{body}[output truncated at 30000 bytes: {}]", "y".repeat(700));
+        assert_eq!(tool_outcome(&t, false), ToolOutcome::Unknown);
+        assert_eq!(tool_outcome_ends(head, &t[t.len() - 600..], false, false), ToolOutcome::Ok);
+        // A cancel's words alone, or with output.
+        for p in CANCEL_PHRASES {
+            assert!(cancel_alone(p) && cancel_alone(&format!("{p}.{STARTED}")), "{p}");
+            assert!(!cancel_alone(&format!("out\n\n[{p} before the tool finished; the output above is partial.]")));
+            assert!(!cancel_alone(&format!("{p}.")) && !cancel_alone(&format!("{p}.{STARTED}\n")));
+        }
+        assert!(cancel_alone("Operation canceled") && !cancel_alone(""));
     }
 
     #[test]

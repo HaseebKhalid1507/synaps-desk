@@ -147,3 +147,46 @@ fn scratch_is_none_within_a_part_and_bounded_across() {
     assert_eq!(t.scratch(100), 10_202 - 2011);
     agrees(&mid, &format!("{}\n{}\n{}", "a".repeat(100), "é".repeat(5000), "c".repeat(100)));
 }
+
+/// Its outcome (`retained-output.md` §3), kept on its entry: read from its
+/// two ends, a string's or parts' alike, as the whole text classifies
+/// (`is_error` as its block says): a cancel with its output before it, or
+/// its words alone; a failure's or a denial's opening across parts; the
+/// command stopped at its limit. Its scratch is the framing's, no more.
+#[test]
+fn its_outcome_is_read_at_its_ends() {
+    use crate::transcript::{ToolOutcome, tool_outcome};
+    let body = "a line of its output\n".repeat(1000);
+    let note = "[Canceled by user before the tool finished; the output above is partial.]";
+    let cases: [(String, bool, Outcome); 8] = [
+        (format!("{body}\n{note}"), false, Outcome { of: ToolOutcome::Cancelled, alone: false }),
+        ("Canceled by user".into(), false, Outcome { of: ToolOutcome::Cancelled, alone: true }),
+        (format!("Canceled by user before {body}"), false, Outcome::OK),
+        (format!("Tool call denied: {body}"), false, Outcome { of: ToolOutcome::Denied, alone: false }),
+        (format!("Tool execution failed: {body}"), false, Outcome { of: ToolOutcome::Failed, alone: false }),
+        (body.clone(), true, Outcome { of: ToolOutcome::Failed, alone: false }),
+        (
+            format!("{body}[output truncated at 30000 bytes: the command was stopped]\n"),
+            false,
+            Outcome { of: ToolOutcome::Unknown, alone: false },
+        ),
+        (body.clone(), false, Outcome::OK),
+    ];
+    for (text, is_error, want) in cases {
+        assert_eq!(tool_outcome(&text, is_error), want.of, "the whole text's");
+        let one = ResultText::str(&text);
+        let (f, o, scratch) = one.ends(Lane::History, is_error);
+        assert_eq!((f, o, scratch), (framing::parse(&text, Lane::History), want, 0), "{:?}", &text[..text.len().min(40)]);
+        // As parts, split at every 7th LF and at every LF: its opening
+        // and its tail across parts.
+        for c in [parts(&text, |i| i % 7 == 0), parts(&text, |_| true)] {
+            let t = ResultText::of(&c).expect("text");
+            let joined = t.prefix(t.len()).0;
+            let (f, o, scratch) = t.ends(Lane::History, is_error);
+            assert_eq!(joined.as_ref(), text.as_str());
+            assert_eq!(o, want, "parts");
+            assert_eq!((f, scratch), t.framing(Lane::History), "its framing's, its scratch");
+            assert!(scratch <= FRAMING_SCAN_MAX);
+        }
+    }
+}
