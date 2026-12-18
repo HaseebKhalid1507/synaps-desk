@@ -496,7 +496,8 @@ impl SourceStore {
         }
     }
 
-    /// Bytes held by retained outputs, whatever holds them.
+    /// Bytes held by retained outputs, whatever holds them (tests).
+    #[cfg(test)]
     pub(crate) fn outputs(&self) -> usize {
         self.outputs
     }
@@ -518,7 +519,9 @@ impl SourceStore {
     /// `OUTPUT_BYTES` and the whole ledger, making room by evicting only
     /// outputs, ones nothing holds, oldest first, and only when that makes
     /// room in both. Refused, nothing is evicted. What it allows is
-    /// reserved, for [`SourceStore::hold_output`].
+    /// reserved, for [`SourceStore::hold_output`]. (Tests; the desk admits
+    /// through `admit_output_after`, its lineage's cap counted.)
+    #[cfg(test)]
     pub(crate) fn admit_output(&mut self, need: usize) -> bool {
         self.admit_output_after(need, None)
     }
@@ -2661,7 +2664,9 @@ impl Wire {
         }
     }
 
-    /// `call`'s retained output in `lineage`, if it's kept.
+    /// `call`'s retained output in `lineage`, if it's kept (O1b-3's tab
+    /// reads it; tests now).
+    #[cfg(test)]
     pub(crate) fn output(&self, lineage: &Lineage, call: &str) -> Option<&Output> {
         self.outputs.get(&lineage.retained_id())?.get(call).filter(|o| self.store.contains(o.source))
     }
@@ -2669,7 +2674,8 @@ impl Wire {
     /// Whether a job's result for `(lineage, call)` at version `source`
     /// lands (T7): only on that very version while it's `call`'s entry. A
     /// version is never reused, so one replaced, evicted or of a closed
-    /// lineage lands on nothing.
+    /// lineage lands on nothing. (O1b-3's jobs; tests now.)
+    #[cfg(test)]
     pub(crate) fn lands(&self, lineage: &Lineage, call: &str, source: SourceId) -> bool {
         self.output(lineage, call).is_some_and(|o| o.source == source)
     }
