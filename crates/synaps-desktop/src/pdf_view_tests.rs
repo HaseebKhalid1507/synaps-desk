@@ -4,6 +4,11 @@ fn near(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-3
 }
 
+/// Near, for a sum over tens of thousands of px (f32: a few thousandths).
+fn about(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
 /// Letter, A4 landscape, a receipt (80 mm × 600 mm), a business card.
 fn mixed() -> Column {
     Column::new(&[(612., 792.), (842., 595.), (226.8, 1700.8), (252., 144.)])
@@ -88,7 +93,7 @@ fn fit_scrolls_and_stays_fit_as_the_pane_changes() {
     // Held in bounds: past the end, its bottom at the viewport's.
     let end = pan(&room, z, (0., -1e9));
     let p = placed(&room, end);
-    assert!(near(p.origin.1 + c.size().1 * p.scale, 600.), "{p:?}");
+    assert!(about(p.origin.1 + c.size().1 * p.scale, 600.), "{p:?}");
     assert_eq!(c.current(p, room.port), 19);
     assert_eq!(pan(&room, z, (0., 1e9)), z, "already at the top");
     // Across, at Fit, it doesn't move: it is narrower than the pane.
@@ -134,6 +139,7 @@ fn ten_thousand_pages_agree_with_one_by_one() {
     // Mixed sizes, the parent's page cap.
     let sizes: Vec<(f32, f32)> = (0..10_000).map(|i| (200. + (i * 37 % 500) as f32, 100. + (i * 53 % 900) as f32)).collect();
     let c = Column::new(&sizes);
+    assert_eq!(c.pages(), 10_000);
     let port = (1200., 900.);
     let h = c.size().1;
     for k in 0..200 {
@@ -173,12 +179,12 @@ fn a_page_goes_to_the_viewports_top() {
         assert_eq!(to.scale, z.scale, "the scale stays");
         let p = placed(&room, to);
         let (_, t, _, _) = c.page(7);
-        assert!(near(p.origin.1 + (t - GAP) * p.scale, 0.), "{p:?}");
+        assert!(about(p.origin.1 + (t - GAP) * p.scale, 0.), "{p:?}");
         assert_eq!(c.current(p, room.port), 7);
     }
     // The last page can't go to the top: the column's end stays at the bottom.
     let p = placed(&room, c.to_page(&room, opened(&room), 29));
-    assert!(near(p.origin.1 + c.size().1 * p.scale, 600.), "{p:?}");
+    assert!(about(p.origin.1 + c.size().1 * p.scale, 600.), "{p:?}");
     let none = c.to_page(&room, opened(&room), 99);
     assert!(near(placed(&room, none).origin.1, 0.), "no such page: the top");
 }
