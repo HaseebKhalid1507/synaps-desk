@@ -151,10 +151,10 @@ fn more_pdf_bytes_than_fit_folded_with_no_check_between_keep_the_newest() {
 
 /// §4 step 5: invalid base64 past the chip's first bytes is found by the
 /// check, and its source let go of; over [`PDF_WIRE_MAX`] it's refused at
-/// its chip, nothing taken; a check the work budget refuses lets its
+/// its chip, never admitted; a check the work budget refuses lets its
 /// source go and says so.
 #[test]
-fn a_pdf_checked_is_valid_or_invalid_and_one_over_its_max_is_never_taken() {
+fn a_pdf_checked_is_valid_or_invalid_and_one_over_its_max_is_never_admitted() {
     let mut w = Wire::default();
     let l = lineage("s1", 0);
     let mut bad = pdf(3000, 2).into_bytes();
@@ -169,7 +169,9 @@ fn a_pdf_checked_is_valid_or_invalid_and_one_over_its_max_is_never_taken() {
     assert_eq!(docs::chips(h[0]["content"].as_array().unwrap(), 0)[2].len, 3 * quads);
     w.fold(&l, CWD, &mut h, None);
     assert_eq!(state(&w, &l, &ks[2]), Some(PdfState::Refused(PdfRefused::OverMax)));
-    assert_eq!(h[0]["content"][2]["source"]["data"].as_str().unwrap().len(), 4 * quads, "never taken");
+    // Moved out of its message with the others (no copy), then dropped:
+    // never admitted.
+    assert!(w.store.pdfs() < 4 * (4100 + PDF_ENTRY_COST), "{} PDF bytes held", w.store.pdfs());
     let (good, invalid, refused) = (pending(&w, &l, &ks[0]), pending(&w, &l, &ks[1]), pending(&w, &l, &ks[3]));
     w.pdf_refused(refused);
     assert_eq!(state(&w, &l, &ks[3]), Some(PdfState::Refused(PdfRefused::NoRoom)));

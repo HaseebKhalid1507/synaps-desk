@@ -876,7 +876,7 @@ fn a_documents_text_let_go_is_gone() {
     let t = doc_tab(&o, "s", 0);
     let d = o.wire.doc(&t.lineage, &t.doc().unwrap()).unwrap();
     o.wire.store.drop_row(d.text.id().unwrap());
-    assert_eq!(o.wire.store.used(), 0);
+    assert_eq!(o.wire.store.used(), o.wire.store.pdfs(), "only the PDF's base64 left (P3b-1b)");
     let v = o.look(1, &t, true).version.unwrap();
     assert_eq!((v.kind, v.content), (Kind::Document, Content::Gone));
     assert_eq!(crate::wirefiles::content_line(&v).as_deref(), Some(crate::wirefiles::EVICTED));
@@ -1058,7 +1058,8 @@ fn another_conversation_carries_no_document() {
     assert_eq!(o.wire.store.waiting(), len);
     o.attached(&mut attached("s", "c2", &h, &[]));
     assert_eq!(o.wire.store.waiting(), len, "the first's job dropped, its bytes given back; the second's waits");
-    assert_eq!(o.wire.run_doc_jobs(), 1);
+    // Its text's job and its PDF's check (P3b-1b).
+    assert_eq!(o.wire.run_doc_jobs(), 2);
     let t2 = doc_tab(&o, "s", 0);
     let kept = o.wire.doc(&t2.lineage, &t2.doc().unwrap()).unwrap().text;
     assert!(kept.id().is_some());
@@ -1066,10 +1067,10 @@ fn another_conversation_carries_no_document() {
     let t3 = doc_tab(&o, "s", 0);
     assert_ne!(t2.lineage, t3.lineage);
     assert_eq!(o.wire.store.waiting(), len, "admitted anew, never carried");
-    assert_eq!(o.wire.run_doc_jobs(), 1);
+    assert_eq!(o.wire.run_doc_jobs(), 2);
     let d = o.wire.doc(&t3.lineage, &t3.doc().unwrap()).unwrap();
     assert!(d.text.id().is_some() && d.text != kept, "its own source");
-    assert_eq!((o.wire.store.waiting(), o.wire.store.used()), (0, len));
+    assert_eq!((o.wire.store.waiting(), o.wire.store.used() - o.wire.store.pdfs()), (0, len));
 }
 
 /// Round 1's survivors: a document changed in its place, with room, is
