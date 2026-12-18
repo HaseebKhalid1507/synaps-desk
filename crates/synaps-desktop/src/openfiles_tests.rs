@@ -781,7 +781,10 @@ fn a_document_is_held_once_across_the_attach_the_history_and_live() {
     let l = o.lineage("s").unwrap();
     assert_eq!(o.wire.doc_count(&l), 2);
     let used = o.wire.store.used();
-    assert_eq!(used, "one\ntwo\n".len(), "the text document's text, once; the PDF's bytes not kept");
+    // The text document's text, once; the PDF's base64 once (P3b-1b),
+    // never as text.
+    assert_eq!(used - o.wire.store.pdfs(), "one\ntwo\n".len());
+    assert!(o.wire.store.pdfs() > 0);
     let held = o.wire.doc(&l, &doc_tab(&o, "s", 0).doc().unwrap()).unwrap().text;
     // The round's history, over what's folded: nothing again.
     let mut more = h.clone();

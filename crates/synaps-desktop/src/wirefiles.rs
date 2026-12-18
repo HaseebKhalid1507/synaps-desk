@@ -3936,3 +3936,7 @@ mod tests;
 #[cfg(test)]
 #[path = "wirefiles_pdf_tests.rs"]
 mod pdf_tests;
+
+#[cfg(test)]
+#[path = "wirefiles_pdf_fold_tests.rs"]
+mod pdf_fold_tests;
