@@ -156,6 +156,15 @@ pub(crate) fn japanese() -> Vec<u8> {
     ])
 }
 
+/// `n` bytes the `pattern` fake checks in order.
+pub(crate) fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(pattern_byte).collect()
+}
+
+fn pattern_byte(i: usize) -> u8 {
+    (i % 251) as u8
+}
+
 // ---- the misbehaving helper -----------------------------------------------------------------
 
 fn rd(r: &mut File) -> Option<(u8, Vec<u8>)> {
@@ -223,8 +232,18 @@ fn fake(case: &str) -> i32 {
         "stop_reading" => sleep(),
         _ => {}
     }
+    let mut last_req = 0;
     loop {
         let Some((k, p)) = rd(r) else { return 0 };
+        // Every request's `req` is past the last one's (§4.1): a reply
+        // can only ever answer the request it names.
+        if matches!(k, proto::K_OPEN | proto::K_RENDER | proto::K_CLOSE) {
+            let req = proto::u32_at(&p, 0);
+            if req <= last_req {
+                return 42;
+            }
+            last_req = req;
+        }
         if case == "stderr_flood" {
             let block = [b'x'; 64 << 10];
             for _ in 0..256 {
@@ -241,9 +260,17 @@ fn fake(case: &str) -> i32 {
             }
             proto::K_OPEN => {
                 let (req, doc, gen_, len) = (proto::u32_at(&p, 0), proto::u32_at(&p, 4), proto::u32_at(&p, 8), proto::u32_at(&p, 12));
+                if case == "early_reply" {
+                    wr(w, &proto::doc_reply(req, doc, gen_, 0, &[(612.0, 792.0)]));
+                    sleep();
+                }
                 let mut got = 0;
                 while got < len as usize {
                     let Some((_, c)) = rd(r) else { return 3 };
+                    // `pattern`: the document is `pattern(len)`, in order.
+                    if case == "pattern" && c.iter().enumerate().any(|(i, &b)| b != pattern_byte(got + i)) {
+                        return 43;
+                    }
                     got += c.len();
                 }
                 if case == "grandchild" || case == "setsid" {
@@ -264,6 +291,14 @@ fn fake(case: &str) -> i32 {
                     let line = format!("grandchild {child}\n");
                     // SAFETY: a buffer of its length to stderr.
                     unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+                }
+                if case == "alloc_marker" || case == "abort" {
+                    if case == "alloc_marker" {
+                        let m = [proto::ALLOC_MARKER, b"4096\n"].concat();
+                        // SAFETY: a buffer of its length to stderr.
+                        unsafe { libc::write(2, m.as_ptr().cast(), m.len()) };
+                    }
+                    std::process::abort();
                 }
                 let ok = proto::doc_reply(req, doc, gen_, 0, &[(612.0, 792.0)]);
                 match case {

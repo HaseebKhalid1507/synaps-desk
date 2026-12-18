@@ -838,9 +838,6 @@ impl Helper {
                     if off == out[seg].len() {
                         seg += 1;
                         off = 0;
-                        while seg < out.len() && out[seg].is_empty() {
-                            seg += 1;
-                        }
                     }
                 }
             }
@@ -849,6 +846,9 @@ impl Helper {
                     let buf = dec.want();
                     // SAFETY: reading into the decoder's buffer, its length.
                     let n = unsafe { libc::read(self.stdout.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n == 0 {
+                        return Err(Failure::Gone(Phase::Read));
+                    }
                     if n < 0 {
                         let e = io::Error::last_os_error();
                         match e.kind() {
@@ -856,9 +856,6 @@ impl Helper {
                             io::ErrorKind::Interrupted => continue,
                             _ => return Err(Failure::Gone(Phase::Read)),
                         }
-                    }
-                    if n == 0 {
-                        return Err(Failure::Gone(Phase::Read));
                     }
                     if let Some(reply) = dec.filled(n as usize)? {
                         if seg < out.len() {
@@ -1132,12 +1129,11 @@ impl Supervisor {
         }
     }
 
+    /// Counted for the respawn cap; [`Self::ensure_helper`] drops the ones
+    /// past the window before it reads them (every failure ends a helper,
+    /// so a spawn comes between any two).
     fn note_failure(&mut self) {
-        let now = Instant::now();
-        self.failures.push_back(now);
-        while self.failures.front().is_some_and(|&t| now.duration_since(t) > self.cfg.respawn_window) {
-            self.failures.pop_front();
-        }
+        self.failures.push_back(Instant::now());
     }
 
     /// The helper failed: everyone is told now, the process goes to the reaper.

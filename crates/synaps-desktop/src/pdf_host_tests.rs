@@ -302,6 +302,7 @@ fn no_hello_is_a_hello_deadline() {
     let t = Instant::now();
     assert_eq!(failure(s.open(&doc(1, vec![1]))), Failure::Deadline(Phase::Hello));
     assert!(t.elapsed() >= Duration::from_millis(400) && t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(s.failures.len(), 1, "a spawn that fails counts toward the cap");
 }
 
 #[test]
@@ -510,7 +511,10 @@ fn a_cancel_ends_the_operation_and_isn_t_counted() {
 fn closing_the_window_ends_its_helper() {
     let (helpers, rasters) = (Budget::new(1 << 40), Budget::new(1 << 40));
     let reaper = Reaper::new(Duration::from_millis(300));
-    let svc = Service::start(config("fake:never_reply"), Duration::from_secs(60), reaper.clone(), helpers.clone(), rasters).unwrap();
+    // A queued Open that did run would be told within its deadline.
+    let mut cfg = config("fake:never_reply");
+    cfg.open_time = Duration::from_millis(200);
+    let svc = Service::start(cfg, Duration::from_secs(60), reaper.clone(), helpers.clone(), rasters).unwrap();
     let (tx, rx) = mpsc::channel();
     svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
     svc.send(Job::Open(doc(2, vec![1]), tx));
@@ -708,4 +712,281 @@ fn exited_sees_an_unreaped_child_and_leaves_it_unreaped() {
     short.wait().unwrap();
     live.kill().unwrap();
     live.wait().unwrap();
+}
+
+// ---- the shipped numbers, and the parts the scripted helpers don't reach ---------------------
+
+/// §2's settings, as shipped.
+#[test]
+fn the_shipped_settings_are_section_2s() {
+    let c = Config::linux();
+    assert_eq!((c.helper_bytes, c.as_headroom, c.as_backstop), (384 << 20, 64 << 20, 1 << 30));
+    assert_eq!(c.charge_bytes(), 448 << 20, "a helper's charge: its heap and the headroom");
+    assert_eq!((c.cpu_limit_s, c.cpu_recycle), (300, Duration::from_secs(240)));
+    assert_eq!(
+        [c.hello_time, c.open_time, c.page_time, c.close_time, c.quit_time, c.strand_after],
+        [1000, 2000, 5000, 1000, 250, 2000].map(Duration::from_millis)
+    );
+    assert_eq!((c.respawns, c.respawn_window), (3, Duration::from_secs(60)));
+    assert_eq!((c.ask, c.mandatory), (0b110, 0b11_1000), "seccomp and NPROC asked; NNP, seccomp and NPROC required");
+    let (helpers, rasters) = budgets();
+    assert_eq!((helpers.cap, rasters.cap), (4 * (448 << 20), 256 << 20), "four helpers; 256 MiB of rasters");
+}
+
+/// Two dying at once, each looked at on its own schedule: one not yet due
+/// is passed over, and never holds up the other.
+#[test]
+fn the_reaper_keeps_each_on_its_own_schedule() {
+    let reaper = Reaper::new(Duration::from_secs(5));
+    let budget = Budget::new(1000);
+    let (a, b) = (Slot::new(), Slot::new());
+    let (wa, ea, _) = withheld();
+    reaper.adopt(1, wa, a.clone(), vec![budget.take(100).unwrap()]);
+    // Its looks back off: 0, 20, 60, 140, 300, 620 ms, then 1.26 s.
+    std::thread::sleep(Duration::from_millis(700));
+    let (wb, eb, _) = withheld();
+    eb.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    reaper.adopt(2, wb, b.clone(), vec![budget.take(200).unwrap()]);
+    wait_for("the second", Duration::from_secs(3), || b.phase() == SlotPhase::Free);
+    assert!(t.elapsed() < Duration::from_millis(400), "not held up by the first: {:?}", t.elapsed());
+    assert_eq!((a.phase(), budget.used()), (SlotPhase::Dying, 100));
+    ea.store(true, Ordering::SeqCst);
+    wait_for("the first", Duration::from_secs(3), || a.phase() == SlotPhase::Free);
+    assert_eq!((budget.used(), reaper.pending()), (0, 0));
+}
+
+/// The exits seen are kept for attribution, the last 64.
+#[test]
+fn the_reaper_remembers_the_last_64_exits() {
+    let reaper = Reaper::new(Duration::from_secs(5));
+    for id in 1..=70 {
+        let slot = Slot::new();
+        let (w, exit, _) = withheld();
+        exit.store(true, Ordering::SeqCst);
+        reaper.adopt(id, w, slot.clone(), Vec::new());
+        wait_for("freed", Duration::from_secs(2), || slot.phase() == SlotPhase::Free);
+    }
+    assert_eq!(reaper.exit_of(6), None);
+    assert_eq!(reaper.exit_of(7).as_deref(), Some("exit 0"));
+    assert_eq!(reaper.exit_of(70).as_deref(), Some("exit 0"));
+}
+
+/// The reaper's view of an exit (its code or its signal), and its group
+/// kill, which reaches what a helper left behind in its group.
+#[test]
+fn a_child_s_exit_is_described_and_its_group_killed() {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    fn seen(mut e: ChildExit) -> String {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(how) = e.try_exit() {
+                return how;
+            }
+            assert!(Instant::now() < until, "no exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+    assert_eq!(seen(ChildExit { pgid: child.id() as i32, child }), "exit 3");
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    // SAFETY: a signal to our own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    assert_eq!(seen(ChildExit { pgid: child.id() as i32, child }), "signal 9");
+
+    let mut child = Command::new("sh").args(["-c", "sleep 30 & echo $!; wait"]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let left: u32 = line.trim().parse().unwrap();
+    let e = ChildExit { pgid: child.id() as i32, child };
+    e.kill_group();
+    wait_for("the one left in the group", Duration::from_secs(3), || gone(left));
+    assert_eq!(seen(e), "signal 9");
+    // No group, no signal: a 0 would be this process's own group.
+    kill_group(0);
+}
+
+/// A cleared cancel is gone, its bytes and all (more than one read's
+/// worth); a close is never cleared.
+#[test]
+fn a_cleared_cancel_is_gone_and_a_close_stays() {
+    let w = Wake::new().unwrap();
+    let readable = || {
+        let mut f = [pollfd(w.r, libc::POLLIN)];
+        // SAFETY: one valid pollfd, no wait.
+        unsafe { libc::poll(f.as_mut_ptr(), 1, 0) == 1 }
+    };
+    for _ in 0..100 {
+        w.cancel();
+    }
+    assert!(w.cancelled() && readable());
+    w.clear();
+    assert!(!w.cancelled());
+    assert!(!readable(), "drained");
+    w.close();
+    w.clear();
+    assert!(w.closing() && w.cancelled(), "a close outlives a clear");
+}
+
+/// A wake closes its pipe when it goes.
+#[test]
+fn a_wake_closes_its_pipe() {
+    let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = fds();
+    for _ in 0..600 {
+        drop(Wake::new().unwrap());
+    }
+    // Other tests open and close descriptors meanwhile: 600 leaked pipes
+    // would be 1,200.
+    assert!(fds() < before + 300, "{before} → {}", fds());
+}
+
+/// CPU as the kernel counts it, user and system together.
+#[test]
+fn cpu_time_is_user_and_system() {
+    use std::io::Read;
+    fn rusage() -> Duration {
+        // SAFETY: getrusage into a zeroed struct.
+        let u = unsafe {
+            let mut u: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut u);
+            u
+        };
+        let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        tv(u.ru_utime) + tv(u.ru_stime)
+    }
+    // Some of each: a spin, and reads the kernel does the work of.
+    let t = Instant::now();
+    let mut x = 0u64;
+    while t.elapsed() < Duration::from_millis(150) {
+        x = x.wrapping_add(std::hint::black_box(1));
+    }
+    std::hint::black_box(x);
+    let mut z = std::fs::File::open("/dev/zero").unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    for _ in 0..300 {
+        z.read_exact(&mut buf).unwrap();
+    }
+    let lo = rusage();
+    let got = cpu_time(std::process::id()).unwrap();
+    let hi = rusage();
+    // /proc counts in clock ticks, rounded down.
+    let tick = Duration::from_millis(30);
+    assert!(got + tick >= lo && got <= hi + tick, "{lo:?} ≤ {got:?} ≤ {hi:?}");
+}
+
+/// A spawn waits for the window's last helper to be seen gone, then goes.
+#[test]
+fn a_spawn_waits_for_the_last_helper_to_go() {
+    let mut s = sup("fake:ok");
+    s.slot.set(SlotPhase::Dying);
+    let slot = s.slot.clone();
+    let freer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        slot.set(SlotPhase::Free);
+    });
+    let t = Instant::now();
+    assert!(s.open(&doc(1, vec![1])).is_ok());
+    assert!(t.elapsed() >= Duration::from_millis(140), "{:?}", t.elapsed());
+    freer.join().unwrap();
+    s.shutdown();
+}
+
+/// …but not forever: a slot that never frees is given up on after
+/// `strand_after` and a second.
+#[test]
+fn a_slot_that_never_frees_is_given_up_on() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cfg = config("fake:ok");
+        cfg.strand_after = Duration::from_millis(100);
+        let mut s = sup_with(cfg);
+        s.slot.set(SlotPhase::Dying);
+        let t = Instant::now();
+        let r = s.open(&doc(1, vec![1]));
+        let _ = tx.send((r, t.elapsed(), s.spawns));
+    });
+    let (r, took, spawns) = rx.recv_timeout(Duration::from_secs(5)).expect("given up on");
+    assert_eq!((r, spawns), (Err(PdfError::Stranded), 0));
+    assert!(took >= Duration::from_millis(1100), "{took:?}");
+}
+
+/// A helper's id is this process's pid and the window's count of spawns.
+#[test]
+fn helpers_are_numbered_per_process() {
+    let mut s = sup("fake:ok");
+    let pid = u64::from(std::process::id());
+    s.open(&doc(1, vec![1])).unwrap();
+    let a = s.helper().unwrap().id();
+    s.retire();
+    s.open(&doc(1, vec![1])).unwrap();
+    let b = s.helper().unwrap().id();
+    assert_eq!([a >> 32, a & 0xffff_ffff, b >> 32, b & 0xffff_ffff], [pid, 1, pid, 2]);
+    s.shutdown();
+}
+
+/// Failures older than the window no longer count toward the pause.
+#[test]
+fn the_respawn_window_moves_on() {
+    let mut cfg = config("fake:never_reply");
+    cfg.open_time = Duration::from_millis(100);
+    cfg.respawn_window = Duration::from_millis(600);
+    let mut s = sup_with(cfg);
+    for id in 1..=3 {
+        assert_eq!(failure(s.open(&doc(id, vec![1]))), Failure::Deadline(Phase::Read));
+    }
+    assert_eq!(s.open(&doc(4, vec![1])), Err(PdfError::Paused));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(failure(s.open(&doc(4, vec![1]))), Failure::Deadline(Phase::Read), "the window moved on");
+    assert_eq!(s.spawns, 4);
+}
+
+/// A page's reservation is its box, 4 bytes a pixel, before anything is sent.
+#[test]
+fn a_raster_is_reserved_at_its_box() {
+    let d = doc(1, vec![1]);
+    for (cap, ok) in [(4 * 100 * 50 - 1, false), (4 * 100 * 50, true)] {
+        let cfg = config("fake:ok");
+        let strand = cfg.strand_after;
+        let mut s = Supervisor::new(cfg, Wake::new().unwrap(), Reaper::new(strand), Budget::new(1 << 40), Budget::new(cap));
+        s.open(&d).unwrap();
+        let r = s.render(&d, 0, 1.0, 100, 50);
+        assert_eq!(r.is_ok(), ok, "{cap}: {r:?}");
+        if !ok {
+            assert_eq!(r.unwrap_err(), PdfError::NoBudget);
+        }
+        s.shutdown();
+    }
+}
+
+/// A document past one chunk goes over whole and in order.
+#[test]
+fn a_document_goes_over_in_chunks_in_order() {
+    let mut s = sup("fake:pattern");
+    let d = doc(1, roles::pattern(2 * proto::CHUNK + 1000));
+    assert!(s.open(&d).is_ok());
+    s.shutdown();
+}
+
+/// A helper that dies after its allocator refused says so on stderr; the
+/// parent attributes the death to it, and to nothing else.
+#[test]
+fn an_allocator_refusal_is_told_from_another_death() {
+    for (case, allocator) in [("fake:alloc_marker", true), ("fake:abort", false)] {
+        let mut s = sup(case);
+        match s.open(&doc(1, vec![1])) {
+            Err(PdfError::Helper { failure: Failure::Gone(Phase::Read), allocator: a }) => assert_eq!(a, allocator, "{case}"),
+            other => panic!("{case}: {other:?}"),
+        }
+    }
+}
+
+/// A reply while the parent is still writing the request is a violation.
+#[test]
+fn a_reply_before_the_request_is_written_is_a_violation() {
+    let mut s = sup("fake:early_reply");
+    let f = failure(s.open(&doc(1, roles::pattern(2 * proto::CHUNK))));
+    assert_eq!(f, Failure::Violation("a reply before the request was written".into()));
 }

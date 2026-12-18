@@ -446,3 +446,7 @@ fn has_value(d: &Dict<'_>) -> Option<bool> {
     }
     Some(true)
 }
+
+#[cfg(test)]
+#[path = "pdf_helper_tests.rs"]
+mod tests;

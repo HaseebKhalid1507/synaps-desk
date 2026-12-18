@@ -98,6 +98,41 @@ fn hello_round_trips_and_refuses_what_it_must() {
     assert_eq!(bad_hello(&|p| p[17] = 0x10), Err("font entry"), "an unknown collection");
     assert_eq!(bad_hello(&|p| p[18] = 1), Err("font entry"), "the reserved byte");
     assert_eq!(bad_hello(&|p| p[21..25].copy_from_slice(&[0; 4])), Err("font entry"), "no bytes");
+
+    // The edges, accepted: four fonts, the largest handle, every collection.
+    let edge = FontEntry { handle: i32::MAX as u32, colls: 0b1111, face: 0, bytes: 10 };
+    let four = parse_hello(&hello_req(0, 384 << 20, &[edge; 4])[HEADER..]).unwrap();
+    assert_eq!(four.fonts, vec![edge; 4]);
+    // Five, at a length that adds up: still refused.
+    assert_eq!(parse_hello(&hello_req(0, 384 << 20, &[edge; 5])[HEADER..]), Err("font entries"));
+}
+
+/// The bits on the wire are §4.1's and §4.4's, by number: both ends and
+/// any other implementation read the same ones.
+#[test]
+fn the_bits_are_the_spec_s() {
+    assert_eq!((ASK_LANDLOCK, ASK_SECCOMP, ASK_NPROC, ASK_KNOWN), (1, 2, 4, 7));
+    assert_eq!(
+        [CAP_LANDLOCK_FS, CAP_LANDLOCK_TCP, CAP_LANDLOCK_SCOPES, CAP_NO_NEW_PRIVS, CAP_SECCOMP, CAP_NPROC, CAPS_KNOWN],
+        [1, 2, 4, 8, 16, 32, 63]
+    );
+    assert_eq!([D_XFA, D_XFA_DYNAMIC, D_NEED_APPEARANCES, D_KNOWN], [1, 2, 4, 7]);
+    let p = [
+        P_CJK_JAPAN1,
+        P_CJK_GB1,
+        P_CJK_CNS1,
+        P_CJK_KOREA1,
+        P_CID_UNRESOLVED,
+        P_FONT_FAILED,
+        P_IMAGE_FAILED,
+        P_ANNOT_NOT_DRAWN,
+        P_ANNOT_UNRESOLVED,
+        P_FONT_SUBSTITUTED,
+    ];
+    assert_eq!(p, std::array::from_fn(|i| 1 << i));
+    assert_eq!(P_KNOWN, 0x3ff);
+    assert_eq!((CHUNK, DOC_MAX, PAGES_MAX, DOCS_OPEN, FONTS_MAX), (1 << 20, 64 << 20, 10_000, 2, 4));
+    assert_eq!((HELPER_BYTES_MIN, HELPER_BYTES_MAX), (16 << 20, 2 << 30));
 }
 
 #[test]
