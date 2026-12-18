@@ -736,6 +736,236 @@ async fn a_lag_notice_and_check_again_ask_for_the_history_on_this_connection_alo
     client.shutdown().unwrap();
 }
 
+/// Shady #196 R196-02 through the client: a call's output streams, the
+/// daemon drops events for this connection (its lag notice), the client
+/// asks for the history again and gets the round checkpoint (the daemon's
+/// `Messages` reply: the open round is never in it). The call's row is
+/// kept, the same one, holding what came before the gap; output after the
+/// gap isn't put after that hole; its result is what it holds, and its
+/// round's checkpoint makes it the history's, one row.
+#[tokio::test]
+async fn a_lag_mid_stream_keeps_the_open_call() {
+    use synaps_client::transcript::{ToolCall, Transcript};
+    let mut fake = Fake::start("midstream").await;
+    let (client, events) = fake.client();
+    client.attach(SID, AttachMode::Mirror).unwrap();
+    let mut conn = fake.next_attach().await;
+    let mut frame = attached_frame(2);
+    frame["replay"] = json!([]);
+    conn.send(frame.clone()).await;
+    let mut attached = wait(&events, "attached", |e| match e {
+        Event::Attached { attached, .. } => Some(attached.clone()),
+        _ => None,
+    })
+    .await;
+    let mut t = Transcript::new();
+    t.take_attached(&mut attached).unwrap();
+    let mut checkpoint = frame["conversation"]["api_messages"].as_array().unwrap().clone();
+    checkpoint.push(json!({"role": "user", "content": "again"}));
+    let llm = |v: Value| json!({"ev": "stream", "event": v});
+    let delta = |d: &str| llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": "a", "delta": d}));
+    conn.event(20, json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": "again"})).await;
+    conn.event(21, llm(json!({"kind": "session", "session": "message_history", "messages": checkpoint}))).await;
+    conn.event(22, llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "bash", "tool_id": "a"}))).await;
+    conn.event(23, llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": "a", "input": {"command": "make"}}))).await;
+    conn.event(24, delta("before\n")).await;
+    conn.event(u64::MAX, json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"})).await;
+    let q = conn.recv_cmd().await;
+    assert_eq!(q["query"]["query"], "messages");
+    conn.event(30, delta("after\n")).await;
+    conn.event(31, json!({"ev": "query_result", "id": q["id"], "value": checkpoint})).await;
+    conn.event(32, delta("more\n")).await;
+    let all = "before\nlost\nafter\nmore\n[exit 0]";
+    conn.event(33, llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": "a", "result": all}))).await;
+    let mut round = checkpoint.clone();
+    round.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "make"}}]}));
+    round.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": all}]}));
+    conn.event(34, llm(json!({"kind": "session", "session": "message_history", "messages": round}))).await;
+    conn.event(35, json!({"ev": "idle"})).await;
+    // Every event folded as the app folds it; the call's rows after each.
+    let rows = |t: &Transcript| -> Vec<(u64, ToolCall)> {
+        t.items().iter().filter_map(|i| i.tool.clone().filter(|c| c.tool_id == "a").map(|c| (i.id, c))).collect()
+    };
+    let mut seen = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(T, events.recv()).await.expect("events").expect("open");
+        match ev {
+            Event::Session { seq, ts, event, meta, .. } => {
+                let idle = matches!(event, synaps_client::SessionEvent::Idle);
+                t.apply_seq(&event, seq, &ts, &meta);
+                if idle {
+                    break;
+                }
+            }
+            Event::History { mut update, hashed, .. } => {
+                let replace = matches!(update, HistoryUpdate::Replace { .. });
+                t.take_hashed(&mut update, hashed).unwrap();
+                if replace {
+                    seen.push(rows(&t));
+                }
+            }
+            _ => {}
+        }
+    }
+    let kept = seen.first().and_then(|r| r.first()).map(|(id, c)| (*id, c.result.clone(), c.landed));
+    assert_eq!(seen.len(), 1, "one replacement");
+    let id = kept.as_ref().map(|k| k.0);
+    assert_eq!(kept.map(|k| (k.1, k.2)), Some(("before\n".to_string(), false)), "the resync kept the call, what came before the gap");
+    let now = rows(&t);
+    assert_eq!(now.len(), 1, "one row: {now:?}");
+    assert_eq!((Some(now[0].0), now[0].1.result.as_str(), now[0].1.landed), (id, all, true), "the same row, its result");
+    // A reply landed while the turn ran (Shady #197 R197-01): its end asks
+    // again; the history's reply leaves the call the history's, one row.
+    let again = conn.recv_cmd().await;
+    assert_eq!(again["query"]["query"], "messages", "asked again at the turn's end");
+    conn.event(36, json!({"ev": "query_result", "id": again["id"], "value": round})).await;
+    let seen = fold(&events, &mut t, 1, rows).await;
+    let now = &seen[0].1;
+    assert_eq!(now.len(), 1, "one row: {now:?}");
+    assert_eq!((Some(now[0].0), now[0].1.result.as_str(), now[0].1.landed), (id, all, true), "the same row, the history's");
+    client.shutdown().unwrap();
+}
+
+/// The client's events folded into `t` as the app folds them, until `n`
+/// of them were a replacement or a turn's end (`Idle`, `Aborted`): each of
+/// those, and what `probe` says of `t` after it.
+async fn fold<R>(
+    events: &async_channel::Receiver<Event>,
+    t: &mut synaps_client::transcript::Transcript,
+    n: usize,
+    probe: impl Fn(&synaps_client::transcript::Transcript) -> R,
+) -> Vec<(&'static str, R)> {
+    let mut seen = Vec::new();
+    while seen.len() < n {
+        match tokio::time::timeout(T, events.recv()).await.expect("events").expect("open") {
+            Event::Session { seq, ts, event, meta, .. } => {
+                let end = matches!(event, synaps_client::SessionEvent::Idle | synaps_client::SessionEvent::Aborted { .. });
+                t.apply_seq(&event, seq, &ts, &meta);
+                if end {
+                    seen.push(("end", probe(t)));
+                }
+            }
+            Event::History { mut update, hashed, .. } => {
+                let replace = matches!(update, HistoryUpdate::Replace { .. });
+                t.take_hashed(&mut update, hashed).unwrap();
+                if replace {
+                    seen.push(("replace", probe(t)));
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// Shady #197 R197-01: the reply to a resync can land before its turn ends
+/// (the daemon's actor answers a query and streams on, in either order). A
+/// lag dropped a retried response's reset and the checkpoint without its
+/// call, so the reply is the turn's final history and the turn's last
+/// digest agrees with it: the transcript keeps the abandoned call (a turn
+/// runs), and no digest would ask again. The client asks for the history
+/// again once the turn ends (`Idle`, `Aborted`); that reply takes the call.
+/// A turn the attach came in the middle of (its snapshot's `streaming`) is
+/// one too.
+#[tokio::test]
+async fn a_resync_before_a_turns_end_is_asked_again_after_it() {
+    use synaps_client::transcript::Transcript;
+    for (end, mid) in [(json!({"ev": "idle"}), false), (json!({"ev": "aborted"}), false), (json!({"ev": "idle"}), true)] {
+        let mut fake = Fake::start(&format!("reconcile-{}-{mid}", end["ev"].as_str().unwrap())).await;
+        let (client, events) = fake.client();
+        client.attach(SID, AttachMode::Mirror).unwrap();
+        let mut conn = fake.next_attach().await;
+        let mut frame = attached_frame(2);
+        frame["replay"] = json!([]);
+        frame["streaming"] = json!(mid);
+        conn.send(frame.clone()).await;
+        let mut attached = wait(&events, "attached", |e| match e {
+            Event::Attached { attached, .. } => Some(attached.clone()),
+            _ => None,
+        })
+        .await;
+        let mut t = Transcript::new();
+        t.take_attached(&mut attached).unwrap();
+        let mut checkpoint = frame["conversation"]["api_messages"].as_array().unwrap().clone();
+        checkpoint.push(json!({"role": "user", "content": "again"}));
+        // The turn's final history: its retried response's text alone.
+        let mut done = checkpoint.clone();
+        done.push(json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]}));
+        let llm = |v: Value| json!({"ev": "stream", "event": v});
+        if !mid {
+            conn.event(20, json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": "again"})).await;
+        }
+        conn.event(21, llm(json!({"kind": "session", "session": "message_history", "messages": checkpoint}))).await;
+        conn.event(22, llm(json!({"kind": "llm", "llm": "response_start"}))).await;
+        conn.event(23, llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "bash", "tool_id": "a"}))).await;
+        // Dropped: the reset, the retry, its checkpoint (`done`).
+        conn.event(u64::MAX, json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"})).await;
+        let q = conn.recv_cmd().await;
+        assert_eq!(q["query"]["query"], "messages");
+        conn.event(30, json!({"ev": "query_result", "id": q["id"], "value": done})).await;
+        conn.event(31, json!({"ev": "conversation", "digest": {"messages_len": done.len(), "messages_hash": messages_hash(&done)}})).await;
+        conn.event(32, end.clone()).await;
+        let again = conn.recv_cmd().await;
+        assert_eq!((&again["query"]["query"], &again["id"]), (&json!("messages"), &q["id"]), "{end}, mid {mid}: asked again");
+        conn.event(33, json!({"ev": "query_result", "id": again["id"], "value": done})).await;
+        let a = |t: &Transcript| t.items().iter().filter(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == "a")).count();
+        let seen = fold(&events, &mut t, 3, a).await;
+        assert_eq!(seen, [("replace", 1), ("end", 1), ("replace", 0)], "{end}, mid {mid}: kept while its turn ran, taken after");
+        assert!(t.history_settled(), "{end}, mid {mid}");
+        let said: Vec<&str> = t.items().iter().filter(|i| !i.is_note()).map(|i| i.text.as_str()).collect();
+        assert_eq!(said.last(), Some(&"Done."), "{end}, mid {mid}");
+        client.shutdown().unwrap();
+    }
+}
+
+/// R197-01: the client asks again only after a reply that landed while a
+/// turn ran. One that lands after the turn's end, or one still in flight
+/// at it (it lands after: one ordered stream), is that end's word already,
+/// and one before any turn (the snapshot's says none runs) is no turn's:
+/// nothing more is asked, then or at the next turn's end (the next command
+/// on the wire is the next one sent).
+#[tokio::test]
+async fn a_resync_past_a_turns_end_is_not_asked_again() {
+    for case in ["after", "in flight", "before any turn"] {
+        let mut fake = Fake::start(&format!("reconciled-{}", case.replace(' ', "-"))).await;
+        let (client, events) = fake.client();
+        client.attach(SID, AttachMode::Mirror).unwrap();
+        let mut conn = attached(&mut fake, &events, 2).await;
+        let held = attached_frame(2)["conversation"]["api_messages"].clone();
+        let lag = json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"});
+        let turn = json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": null});
+        if case == "before any turn" {
+            conn.event(u64::MAX, lag.clone()).await;
+            let q = conn.recv_cmd().await;
+            conn.event(21, json!({"ev": "query_result", "id": q["id"], "value": held})).await;
+        } else {
+            conn.event(20, turn.clone()).await;
+        }
+        if case == "in flight" {
+            // A reply while the turn runs; another asked for, in flight at its end.
+            conn.event(u64::MAX, lag.clone()).await;
+            let q = conn.recv_cmd().await;
+            conn.event(21, json!({"ev": "query_result", "id": q["id"], "value": held})).await;
+            conn.event(u64::MAX, lag.clone()).await;
+            assert_eq!(conn.recv_cmd().await["query"]["query"], "messages");
+            conn.event(22, json!({"ev": "idle"})).await;
+            conn.event(23, json!({"ev": "query_result", "id": q["id"], "value": held})).await;
+        } else if case == "after" {
+            conn.event(21, json!({"ev": "idle"})).await;
+            conn.event(u64::MAX, lag.clone()).await;
+            let q = conn.recv_cmd().await;
+            conn.event(22, json!({"ev": "query_result", "id": q["id"], "value": held})).await;
+        }
+        // The next turn, and its end.
+        conn.event(30, turn).await;
+        conn.event(31, json!({"ev": "idle"})).await;
+        wait(&events, "the next turn's end", |e| matches!(e, Event::Session { seq: 31, .. }).then_some(())).await;
+        client.submit("next").unwrap();
+        assert_eq!(conn.recv_cmd().await["text"], "next", "{case}: nothing more asked");
+        client.shutdown().unwrap();
+    }
+}
+
 /// H2: a `Refused` addressed to this client is a typed error (so the app
 /// can give the text back); one for another client is not. A daemon
 /// "refused: ..." / reload-drain `Error` frame is a refusal too.

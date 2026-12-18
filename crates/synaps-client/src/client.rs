@@ -2162,6 +2162,17 @@ async fn session_loop(
         // `Some(trigger)`: a `Messages` query is in flight; `trigger` is the
         // newest digest that disagreed with the mirror, if any.
         let mut resync: Option<Option<ConversationDigest>> = None;
+        // A turn runs, by this connection's word: its snapshot's, then
+        // `TurnStarted` until `Idle` or `Aborted`.
+        let mut turn = attached.streaming;
+        // A `Messages` reply landed while a turn ran (Shady #197 R197-01):
+        // the transcript kept that turn's live calls the history lacked
+        // (`Transcript::replace_history`, rule 4), and the reply may have
+        // been the turn's final history already (a lag dropped a retried
+        // response's reset and the checkpoint without its call), its digest
+        // agreeing. So the history is asked for again once the turn ends;
+        // landing with no turn running, it has the word.
+        let mut reconcile = false;
         // Watch queries in flight on this connection: `(query id, handle id, since)`.
         let mut watches: VecDeque<(u64, String, u64)> = VecDeque::new();
         // Engine commands in flight: `(query id, what)`, oldest first.
@@ -2394,6 +2405,7 @@ async fn session_loop(
                             {
                                 match v.get_mut("value").map(Value::take) {
                                     Some(Value::Array(messages)) => {
+                                        reconcile = reconcile || turn;
                                         let (update, hashed) = m.resynced_hashed(messages, trigger.as_ref());
                                         emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: Some(hashed) });
                                     }
@@ -2462,6 +2474,17 @@ async fn session_loop(
                             SessionEvent::Resumed { .. } | SessionEvent::CompactionApplied { .. } if mirror.is_some() && resync.is_none() => {
                                 send_query = true;
                                 resync = Some(None);
+                            }
+                            SessionEvent::TurnStarted { .. } => turn = true,
+                            // The turn's end, a reply having landed while it
+                            // ran: ask again. One in flight lands after this
+                            // end (one ordered stream): it is that answer.
+                            SessionEvent::Idle | SessionEvent::Aborted { .. } => {
+                                turn = false;
+                                if std::mem::take(&mut reconcile) && resync.is_none() {
+                                    send_query = true;
+                                    resync = Some(None);
+                                }
                             }
                             _ => {}
                         }
