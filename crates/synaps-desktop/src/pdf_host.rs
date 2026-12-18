@@ -1252,10 +1252,12 @@ impl Supervisor {
         }
     }
 
-    /// A helper failed, now: wherever it happened (Hello, Open, Render,
-    /// Close, Quit), the one place it is counted for the respawn cap and
-    /// the queue's boundary is set (R199-02). A cancel isn't one: it set
-    /// its own boundary when it was asked for. [`Self::ensure_helper`]
+    /// A helper failed, now: wherever it happened (spawn, Hello and its
+    /// rejection, Open, Render, Close, Quit), the one place it is counted
+    /// for the respawn cap and the queue's boundary is set (R199-02). A
+    /// cancel isn't one: it set its own boundary when it was asked for. A
+    /// remembered failure or the disabled latch returned again isn't one
+    /// either: it is an answer. [`Self::ensure_helper`]
     /// drops the counts past the window before it reads them (every
     /// failure ends a helper, so a spawn comes between any two).
     fn note_failure(&mut self, e: PdfError) -> PdfError {
@@ -1328,11 +1330,16 @@ impl Supervisor {
             }
             Err(f) => {
                 self.last_ended = Some(id);
-                if let Failure::Rejected(why) = &f {
-                    self.disabled = Some(why.clone());
-                    return Err(PdfError::Disabled(why.clone()));
-                }
-                Err(self.note_failure(PdfError::Helper { failure: f, allocator: false }))
+                // A rejected Hello (§4.6) fails like any other spawn, with
+                // its reason; the latch it sets is an answer from then on.
+                let e = match f {
+                    Failure::Rejected(why) => {
+                        self.disabled = Some(why.clone());
+                        PdfError::Disabled(why)
+                    }
+                    f => PdfError::Helper { failure: f, allocator: false },
+                };
+                Err(self.note_failure(e))
             }
         }
     }
