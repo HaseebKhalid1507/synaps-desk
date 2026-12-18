@@ -609,6 +609,67 @@ fn a_failed_turn_keeps_its_events_until_the_next_turns_end() {
     }
 }
 
+/// Shady #198 R198-01: the history folded already, again, in the next
+/// turn (the failed turn's reconciliation), forced to fold by the call
+/// that turn left, while the event it kept is held and one the running
+/// turn got is held after it. Both stay the last rows, in their order (the
+/// same rows: ids, kind and text), the running turn's rows above them as
+/// they were (ids and revs); and each takes its message once the next
+/// turn's end delivers them: the same rows, in the same order, as a
+/// reload of that history.
+#[test]
+fn a_forced_fold_keeps_the_held_events_in_their_order() {
+    let mut t = Transcript::new();
+    turn(&mut t, "a");
+    t.apply(&history(&[user("a")]));
+    t.apply(&response_start());
+    t.apply(&llm(json!({"llm": "tool_use_start", "tool_name": "bash", "tool_id": "x"})));
+    t.apply(&ev(sent("ev-e", "deploy finished", "2031-02-03T04:05:06Z")));
+    t.apply(&session(json!({"session": "error", "message": "overloaded"})));
+    t.apply(&digest(1));
+    t.apply(&idle());
+    turn(&mut t, "b");
+    t.apply(&response_start());
+    t.apply(&text_delta("reply"));
+    t.apply(&ev(sent("ev-f", "build green", "2031-02-03T04:05:07Z")));
+    let call = t.items().iter().find(|i| i.tool.is_some()).map(|i| i.id).expect("the call the failed turn left");
+    let n = t.items().len();
+    let (e, f) = (t.items()[n - 2].id, t.items()[n - 1].id);
+    assert_eq!(rows(&t)[n - 2..].iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["deploy finished", "build green"]);
+    // Every row but the call, in order; the running turn's (its prompt,
+    // its reply) with their revs.
+    let want: Vec<u64> = ids(&t).into_iter().filter(|&id| id != call).collect();
+    let turns = |t: &Transcript| -> Vec<(u64, u64, String)> {
+        t.items().iter().filter(|i| !i.is_note() && i.tool.is_none() && i.text != "a").map(|i| (i.id, i.rev, i.text.clone())).collect()
+    };
+    let was = turns(&t);
+    assert_eq!(was.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), ["b", "reply"]);
+    replace(&mut t, &[user("a")]);
+    assert!(t.items().iter().all(|i| i.tool.is_none()), "the ended turn's call goes");
+    assert_eq!(ids(&t), want, "the held events last, the older first");
+    assert_eq!(turns(&t), was, "the running turn's rows as they were");
+    // Still held: what streams goes above them.
+    t.apply(&text_delta(" more"));
+    let n = t.items().len();
+    assert_eq!((t.items()[n - 2].id, t.items()[n - 1].id), (e, f), "held, in their order");
+    t.apply(&session(json!({"session": "done"})));
+    t.apply(&digest(0));
+    t.apply(&idle());
+    let live = rows_but_errors(&t);
+    let all = [
+        user("a"),
+        user("b"),
+        assistant("reply more"),
+        user(&sent_form("ev-e", "deploy finished")),
+        user(&sent_form("ev-f", "build green")),
+    ];
+    replace(&mut t, &all);
+    assert_eq!(rows_but_errors(&t), live, "each takes its message");
+    let mut fresh = Transcript::new();
+    fresh.apply(&history(&all));
+    assert_eq!(rows(&fresh), live.into_iter().map(|(r, _)| r).collect::<Vec<_>>(), "a reload");
+}
+
 /// A compaction after the turn that fails, or is cancelled, with an event
 /// buffered meanwhile: the engine keeps it until the next turn's end.
 #[test]

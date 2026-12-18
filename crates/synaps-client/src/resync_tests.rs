@@ -424,7 +424,9 @@ fn a_call_an_ended_turn_left_is_no_next_turns() {
 /// notes, none of which that history can hold. Nothing of the turn blinks
 /// out or moves until its checkpoint, and the live log hears it again as a
 /// clean run heard it: a response's start where it was (one nothing came
-/// in yet included), a new round after an unanswered call, no note. A
+/// in yet included, the turn's only one too: Shady #198 R198-02, a
+/// boundary kept with no row to keep), a new round after an unanswered
+/// call, no note. A
 /// delta after goes on in the same row; a reset takes the open response's
 /// rows, never the prompt or a round before them. A reply past that
 /// history keeps the turn's calls alone (rule 5: the history's word on
@@ -465,7 +467,7 @@ fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
     type Next = fn(&mut Transcript);
     let one_rows: &[&str] = &["User next", "Thinking Hmm.", "call b", "Assistant On it"];
     let two_rows: &[&str] = &["User next", "Assistant First.", "call b", "Assistant Second"];
-    let cases: [(&str, Next, &[&str], &[&str]); 6] = [
+    let cases: [(&str, Next, &[&str], &[&str]); 7] = [
         (
             "a prompt, a response",
             |t| {
@@ -522,6 +524,15 @@ fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
             },
             two_rows,
             &two_rows[..3],
+        ),
+        (
+            "no prompt, a response nothing in it yet: no row",
+            |t| {
+                prompt(t, None);
+                t.apply(&response("response_start"));
+            },
+            &[],
+            &[],
         ),
     ];
     let history = ["User go", "Assistant Done.", "call c"];
