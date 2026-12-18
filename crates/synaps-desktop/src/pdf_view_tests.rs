@@ -121,6 +121,7 @@ fn fit_is_the_width_and_a_document_opens_at_its_top() {
     let room = c.room(port);
     let wide = |c: &Column| c.size().0 as f32 * PX_PER_PT;
     assert!(near(room.fit, (1000. - 2. * PAD) / wide(&c)), "{}", room.fit);
+    assert_eq!(room.img, (wide(&c), c.size().1 as f32 * PX_PER_PT), "its size in page px");
     // Its height doesn't change Fit: a long document isn't shrunk to fit.
     let long = col(&[(612., 792.); 500]);
     assert!(near(long.room(port).fit, (1000. - 2. * PAD) / wide(&long)));

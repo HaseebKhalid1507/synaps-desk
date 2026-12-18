@@ -107,10 +107,10 @@ fn per_pt(s: f32) -> f64 {
 
 /// One axis's centre at `per_pt`, `zoom`'s rule: the column (`len`
 /// points) covers the viewport (`port` logical px) if it is bigger, else
-/// is centred.
+/// is centred. (Not `clamp`: rounding at the edge can't panic it.)
 fn axis(c: f64, per_pt: f64, len: f64, port: f32) -> f64 {
     let half = f64::from(port) / (2. * per_pt);
-    if len * per_pt <= f64::from(port) { len / 2. } else { c.clamp(half, len - half) }
+    if len * per_pt <= f64::from(port) { len / 2. } else { c.min(len - half).max(half) }
 }
 
 /// A document's page column (points).
