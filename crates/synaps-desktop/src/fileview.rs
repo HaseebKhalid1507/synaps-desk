@@ -225,6 +225,8 @@ pub(crate) struct FileViews {
     drawn: HashSet<ViewKey>,
     /// Highlighting jobs started (tests; Changes' and marks': `changes.made`).
     pub(crate) started: u64,
+    /// The window listens for its PDFs' releases ([`AppView::listen_for_releases`]).
+    pub(crate) releases: bool,
     /// Changes' and marks' state ([`crate::filechanges`]).
     pub(crate) changes: crate::filechanges::ChangesViews,
     /// Markdown file tabs' rendered views, and their jobs.
@@ -1047,8 +1049,15 @@ impl AppView {
         if of.frame(&tabs, &sessions) {
             self.decode_ended(cx);
         }
+        if !self.file_views.releases {
+            self.file_views.releases = true;
+            self.listen_for_releases(cx);
+        }
         let of = &mut self.model.open_files;
         let fv = &mut self.file_views;
+        // PDFs let go of since the last frame: their documents say so
+        // (bounded: each died once since the last look).
+        of.wire.settle_pdfs();
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         fv.reveal.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
@@ -1068,7 +1077,7 @@ impl AppView {
             FileJob::Make(x) => views.pending(*x),
             FileJob::Layout(k) => views.building(*k),
             // A document's: until it starts (one gone is dropped then).
-            FileJob::Doc(_) => true,
+            FileJob::Doc(_) | FileJob::Pdf(_) => true,
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
@@ -1107,6 +1116,52 @@ impl AppView {
                 if !v.files_busy() {
                     v.decode_ended(cx);
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// A lend's release woke the window (`p3b-source.md` §5): the ledger
+    /// sweeps what nothing holds and trims its orphans, with no other UI
+    /// action; what died is its documents' to say.
+    fn listen_for_releases(&mut self, cx: &Context<Self>) {
+        let woken = self.model.open_files.wire.store.woken();
+        cx.spawn(async move |this, cx| {
+            while woken.recv().await.is_ok() {
+                if this.update(cx, |v, _| v.model.open_files.wire.released()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A wire PDF's one check (§4 step 4), off the UI thread: its source
+    /// lent to it (pinned, never evicted) until it has read it once; it
+    /// lands only as its document's current check, on that source still
+    /// held ([`crate::wirefiles::Wire::pdf_checked`]). `false`: no longer
+    /// wanted, or its source let go of (the next may start).
+    fn start_pdf_check(&mut self, id: crate::wirefiles::SourceId, budget: crate::work::Job, cx: &Context<Self>) -> bool {
+        let of = &mut self.model.open_files;
+        let job = FileJob::Pdf(id);
+        let Some(lend) = of.wire.pdf_lend(id) else {
+            of.wire.work.done(&job, budget);
+            return false;
+        };
+        self.file_views.running = Some((job, Arc::new(AtomicBool::new(false))));
+        self.file_views.started += 1;
+        cx.spawn(async move |this, cx| {
+            let ex = cx.background_executor().clone();
+            let read = crate::app::off_ui(ex, move || crate::wirefiles::check_pdf(lend)).await;
+            let _ = this.update(cx, |v, cx| {
+                let of = &mut v.model.open_files;
+                of.wire.work.done(&job, budget);
+                of.wire.pdf_checked(id, read);
+                of.wire_gen += 1;
+                v.file_views.running = None;
+                v.file_pump(cx);
                 cx.notify();
             });
         })
@@ -1192,6 +1247,11 @@ impl AppView {
                     of.views.no_room_to_build(key);
                     continue;
                 }
+                Err(FileJob::Pdf(id)) => {
+                    // No room to check it: not kept, and it says so.
+                    of.wire.pdf_refused(id);
+                    continue;
+                }
                 Err(j) => {
                     // No room in the work budget: plain, and it says so.
                     let key = j.view().expect("a view's");
@@ -1222,13 +1282,19 @@ impl AppView {
                     }
                     continue;
                 }
+                FileJob::Pdf(id) => {
+                    if self.start_pdf_check(id, budget, cx) {
+                        return;
+                    }
+                    continue;
+                }
             };
             let layout = of.views.held_layout(key);
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
                 FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
-                FileJob::Make(_) | FileJob::Doc(_) | FileJob::Layout(_) => None,
+                FileJob::Make(_) | FileJob::Doc(_) | FileJob::Layout(_) | FileJob::Pdf(_) => None,
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {

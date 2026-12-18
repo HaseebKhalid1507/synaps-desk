@@ -78,6 +78,9 @@ pub(crate) const DOC_JOBS_MAX: usize = DOCS_MAX;
 pub(crate) const PDF_SOURCE_BYTES: usize = 16 << 20;
 /// Charged beside a PDF's capacity: its `Arc`'s header, its record, its keys.
 pub(crate) const PDF_ENTRY_COST: usize = 1 << 10;
+/// The most a wire PDF may be, decoded (DESIGN §9.2 `PDF_DOC_MAX` on the
+/// wire): checked on its chip's length before anything of it is taken.
+pub(crate) const PDF_WIRE_MAX: usize = 10 << 20;
 /// Messages' texts one lineage keeps for tabs ([`Wire::keep_text`]: a
 /// plain-text row's Open in viewer) at most: past it, the one kept
 /// longest goes (its tab then says it's no longer kept). Their bytes are
@@ -353,7 +356,6 @@ pub(crate) struct Lend {
 
 impl Lend {
     /// The PDF's base64.
-    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn text(&self) -> &str {
         self.src.as_deref().map_or("", String::as_str)
     }
@@ -666,7 +668,6 @@ impl SourceStore {
     /// only PDFs, ones nothing pins, oldest first, and only when that makes
     /// room in both; then held as that same allocation, nothing copied.
     /// Refused, nothing is evicted and `src` is dropped here.
-    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn admit_pdf(&mut self, src: String, owner: &Lineage) -> Result<SourceId, Refused> {
         let need = src.capacity() + PDF_ENTRY_COST;
         let mut evictable: Vec<(u64, SourceId, usize)> = self
@@ -700,7 +701,6 @@ impl SourceStore {
 
     /// A job's lend of PDF `id`'s base64 ([`Lend`]): `None` if it isn't
     /// kept, or isn't a PDF.
-    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn lend_pdf(&self, id: SourceId) -> Option<Lend> {
         match &self.sources.get(&id)?.body {
             Body::Pdf(src) => Some(Lend { src: Some(src.clone()), wake: self.wake.clone() }),
@@ -709,7 +709,6 @@ impl SourceStore {
     }
 
     /// What a lend's release wakes (the window waits on it).
-    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn woken(&self) -> async_channel::Receiver<()> {
         self.woken.clone()
     }
@@ -717,7 +716,6 @@ impl SourceStore {
     /// A release's sweep (`p3b-source.md` §5): every source nothing holds
     /// any more (no row, never opened, so no tab, and not pinned) goes,
     /// then the orphans are trimmed.
-    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn sweep(&mut self) {
         let free: Vec<SourceId> = self.sources.iter().filter(|(_, s)| !s.rows && !s.opened && !s.pinned()).map(|(id, _)| *id).collect();
         for id in free {
@@ -728,7 +726,6 @@ impl SourceStore {
 
     /// The PDFs let go of since the last call, on any path: each one's
     /// Gone is the window's to post (`p3b-source.md` §6).
-    #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn take_dead_pdfs(&mut self) -> Vec<SourceId> {
         std::mem::take(&mut self.dead_pdfs)
     }
@@ -1209,6 +1206,13 @@ pub(crate) struct Files {
     kept_texts: u64,
     /// Documents of the message being folded waiting for their source.
     want: Vec<DocInput>,
+    /// PDFs of the message being folded waiting for their source.
+    want_pdf: Vec<DocKey>,
+    /// The greatest place (message, block) its documents' map has let go
+    /// of (`p3b-source.md` §7): a PDF at or below it the map doesn't hold
+    /// is refused, whatever its print. Lives as long as its lineage's
+    /// index, carried through a replace; a new lineage has none.
+    pdf_floor: Option<(u64, u32)>,
 }
 
 /// A text document's job (R187-01): its source, taken from its message
@@ -1270,6 +1274,11 @@ pub(crate) struct DocJobs {
     running: usize,
     /// Queued since the work queue last heard: each with its scratch.
     fresh: Vec<(u64, usize)>,
+    /// Wire PDFs' checks queued or running, by their source (a
+    /// source-keyed job: [`FileJob::Pdf`]), with whose document each is.
+    pdfs: HashMap<SourceId, (Lineage, DocKey)>,
+    /// PDFs' checks queued since the work queue last heard.
+    pdf_fresh: Vec<SourceId>,
 }
 
 impl DocJobs {
@@ -1345,6 +1354,45 @@ struct Text {
     kept: u64,
 }
 
+/// A wire PDF's source, as far as it came (`p3b-source.md` §4): every way
+/// out of `Pending` or `Running` ends in one of the other four.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PdfState {
+    /// Held, its check queued: nothing lent, as evictable as any PDF.
+    Pending(SourceId),
+    /// Its check running, its source lent to it.
+    Running(SourceId),
+    /// Checked: strict base64, its exact length, its sum.
+    Valid(SourceId),
+    /// Not valid base64: its source let go of.
+    Invalid,
+    /// Never taken, or let go of unchecked: why.
+    Refused(PdfRefused),
+    /// Let go of by the ledger before its check landed.
+    Evicted,
+}
+
+impl PdfState {
+    /// The source it holds.
+    pub(crate) fn source(self) -> Option<SourceId> {
+        match self {
+            PdfState::Pending(id) | PdfState::Running(id) | PdfState::Valid(id) => Some(id),
+            PdfState::Invalid | PdfState::Refused(_) | PdfState::Evicted => None,
+        }
+    }
+}
+
+/// Why a wire PDF wasn't kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PdfRefused {
+    /// Over [`PDF_WIRE_MAX`].
+    OverMax,
+    /// No room beside the other PDFs and files, or none to check it.
+    NoRoom,
+    /// [`DOC_JOBS_MAX`] documents already being read.
+    TooMany,
+}
+
 /// A document a lineage's history carried (§3.1 `DocId`, §3.4
 /// `Document`): what it is, and its text if it is text and was kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1360,9 +1408,16 @@ pub(crate) struct Doc {
     /// Folded (again, after its lineage's history was replaced): one
     /// carried and not folded again goes ([`Files::sweep`]).
     pub(crate) seen: bool,
+    /// A wire PDF's source (its chip a PDF's); `None` for any other.
+    pub(crate) pdf: Option<PdfState>,
 }
 
 impl Doc {
+    /// The ledger's source it holds as its row: its text's, or its PDF's.
+    pub(crate) fn source(&self) -> Option<SourceId> {
+        self.text.id().or_else(|| self.pdf.and_then(PdfState::source))
+    }
+
     /// Being read, nothing of it held yet: a row says `…`, its tab that
     /// it's being read.
     pub(crate) fn reading(&self) -> bool {
@@ -1386,6 +1441,8 @@ impl Files {
             texts: HashMap::new(),
             kept_texts: 0,
             want: Vec::new(),
+            want_pdf: Vec::new(),
+            pdf_floor: None,
         }
     }
 
@@ -1399,12 +1456,16 @@ impl Files {
             for e in events {
                 self.take(e, store);
             }
-            if !self.want.is_empty() {
+            if !self.want.is_empty() || !self.want_pdf.is_empty() {
                 let content = m.get_mut("content").and_then(Value::as_array_mut);
                 let mut srcs = content.map(|b| docs::take_sources(b.as_mut_slice())).unwrap_or_default();
                 for w in std::mem::take(&mut self.want) {
                     let src = srcs.get_mut(w.key.block as usize).map(std::mem::take).unwrap_or_default();
                     self.queue_doc(w, src, store, jobs, work);
+                }
+                for key in std::mem::take(&mut self.want_pdf) {
+                    let src = srcs.get_mut(key.block as usize).map(std::mem::take).unwrap_or_default();
+                    self.take_pdf(key, src, store, jobs);
                 }
             }
             store.settle();
@@ -1456,7 +1517,7 @@ impl Files {
     pub(crate) fn sweep(&mut self, store: &mut SourceStore) {
         self.docs.retain(|_, d| {
             if !d.seen
-                && let Some(id) = d.text.id()
+                && let Some(id) = d.source()
             {
                 store.drop_row(id);
             }
@@ -1676,6 +1737,9 @@ impl Files {
     /// is admitted by its length, here, and read by its job.
     fn doc(&mut self, d: DocCapture, store: &mut SourceStore) {
         let key = d.chip.key;
+        if d.chip.kind == DocKind::Pdf {
+            return self.pdf_doc(d, store);
+        }
         let base64 = !d.chip.checked;
         if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
             // What the ledger still holds of it: an id it remembers may
@@ -1708,7 +1772,7 @@ impl Files {
                 return;
             }
         }
-        let mut doc = Doc { chip: d.chip, text: Held::None, at: d.at, job: None, sum: None, seen: true };
+        let mut doc = Doc { chip: d.chip, text: Held::None, at: d.at, job: None, sum: None, seen: true, pdf: None };
         if doc.chip.kind == DocKind::Text && doc.chip.unread.is_none() {
             let len = doc.chip.len;
             match store.admit(len, Prov::Document) {
@@ -1734,15 +1798,71 @@ impl Files {
                 }
             }
         }
-        if let Some(old) = self.docs.insert(key, doc).and_then(|o| o.text.id()) {
+        self.insert_doc(key, doc, store);
+    }
+
+    /// A document held by its key, the one it replaces let go of; the
+    /// oldest let go past [`DOCS_MAX`], the floor raised to its place.
+    fn insert_doc(&mut self, key: DocKey, doc: Doc, store: &mut SourceStore) {
+        if let Some(old) = self.docs.insert(key, doc).and_then(|o| o.source()) {
             store.drop_row(old);
         }
         while self.docs.len() > DOCS_MAX {
             let Some(oldest) = self.docs.keys().min().copied() else { break };
-            if let Some(id) = self.docs.remove(&oldest).and_then(|o| o.text.id()) {
+            self.pdf_floor = self.pdf_floor.max(Some((oldest.message, oldest.block)));
+            if let Some(id) = self.docs.remove(&oldest).and_then(|o| o.source()) {
                 store.drop_row(id);
             }
         }
+    }
+
+    /// A wire PDF the history carried (`p3b-source.md` §4 step 1): its
+    /// chip and key recorded, its source wanted from its message
+    /// ([`Files::history`]) unless it's over [`PDF_WIRE_MAX`], refused
+    /// before anything of it is taken. One carried from this lineage's
+    /// last index keeps what it is, never taken again beside itself. One
+    /// at or below the floor that the map doesn't hold (§7's fence) is
+    /// forgotten: nothing of it is taken or kept, nothing per document
+    /// (its chip finds no document: not kept by this desk), whatever its
+    /// print.
+    fn pdf_doc(&mut self, d: DocCapture, store: &mut SourceStore) {
+        let key = d.chip.key;
+        if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
+            old.seen = true;
+            return;
+        }
+        if self.pdf_floor.is_some_and(|f| (key.message, key.block) <= f) && !self.docs.contains_key(&key) {
+            return;
+        }
+        let refused = if d.chip.len > PDF_WIRE_MAX {
+            Some(PdfRefused::OverMax)
+        } else {
+            self.want_pdf.push(key);
+            None
+        };
+        let pdf = Some(PdfState::Refused(refused.unwrap_or(PdfRefused::NoRoom)));
+        let doc = Doc { chip: d.chip, text: Held::None, at: d.at, job: None, sum: None, seen: true, pdf };
+        self.insert_doc(key, doc, store);
+    }
+
+    /// A wire PDF's source, taken from its message (§4 steps 2–3): held
+    /// as that allocation if the ledger admits it, its check queued
+    /// (`Pending`); else refused, and dropped here. A full queue refuses
+    /// it before it's admitted.
+    fn take_pdf(&mut self, key: DocKey, src: String, store: &mut SourceStore, jobs: &mut DocJobs) {
+        let Some(d) = self.docs.get_mut(&key) else { return };
+        if jobs.inputs.len() + jobs.running + jobs.pdfs.len() >= DOC_JOBS_MAX {
+            d.pdf = Some(PdfState::Refused(PdfRefused::TooMany));
+            return;
+        }
+        d.pdf = Some(match store.admit_pdf(src, &self.lineage) {
+            Ok(id) => {
+                jobs.pdfs.insert(id, (self.lineage.clone(), key));
+                jobs.pdf_fresh.push(id);
+                PdfState::Pending(id)
+            }
+            Err(_) => PdfState::Refused(PdfRefused::NoRoom),
+        });
     }
 
     /// Documents held (tests).
@@ -3148,8 +3268,8 @@ impl Wire {
     /// lineage's go with it.
     fn reopen(&mut self, lineage: &Lineage, cwd: &str) {
         let key = lineage.session_key();
-        let (carried, texts, kept_texts) = match self.files.get_mut(&key) {
-            Some(f) if f.lineage == *lineage => (std::mem::take(&mut f.docs), std::mem::take(&mut f.texts), f.kept_texts),
+        let (carried, texts, kept_texts, floor) = match self.files.get_mut(&key) {
+            Some(f) if f.lineage == *lineage => (std::mem::take(&mut f.docs), std::mem::take(&mut f.texts), f.kept_texts, f.pdf_floor),
             Some(f) => {
                 // Another lineage: its retained outputs' index goes with it.
                 let old = f.lineage.retained_id();
@@ -3161,13 +3281,13 @@ impl Wire {
         // Its retained outputs are carried with their index (§4 rule 6).
         let outputs = self.outputs.get(&lineage.retained_id()).into_iter().flat_map(|e| e.values().map(|o| o.source));
         let keep: HashSet<SourceId> =
-            carried.values().filter_map(|d| d.text.id()).chain(texts.values().filter_map(|t| t.text.id())).chain(outputs).collect();
+            carried.values().filter_map(Doc::source).chain(texts.values().filter_map(|t| t.text.id())).chain(outputs).collect();
         // Its jobs' inputs stay: their documents are carried.
         self.close_keeping(&lineage.endpoint, &lineage.session, &keep);
         let f = self.files(lineage, cwd);
         f.docs = carried;
         f.docs.values_mut().for_each(|d| d.seen = false);
-        (f.texts, f.kept_texts) = (texts, kept_texts);
+        (f.texts, f.kept_texts, f.pdf_floor) = (texts, kept_texts, floor);
     }
 
     /// Documents' jobs queued since the work queue last heard (and still
@@ -3176,6 +3296,12 @@ impl Wire {
         for (id, scratch) in self.doc_jobs.fresh.drain(..) {
             if self.doc_jobs.inputs.contains_key(&id) {
                 self.work.queue(FileJob::Doc(id), scratch);
+            }
+        }
+        // A check needs no scratch: `docs::read` hashes a group at a time.
+        for id in self.doc_jobs.pdf_fresh.drain(..) {
+            if self.doc_jobs.pdfs.contains_key(&id) {
+                self.work.queue(FileJob::Pdf(id), 0);
             }
         }
     }
@@ -3200,8 +3326,108 @@ impl Wire {
                 i.end(&mut self.store, &mut self.work);
             }
         }
-        let inputs = &self.doc_jobs.inputs;
-        self.work.cancel(|k| !matches!(k, FileJob::Doc(id) if !inputs.contains_key(id)));
+        // PDFs the ledger let go of: their documents `Evicted` (a pending
+        // one's never `Pending`). Checks whose documents no longer hold
+        // their source as it was queued: dropped.
+        self.settle_pdfs();
+        let files = &self.files;
+        self.doc_jobs.pdfs.retain(|&id, (lineage, key)| {
+            let f = files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage);
+            f.and_then(|f| f.docs.get(key)).is_some_and(|d| matches!(d.pdf, Some(PdfState::Pending(s) | PdfState::Running(s)) if s == id))
+        });
+        let (inputs, pdfs) = (&self.doc_jobs.inputs, &self.doc_jobs.pdfs);
+        self.work.cancel(|k| match k {
+            FileJob::Doc(id) => inputs.contains_key(id),
+            FileJob::Pdf(id) => pdfs.contains_key(id),
+            _ => true,
+        });
+    }
+
+    /// The PDFs the ledger let go of since this was last asked, on any
+    /// path (`p3b-source.md` §5): each one's document `Evicted`, its check
+    /// dropped. Asked after every fold and check, on a release's wake and
+    /// every frame, so what the ledger lists is bounded by what died
+    /// between two looks. (Slice 3 posts each one's Gone here.)
+    pub(crate) fn settle_pdfs(&mut self) {
+        let dead = self.store.take_dead_pdfs();
+        if dead.is_empty() {
+            return;
+        }
+        let dead: HashSet<SourceId> = dead.into_iter().collect();
+        for d in self.files.values_mut().flat_map(|f| f.docs.values_mut()) {
+            if d.pdf.and_then(PdfState::source).is_some_and(|id| dead.contains(&id)) {
+                d.pdf = Some(PdfState::Evicted);
+            }
+        }
+        self.doc_jobs.pdfs.retain(|id, _| !dead.contains(id));
+        let pdfs = &self.doc_jobs.pdfs;
+        self.work.cancel(|k| !matches!(k, FileJob::Pdf(id) if !pdfs.contains_key(id)));
+    }
+
+    /// A lend's release woke the window (§5): what nothing holds goes, the
+    /// orphans are trimmed, and what died is said.
+    pub(crate) fn released(&mut self) {
+        self.store.sweep();
+        self.settle_pdfs();
+    }
+
+    /// The document whose PDF check `id` is, while its state is `state`.
+    fn pdf_doc_mut(&mut self, id: SourceId, state: PdfState) -> Option<&mut Doc> {
+        let (lineage, key) = self.doc_jobs.pdfs.get(&id)?;
+        let f = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage)?;
+        f.docs.get_mut(key).filter(|d| d.pdf == Some(state))
+    }
+
+    /// PDF check `id` as it starts (§4 step 4): its source lent to it,
+    /// its document `Running`. `None`: no longer wanted, or its source let
+    /// go of (its document `Evicted`, the check never run).
+    pub(crate) fn pdf_lend(&mut self, id: SourceId) -> Option<Lend> {
+        let pending = self.pdf_doc_mut(id, PdfState::Pending(id)).is_some();
+        let lend = if pending { self.store.lend_pdf(id) } else { None };
+        if let Some(d) = self.pdf_doc_mut(id, PdfState::Pending(id)) {
+            d.pdf = Some(if lend.is_some() { PdfState::Running(id) } else { PdfState::Evicted });
+        }
+        if lend.is_none() {
+            self.doc_jobs.pdfs.remove(&id);
+        }
+        lend
+    }
+
+    /// PDF check `id` refused by the work budget: never run, its source
+    /// let go of, its document says so.
+    pub(crate) fn pdf_refused(&mut self, id: SourceId) {
+        if let Some(d) = self.pdf_doc_mut(id, PdfState::Pending(id)) {
+            d.pdf = Some(PdfState::Refused(PdfRefused::NoRoom));
+            self.store.drop_row(id);
+        }
+        self.doc_jobs.pdfs.remove(&id);
+        self.settle_pdfs();
+    }
+
+    /// PDF check `id` landed (§4 step 5): only as its document's current
+    /// check (still `Running` on this source), and only while the ledger
+    /// still holds this source: let go of after the worker's release, it
+    /// ends `Evicted`, never `Valid`, nothing admitted from `r` (it holds
+    /// no bytes). Valid: its sum kept. Invalid: its source let go of.
+    pub(crate) fn pdf_checked(&mut self, id: SourceId, r: Read) {
+        let held = self.store.contains(id);
+        let Some(d) = self.pdf_doc_mut(id, PdfState::Running(id)) else {
+            self.doc_jobs.pdfs.remove(&id);
+            return;
+        };
+        d.pdf = Some(match r.unread {
+            _ if !held => PdfState::Evicted,
+            None => {
+                d.sum = Some(r.sum);
+                PdfState::Valid(id)
+            }
+            Some(_) => PdfState::Invalid,
+        });
+        self.doc_jobs.pdfs.remove(&id);
+        if held && r.unread.is_some() {
+            self.store.drop_row(id);
+        }
+        self.settle_pdfs();
     }
 
     /// Document job `id`'s input, as it starts (running till it lands,
@@ -3312,8 +3538,20 @@ impl Wire {
                     self.doc_refused(id);
                     continue;
                 }
+                Err(FileJob::Pdf(id)) => {
+                    self.pdf_refused(id);
+                    continue;
+                }
                 Err(_) => continue,
             };
+            if let FileJob::Pdf(id) = job {
+                if let Some(lend) = self.pdf_lend(id) {
+                    self.pdf_checked(id, check_pdf(lend));
+                    n += 1;
+                }
+                self.work.done(&job, budget);
+                continue;
+            }
             let FileJob::Doc(id) = job else {
                 self.work.done(&job, budget);
                 continue;
@@ -3403,6 +3641,9 @@ impl Wire {
         // What the ledger let go of is gone.
         if d.text.id().is_some_and(|id| !self.store.contains(id)) {
             d.text = Held::None;
+        }
+        if d.pdf.and_then(PdfState::source).is_some_and(|id| !self.store.contains(id)) {
+            d.pdf = Some(PdfState::Evicted);
         }
         Some(d)
     }
@@ -3612,6 +3853,15 @@ pub(crate) fn spans(l: &ReadLines) -> String {
 /// A document job's work, off the UI thread: its source read once
 /// ([`docs::read`]); handed back when what was folded again isn't what
 /// was held, to be read for its own.
+/// A wire PDF's check (`p3b-source.md` §4 step 4), off the UI thread: its
+/// base64 decoded once, strictly, its exact length and its sum, nothing
+/// kept; its lend let go of before it answers (waking its window's sweep).
+pub(crate) fn check_pdf(lend: Lend) -> Read {
+    let r = docs::read(lend.text(), true, None);
+    drop(lend);
+    r
+}
+
 pub(crate) fn read_doc(mut i: DocInput) -> (DocInput, Read, Option<String>) {
     let keep = i.expect.is_none().then_some(i.keep);
     let r = docs::read(&i.src, i.base64, keep);

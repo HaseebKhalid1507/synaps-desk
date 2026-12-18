@@ -238,7 +238,7 @@ fn a_cards_and_a_chips_words() {
         call: None,
         checked: true,
     };
-    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None, job: None, sum: None, seen: true };
+    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None, job: None, sum: None, seen: true, pdf: None };
     assert_eq!(
         card_facts(&doc(chip(DocKind::Pdf, "application/pdf", 3 << 20, None))),
         ("PDF (its bytes start %PDF-)".to_string(), "3 MiB".to_string(), NO_PDF_PREVIEW)

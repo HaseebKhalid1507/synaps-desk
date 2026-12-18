@@ -67,6 +67,9 @@ pub(crate) enum FileJob {
     /// A retained output's line index, built off the UI thread
     /// ([`ViewCache::cold`], R205-01).
     Layout(ViewKey),
+    /// A wire PDF's one check (`p3b-source.md` §4), keyed by its source:
+    /// it lands only while its document still asks for that source.
+    Pdf(SourceId),
 }
 
 impl FileJob {
@@ -74,7 +77,7 @@ impl FileJob {
     pub(crate) fn view(&self) -> Option<ViewKey> {
         match self {
             FileJob::Prepare(k) | FileJob::Tones(k, _) | FileJob::Layout(k) => Some(*k),
-            FileJob::Make(_) | FileJob::Doc(_) => None,
+            FileJob::Make(_) | FileJob::Doc(_) | FileJob::Pdf(_) => None,
         }
     }
 }
