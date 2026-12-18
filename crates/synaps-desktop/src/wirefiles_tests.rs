@@ -3700,10 +3700,12 @@ fn the_heard_table_is_bounded() {
     attach_proven(&mut wire, &b, &[], &[]);
     let started = |wire: &mut Wire, l: &Lineage, id: &str| live(wire, l, json!({"kind": "llm", "llm": "tool_started", "tool_id": id}));
     started(&mut wire, &a, "first");
-    for i in 0..200 {
-        started(&mut wire, if i % 2 == 0 { &a } else { &b }, &format!("{i:0>128}"));
-    }
+    started(&mut wire, &a, "first");
     started(&mut wire, &a, &"x".repeat(CALL_ID_MAX + 1));
+    assert_eq!(wire.heard.len(), 1, "once each, never an id too long to retain");
+    for i in 0..200 {
+        started(&mut wire, if i % 3 == 0 { &a } else { &b }, &format!("{i:0>128}"));
+    }
     assert_eq!(wire.heard.len(), HEARD_CALLS_MAX);
     let bytes = wire.heard.bytes();
     eprintln!("MEASURE heard: {bytes} B for {HEARD_CALLS_MAX} calls");
@@ -3713,9 +3715,10 @@ fn the_heard_table_is_bounded() {
     wire.history(&a, CWD, &[bash_call("first"), bash_result("first", &long(1))]);
     let live_result = wire.output_card(&a, "first").expect("kept").facts.into_iter().find(|(k, _)| *k == "Live result");
     assert_eq!(live_result, None);
-    // A lineage's index closed: its calls go.
+    // A lineage's index closed: its calls go, and only its.
     wire.close_retained(a.retained_id());
-    assert_eq!(wire.heard.len(), HEARD_CALLS_MAX / 2);
+    let others = (200 - HEARD_CALLS_MAX..200).filter(|i| i % 3 != 0).count();
+    assert_eq!((wire.heard.len(), others), (43, 43));
 }
 
 /// §6: why a call's retained output isn't kept, as its receipt says: a
