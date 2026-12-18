@@ -1380,6 +1380,26 @@ fn a_helper_dead_before_its_quit_is_a_failure() {
     wait_for("the reaper", Duration::from_secs(3), || s.slot() == SlotPhase::Free);
 }
 
+/// Nor when its pipe still has a reader: a descriptor a fork on another
+/// thread inherited between this helper's pipes and their close here
+/// (until that fork's exec) keeps `Q`'s write from failing. Its exit,
+/// seen before `Q`, is what says it didn't quit.
+#[test]
+fn a_helper_dead_before_its_quit_is_a_failure_though_its_pipe_has_a_reader() {
+    let mut s = sup("fake:exit_after_open");
+    s.open(&doc(1, vec![1])).unwrap();
+    let h = s.helper().unwrap();
+    let (pid, fd) = (h.pid(), h.stdin_fd());
+    // Its stdin's read end, held here as a stray fork's would be.
+    let stray = std::fs::File::open(format!("/proc/{pid}/fd/0")).unwrap();
+    // SAFETY: one byte to our own pipe.
+    assert_eq!(unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) }, 1);
+    wait_for("its exit", Duration::from_secs(3), || exited(pid));
+    s.retire();
+    assert_eq!(s.failures.len(), 1, "counted");
+    drop(stray);
+}
+
 /// A leader reaped elsewhere (ECHILD), for the `Exit` seam: what was done
 /// to it is logged, nothing is.
 struct Elsewhere(Arc<Mutex<Vec<&'static str>>>);
