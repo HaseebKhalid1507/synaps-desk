@@ -7,10 +7,10 @@
 
 use gpui_kit::{AnyWindowHandle, Entity, ListOffset, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
 use serde_json::{Value, json};
-use synaps_client::Event;
 use synaps_client::history::{Hashed, hashed_here};
 use synaps_client::protocol::{DaemonFrame, DaemonLife, LlmEvent, SessionEvent, StreamEvent, decode_frame};
 use synaps_client::retained::receipts::Form;
+use synaps_client::{Event, HistoryUpdate};
 
 use super::answer_tests::attachment;
 use super::filedocs_ui_tests::press;
@@ -135,7 +135,12 @@ fn a_landed_cut_well_opens_its_retained_output(cx: &mut TestAppContext) {
     assert!(!drawn(cx, w, format!("retained-open {tiny}")), "a well that holds all of it: none");
 
     let hashed = hashed_here();
+    let gens = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.model.open_files.wire_gen, v.model.rail_gen));
+    let before = gens(cx);
     click(cx, w, &view, format!("retained-open {big}"));
+    assert!(gens(cx).1 > before.1, "a tab opened: the rail drawn again");
+    let own = view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.file.as_ref().map(|f| f.own)));
+    assert_eq!(own, Some(false), "a plain click: the file tab, not one of its own");
     let (target, raw, says, kind, text) = on_screen(cx, &view);
     assert_eq!(target, Target::Output(OutputKey { call: "toolu_big".into() }));
     assert_eq!(raw, "./run toolu_big (bash output)", "its label, never a path");
@@ -150,8 +155,10 @@ fn a_landed_cut_well_opens_its_retained_output(cx: &mut TestAppContext) {
     };
     assert_eq!(form(cx), None, "a small final: never retained by itself");
     back(cx, w, &view);
+    let before = gens(cx);
     click(cx, w, &view, format!("retained-open {sm}"));
     assert_eq!(form(cx), Some(Form::Row), "copied on the click");
+    assert!(gens(cx).0 > before.0, "a capture: the wire changed, its versions found again");
     let (target, _, says, kind, text) = on_screen(cx, &view);
     assert_eq!(target, Target::Output(OutputKey { call: "toolu_small".into() }));
     assert!(says.starts_with("the call's whole result, as its row holds it · 260 B"), "{says}");
@@ -215,4 +222,74 @@ fn a_running_call_offers_no_retained_output(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     let landed = retained(cx).expect("landed and cut");
     assert_eq!((&*landed.0, &*landed.1, landed.2), ("s-a", "seq (bash output)", false));
+    // Its card opened: its well offers it with a session attached, and
+    // never without one (nothing to open it in).
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        v.toggle(a);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(drawn(cx, w, format!("well-more {a}")), "its well open, cut");
+    let attached = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].active.is_some());
+    assert_eq!(drawn(cx, w, format!("retained-open {a}")), attached);
+    view.update(cx, |v, cx| {
+        let live = v.panes.cur.live;
+        v.model.lives[live].active = None;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(drawn(cx, w, format!("well-more {a}")));
+    assert!(!drawn(cx, w, format!("retained-open {a}")), "no session: none");
+    // Its strings counted in its row's bytes.
+    let (with, without) = view.update(cx, |v, _| {
+        let r = v.panes.cur.rows.iter_mut().find(|r| r.id_is(a)).expect("its row");
+        let with = r.bytes();
+        let kept = r.retained.take();
+        let without = r.bytes();
+        r.retained = kept;
+        (with, without)
+    });
+    assert_eq!(with, without + "s-a".len() + "seq (bash output)".len());
+}
+
+/// A replaced conversation's output tab: an orphan, as any file tab's
+/// (§12): the version it showed, kept by its tab, the replaced line, and
+/// the plain caption (its entry was the old lineage's).
+#[gpui_kit::test]
+fn a_replaced_conversations_output_tab_keeps_what_it_showed(cx: &mut TestAppContext) {
+    let out = "a line of its output\n".repeat(400);
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let sid = attach(cx, w, &view, &history(&[("toolu_big", &out)]));
+    let big = call_row(cx, &view, "toolu_big");
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        v.toggle(big);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    click(cx, w, &view, format!("retained-open {big}"));
+    let words = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().expect("a tab");
+            let f = t.file.clone().expect("a file tab");
+            let w = v.file_words(t.id, &f);
+            let kind = v.model.open_files.look(t.id, &f, true).version.map(|v| v.kind);
+            (w.says, w.lines, kind)
+        })
+    };
+    let (says, _, kind) = words(cx);
+    assert!(says.starts_with("the model's copy"), "{says}");
+    assert_eq!(kind, Some(Kind::Output));
+    // Compacted: another conversation, another lineage.
+    view.update(cx, |v, _| {
+        let of = &mut v.model.open_files;
+        let digest = serde_json::from_value(json!({"header": {"id": "conv-2"}})).expect("a digest");
+        of.event(&sid, &SessionEvent::Conversation { digest }, "2026-12-12T15:00:00Z", None);
+        of.history(&sid, &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] }, None);
+    });
+    let (says, lines, kind) = words(cx);
+    assert!(says.starts_with("retained output"), "{says}");
+    assert_eq!(kind, Some(Kind::Output), "what it showed, kept by its tab");
+    assert!(lines.first().is_some_and(|l| l.starts_with(crate::fileview::REPLACED)), "{lines:?}");
 }
