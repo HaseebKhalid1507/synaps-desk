@@ -389,11 +389,11 @@ fn a_cold_outputs_lines_are_found_off_the_ui_thread(cx: &mut TestAppContext) {
     assert_eq!((lines, body.map(|b| b.1)), (Vec::<String>::new(), Some(6000)));
 
     // Its Raw view under work pressure, one byte short of its job's
-    // scratch: refused and said, not indexed here; shown on, not asked
-    // again.
+    // scratch (its layout's estimate again): refused and said, not
+    // indexed here; shown on, not asked again.
     let pressure = view.update(cx, |v, _| {
         let work = &mut v.model.open_files.wire.work;
-        let room = crate::filetext::parted_scratch(out.len()) - 1;
+        let room = crate::filetext::Layout::estimate_parted(out.len()) - 1;
         let held = work.held();
         work.guard(crate::work::FILE_WORK_BYTES - held - room).expect("the rest of the budget")
     });
