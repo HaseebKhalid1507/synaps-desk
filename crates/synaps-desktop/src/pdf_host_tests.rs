@@ -990,3 +990,14 @@ fn a_reply_before_the_request_is_written_is_a_violation() {
     let f = failure(s.open(&doc(1, roles::pattern(2 * proto::CHUNK))));
     assert_eq!(f, Failure::Violation("a reply before the request was written".into()));
 }
+
+/// A document is at most `DOC_MAX` bytes; one byte more is refused before
+/// any helper is spawned.
+#[test]
+fn a_document_past_doc_max_is_refused_unsent() {
+    let mut s = sup("fake:ok");
+    assert_eq!(s.open(&doc(1, vec![0; proto::DOC_MAX as usize + 1])), Err(PdfError::TooLarge));
+    assert_eq!(s.spawns, 0);
+    assert!(s.open(&doc(2, vec![0; proto::DOC_MAX as usize])).is_ok(), "exactly DOC_MAX goes over");
+    s.shutdown();
+}
