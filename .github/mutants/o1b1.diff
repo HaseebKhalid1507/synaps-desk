@@ -1,0 +1,703 @@
+diff --git a/crates/synaps-client/src/history.rs b/crates/synaps-client/src/history.rs
+index 01745eb0..343cd1ac 100644
+--- a/crates/synaps-client/src/history.rs
++++ b/crates/synaps-client/src/history.rs
+@@ -24,19 +24,36 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+ 
+ /// Feed `messages` into a running FNV-1a 64 state, as `wire::messages_hash`
+ /// does: each message's canonical JSON, then `0x1f`.
+-pub(crate) fn feed(mut h: u64, messages: &[Value]) -> u64 {
+-    for m in messages {
+-        if let Ok(bytes) = serde_json::to_vec(m) {
+-            HASHED.with(|n| n.set(n.get() + bytes.len() as u64));
+-            for b in bytes {
+-                h ^= b as u64;
+-                h = h.wrapping_mul(FNV_PRIME);
+-            }
++pub(crate) fn feed(h: u64, messages: &[Value]) -> u64 {
++    messages.iter().fold(h, feed_one)
++}
++
++/// [`feed`] of one message.
++fn feed_one(mut h: u64, m: &Value) -> u64 {
++    if let Ok(bytes) = serde_json::to_vec(m) {
++        HASHED.with(|n| n.set(n.get() + bytes.len() as u64));
++        for b in bytes {
++            h ^= b as u64;
++            h = h.wrapping_mul(FNV_PRIME);
+         }
+-        h ^= 0x1f;
+-        h = h.wrapping_mul(FNV_PRIME);
+     }
+-    h
++    h ^= 0x1f;
++    h.wrapping_mul(FNV_PRIME)
++}
++
++/// A whole history's hash, with the state at each message boundary as it
++/// went (`bounds[k]`: the hash of the first `k` messages; `bounds[0]` the
++/// empty history's, the last the whole's). The same pass as
++/// [`messages_hash`], no second one (`retained-output.md` §4 rule 5).
++fn bounds(messages: &[Value]) -> Arc<[u64]> {
++    let mut out = Vec::with_capacity(messages.len() + 1);
++    out.push(FNV_OFFSET);
++    let mut h = FNV_OFFSET;
++    for m in messages {
++        h = feed_one(h, m);
++        out.push(h);
++    }
++    out.into()
+ }
+ 
+ /// `wire::messages_hash`. The daemon serialises maps in sorted key order
+@@ -101,19 +118,59 @@ pub struct Hashed {
+     pub first: Option<Generation>,
+     /// Its messages' base64 image bodies, each read here ([`ImageBodies`]).
+     pub images: ImageBodies,
++    /// A whole history's state at each message boundary, recorded as it
++    /// was hashed (`prefixes[k]`: the hash of its first `k` messages, so
++    /// `len + 1` of them); `None` for an append, whose `onto` says its
++    /// prefix's. What proves a replacement's prefix unchanged ([`PrefixProof`]).
++    pub prefixes: Option<Arc<[u64]>>,
+ }
+ 
+ impl Hashed {
+     /// What the reader hashed of a whole history, `messages`.
+     pub fn of(messages: &[Value]) -> Self {
++        let prefixes = bounds(messages);
+         Self {
+             len: messages.len(),
+             onto: FNV_OFFSET,
+-            hash: messages_hash(messages),
++            hash: prefixes[messages.len()],
+             first: first_generation(messages),
+             images: ImageBodies::of(messages, 0),
++            prefixes: Some(prefixes),
+         }
+     }
++
++    /// Its prefix proof, cloned out before the transcript takes it: an
++    /// `Arc` and three integers.
++    pub fn proof(&self) -> PrefixProof {
++        PrefixProof { len: self.len, onto: self.onto, hash: self.hash, prefixes: self.prefixes.clone() }
++    }
++}
++
++/// What the client's reader proved of a history update, as it was sent and
++/// before anything took from it ([`Hashed::proof`]): the hash it was fed
++/// onto, its length and hash after, and, for a whole history, the hash at
++/// each message boundary. The desk's retained-output index takes it
++/// instead of hashing messages (`retained-output.md` §4 rule 5): what it
++/// was given may have lost its text to the transcript by then. Paired with
++/// its update by [`Hashed`]'s contract.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PrefixProof {
++    pub len: usize,
++    pub onto: u64,
++    pub hash: u64,
++    pub prefixes: Option<Arc<[u64]>>,
++}
++
++impl PrefixProof {
++    /// The hash of the first `k` messages of the whole history it proves,
++    /// if it's one (fed onto nothing) whose boundaries are all there and
++    /// agree with its own ends, and `k` is within it. Checked before a
++    /// boundary is read: a proof of another shape proves nothing.
++    pub fn prefix(&self, k: usize) -> Option<u64> {
++        let b = self.prefixes.as_deref()?;
++        let whole = self.onto == FNV_OFFSET && b.len() == self.len + 1 && b[0] == FNV_OFFSET && b[self.len] == self.hash;
++        whole.then(|| b.get(k).copied()).flatten()
++    }
+ }
+ 
+ /// A base64 image's body, read by the client's reader: its data, shared,
+@@ -287,6 +344,14 @@ impl HistoryMirror {
+         self.hash = messages_hash(messages);
+     }
+ 
++    /// [`HistoryMirror::reset`], its boundaries kept ([`Hashed::prefixes`]).
++    fn reset_bounds(&mut self, messages: &[Value]) -> Arc<[u64]> {
++        let b = bounds(messages);
++        self.len = messages.len();
++        self.hash = b[messages.len()];
++        b
++    }
++
+     /// `messages` follow the ones mirrored (an [`HistoryUpdate::Append`]).
+     pub fn append(&mut self, messages: &[Value]) {
+         self.len += messages.len();
+@@ -335,24 +400,28 @@ impl HistoryMirror {
+         }
+     }
+ 
+-    /// [`HistoryMirror::update`], with what it hashed ([`Hashed`]).
++    /// [`HistoryMirror::update`], with what it hashed ([`Hashed`]): a
++    /// replacement's boundaries recorded as it's hashed.
+     pub fn update_hashed(&mut self, messages: Vec<Value>) -> (HistoryUpdate, Hashed) {
+         let onto = self.hash;
+-        let update = self.update(messages);
++        let (update, prefixes) = self.classify(messages);
+         let (onto, first, images) = match &update {
+             HistoryUpdate::Append { base_len, messages } => {
+                 (onto, if *base_len == 0 { first_generation(messages) } else { None }, ImageBodies::of(messages, *base_len))
+             }
+             HistoryUpdate::Replace { messages } => (FNV_OFFSET, first_generation(messages), ImageBodies::of(messages, 0)),
+         };
+-        (update, Hashed { len: self.len, onto, hash: self.hash, first, images })
++        (update, Hashed { len: self.len, onto, hash: self.hash, first, images, prefixes })
+     }
+ 
+-    /// [`HistoryMirror::resynced`], with what it hashed ([`Hashed`]).
++    /// [`HistoryMirror::resynced`], with what it hashed ([`Hashed`]), its
++    /// boundaries recorded as it's hashed.
+     pub fn resynced_hashed(&mut self, messages: Vec<Value>, digest: Option<&ConversationDigest>) -> (HistoryUpdate, Hashed) {
+         let (first, images) = (first_generation(&messages), ImageBodies::of(&messages, 0));
+-        let update = self.resynced(messages, digest);
+-        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images })
++        let prefixes = self.reset_bounds(&messages);
++        self.distrust_if(digest);
++        let update = HistoryUpdate::Replace { messages };
++        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images, prefixes: Some(prefixes) })
+     }
+ 
+     /// Whether `digest` describes the mirrored messages, as
+@@ -365,7 +434,12 @@ impl HistoryMirror {
+     /// Classify a full `MessageHistory`: an append when its first `len`
+     /// messages hash to the mirror's state, else a replacement. While the
+     /// hash is distrusted nothing can be told apart: always a replacement.
+-    pub fn update(&mut self, mut messages: Vec<Value>) -> HistoryUpdate {
++    pub fn update(&mut self, messages: Vec<Value>) -> HistoryUpdate {
++        self.classify(messages).0
++    }
++
++    /// [`HistoryMirror::update`], with a replacement's boundaries.
++    fn classify(&mut self, mut messages: Vec<Value>) -> (HistoryUpdate, Option<Arc<[u64]>>) {
+         if self.hash_ok && messages.len() >= self.len {
+             let prefix = feed(FNV_OFFSET, &messages[..self.len]);
+             if prefix == self.hash {
+@@ -373,11 +447,11 @@ impl HistoryMirror {
+                 let suffix = messages.split_off(base_len);
+                 self.hash = feed(prefix, &suffix);
+                 self.len = base_len + suffix.len();
+-                return HistoryUpdate::Append { base_len, messages: suffix };
++                return (HistoryUpdate::Append { base_len, messages: suffix }, None);
+             }
+         }
+-        self.reset(&messages);
+-        HistoryUpdate::Replace { messages }
++        let prefixes = self.reset_bounds(&messages);
++        (HistoryUpdate::Replace { messages }, Some(prefixes))
+     }
+ 
+     /// The result of a `Messages` query for `digest`: always a replacement.
+@@ -424,6 +498,57 @@ mod tests {
+     use super::*;
+     use serde_json::json;
+ 
++    /// Each boundary's hash, worked out one prefix at a time.
++    fn by_hand(m: &[Value]) -> Option<Arc<[u64]>> {
++        Some((0..=m.len()).map(|k| messages_hash(&m[..k])).collect())
++    }
++
++    /// The boundaries come out of the pass that hashes the history: the
++    /// same bytes fed as [`messages_hash`], not one more.
++    #[test]
++    fn the_reader_records_each_boundary_in_the_pass_it_hashes() {
++        let m = msgs(5);
++        let before = hashed_here();
++        let whole = messages_hash(&m);
++        let once = hashed_here() - before;
++        let before = hashed_here();
++        let h = Hashed::of(&m);
++        assert_eq!(hashed_here() - before, once, "one pass");
++        assert_eq!((h.hash, h.prefixes.clone()), (whole, by_hand(&m)));
++        let p = h.proof();
++        assert_eq!((p.len, p.onto, p.hash, p.prefixes), (5, FNV_OFFSET, whole, by_hand(&m)));
++        // A replacement through the mirror records its own; an append none.
++        let mut r = HistoryMirror::new(&m[..3]);
++        let (_, grown) = r.update_hashed(m.clone());
++        assert_eq!(grown.prefixes, None);
++        let mut other = m.clone();
++        other[1] = json!({"role": "user", "content": "changed"});
++        let (_, replaced) = r.update_hashed(other.clone());
++        assert_eq!(replaced.prefixes, by_hand(&other));
++    }
++
++    /// A proof is read at a boundary only when it's a whole history's,
++    /// its boundaries all there and agreeing with its own ends.
++    #[test]
++    fn a_proof_of_another_shape_proves_no_prefix() {
++        let m = msgs(4);
++        let good = Hashed::of(&m).proof();
++        assert_eq!((0..=4).map(|k| good.prefix(k)).collect::<Vec<_>>(), by_hand(&m).unwrap().iter().map(|&h| Some(h)).collect::<Vec<_>>());
++        assert_eq!(good.prefix(5), None, "past its end");
++        let bad = [
++            PrefixProof { prefixes: None, ..good.clone() },
++            PrefixProof { onto: messages_hash(&m[..1]), ..good.clone() },
++            PrefixProof { len: 3, ..good.clone() },
++            PrefixProof { len: 5, ..good.clone() },
++            PrefixProof { hash: good.hash ^ 1, ..good.clone() },
++            PrefixProof { prefixes: Some(by_hand(&m).unwrap()[1..].into()), len: 3, ..good.clone() },
++            PrefixProof { prefixes: Some(by_hand(&m).unwrap()[..4].into()), ..good.clone() },
++        ];
++        for p in bad {
++            assert_eq!((0..=5).filter_map(|k| p.prefix(k)).count(), 0, "{p:?}");
++        }
++    }
++
+     fn msgs(n: usize) -> Vec<Value> {
+         (0..n).map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{i}")})).collect()
+     }
+@@ -479,7 +604,14 @@ mod tests {
+         let (up, hashed) = reader.update_hashed(m.clone());
+         assert_eq!(
+             hashed,
+-            Hashed { len: 4, onto: messages_hash(&m[..2]), hash: messages_hash(&m), first: None, images: ImageBodies::default() }
++            Hashed {
++                len: 4,
++                onto: messages_hash(&m[..2]),
++                hash: messages_hash(&m),
++                first: None,
++                images: ImageBodies::default(),
++                prefixes: None
++            }
+         );
+         let HistoryUpdate::Append { messages: tail, .. } = &up else { panic!("{up:?}") };
+         let mut ui = HistoryMirror::new(&m[..2]);
+@@ -515,7 +647,8 @@ mod tests {
+                 onto: FNV_OFFSET,
+                 hash: messages_hash(&three),
+                 first: Some(Generation::of(&three[0])),
+-                images: ImageBodies::default()
++                images: ImageBodies::default(),
++                prefixes: by_hand(&three),
+             }
+         );
+         assert_eq!(hashed, Hashed::of(&three));
+@@ -551,7 +684,8 @@ mod tests {
+                 onto: FNV_OFFSET,
+                 hash: messages_hash(&rewritten),
+                 first: Some(Generation::of(&rewritten[0])),
+-                images: ImageBodies::default()
++                images: ImageBodies::default(),
++                prefixes: by_hand(&rewritten),
+             }
+         );
+         // Grown from nothing: an append that holds the first message.
+@@ -565,10 +699,14 @@ mod tests {
+                 onto: FNV_OFFSET,
+                 hash: messages_hash(&m),
+                 first: Some(Generation::of(&m[0])),
+-                images: ImageBodies::default()
++                images: ImageBodies::default(),
++                prefixes: None,
+             }
+         );
+-        assert_eq!(Hashed::of(&[]), Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None, images: ImageBodies::default() });
++        assert_eq!(
++            Hashed::of(&[]),
++            Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None, images: ImageBodies::default(), prefixes: by_hand(&[]) }
++        );
+         let before = generations_here();
+         assert_eq!(first_generation(&m[1..]), Some(Generation::of(&m[1])));
+         assert_eq!(generations_here() - before, 1);
+diff --git a/crates/synaps-client/src/retained/receipts.rs b/crates/synaps-client/src/retained/receipts.rs
+index 81e4a5d9..7a7038ed 100644
+--- a/crates/synaps-client/src/retained/receipts.rs
++++ b/crates/synaps-client/src/retained/receipts.rs
+@@ -20,6 +20,13 @@
+ //! the form is **declined** and fenced; what has no receipt is never
+ //! admitted. A replace proves the prefix it folded unchanged by its digest
+ //! (the history mirror's own FNV-1a), or rebases and admits nothing.
++//!
++//! The digest is never worked out here. The client's reader proves each
++//! update as the daemon sent it, in the pass that already hashes it
++//! ([`PrefixProof`]), before the transcript takes text out of it; the
++//! index only compares (Shady r3, RDO-01/r3). An update with no proof, or
++//! one that doesn't fit, leaves the index **unproven**: its next replace
++//! rebases, admitting nothing new, and nothing hashes to recover.
+ 
+ use std::collections::BTreeMap;
+ use std::hash::{Hash, Hasher};
+@@ -27,7 +34,7 @@ use std::hash::{Hash, Hasher};
+ use serde_json::Value;
+ 
+ use super::{ATTACH_ELIGIBLE, ENTRY_COST, RECEIPTS_MAX, RECEIPTS_WINDOW_MAX};
+-use crate::history::{FNV_OFFSET, feed};
++use crate::history::{FNV_OFFSET, PrefixProof};
+ 
+ /// A lineage, as the caller names it (the desk: its index's generation).
+ pub type LineageId = u64;
+@@ -171,7 +178,7 @@ pub enum Decision {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum Proof {
+     /// Its first `from` messages are the ones folded: fold the rest as an
+-    /// append (and [`Window::append`] them).
++    /// append's (the index already took the proof's length and hash).
+     Extension { from: usize },
+     /// Not proven: positions reassigned, the frontier at its end, nothing
+     /// in it admitted.
+@@ -302,14 +309,18 @@ pub struct Index {
+     receipts: Vec<Receipt>,
+     frontier: Pos,
+     fence: Option<u64>,
++    /// Messages folded, and, when `proven`, their digest as the reader
++    /// hashed them. Unproven, `digest` means nothing: the next replace
++    /// rebases.
+     folded: usize,
+     digest: u64,
++    proven: bool,
+     retirable: usize,
+ }
+ 
+ impl Default for Index {
+     fn default() -> Self {
+-        Index { receipts: Vec::new(), frontier: Pos::default(), fence: None, folded: 0, digest: FNV_OFFSET, retirable: 0 }
++        Index { receipts: Vec::new(), frontier: Pos::default(), fence: None, folded: 0, digest: FNV_OFFSET, proven: true, retirable: 0 }
+     }
+ }
+ 
+@@ -330,6 +341,23 @@ impl Index {
+         self.fence
+     }
+ 
++    /// Messages folded.
++    pub fn folded(&self) -> usize {
++        self.folded
++    }
++
++    /// The digest of what it folded, if a proof gave it; `None`: unproven.
++    pub fn digest(&self) -> Option<u64> {
++        self.proven.then_some(self.digest)
++    }
++
++    /// Takes a proof's end, or, with none that fits, becomes unproven.
++    fn take_end(&mut self, len: usize, end: Option<u64>) {
++        self.folded = len;
++        self.proven = end.is_some();
++        self.digest = end.unwrap_or(FNV_OFFSET);
++    }
++
+     /// Receipts a cap may retire.
+     pub fn retirable(&self) -> usize {
+         self.retirable
+@@ -476,6 +504,13 @@ pub struct Window {
+     life: u64,
+ }
+ 
++impl Default for Window {
++    /// No daemon life heard yet: the first one set ends nothing.
++    fn default() -> Self {
++        Window::new(0)
++    }
++}
++
+ impl Window {
+     pub fn new(life: u64) -> Self {
+         Window { indexes: BTreeMap::new(), total: 0, life }
+@@ -485,6 +520,11 @@ impl Window {
+         self.indexes.get(&lineage)
+     }
+ 
++    /// The daemon life its Live fences belong to.
++    pub fn life(&self) -> u64 {
++        self.life
++    }
++
+     /// Receipts held, all lineages.
+     pub fn total(&self) -> usize {
+         self.total
+@@ -606,19 +646,34 @@ impl Window {
+         });
+     }
+ 
+-    /// Messages appended to what `lineage` folded: the proof follows them.
+-    pub fn append(&mut self, lineage: LineageId, messages: &[Value]) {
++    /// `n` messages folded onto `lineage`'s history from index `at`, with
++    /// the reader's proof of their update. Proven when it was fed onto
++    /// exactly what the index folded (its length `at`, its digest) and
++    /// ends at `at + n`: the index takes its hash. Anything else (no
++    /// proof, another prior state, part of an update) leaves it unproven.
++    /// Hashes nothing.
++    pub fn append(&mut self, lineage: LineageId, at: usize, n: usize, proof: Option<&PrefixProof>) {
+         let ix = self.indexes.entry(lineage).or_default();
+-        ix.digest = feed(ix.digest, messages);
+-        ix.folded += messages.len();
++        let end = at.saturating_add(n);
++        let fits = proof.filter(|p| ix.proven && ix.folded == at && p.onto == ix.digest && p.len == end);
++        ix.take_end(end, fits.map(|p| p.hash));
+     }
+ 
+-    /// A replace of `lineage`'s history: an extension when its first
+-    /// `folded` messages hash as the ones folded, else a rebase.
+-    pub fn replace(&mut self, lineage: LineageId, messages: &[Value]) -> Proof {
++    /// A replace of `lineage`'s history with `messages`, with the reader's
++    /// proof of it: an extension when the index is proven and the proof's
++    /// boundary at the index's length is its digest (the index takes the
++    /// proof's end), else a rebase, which takes the proof's end if it's
++    /// these messages' whole history's, or leaves the index unproven.
++    pub fn replace(&mut self, lineage: LineageId, messages: &[Value], proof: Option<&PrefixProof>) -> Proof {
+         let ix = self.indexes.entry(lineage).or_default();
+-        if messages.len() >= ix.folded && feed(FNV_OFFSET, &messages[..ix.folded]) == ix.digest {
+-            return Proof::Extension { from: ix.folded };
++        let whole = proof.filter(|p| p.len == messages.len() && p.prefix(0).is_some());
++        if let Some(p) = whole
++            && ix.proven
++            && p.prefix(ix.folded) == Some(ix.digest)
++        {
++            let from = ix.folded;
++            ix.take_end(p.len, Some(p.hash));
++            return Proof::Extension { from };
+         }
+         let mut found = vec![false; ix.len()];
+         for (p, id) in tool_results(messages) {
+@@ -641,8 +696,7 @@ impl Window {
+             }
+         }
+         ix.frontier = Pos::end(messages);
+-        ix.digest = feed(FNV_OFFSET, messages);
+-        ix.folded = messages.len();
++        ix.take_end(messages.len(), whole.map(|p| p.hash));
+         Proof::Rebased
+     }
+ 
+@@ -650,13 +704,16 @@ impl Window {
+     /// session): of the eligible results `newest_first` (position, kept
+     /// bytes), the newest [`ATTACH_ELIGIBLE`] at most whose costs fit
+     /// `room`. The frontier starts at the oldest one kept; fold forward
+-    /// from it. Returns the frontier.
++    /// from it. Returns the frontier. The index takes the proof's hash
++    /// when it's a whole history of these messages' length, else it's
++    /// unproven.
+     pub fn first_fold(
+         &mut self,
+         lineage: LineageId,
+         messages: &[Value],
+         newest_first: impl IntoIterator<Item = (Pos, usize)>,
+         room: usize,
++        proof: Option<&PrefixProof>,
+     ) -> Pos {
+         let mut frontier = Pos::end(messages);
+         let mut left = room;
+@@ -667,8 +724,8 @@ impl Window {
+         }
+         let ix = self.indexes.entry(lineage).or_default();
+         ix.frontier = ix.frontier.max(frontier);
+-        ix.digest = feed(FNV_OFFSET, messages);
+-        ix.folded = messages.len();
++        let whole = proof.filter(|p| p.onto == FNV_OFFSET && p.len == messages.len());
++        ix.take_end(messages.len(), whole.map(|p| p.hash));
+         ix.frontier
+     }
+ }
+diff --git a/crates/synaps-desktop/src/model.rs b/crates/synaps-desktop/src/model.rs
+index 1374f7a0..89b41f62 100644
+--- a/crates/synaps-desktop/src/model.rs
++++ b/crates/synaps-desktop/src/model.rs
+@@ -2197,6 +2197,10 @@ impl Model {
+                 }
+             }
+             Event::History { attach_seq, session_id, mut update, hashed, .. } if self.lives[lid].current(attach_seq) => {
++                // The reader's proof of the update as it was sent, cloned out
++                // before the transcript takes the rest (RDO-01/r3): what's
++                // left of the messages afterwards can't prove a prefix.
++                let proof = hashed.as_ref().map(synaps_client::history::Hashed::proof);
+                 let l = &mut self.lives[lid];
+                 if l.transcript.takes(&update) {
+                     // Its stats first: the transcript takes its rows' text
+@@ -2212,7 +2216,7 @@ impl Model {
+                     effects.push(Effect::Resync(attach_seq));
+                 }
+                 // Last: its documents' sources go to their jobs (R187-01).
+-                self.open_files.history(&session_id, &mut update);
++                self.open_files.history(&session_id, &mut update, proof.as_ref());
+             }
+             Event::Detached { attach_seq, reason, .. } if self.lives[lid].current(attach_seq) => {
+                 self.saw_active(lid);
+diff --git a/crates/synaps-desktop/src/openfiles.rs b/crates/synaps-desktop/src/openfiles.rs
+index 68b44aa9..2c559a9c 100644
+--- a/crates/synaps-desktop/src/openfiles.rs
++++ b/crates/synaps-desktop/src/openfiles.rs
+@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use serde_json::Value;
+-use synaps_client::history::HistoryUpdate;
++use synaps_client::history::{HistoryUpdate, PrefixProof};
+ use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
+ 
+ use crate::tabs::{FileTab, Target};
+@@ -270,7 +270,11 @@ impl OpenFiles {
+     ///
+     /// A text document's source is taken out of `update` for its job
+     /// (R187-01): whatever reads it reads it first.
+-    pub(crate) fn history(&mut self, session: &str, update: &mut HistoryUpdate) {
++    ///
++    /// `proof` is the client's reader's of this very update, cloned out
++    /// before the transcript took from it: the retained outputs' index
++    /// compares it, never the messages (`retained-output.md` §4 rule 5).
++    pub(crate) fn history(&mut self, session: &str, update: &mut HistoryUpdate, proof: Option<&PrefixProof>) {
+         match update {
+             HistoryUpdate::Append { base_len, messages } => {
+                 let Some(lineage) = self.lineage(session) else { return };
+@@ -280,12 +284,12 @@ impl OpenFiles {
+                     return;
+                 }
+                 let cwd = self.sessions[session].cwd.clone();
+-                self.wire.fold(&lineage, &cwd, &mut messages[from..]);
++                self.wire.fold(&lineage, &cwd, &mut messages[from..], proof);
+             }
+             HistoryUpdate::Replace { messages } => {
+                 let lineage = self.lineage_for(session, None);
+                 let cwd = self.sessions[session].cwd.clone();
+-                self.wire.replace(&lineage, &cwd, messages);
++                self.wire.replace(&lineage, &cwd, messages, proof);
+             }
+             // A kind of update this desk doesn't know: nothing folded.
+             _ => return,
+diff --git a/crates/synaps-desktop/src/wirefiles.rs b/crates/synaps-desktop/src/wirefiles.rs
+index 1bcbab4f..97a1baee 100644
+--- a/crates/synaps-desktop/src/wirefiles.rs
++++ b/crates/synaps-desktop/src/wirefiles.rs
+@@ -27,7 +27,9 @@ use std::sync::Arc;
+ 
+ use chrono::DateTime;
+ use serde_json::Value;
+-use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
++use synaps_client::history::PrefixProof;
++use synaps_client::protocol::{Attached, DaemonLife, LlmEvent, SessionEvent, StreamEvent};
++use synaps_client::retained::receipts::{self, LineageId};
+ use synaps_client::transcript::ToolOutcome;
+ use synaps_client::transcript::capture::{
+     self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
+@@ -2293,6 +2295,25 @@ pub(crate) struct Wire {
+     gone: Gone,
+     /// Documents' jobs waiting to start (R187-01).
+     pub(crate) doc_jobs: DocJobs,
++    /// Retained output's receipts (`retained-output.md` §4): one index per
++    /// lineage, its prefix proof taken from the client's reader with each
++    /// update, never worked out here.
++    pub(crate) retained: receipts::Window,
++}
++
++impl Lineage {
++    /// Its retained-output index's id: its generation, window-wide.
++    pub(crate) fn retained_id(&self) -> LineageId {
++        self.history_gen
++    }
++}
++
++/// A daemon lifetime as one number: another lifetime ends the Live fences
++/// (`retained-output.md` §4 rule 4).
++fn life_of(d: &DaemonLife) -> u64 {
++    let mut h = DefaultHasher::new();
++    (&d.boot_id, d.generation, d.pid).hash(&mut h);
++    h.finish()
+ }
+ 
+ /// A tab's hold on a version: the lineage it came from, the path, the
+@@ -2327,6 +2348,7 @@ impl Wire {
+         let key = lineage.session_key();
+         if self.files.get(&key).is_some_and(|f| f.lineage != *lineage) {
+             let old = self.files.remove(&key).expect("present");
++            self.retained.close(old.lineage.retained_id());
+             old.close(&mut self.store, &HashSet::new());
+             self.drop_doc_inputs();
+         }
+@@ -2336,31 +2358,49 @@ impl Wire {
+     /// Tests: [`Wire::fold`] of a copy.
+     #[cfg(test)]
+     pub(crate) fn history(&mut self, lineage: &Lineage, cwd: &str, messages: &[Value]) {
+-        self.fold(lineage, cwd, &mut messages.to_vec());
++        self.fold(lineage, cwd, &mut messages.to_vec(), None);
+     }
+ 
+     /// History messages appended to `lineage`'s index; its text
+-    /// documents' sources taken for their jobs (R187-01).
+-    pub(crate) fn fold(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value]) {
++    /// documents' sources taken for their jobs (R187-01). Its retained
++    /// outputs' index takes `proof`, the reader's of the update these
++    /// messages end (§4 rule 5): it fits only when they're all of it.
++    pub(crate) fn fold(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value], proof: Option<&PrefixProof>) {
+         let key = lineage.session_key();
+         self.files(lineage, cwd);
+         let f = self.files.get_mut(&key).expect("made");
++        let at = f.fold.folded() as usize;
+         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
++        self.retained.append(lineage.retained_id(), at, messages.len(), proof);
+         self.drop_doc_inputs();
+         self.queue_docs();
+     }
+ 
+     /// `lineage`'s history replaced (a resync, a reload): folded anew, its
+-    /// documents carried (R187-02).
+-    pub(crate) fn replace(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value]) {
++    /// documents carried (R187-02), its retained outputs' index carried
++    /// and proven against `proof` (§4 rules 5, 6).
++    pub(crate) fn replace(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value], proof: Option<&PrefixProof>) {
+         self.reopen(lineage, cwd);
+         let f = self.files.get_mut(&lineage.session_key()).expect("made");
+         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
+         f.sweep(&mut self.store);
++        self.retained_fold(lineage, messages, proof);
+         self.drop_doc_inputs();
+         self.queue_docs();
+     }
+ 
++    /// A whole history of `lineage`'s folded (a replace, an attach): its
++    /// index, carried, proves its prefix or rebases (§4 rule 5); a new
++    /// lineage's is a first fold (rule 2). Hashes nothing.
++    fn retained_fold(&mut self, lineage: &Lineage, messages: &[Value], proof: Option<&PrefixProof>) {
++        let id = lineage.retained_id();
++        if self.retained.index(id).is_some() {
++            self.retained.replace(id, messages, proof);
++        } else {
++            self.retained.first_fold(id, messages, std::iter::empty(), 0, proof);
++        }
++    }
++
+     /// A new index for `lineage`'s session, its last one's documents and
+     /// messages' texts kept for tabs carried when it's the same lineage
+     /// (each kept, not admitted again beside itself: R187-02); another
+@@ -2369,7 +2409,12 @@ impl Wire {
+         let key = lineage.session_key();
+         let (carried, texts, kept_texts) = match self.files.get_mut(&key) {
+             Some(f) if f.lineage == *lineage => (std::mem::take(&mut f.docs), std::mem::take(&mut f.texts), f.kept_texts),
+-            _ => Default::default(),
++            Some(f) => {
++                // Another lineage: its retained outputs' index goes with it.
++                self.retained.close(f.lineage.retained_id());
++                Default::default()
++            }
++            None => Default::default(),
+         };
+         let keep: HashSet<SourceId> =
+             carried.values().filter_map(|d| d.text.id()).chain(texts.values().filter_map(|t| t.text.id())).collect();
+@@ -2551,9 +2596,16 @@ impl Wire {
+     pub(crate) fn attach(&mut self, lineage: &Lineage, a: &mut Attached) {
+         let key = lineage.session_key();
+         let cwd = a.meta.cwd.clone().unwrap_or_default();
++        // Its daemon's life first, before anything of its replay: another
++        // one's Live fences mean nothing here (§4 rule 4).
++        self.retained.set_life(life_of(&a.daemon));
+         self.reopen(lineage, &cwd);
+         let f = self.files.get_mut(&key).expect("made");
+         f.attach(a, &mut self.store, &mut self.doc_jobs, &mut self.work);
++        // The reader's proof of the snapshot's history, made before the
++        // transcript took its text (`take_attached` borrows it).
++        let proof = a.hashed.as_ref().map(synaps_client::history::Hashed::proof);
++        self.retained_fold(lineage, &a.conversation.api_messages, proof.as_ref());
+         self.drop_doc_inputs();
+         self.queue_docs();
+     }
+@@ -2656,6 +2708,10 @@ impl Wire {
+     /// A session closed (or its history about to be replaced): its rows
+     /// let go, when it changed what kept ([`Gone`]).
+     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
++        if let Some(f) = self.files.get(&(endpoint.clone(), session.clone())) {
++            // Its retained outputs' receipts end with its index (§4 rule 7).
++            self.retained.close(f.lineage.retained_id());
++        }
+         self.close_keeping(endpoint, session, &HashSet::new());
+         self.drop_doc_inputs();
+     }
