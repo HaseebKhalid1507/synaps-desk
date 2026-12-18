@@ -3639,8 +3639,9 @@ fn well(
     let more = |n: usize| more_el(format!("{n} more lines").into());
     let left_out = |c: &crate::plain::Cut| more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}"));
     // A lag's gap: the line under the output the well holds, until its
-    // result. Not under a diff (a preview: the call's input, whole) nor a
-    // read's numbered lines (its result, which ends the gap).
+    // result (a read's numbered lines too: its output, if they streamed;
+    // Shady #198 R198-03). Never under a diff: a preview is the call's
+    // input, whole.
     let gap = |d: Div| d.when(row.gap, |d| d.child(more_el(GAP_WORDS.into()).debug_selector(move || format!("well-gap {id}"))));
     // Find's: the call's input, on top while it holds the current match.
     let col = col.children(find.input.take());
@@ -3684,7 +3685,7 @@ fn well(
                 );
             }
             let cut = row.card.more.clone().map(|t| SharedString::from(t.trim_start_matches("… ").to_string()));
-            col.child(lines.children(cut.map(more_el)))
+            col.child(gap(lines.children(cut.map(more_el))))
         }
         _ if !streamed.is_empty() => {
             // Streaming (§8 #4): line by line, a new one's clip growing
