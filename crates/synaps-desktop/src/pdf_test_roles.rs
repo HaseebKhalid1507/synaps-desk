@@ -355,6 +355,10 @@ fn fake(case: &str) -> i32 {
                     "extra_doc" => wr(w, &[ok.clone(), ok].concat()),
                     "exit_after_open" => {
                         wr(w, &ok);
+                        // Its exit only once the test says so, after the
+                        // parent is done with this reply: one byte past the
+                        // protocol (or the pipe's end).
+                        let _ = r.read(&mut [0u8; 1]);
                         return 0;
                     }
                     _ => wr(w, &ok),

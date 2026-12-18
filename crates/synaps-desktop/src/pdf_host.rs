@@ -857,6 +857,12 @@ impl Helper {
         self.id
     }
 
+    /// Tests: its stdin, to reach a fake outside the protocol.
+    #[cfg(test)]
+    pub(crate) fn stdin_fd(&self) -> RawFd {
+        self.stdin.as_raw_fd()
+    }
+
     fn next_req(&mut self) -> u32 {
         self.req = self.req.wrapping_add(1);
         self.req
