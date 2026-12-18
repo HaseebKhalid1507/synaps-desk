@@ -180,6 +180,29 @@ fn withheld() -> (Box<Withheld>, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicU
     (Box::new(Withheld { exit: exit.clone(), kills: kills.clone() }), exit, kills)
 }
 
+/// The reaper's seam (`Reaper::hold`): every exit it adopts is withheld
+/// while the hold is set.
+struct Held {
+    inner: Box<dyn Exit>,
+    hold: Arc<AtomicBool>,
+}
+
+impl Exit for Held {
+    fn look(&mut self) -> Look {
+        if self.hold.load(Ordering::SeqCst) { Look::Running } else { self.inner.look() }
+    }
+    fn kill_group(&self) {
+        self.inner.kill_group();
+    }
+    fn reap(&mut self) -> String {
+        self.inner.reap()
+    }
+}
+
+pub(super) fn held(exit: Box<dyn Exit>, hold: &Arc<AtomicBool>) -> Box<dyn Exit> {
+    Box::new(Held { inner: exit, hold: hold.clone() })
+}
+
 /// An exit that takes its time going away.
 struct SlowToDrop;
 
@@ -1060,17 +1083,11 @@ fn a_cancel_lands_while_stderr_never_stops() {
 /// after it runs.
 #[test]
 fn queued_work_fails_with_the_failure_before_it() {
-    use std::mem::discriminant;
     for (case, cancel) in [("fake:never_reply", false), ("fake:unknown_kind", false), ("fake:never_reply", true)] {
         let mut cfg = config(case);
         cfg.open_time = Duration::from_millis(300);
-        let (helpers, rasters) = (Budget::new(1 << 40), Budget::new(1 << 40));
-        let svc = Service::start(cfg, Duration::from_secs(60), Reaper::new(Duration::from_secs(2)), helpers, rasters).unwrap();
-        let status = || {
-            let (tx, rx) = mpsc::channel();
-            svc.send(Job::Status(tx));
-            rx.recv().unwrap()
-        };
+        let svc = service(cfg, Reaper::new(Duration::from_secs(2)));
+        let status = || status(&svc);
         let (tx, rx) = mpsc::channel();
         let (rtx, rrx) = mpsc::channel();
         svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
@@ -1080,20 +1097,320 @@ fn queued_work_fails_with_the_failure_before_it() {
             std::thread::sleep(Duration::from_millis(100));
             svc.cancel();
         }
-        let first = failure(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
+        assert!(matches!(first, PdfError::Helper { .. }), "{case}: {first:?}");
         let t = Instant::now();
-        let second = failure(rx.recv_timeout(Duration::from_secs(3)).unwrap());
-        let third = failure(rrx.recv_timeout(Duration::from_secs(3)).unwrap());
+        let second = rx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop);
+        let third = rrx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop);
         assert!(t.elapsed() < Duration::from_millis(100), "{case}: queued work ran: {:?}", t.elapsed());
-        for f in [&second, &third] {
-            assert_eq!(discriminant(f), discriminant(&first), "{case}: {f:?} after {first:?}");
-        }
+        assert_eq!(second, Err(first.clone()), "{case}");
+        assert_eq!(third, Err(first), "{case}");
         assert_eq!(status().spawns, 1, "{case}: no replacement for queued work");
         let (tx, rx) = mpsc::channel();
         svc.send(Job::Open(doc(4, vec![1]), tx));
         let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(status().spawns, 2, "{case}: new work runs");
     }
+}
+
+fn service(cfg: Config, reaper: Arc<Reaper>) -> Service {
+    Service::start(cfg, Duration::from_secs(60), reaper, Budget::new(1 << 40), Budget::new(1 << 40)).unwrap()
+}
+
+fn status(svc: &Service) -> Status {
+    let (tx, rx) = mpsc::channel();
+    svc.send(Job::Status(tx));
+    rx.recv().unwrap()
+}
+
+/// R199-02, round 2: a helper that fails on a control request is a
+/// boundary too. The work queued behind it fails with that failure, unrun
+/// and on no replacement; work sent after it runs.
+fn a_control_failure_fails_the_work_queued_behind_it(case: &str, control: Job, want: Failure) {
+    let mut cfg = config(case);
+    cfg.close_time = Duration::from_millis(300);
+    cfg.quit_time = Duration::from_millis(300);
+    let svc = service(cfg, Reaper::new(Duration::from_secs(2)));
+    let (tx, rx) = mpsc::channel();
+    svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap().expect("opened");
+    let want = PdfError::Helper { failure: want, allocator: false };
+    svc.send(control);
+    let (rtx, rrx) = mpsc::channel();
+    svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
+    svc.send(Job::Render { doc: doc(2, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    let second = rx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop);
+    let t = Instant::now();
+    let third = rrx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop);
+    assert!(t.elapsed() < Duration::from_millis(100), "{case}: queued work ran: {:?}", t.elapsed());
+    assert_eq!(second, Err(want.clone()), "{case}");
+    assert_eq!(third, Err(want), "{case}");
+    assert_eq!(status(&svc).spawns, 1, "{case}: no replacement for queued work");
+    svc.send(Job::Open(doc(3, vec![1]), tx));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap().expect("new work runs");
+    assert_eq!(status(&svc).spawns, 2, "{case}");
+}
+
+/// A Close that times out.
+#[test]
+fn a_close_failure_fails_the_work_queued_behind_it() {
+    a_control_failure_fails_the_work_queued_behind_it("fake:close_never", Job::Close(1, 1), Failure::Deadline(Phase::Read));
+}
+
+/// A Quit that overruns (retirement, CPU recycling and `Job::Retire`).
+#[test]
+fn a_quit_overrun_fails_the_work_queued_behind_it() {
+    a_control_failure_fails_the_work_queued_behind_it("fake:ignore_quit", Job::Retire, Failure::Deadline(Phase::Quit));
+}
+
+/// R199-02, round 2: a remembered failure is an answer, not a new failure.
+/// Asking again for a document that failed gets its failure back, and
+/// fails nothing queued behind it.
+#[test]
+fn a_remembered_failure_fails_only_its_own_document() {
+    let mut cfg = config("fake:hang_doc_1");
+    cfg.open_time = Duration::from_millis(300);
+    let svc = service(cfg, Reaper::new(Duration::from_secs(2)));
+    let (tx, rx) = mpsc::channel();
+    svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
+    let fresh = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
+    assert_eq!(fresh, PdfError::Helper { failure: Failure::Deadline(Phase::Read), allocator: false });
+    let (rtx, rrx) = mpsc::channel();
+    svc.send(Job::Render { doc: doc(1, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
+    svc.send(Job::Open(doc(2, vec![1]), tx));
+    assert_eq!(rrx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop), Err(fresh.clone()), "remembered");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Err(fresh), "remembered");
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(DocInfo { flags: 0, sizes: vec![(612.0, 792.0)] }),
+        "new work behind a remembered failure runs"
+    );
+    assert_eq!(status(&svc).spawns, 2);
+}
+
+/// R199-02's witness with the exit withheld: the queue's boundary doesn't
+/// wait for the reaper, and new work does, spawning nothing around a
+/// helper whose exit hasn't been seen.
+#[test]
+fn queued_work_fails_while_the_exit_is_withheld() {
+    let reaper = Reaper::new(Duration::from_secs(5));
+    reaper.hold.store(true, Ordering::SeqCst);
+    let mut cfg = config("fake:never_reply");
+    cfg.open_time = Duration::from_millis(300);
+    let svc = service(cfg, reaper.clone());
+    let (tx, rx) = mpsc::channel();
+    let (rtx, rrx) = mpsc::channel();
+    svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
+    svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
+    svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    let first = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
+    assert_eq!(first, PdfError::Helper { failure: Failure::Deadline(Phase::Read), allocator: false });
+    let t = Instant::now();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop), Err(first.clone()));
+    assert_eq!(rrx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop), Err(first.clone()));
+    assert!(t.elapsed() < Duration::from_millis(100), "queued work waited: {:?}", t.elapsed());
+    let st = status(&svc);
+    assert_eq!((st.slot, st.spawns, reaper.pending()), (SlotPhase::Dying, 1, 1), "its exit still withheld");
+    svc.send(Job::Open(doc(4, vec![1]), tx));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rx.try_recv().is_err(), "new work waits for the exit");
+    reaper.hold.store(false, Ordering::SeqCst);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().map(drop), Err(first), "and then runs");
+    assert_eq!(status(&svc).spawns, 2);
+}
+
+/// A leader reaped elsewhere (ECHILD), for the `Exit` seam: what was done
+/// to it is logged, nothing is.
+struct Elsewhere(Arc<Mutex<Vec<&'static str>>>);
+
+impl Exit for Elsewhere {
+    fn look(&mut self) -> Look {
+        Look::Gone
+    }
+    fn kill_group(&self) {
+        self.0.lock().unwrap().push("killed");
+    }
+    fn reap(&mut self) -> String {
+        self.0.lock().unwrap().push("reaped");
+        String::new()
+    }
+}
+
+/// R199-03, round 2: Quit honours a leader reaped elsewhere (ECHILD). It
+/// is never signalled, and its slot and charge are released at once.
+#[test]
+fn quit_never_signals_a_leader_reaped_elsewhere() {
+    let mut s = sup("fake:ignore_quit");
+    s.open(&doc(1, vec![1])).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut real = std::mem::replace(&mut s.helper.as_mut().unwrap().exit, Box::new(Elsewhere(log.clone())));
+    let t = Instant::now();
+    s.retire();
+    let took = t.elapsed();
+    real.kill_group();
+    wait_for("the real helper", Duration::from_secs(3), || real.look() == Look::Exited);
+    real.reap();
+    assert!(log.lock().unwrap().is_empty(), "neither signalled nor reaped: {:?}", log.lock().unwrap());
+    assert!(took < Duration::from_millis(100), "released at once: {took:?}");
+    assert_eq!((s.slot(), s.helpers.used(), s.reaper.pending()), (SlotPhase::Free, 0, 0));
+    assert!(s.failures.is_empty(), "its exit was seen: not a failure");
+}
+
+/// R199-03, round 2: nor does the Failed path signal it; the reaper
+/// records it gone.
+#[test]
+fn the_failed_path_never_signals_a_leader_reaped_elsewhere() {
+    let mut cfg = config("fake:never_reply");
+    cfg.open_time = Duration::from_millis(200);
+    let mut s = sup_with(cfg);
+    s.ensure_helper().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut real = std::mem::replace(&mut s.helper.as_mut().unwrap().exit, Box::new(Elsewhere(log.clone())));
+    let id = s.helper().unwrap().id();
+    assert_eq!(failure(s.open(&doc(1, vec![1]))), Failure::Deadline(Phase::Read));
+    real.kill_group();
+    wait_for("the real helper", Duration::from_secs(3), || real.look() == Look::Exited);
+    real.reap();
+    wait_for("the reaper", Duration::from_secs(3), || s.slot() == SlotPhase::Free);
+    assert!(log.lock().unwrap().is_empty(), "neither signalled nor reaped: {:?}", log.lock().unwrap());
+    assert_eq!(s.reaper.exit_of(id).as_deref(), Some("gone"));
+}
+
+/// The reaper looks at an exit when it is due, not whenever another
+/// arrives: a waiting entry keeps its backoff (§4.5).
+#[test]
+fn the_reaper_looks_at_an_exit_only_when_it_is_due() {
+    use std::sync::atomic::AtomicUsize;
+    struct Counted(Arc<AtomicUsize>);
+    impl Exit for Counted {
+        fn look(&mut self) -> Look {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Look::Running
+        }
+        fn kill_group(&self) {}
+        fn reap(&mut self) -> String {
+            String::new()
+        }
+    }
+    struct Done;
+    impl Exit for Done {
+        fn look(&mut self) -> Look {
+            Look::Exited
+        }
+        fn kill_group(&self) {}
+        fn reap(&mut self) -> String {
+            "exit 0".into()
+        }
+    }
+    let reaper = Reaper::new(Duration::from_secs(60));
+    let looks = Arc::new(AtomicUsize::new(0));
+    reaper.adopt(1, Box::new(Counted(looks.clone())), Slot::new(), Vec::new());
+    // Looks at 0, 20, 60, 140, 300 and 620 ms: the next is 640 ms later.
+    wait_for("six looks", Duration::from_secs(3), || looks.load(Ordering::SeqCst) >= 6);
+    let before = looks.load(Ordering::SeqCst);
+    for i in 0..20 {
+        let slot = Slot::new();
+        reaper.adopt(100 + i, Box::new(Done), slot.clone(), Vec::new());
+        wait_for("the other", Duration::from_secs(1), || slot.phase() == SlotPhase::Free);
+    }
+    let extra = looks.load(Ordering::SeqCst) - before;
+    assert!(extra <= 1, "{extra} looks at an entry that wasn't due");
+}
+
+fn thread_cpu() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec for this thread's clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// A wait sleeps in poll. It doesn't spin on a descriptor it isn't
+/// waiting for (stdin once written, a stderr at EOF), nor on wake bytes
+/// left from earlier; a signal only restarts it.
+#[test]
+fn a_wait_sleeps_and_a_signal_only_restarts_it() {
+    extern "C" fn nothing(_: libc::c_int) {}
+    // SAFETY: installing a handler that does nothing, without SA_RESTART:
+    // poll returns EINTR.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = nothing as *const () as usize;
+        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+    }
+    for case in ["fake:never_reply", "fake:never_reply_quiet"] {
+        let mut cfg = config(case);
+        cfg.open_time = Duration::from_millis(600);
+        let mut s = sup_with(cfg);
+        s.ensure_helper().unwrap();
+        // More than one turn's drain, with no cancel set.
+        let junk = [0u8; 1100];
+        // SAFETY: a buffer of its length to our own pipe.
+        assert_eq!(unsafe { libc::write(s.wake.w, junk.as_ptr().cast(), junk.len()) }, 1100);
+        // SAFETY: this thread's own handle.
+        let me = unsafe { libc::pthread_self() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let pinger = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    // SAFETY: a signal with a no-op handler to a live thread
+                    // (it joins this one before it ends).
+                    unsafe { libc::pthread_kill(me, libc::SIGUSR1) };
+                }
+            })
+        };
+        let cpu = thread_cpu();
+        let r = s.open(&doc(1, vec![1]));
+        let used = thread_cpu() - cpu;
+        stop.store(true, Ordering::SeqCst);
+        pinger.join().unwrap();
+        s.shutdown();
+        assert_eq!(failure(r), Failure::Deadline(Phase::Read), "{case}: a signal only restarts the wait");
+        assert!(used < Duration::from_millis(200), "{case}: {used:?} of CPU in a 600 ms wait");
+    }
+}
+
+/// Admission under an inherited seccomp filter that denies `close_range`:
+/// `Seccomp 2` with two filters is a helper's (the count corroborates, it
+/// isn't exact), and the fallback marks every inherited descriptor
+/// close-on-exec, so the helper still has only its three pipes.
+#[test]
+fn a_helper_with_an_inherited_filter_and_no_close_range_is_accepted() {
+    std::thread::spawn(|| {
+        // SAFETY: an inheritable descriptor, closed below.
+        let leak = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(leak > 2);
+        let nr = libc::SYS_close_range as u32;
+        let prog = [
+            libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: 0 },
+            libc::sock_filter { code: 0x15, jt: 0, jf: 1, k: nr },
+            libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0x0005_0000 | libc::ENOSYS as u32 },
+            libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0x7fff_0000 },
+        ];
+        let fprog = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_ptr().cast_mut() };
+        // SAFETY: this thread only (no TSYNC): no-new-privs, then the filter,
+        // which the kernel copies.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog as *const libc::sock_fprog as usize, 0, 0), 0);
+        }
+        // SAFETY: close_range on a range with nothing in it.
+        let r = unsafe { libc::syscall(libc::SYS_close_range, 4000u32, 4000u32, 0u32) };
+        assert_eq!((r, io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ENOSYS)));
+        let mut s = sup("helper");
+        let r = s.open(&doc(1, roles::letter()));
+        let st = s.helper().map(|h| proc_status(h.pid()).unwrap());
+        s.shutdown();
+        // SAFETY: ours, opened above.
+        unsafe { libc::close(leak) };
+        assert!(r.is_ok(), "{r:?}");
+        let st = st.unwrap();
+        assert_eq!((st.seccomp, st.seccomp_filters), (2, 2), "the inherited filter and its own");
+    })
+    .join()
+    .unwrap();
 }
 
 /// R199-03: the group is killed while its leader is still unreaped, never

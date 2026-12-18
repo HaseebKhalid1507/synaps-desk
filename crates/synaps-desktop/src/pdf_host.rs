@@ -316,6 +316,9 @@ pub(crate) struct Reaper {
     state: Mutex<ReaperState>,
     bell: Condvar,
     strand_after: Duration,
+    /// Tests: while set, the exits adopted are withheld from the reaper.
+    #[cfg(test)]
+    pub(crate) hold: Arc<AtomicBool>,
 }
 
 const REAP_FIRST: Duration = Duration::from_millis(20);
@@ -323,7 +326,13 @@ const REAP_MOST: Duration = Duration::from_secs(1);
 
 impl Reaper {
     pub(crate) fn new(strand_after: Duration) -> Arc<Self> {
-        Arc::new(Reaper { state: Mutex::new(ReaperState::default()), bell: Condvar::new(), strand_after })
+        Arc::new(Reaper {
+            state: Mutex::new(ReaperState::default()),
+            bell: Condvar::new(),
+            strand_after,
+            #[cfg(test)]
+            hold: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     pub(crate) fn global() -> Arc<Self> {
@@ -333,6 +342,8 @@ impl Reaper {
 
     /// Takes `exit` with its slot and charges; the slot is Dying from now.
     pub(crate) fn adopt(self: &Arc<Self>, id: u64, exit: Box<dyn Exit>, slot: Slot, charges: Vec<Charge>) {
+        #[cfg(test)]
+        let exit = tests::held(exit, &self.hold);
         slot.set(SlotPhase::Dying);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -683,7 +694,9 @@ pub(crate) fn exited_within(pid: u32, limit: Duration) -> bool {
 /// A live, accepted helper.
 pub(crate) struct Helper {
     id: u64,
-    child: Child,
+    /// Looked at, killed and reaped through [`Exit`]: the same order as
+    /// the reaper's (R199-03).
+    exit: Box<dyn Exit>,
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr: Option<ChildStderr>,
@@ -776,7 +789,7 @@ impl Helper {
         };
         let mut h = Helper {
             id,
-            child,
+            exit: Box::new(ChildExit { child, pgid: pid as i32 }),
             stdin,
             stdout,
             stderr: Some(stderr),
@@ -1007,12 +1020,12 @@ impl Helper {
     /// The Failed path: SIGKILL to the group now, then the reaper owns it,
     /// its slot and its charges. Nothing here waits for the process.
     fn kill(mut self, reaper: &Arc<Reaper>, slot: &Slot, mut charges: Vec<Charge>) -> bool {
-        kill_group(self.pid as i32);
+        self.exit.kill_group();
         self.drain_stderr();
         let refused = self.allocator_refused();
         charges.push(self.charge);
         drop((self.stdin, self.stdout, self.stderr));
-        reaper.adopt(self.id, Box::new(ChildExit { child: self.child, pgid: self.pid as i32 }), slot.clone(), charges);
+        reaper.adopt(self.id, self.exit, slot.clone(), charges);
         refused
     }
 
@@ -1024,11 +1037,11 @@ impl Helper {
         // SAFETY: five bytes to our pipe (it has room: one request in flight).
         let wrote = unsafe { libc::write(self.stdin.as_raw_fd(), q.as_ptr().cast(), q.len()) } == q.len() as isize;
         loop {
-            if wrote && exited(self.pid) {
+            if wrote && self.exit.look() == Look::Exited {
                 // The group first, while the unreaped leader pins its
                 // number (R199-03); then reap.
-                kill_group(self.pid as i32);
-                let _ = self.child.try_wait();
+                self.exit.kill_group();
+                let _ = self.exit.reap();
                 drop(self.charge);
                 slot.set(SlotPhase::Free);
                 return Ok(());

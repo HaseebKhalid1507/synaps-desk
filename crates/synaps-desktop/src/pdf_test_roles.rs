@@ -337,6 +337,13 @@ fn fake(case: &str) -> i32 {
                 }
                 match case {
                     "never_reply" => sleep(),
+                    "hang_doc_1" if doc == 1 => sleep(),
+                    "never_reply_quiet" => {
+                        // stderr at EOF: the parent stops polling it.
+                        // SAFETY: closing our own stderr.
+                        unsafe { libc::close(2) };
+                        sleep()
+                    }
                     "unknown_kind" => wr(w, &proto::header(b'z', 0)),
                     "len_4gib" => {
                         wr(w, &[0xff, 0xff, 0xff, 0xff, proto::K_DOC]);
@@ -367,7 +374,12 @@ fn fake(case: &str) -> i32 {
                 f.extend_from_slice(&body);
                 wr(w, &f);
             }
-            proto::K_CLOSE => wr(w, &proto::closed_reply(proto::u32_at(&p, 0))),
+            proto::K_CLOSE => {
+                if case == "close_never" {
+                    sleep();
+                }
+                wr(w, &proto::closed_reply(proto::u32_at(&p, 0)))
+            }
             _ => return 3,
         }
     }
