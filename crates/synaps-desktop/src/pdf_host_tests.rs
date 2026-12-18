@@ -177,6 +177,39 @@ fn withheld() -> (Box<Withheld>, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicU
     (Box::new(Withheld { exit: exit.clone(), kills: kills.clone() }), exit, kills)
 }
 
+/// An exit that takes its time going away.
+struct SlowToDrop;
+
+impl Exit for SlowToDrop {
+    fn try_exit(&mut self) -> Option<String> {
+        Some("exit 0".into())
+    }
+    fn kill_group(&self) {}
+}
+
+impl Drop for SlowToDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The charges go back before the slot reads Free: whoever sees the slot
+/// free sees its budget released, however long the rest takes to go (a
+/// page's deadline test saw a free slot still charged on a loaded runner).
+#[test]
+fn a_free_slot_is_never_still_charged() {
+    let reaper = Reaper::new(Duration::from_secs(5));
+    let budget = Budget::new(1000);
+    let slot = Slot::new();
+    reaper.adopt(1, Box::new(SlowToDrop), slot.clone(), vec![budget.take(600).unwrap()]);
+    let t = Instant::now();
+    while slot.phase() != SlotPhase::Free {
+        assert!(t.elapsed() < Duration::from_secs(5), "never freed");
+        std::hint::spin_loop();
+    }
+    assert_eq!(budget.used(), 0, "free but still charged");
+}
+
 /// §4.5: a helper whose exit isn't observed keeps its slot and charges,
 /// is Stranded after `strand_after`, and frees both once the exit is seen.
 #[test]
