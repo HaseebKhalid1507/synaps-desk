@@ -1,0 +1,58 @@
+# Throwaway (branch mutants/retained-o1b-life only, never merged): the client
+# job alone, re-run on Window::life after its test (7d524159).
+# Was: (branch mutants/retained-o1b only, never merged): cargo-mutants
+# on retained output O1b-1, the lines it changed (`--in-diff`, the diff from
+# 04e12d8e): the reader's boundaries and proof (history.rs), the index's
+# proof-taking folds (receipts.rs), and the desk's handoff and lifecycle
+# (wirefiles.rs, openfiles.rs, model.rs). Each mutant's build, then the
+# tests that pin it: the client's lib tests and its history integration
+# tests; the desktop's retained-output tests (the real hooks, the Wire
+# lifecycle) and its open-files tests.
+name: Mutants (retained output O1b-1, Window::life re-run)
+on:
+  push:
+    branches: ["mutants/retained-o1b-life"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CM: https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+
+jobs:
+  client:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      FILES: -f crates/synaps-client/src/history.rs -f crates/synaps-client/src/retained/receipts.rs --in-diff .github/mutants/o1b1.diff --re Window::life
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and cargo-mutants
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -sSL "$CM" | tar -xz -C "$HOME/.cargo/bin"
+          cargo mutants --version
+      - name: The mutants
+        run: cargo mutants -p synaps-client $FILES --list | tee list.txt | wc -l
+      - name: Mutants (shard ${{ matrix.shard }})
+        env:
+          CARGO_INCREMENTAL: 1
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          cargo mutants --in-place -p synaps-client $FILES \
+            --shard ${{ matrix.shard }}/1 --timeout 300 --build-timeout 1200 \
+            --cargo-test-arg=--lib --cargo-test-arg=--test --cargo-test-arg=fixtures \
+            --cargo-test-arg=--test --cargo-test-arg=fake_daemon || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-client-${{ matrix.shard }}
+          path: |
+            mutants.out
+            list.txt
+
