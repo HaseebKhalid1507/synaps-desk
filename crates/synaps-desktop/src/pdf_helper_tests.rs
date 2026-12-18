@@ -51,10 +51,10 @@ fn a_frame_is_read_whole_or_refused() {
     let f = proto::quit_req();
     assert_eq!(read_frame(&mut Steps(vec![]), any), Ok(None), "EOF before a header: the parent has gone");
     assert_eq!(read_frame(&mut Steps(vec![Ok(f[..3].to_vec())]), any), Err(proto::EXIT_PROTOCOL), "EOF inside one");
-    let interrupted = Steps(vec![Ok(f[..2].to_vec()), Err(io::ErrorKind::Interrupted), Ok(f[2..].to_vec())]);
-    assert_eq!(read_frame(&mut { interrupted }, any), Ok(Some((proto::K_QUIT, vec![]))), "an interrupted read is retried");
-    let failed = Steps(vec![Ok(f[..2].to_vec()), Err(io::ErrorKind::Other), Ok(f[2..].to_vec())]);
-    assert_eq!(read_frame(&mut { failed }, any), Err(proto::EXIT_PROTOCOL), "any other error ends it");
+    let mut interrupted = Steps(vec![Ok(f[..2].to_vec()), Err(io::ErrorKind::Interrupted), Ok(f[2..].to_vec())]);
+    assert_eq!(read_frame(&mut interrupted, any), Ok(Some((proto::K_QUIT, vec![]))), "an interrupted read is retried");
+    let mut failed = Steps(vec![Ok(f[..2].to_vec()), Err(io::ErrorKind::Other), Ok(f[2..].to_vec())]);
+    assert_eq!(read_frame(&mut failed, any), Err(proto::EXIT_PROTOCOL), "any other error ends it");
 
     let frame = |len: usize| [proto::header(b'C', len).to_vec(), vec![7; len]].concat();
     let upto = |m: usize| move |k: u8| (k == b'C').then_some(m);
@@ -176,7 +176,9 @@ fn a_document_is_refused_with_the_engine_s_reason() {
         let mut b = roles::pages(&[(10.0, 10.0)]);
         let at = b.windows(9).rposition(|w| w == b"/Root 1 0").unwrap();
         let extra = format!("/Encrypt << {dict} >> /ID [<00112233445566778899aabbccddeeff> <00112233445566778899aabbccddeeff>] ");
-        b.splice(at..at, extra.bytes());
+        let trailer = b.split_off(at);
+        b.extend_from_slice(extra.as_bytes());
+        b.extend_from_slice(&trailer);
         code(b)
     };
     let o = format!("<{}>", "ab".repeat(32));
@@ -349,7 +351,7 @@ fn a_session_opens_renders_and_closes_what_the_parent_says() {
 /// served to the collections it names; four entries, Hello's largest.
 #[test]
 fn fonts_are_mapped_once_reported_and_served_by_collection() {
-    let face = StandardFont::Helvetica.get_font_data();
+    let (face, _) = StandardFont::Helvetica.get_font_data();
     let bytes: &[u8] = (*face).as_ref();
     let p = temp("face", bytes);
     let (a, other) = (fd(&p), fd(&p));
