@@ -3237,3 +3237,189 @@ fn a_refused_or_evicted_live_keeps_its_history_out() {
     assert_eq!(states(&wire, "e"), (State::Evicted, State::Blocked));
     assert_eq!(wire.churn, churn);
 }
+
+// ── capture's scratch in the work budget (Shady's #203 round 2: R203-05) ─
+
+/// A background job running, holding `bytes` of the window's work budget.
+fn running_job(wire: &mut Wire, n: u64, bytes: usize) -> (FileJob, Job) {
+    wire.work.queue(FileJob::Doc(n), bytes);
+    let Some(Ok(running)) = wire.work.next() else { panic!("the job starts") };
+    running
+}
+
+/// A result's three text parts, `len` bytes joined: its prefix spans
+/// them, and its framing's tail spans the last two.
+fn three_parts(len: usize) -> [String; 3] {
+    ["a".repeat(600_000), "b".repeat(len - 600_000 - 100 - 2), "c".repeat(100)]
+}
+
+/// R203-05: what a capture assembles across text parts (its kept prefix,
+/// its framing's tail: never both at once, so the larger) is scratch,
+/// reserved in the window's work budget before anything's copied or
+/// evicted. A background job holding all but one byte of it: refused
+/// cleanly (settled refused, never retried; nothing reserved, copied or
+/// evicted: the victim admission would take survives). Room for exactly
+/// it: admitted, its victim evicted, the reservation given back. A
+/// string (one piece) takes none, whatever the job holds.
+#[test]
+fn a_captures_scratch_is_reserved_before_it_copies_or_evicts() {
+    use crate::work::FILE_WORK_BYTES;
+    use synaps_client::retained::ENTRY_COST;
+    use synaps_client::retained::receipts::State;
+    use synaps_client::transcript::framing::FRAMING_SCAN_MAX;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    // The output sub-budget full of victims: eight unpinned finals.
+    let victims: Vec<SourceId> = (0..8u64)
+        .map(|i| {
+            let id = format!("v{i}");
+            final_of(&mut wire, &l, &id, &"v".repeat(MIB - ENTRY_COST), Some(10 + i));
+            wire.output(&l, &id).expect("kept").source
+        })
+        .collect();
+    let j = MIB - ENTRY_COST; // its charge 1 MiB: one victim pays
+    let [a, b, c] = three_parts(j);
+    let result = |id: &str| [bash_call(id), parts_result(id, &[&a, &b, &c])];
+
+    // All but one byte of its scratch held by a job: refused cleanly.
+    let busy = FILE_WORK_BYTES - j + 1;
+    let (key, job) = running_job(&mut wire, 1, busy);
+    let (churn, work, used, refused) = (wire.churn, wire.capture_work, wire.store.used(), wire.work.refused);
+    wire.history(&l, CWD, &result("m"));
+    assert!(wire.output(&l, "m").is_none(), "no room for its scratch");
+    let state = wire.retained.index(1).unwrap().receipt("m").unwrap().state(Form::History);
+    assert_eq!(state, State::Refused);
+    assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn });
+    assert_eq!(wire.capture_work, work, "nothing copied or assembled");
+    assert_eq!(wire.store.used(), used, "nothing evicted");
+    assert!(victims.iter().all(|&v| wire.store.contains(v)), "the victim admission would take survives");
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (busy, busy, refused + 1));
+    // Seen again: not retried, nothing asked of the budget.
+    wire.history(&l, CWD, &[parts_result("m", &[&a, &b, &c])]);
+    assert!(wire.output(&l, "m").is_none());
+    assert_eq!((wire.churn.refused, wire.capture_work, wire.store.used()), (churn.refused + 1, work, used));
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (busy, busy, refused + 1));
+    wire.work.done(&key, job);
+
+    // Exactly its scratch free: admitted, its one victim evicted; the
+    // prefix and the tail reserved as the larger, never their sum, and
+    // given back.
+    let busy = FILE_WORK_BYTES - j;
+    let (key, job) = running_job(&mut wire, 2, busy);
+    let (churn, work) = (wire.churn, wire.capture_work);
+    wire.history(&l, CWD, &result("n"));
+    let o = wire.output(&l, "n").expect("retained").clone();
+    assert_eq!((o.form, o.received, o.kept), (Form::History, j, j));
+    assert_eq!(wire.churn, Churn { admitted: churn.admitted + 1, refused: churn.refused, evicted: churn.evicted + 1 });
+    assert!(!wire.store.contains(victims[0]) && victims[1..].iter().all(|&v| wire.store.contains(v)));
+    let scratch = (j + FRAMING_SCAN_MAX) as u64;
+    assert_eq!(
+        wire.capture_work,
+        CaptureWork { copied: work.copied + j as u64, scratch: work.scratch + scratch, scratch_max: j as u64, ..work }
+    );
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (busy, FILE_WORK_BYTES, refused + 1));
+    wire.work.done(&key, job);
+
+    // A string takes none: the whole budget held, its History and a Live
+    // final are admitted.
+    let (key, job) = running_job(&mut wire, 3, FILE_WORK_BYTES);
+    let (churn, work) = (wire.churn, wire.capture_work);
+    wire.history(&l, CWD, &[bash_call("s"), bash_result("s", &long(5))]);
+    final_of(&mut wire, &l, "f", &long(6), Some(100));
+    assert_eq!(wire.output(&l, "s").map(|o| o.form), Some(Form::History));
+    assert_eq!(wire.output(&l, "f").map(|o| o.form), Some(Form::Live));
+    assert_eq!(wire.churn.admitted, churn.admitted + 2);
+    assert_eq!((wire.capture_work.scratch, wire.capture_work.scratch_max), (work.scratch, work.scratch_max));
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (FILE_WORK_BYTES, FILE_WORK_BYTES, refused + 1));
+    wire.work.done(&key, job);
+    assert_eq!(wire.work.held(), 0, "at rest, nothing held");
+}
+
+/// R203-05: a capture refused by the ledger (the sub-budget full of
+/// pinned finals) after its scratch was reserved gives that back: what
+/// it reserved shows only as the budget's peak. Its prefix spans its two
+/// parts; its tail is its last part's own, so its scratch is the prefix.
+#[test]
+fn a_capture_refused_for_room_gives_its_scratch_back() {
+    use synaps_client::retained::ENTRY_COST;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    pinned_finals(&mut wire, &l, "p", 8, MIB - ENTRY_COST, 1);
+    let j = MIB - ENTRY_COST;
+    let (a, b) = ("a".repeat(600_000), "b".repeat(j - 600_001));
+    let (churn, work, used) = (wire.churn, wire.capture_work, wire.store.used());
+    wire.history(&l, CWD, &[bash_call("m"), parts_result("m", &[&a, &b])]);
+    assert!(wire.output(&l, "m").is_none());
+    assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn });
+    assert_eq!((wire.capture_work, wire.store.used()), (work, used), "nothing copied or evicted");
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (0, j, 0), "reserved first, given back");
+    // Seen again: not retried.
+    wire.history(&l, CWD, &[parts_result("m", &[&a, &b])]);
+    assert_eq!((wire.churn.refused, wire.capture_work, wire.store.used()), (churn.refused + 1, work, used));
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (0, j, 0));
+}
+
+/// R203-05: a prefix one part holds takes no scratch; a framing tail
+/// across parts takes its `FRAMING_SCAN_MAX` bytes, reserved all the
+/// same: one byte short, refused with nothing copied; exactly enough,
+/// admitted and given back.
+#[test]
+fn a_tail_only_scratch_is_reserved_too() {
+    use crate::work::FILE_WORK_BYTES;
+    use synaps_client::retained::OUTPUT_PAYLOAD_MAX;
+    use synaps_client::transcript::framing::FRAMING_SCAN_MAX;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let head = "x".repeat(OUTPUT_PAYLOAD_MAX + 10_000);
+    let result = |id: &str| [bash_call(id), parts_result(id, &[&head, "tail"])];
+    let (key, job) = running_job(&mut wire, 1, FILE_WORK_BYTES - FRAMING_SCAN_MAX + 1);
+    let (churn, work, used) = (wire.churn, wire.capture_work, wire.store.used());
+    wire.history(&l, CWD, &result("t1"));
+    assert!(wire.output(&l, "t1").is_none());
+    assert_eq!((wire.churn, wire.capture_work, wire.store.used()), (Churn { refused: churn.refused + 1, ..churn }, work, used));
+    assert_eq!(wire.work.refused, 1);
+    wire.work.done(&key, job);
+    let busy = FILE_WORK_BYTES - FRAMING_SCAN_MAX;
+    let (key, job) = running_job(&mut wire, 2, busy);
+    wire.history(&l, CWD, &result("t2"));
+    let o = wire.output(&l, "t2").expect("retained").clone();
+    assert_eq!((o.kept, o.received), (OUTPUT_PAYLOAD_MAX, head.len() + 5));
+    let tail = FRAMING_SCAN_MAX as u64;
+    assert_eq!(wire.capture_work, CaptureWork { copied: OUTPUT_PAYLOAD_MAX as u64, scratch: tail, scratch_max: tail, ..work });
+    assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (busy, FILE_WORK_BYTES, 1));
+    wire.work.done(&key, job);
+}
+
+/// R203-05, an upgrade: a Live refused for its scratch leaves the chosen
+/// History as it was (chosen, held, charged, its source the same), and
+/// isn't retried. A live final arrives as a string, one piece, so these
+/// parts are capture's own seam: no event carries them.
+#[test]
+fn a_live_refused_for_its_scratch_keeps_the_history() {
+    use crate::work::FILE_WORK_BYTES;
+    use synaps_client::retained::receipts::State;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    wire.history(&l, CWD, &[bash_call("x"), bash_result("x", &"h".repeat(200_000))]);
+    let history = wire.output(&l, "x").expect("its History").source;
+    let content = json!([{"type": "text", "text": "a".repeat(150_000)}, {"type": "text", "text": "b".repeat(150_000)}]);
+    let text = ResultText::of(&content).expect("text");
+    let busy = FILE_WORK_BYTES - text.len() + 1;
+    let (key, job) = running_job(&mut wire, 1, busy);
+    let (churn, work, used) = (wire.churn, wire.capture_work, wire.store.used());
+    for _ in 0..2 {
+        wire.capture(&l, "x", At::Live { seq: Some(100) }, text, true);
+        assert_eq!(wire.output(&l, "x").map(|o| (o.form, o.source)), Some((Form::History, history)));
+        assert!(wire.store.contains(history));
+        let state = wire.retained.index(1).unwrap().receipt("x").unwrap().state(Form::Live);
+        assert_eq!(state, State::Refused);
+        assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn }, "refused once, not retried");
+        assert_eq!((wire.capture_work, wire.store.used()), (work, used));
+        assert_eq!((wire.work.held(), wire.work.peak(), wire.work.refused), (busy, busy, 1));
+    }
+    wire.work.done(&key, job);
+}
