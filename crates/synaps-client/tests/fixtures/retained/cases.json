@@ -1,0 +1,153 @@
+{
+  "cases": [
+    {
+      "case": "plain_cut",
+      "lanes": {
+        "history": 30056,
+        "live": 30056
+      },
+      "settings": "max_tool_output=30000; spill off; no deltas; no hook"
+    },
+    {
+      "case": "plain_cut_multibyte",
+      "lanes": {
+        "history": 30056,
+        "live": 30055
+      },
+      "settings": "max_tool_output=30000; spill off; 'a' + 'é'x30000"
+    },
+    {
+      "case": "preview_only",
+      "lanes": {
+        "history": 300000,
+        "journal": 65570,
+        "live": 262198
+      },
+      "settings": "max_tool_output=2097152; spill off; 300000 B"
+    },
+    {
+      "case": "preview_cuts_inner",
+      "lanes": {
+        "history": 262182,
+        "journal": 65570,
+        "live": 262198
+      },
+      "settings": "max_tool_output=262124; spill off; 300000 B"
+    },
+    {
+      "case": "stream_cut",
+      "lanes": {
+        "history": 30000,
+        "live": 30056
+      },
+      "settings": "max_tool_output=30000; spill off; deltas 4096 B"
+    },
+    {
+      "case": "spill_failed_no_delta",
+      "lanes": {
+        "history": 30056,
+        "live": 30056
+      },
+      "settings": "max_tool_output=30000; spill on, its dir unusable; no deltas"
+    },
+    {
+      "case": "spill_failed_delta",
+      "lanes": {
+        "history": 30000,
+        "live": 30056
+      },
+      "settings": "max_tool_output=30000; spill on, its dir unusable; deltas 4096 B"
+    },
+    {
+      "case": "hook_small",
+      "lanes": {
+        "history": 16,
+        "live": 16
+      },
+      "settings": "max_tool_output=30000; spill off; hook replaces with 16 B"
+    },
+    {
+      "case": "hook_clamped",
+      "lanes": {
+        "history": 30056,
+        "live": 30058
+      },
+      "settings": "max_tool_output=30000; spill off; hook replaces with 1500000 B"
+    },
+    {
+      "case": "hook_clamped_wide",
+      "lanes": {
+        "history": 300058,
+        "journal": 65570,
+        "live": 262198
+      },
+      "settings": "max_tool_output=300000; spill off; hook replaces with 1500000 B"
+    },
+    {
+      "case": "cancel_bare",
+      "lanes": {
+        "history": 16,
+        "live": 16
+      },
+      "settings": "read-only tool canceled before any output"
+    },
+    {
+      "case": "cancel_started",
+      "lanes": {
+        "history": 84,
+        "live": 16
+      },
+      "settings": "non-idempotent tool canceled after it started"
+    },
+    {
+      "case": "cancel_partial",
+      "lanes": {
+        "history": 10075,
+        "live": 16
+      },
+      "settings": "read-only tool canceled after streaming 10000 B"
+    },
+    {
+      "case": "bash_limit",
+      "lanes": {
+        "history": 16602,
+        "live": 30057
+      },
+      "settings": "real bash; max_tool_output=30000; spill off; 300000 B of output"
+    },
+    {
+      "case": "bash_limit_spilled",
+      "lanes": {
+        "history": 7402,
+        "live": 30057
+      },
+      "settings": "real bash; max_tool_output=30000; spill on (default policy)"
+    },
+    {
+      "case": "virtualised",
+      "lanes": {
+        "history": 7269,
+        "live": 30056
+      },
+      "settings": "max_tool_output=30000; spill on (default policy); 450 lines"
+    },
+    {
+      "case": "virtualised_capped",
+      "lanes": {
+        "history": 7307,
+        "live": 30056
+      },
+      "settings": "spill on, file cap 10000 B; 450 lines"
+    },
+    {
+      "case": "virtualised_long_line",
+      "lanes": {
+        "history": 7389,
+        "live": 30056
+      },
+      "settings": "spill on (default policy); a 40000 B line between two short ones"
+    }
+  ],
+  "daemon": "SynapsCLI 013d1c47",
+  "harness": "agent-engine runtime/stream.rs rich_output_tests (spawn_mock, harness_session, run_stream_internal)"
+}

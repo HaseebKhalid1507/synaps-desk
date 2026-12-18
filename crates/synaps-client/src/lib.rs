@@ -112,6 +112,9 @@ pub mod pages;
 #[cfg(unix)]
 pub mod peer;
 pub mod protocol;
+/// Retained tool output (synaps-desk `retained-output.md`): receipts and
+/// their fences, and the output ledger. I/O-free.
+pub mod retained;
 pub mod synthetic;
 pub mod transcript;
 
