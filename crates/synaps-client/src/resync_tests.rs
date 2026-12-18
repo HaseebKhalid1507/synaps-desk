@@ -1,7 +1,9 @@
 //! Shady #196 R196-02: a history replaced while a turn's round is open (a
 //! resync: the daemon's `Messages` reply, its last round checkpoint), what
 //! the daemon dropped for this connection (its lag notice), and round 2's
-//! lifecycle matrix of where a call's result is fenced.
+//! lifecycle matrix of where a call's result is fenced. Shady #197
+//! R197-01: a call kept by a reply that landed before its turn's end, and
+//! the fold after that end.
 //!
 //! The daemon's word (SynapsCLI `dev` `013d1c47`, `agent-engine`): a
 //! history it sends holds whole rounds only, each call with its result
@@ -312,6 +314,147 @@ fn no_turn_running_the_history_has_the_word() {
         let n = again.len();
         replace(&mut t, &again);
         assert_eq!(shape(&t), ["User go", "User next"][..n], "{n} messages");
+    }
+}
+
+/// Shady #197 R197-01: a resync's reply can land before its turn ends (the
+/// daemon answers a query and streams on, in either order). A lag dropped
+/// a retried response's reset and the checkpoint without its call, so the
+/// reply is the turn's final history and its last digest agrees; a turn
+/// runs, so the call is kept (rule 4). The turn's end keeps it too
+/// (cancelled, as any call a turn leaves). The client asks for the
+/// history again once the turn ends ([`crate::Client`]): that reply takes
+/// it, and so does any fold while the next turn runs, the same history or
+/// not, since the call is no running turn's. The next turn's own calls are
+/// kept. A call the history holds stays the history's, one row.
+#[test]
+fn a_call_kept_past_its_turns_end_goes_with_the_next_fold() {
+    let response = |what: &str| llm(json!({"kind": "llm", "llm": what}));
+    // The turn's final history: the retry's text and call `c`, its result.
+    let done = [user("go"), called("Done.", &["c"]), results(&[("c", "ok\n")])];
+    let ends = [("idle", idle()), ("aborted", ev(json!({"ev": "aborted"})))];
+    // What comes after the turn's end, the rows then.
+    type After = fn(&mut Transcript, &[Value]);
+    let after: [(&str, After, &[&str]); 4] = [
+        ("the history asked for again", |t, done| replace(t, done), &["User go", "Assistant Done.", "call c"]),
+        (
+            "the next turn's resync, the same history",
+            |t, done| {
+                t.apply(&turn());
+                replace(t, done);
+            },
+            &["User go", "Assistant Done.", "call c"],
+        ),
+        (
+            "the next turn's resync, past it",
+            |t, done| {
+                t.apply(&turn());
+                t.apply(&use_("d"));
+                replace(t, &and(done, user("next")));
+            },
+            &["User go", "Assistant Done.", "call c", "User next", "call d"],
+        ),
+        (
+            "the next turn's checkpoint",
+            |t, done| {
+                t.apply(&turn());
+                append(t, done.len(), &[user("next")]);
+            },
+            &["User go", "Assistant Done.", "call c", "User next"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (end, end_ev) in &ends {
+        for (what, then, rows_then) in &after {
+            let mut t = Transcript::new();
+            t.apply(&turn());
+            append(&mut t, 0, &[user("go")]);
+            t.apply(&response("response_start"));
+            t.apply(&text("Let me."));
+            t.apply(&start("a"));
+            // Dropped: the reset, the retry, its checkpoint (`done`), the digest.
+            t.apply(&lagged());
+            replace(&mut t, &done);
+            assert_eq!(shape(&t), ["User go", "Assistant Done.", "call c", "call a"], "{end}: kept while its turn runs");
+            let c = call(&t, "c").id;
+            t.apply(end_ev);
+            assert_eq!(call(&t, "a").tool.unwrap().status, Some(ToolStatus::Cancelled), "{end}: the turn's end keeps it");
+            then(&mut t, &done);
+            if shape(&t) != *rows_then {
+                wrong.push(format!("{end}, {what}: {:?}", shape(&t)));
+            } else {
+                assert_eq!(call(&t, "c").id, c, "{end}, {what}: the same row");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "a call kept past its turn's end:\n{}", wrong.join("\n"));
+}
+
+/// R197-01: a call a turn left with no fold since (an interrupted turn's,
+/// which the daemon's history drops) stays when that turn ends, cancelled,
+/// as before: a turn's end takes no row. It is no next turn's open round:
+/// that turn's resync takes it, the history folded already or not, and
+/// keeps that turn's own call.
+#[test]
+fn a_call_an_ended_turn_left_is_no_next_turns() {
+    for again in [true, false] {
+        let mut t = Transcript::new();
+        t.apply(&turn());
+        append(&mut t, 0, &[user("go")]);
+        // The last row made before the next turn starts.
+        t.apply(&use_("a"));
+        t.apply(&idle());
+        assert_eq!(call(&t, "a").tool.unwrap().status, Some(ToolStatus::Cancelled), "again {again}: the turn's end keeps it");
+        t.apply(&turn());
+        t.apply(&use_("b"));
+        let b = call(&t, "b");
+        let history = if again { vec![user("go")] } else { vec![user("go"), user("next")] };
+        replace(&mut t, &history);
+        let rows_then: &[&str] = if again { &["User go", "call b"] } else { &["User go", "User next", "call b"] };
+        assert_eq!(shape(&t), rows_then, "again {again}");
+        assert_eq!(call(&t, "b"), b, "again {again}: the running turn's, as it was");
+    }
+}
+
+/// R197-01: a call that runs on through a resync's reply mid-turn (rule 4,
+/// or rule 1's history folded already) is one row once a history holds
+/// it, the same row: its checkpoint's, then the history asked for again
+/// after the turn's end; or, that checkpoint dropped too, the reply after
+/// the turn's end.
+#[test]
+fn a_call_kept_through_a_resync_is_one_row_after_its_turn() {
+    let first = [user("go"), called("First.", &["a"]), results(&[("a", "one\n")])];
+    let last = "out\n[exit 0]";
+    for (mid, dropped) in [("the same history", false), ("past a dropped checkpoint", true)] {
+        for checkpoint in [true, false] {
+            let mut t = Transcript::new();
+            t.apply(&turn());
+            append(&mut t, 0, &[user("go")]);
+            t.apply(&text("First."));
+            t.apply(&use_("a"));
+            t.apply(&result("a", "one\n"));
+            // The round's checkpoint: dropped (the lag), or folded.
+            if !dropped {
+                append(&mut t, 1, &first[1..]);
+            }
+            t.apply(&lagged());
+            t.apply(&text("On it."));
+            t.apply(&use_("b"));
+            t.apply(&delta("b", "out\n"));
+            replace(&mut t, &first);
+            let b = call(&t, "b").id;
+            t.apply(&result("b", last));
+            let round = [first.to_vec(), vec![called("On it.", &["b"]), results(&[("b", last)])]].concat();
+            if checkpoint {
+                append(&mut t, 3, &round[3..]);
+            }
+            t.apply(&idle());
+            replace(&mut t, &round);
+            let case = format!("{mid}, checkpoint {checkpoint}");
+            assert_eq!(shape(&t), ["User go", "Assistant First.", "call a", "Assistant On it.", "call b"], "{case}");
+            assert_eq!(call(&t, "b").id, b, "{case}: the same row");
+            assert_eq!(held(&call(&t, "b")), (last.into(), None, true, Some(ToolStatus::Done)), "{case}");
+        }
     }
 }
 
