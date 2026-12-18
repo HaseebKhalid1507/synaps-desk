@@ -1223,6 +1223,72 @@ fn queued_work_fails_while_the_exit_is_withheld() {
     assert_eq!(status(&svc).spawns, 2);
 }
 
+/// R199-02, round 3: a rejected Hello (§4.6) is a failed spawn and the
+/// queue's boundary, once, with its reason, whether a row of the matrix
+/// or `/proc` rejected it. The latch it leaves is an answer: returned
+/// again, it counts and ends nothing. And it is no document's failure:
+/// nothing is remembered, so after a retry the same document tries again.
+#[test]
+fn a_rejected_hello_is_a_boundary_once() {
+    let mandatory = proto::CAP_SECCOMP | proto::CAP_NO_NEW_PRIVS;
+    for (case, mandatory, why) in [("fake:h_version", 0, "version 2"), ("fake:h_claims_seccomp", mandatory, "NoNewPrivs")] {
+        let mut cfg = config(case);
+        cfg.mandatory = mandatory;
+        let mut s = sup_with(cfg);
+        let before = s.wake.epoch();
+        let e = s.open(&doc(1, vec![1])).unwrap_err();
+        assert!(matches!(&e, PdfError::Disabled(w) if w.starts_with(why)), "{case}: {e:?}");
+        assert_eq!(s.wake.epoch(), before + 1, "{case}: a boundary");
+        assert_eq!(s.wake.stale(before), Some(e.clone()), "{case}: with its reason");
+        assert_eq!(s.failures.len(), 1, "{case}: a failed spawn");
+        assert!(s.failed.is_empty(), "{case}: no document's failure");
+        for id in 1..=2 {
+            assert_eq!(s.open(&doc(id, vec![1])), Err(e.clone()), "{case}");
+            assert_eq!(s.render(&doc(id, vec![1]), 0, 1.0, 10, 10).map(drop), Err(e.clone()), "{case}");
+        }
+        assert_eq!((s.wake.epoch(), s.failures.len(), s.spawns), (before + 1, 1, 1), "{case}: the latch ends and counts nothing");
+        assert!(s.failed.is_empty(), "{case}");
+        s.retry(1, 1);
+        assert_eq!(s.open(&doc(1, vec![1])), Err(e), "{case}: tried again");
+        assert_eq!((s.wake.epoch(), s.failures.len(), s.spawns), (before + 2, 1, 2), "{case}: and rejected again");
+    }
+}
+
+/// R199-02, round 3: Open and Render queued before a rejected Hello fail
+/// with its reason, unrun, even with a Retry between: a Retry lifts the
+/// latch, not the boundary. Work sent after the Retry runs, once the
+/// rejected helper's exit is seen.
+#[test]
+fn work_queued_before_a_rejected_hello_stays_failed_across_a_retry() {
+    let reaper = Reaper::new(Duration::from_secs(5));
+    reaper.hold.store(true, Ordering::SeqCst);
+    let mut cfg = config("fake:h_version");
+    cfg.strand_after = Duration::from_secs(3);
+    let svc = service(cfg, reaper.clone());
+    let (tx, rx) = mpsc::channel();
+    let (rtx, rrx) = mpsc::channel();
+    svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
+    svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
+    svc.send(Job::Retry(2, 1));
+    svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
+    svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
+    assert!(matches!(&first, PdfError::Disabled(w) if w.starts_with("version 2")), "{first:?}");
+    let t = Instant::now();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(first.clone()), "queued before the Retry");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(first.clone()), "queued after the Retry");
+    assert_eq!(rrx.recv_timeout(Duration::from_secs(5)).unwrap().map(drop), Err(first.clone()), "queued after the Retry");
+    assert!(t.elapsed() < Duration::from_millis(100), "queued work ran: {:?}", t.elapsed());
+    let st = status(&svc);
+    assert_eq!((st.slot, st.spawns, reaper.pending()), (SlotPhase::Dying, 1, 1), "one spawn; its exit still withheld");
+    svc.send(Job::Open(doc(4, vec![1]), tx));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rx.try_recv().is_err(), "new work waits for the exit");
+    reaper.hold.store(false, Ordering::SeqCst);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(first), "and then runs: rejected again");
+    assert_eq!(status(&svc).spawns, 2);
+}
+
 /// A helper that died before its Quit didn't quit: `Q` can't be written,
 /// and its exit is a failure (counted, and a boundary), not a graceful end.
 #[test]
