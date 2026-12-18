@@ -1,0 +1,110 @@
+diff --git a/crates/synaps-client/src/retained/text.rs b/crates/synaps-client/src/retained/text.rs
+index b2bc3d8a..c71fe06f 100644
+--- a/crates/synaps-client/src/retained/text.rs
++++ b/crates/synaps-client/src/retained/text.rs
+@@ -5,7 +5,9 @@
+ //! never a first fold's candidate costs no copy of its payload. Only an
+ //! admitted prefix is copied, once; what that and the framing's tail
+ //! assemble first when they span parts is scratch, said by each call and
+-//! never more than what it reads.
++//! never more than what it reads, and said before either
++//! ([`ResultText::scratch`]), so it's reserved before it's allocated
++//! (R203-05).
+ 
+ use std::sync::Arc;
+ 
+@@ -180,6 +182,21 @@ impl<'a> ResultText<'a> {
+         }
+     }
+ 
++    /// The most scratch [`ResultText::prefix`] of `kept` and
++    /// [`ResultText::framing`] take, read before either (nothing is
++    /// assembled): each's is gone when it returns, so the larger, never
++    /// both at once. None when one piece holds each.
++    pub fn scratch(&self, kept: usize) -> usize {
++        let across = |start: usize, end: usize| if self.within(start, end).is_some() { 0 } else { end - start };
++        across(0, kept).max(across(self.tail_from(), self.len))
++    }
++
++    /// Where its framing's tail starts: the first char boundary of its
++    /// last [`FRAMING_SCAN_MAX`] bytes.
++    fn tail_from(&self) -> usize {
++        self.ceil_char_boundary(self.len.saturating_sub(FRAMING_SCAN_MAX))
++    }
++
+     /// Its first `kept` bytes (a char boundary: its desk cut), copied once
+     /// into what's retained, and the scratch that took: none when one piece
+     /// holds them, else `kept` bytes assembled first.
+@@ -194,7 +211,7 @@ impl<'a> ResultText<'a> {
+     /// bytes ([`framing::parse`], joined), and the scratch that took: none
+     /// when one piece holds them, else those bytes assembled.
+     pub fn framing(&self, lane: Lane) -> (Framing, usize) {
+-        let from = self.ceil_char_boundary(self.len.saturating_sub(FRAMING_SCAN_MAX));
++        let from = self.tail_from();
+         match self.within(from, self.len) {
+             Some(tail) => (framing::parse_at(tail, from, lane), 0),
+             None => {
+diff --git a/crates/synaps-desktop/src/wirefiles.rs b/crates/synaps-desktop/src/wirefiles.rs
+index fe42d9de..5facc8f6 100644
+--- a/crates/synaps-desktop/src/wirefiles.rs
++++ b/crates/synaps-desktop/src/wirefiles.rs
+@@ -2624,7 +2624,10 @@ impl Wire {
+     /// the output sub-budget and the whole ledger before one bounded copy
+     /// is made (§2), else refused, evicting nothing. Nothing of `text` is
+     /// copied before that (R203-01): its kept prefix after, its framing's
+-    /// tail only when it spans parts.
++    /// tail only when it spans parts. What those assemble across parts is
++    /// scratch, reserved in the window's work budget first, before any
++    /// eviction, and given back once it's gone (R203-05): refused there,
++    /// the attempt is refused, nothing copied or evicted.
+     fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: ResultText<'_>, eligible: bool) {
+         let id = lineage.retained_id();
+         // What the ledger evicted since (a file's, a text's admission, a
+@@ -2640,6 +2643,13 @@ impl Wire {
+         };
+         let kept = text.desk_cut();
+         let need = kept + ENTRY_COST;
++        // Its scratch (none when one part holds each read: a string's),
++        // the larger of the two: the prefix's is gone before the tail's
++        // is assembled. Reserved beside the background jobs' before the
++        // ledger evicts anything; the work budget evicts nothing.
++        let Some(reserved) = self.work.guard(text.scratch(kept)) else {
++            return self.refuse(id, call, form);
++        };
+         // An upgrade (T4): the form it replaces stays held and charged
+         // through the admission, never a victim that pays for it (R203-02).
+         let old = self.outputs.get(&id).and_then(|e| e.get(call)).map(|o| o.source);
+@@ -2648,14 +2658,14 @@ impl Wire {
+             Err(()) => false,
+         };
+         if !admitted {
+-            self.churn.refused += 1;
+-            self.retained.settle(id, call, form, false);
+-            self.sweep_outputs();
+-            return;
++            drop(reserved);
++            return self.refuse(id, call, form);
+         }
+         self.churn.admitted += 1;
+         let (copy, scratch) = text.prefix(kept);
+         let (framing, tail) = text.framing(lane);
++        // Both assembled and gone: given back.
++        drop(reserved);
+         self.capture_work.copied += kept as u64;
+         self.capture_work.scratch(scratch);
+         self.capture_work.scratch(tail);
+@@ -2670,6 +2680,14 @@ impl Wire {
+         self.sweep_outputs();
+     }
+ 
++    /// An attempt at `call`'s `form` refused (for the ledger's room, or
++    /// its scratch's): settled so, never retried, nothing evicted.
++    fn refuse(&mut self, id: LineageId, call: &str, form: Form) {
++        self.churn.refused += 1;
++        self.retained.settle(id, call, form, false);
++        self.sweep_outputs();
++    }
++
+     /// What another entry in lineage `id` costs past `OUTPUTS_MAX`: its
+     /// oldest evictable entry, evicted first if it's admitted; `Err`, none
+     /// is evictable (refused). A call's own entry (an upgrade) costs none.
