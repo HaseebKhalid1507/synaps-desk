@@ -482,7 +482,7 @@ impl SourceStore {
         self.sources
             .iter()
             .filter(|(_, s)| among(s))
-            .filter_map(|(id, s)| Some(((s.class(&self.shown_sessions)?, s.age), *id)))
+            .filter_map(|(id, s)| Some(((s.class(&self.shown_sessions)?, !s.output, s.age), *id)))
             .min()
             .map(|(_, id)| id)
     }
@@ -533,7 +533,7 @@ impl SourceStore {
         let mut evictable: Vec<(u64, SourceId, usize)> = self
             .sources
             .iter()
-            .filter(|(_, s)| s.class(&self.shown_sessions).is_some())
+            .filter(|(_, s)| s.output && s.class(&self.shown_sessions).is_some())
             .map(|(id, s)| (if Some(*id) == first { 0 } else { s.age }, *id, s.bytes))
             .collect();
         evictable.sort_unstable();
@@ -2597,8 +2597,7 @@ impl Wire {
     /// refused, evicting nothing.
     fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: &str, eligible: bool) {
         let id = lineage.retained_id();
-        let _ = self.retained.observe(id, call, at, fingerprint(text), eligible) != Decision::Attempt;
-        if !eligible {
+        if self.retained.observe(id, call, at, fingerprint(text), eligible) != Decision::Attempt {
             return;
         }
         let (form, lane) = match at {
