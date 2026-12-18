@@ -64,7 +64,7 @@ fn ev(v: Value) -> SessionEvent {
 }
 
 fn live(wire: &mut Wire, l: &Lineage, v: Value) {
-    wire.event(l, CWD, &ev(v), &at(30));
+    wire.event(l, CWD, &ev(v), &at(30), None);
 }
 
 fn text(wire: &Wire, v: &Version) -> String {
@@ -1543,7 +1543,7 @@ fn a_live_events_time_never_proves_its_call_ran_after_another_sessions_change() 
         } else {
             wire.history(&a, CWD, &[prompt(0)]);
             for e in &forwarded {
-                wire.event(&a, CWD, &ev(e.clone()), &at(5));
+                wire.event(&a, CWD, &ev(e.clone()), &at(5), None);
             }
         }
         only_the_write_stale(&mut wire, &format!("attach {attach}: live"));
@@ -2407,4 +2407,322 @@ fn the_retained_index_lives_and_ends_with_its_lineage() {
     // Its session closed: its index with it.
     wire.closed(&three.endpoint, &three.session);
     assert!(wire.retained.index(3).is_none());
+}
+
+/// §7's class order: the class comes first, then, within each class,
+/// retained outputs before files, oldest first.
+#[test]
+fn outputs_go_first_within_a_class_and_classes_first() {
+    let mut store = SourceStore::default();
+    let (shown, cached) = (lineage("shown", 1), lineage("cached", 2));
+    store.set_shown(&shown.endpoint, &shown.session, true);
+    let text = |n: usize| -> Arc<str> { "x".repeat(n).into() };
+    let file = |store: &mut SourceStore, owner: &Lineage| {
+        assert!(store.admit_shared(10));
+        store.hold(vec![text(10)], owner)
+    };
+    let output = |store: &mut SourceStore, owner: &Lineage| {
+        assert!(store.admit_output(20));
+        store.hold_output(text(10), 20, owner)
+    };
+    // Oldest first: a shown session's file, its output; a cached session's
+    // file; then two orphans not in a tab, the file older than the output.
+    let f3 = file(&mut store, &shown);
+    let o3 = output(&mut store, &shown);
+    let f2 = file(&mut store, &cached);
+    let f0 = file(&mut store, &cached);
+    let o0 = output(&mut store, &cached);
+    for id in [f0, o0] {
+        store.open(id, false);
+        store.close(id, false);
+        store.drop_row(id);
+    }
+    let mut order = Vec::new();
+    while let Some(id) = store.victim(|_| true) {
+        store.evict(id);
+        order.push(id);
+    }
+    assert_eq!(order, [o0, f0, f2, o3, f3]);
+    assert_eq!((store.used(), store.outputs()), (0, 0));
+}
+
+/// An output's admission evicts only outputs, oldest first, and only ones
+/// nothing holds; when they can't make room in both `OUTPUT_BYTES` and
+/// the whole ledger it's refused and evicts nothing. Pinned, orphaned and
+/// borrowed outputs stay charged under the one sub-budget.
+#[test]
+fn an_output_evicts_only_outputs_and_a_refusal_evicts_nothing() {
+    use synaps_client::retained::{ENTRY_COST, OUTPUT_BYTES};
+    const MIB: usize = 1 << 20;
+    let owner = lineage("s1", 1);
+    let mut store = SourceStore::default();
+    assert!(store.admit_shared(4 * MIB));
+    let file = store.hold(vec!["f".repeat(4 * MIB).into()], &owner);
+    let kept = MIB - ENTRY_COST;
+    let text: Arc<str> = "o".repeat(kept).into();
+    let outs: Vec<SourceId> = (0..8)
+        .map(|_| {
+            assert!(store.admit_output(MIB));
+            store.hold_output(text.clone(), MIB, &owner)
+        })
+        .collect();
+    assert_eq!(store.outputs(), OUTPUT_BYTES);
+    // Full: the next evicts the oldest output, never the file.
+    assert!(store.admit_output(MIB));
+    let newer = store.hold_output(text.clone(), MIB, &owner);
+    assert!(!store.contains(outs[0]) && store.contains(file));
+    assert_eq!(store.outputs(), OUTPUT_BYTES);
+    // Pinned (on screen), borrowed (a job), orphaned (its row gone, open
+    // in a background tab): each still charged under the sub-budget.
+    store.open(outs[1], true);
+    store.borrow(outs[2]);
+    store.open(outs[3], false);
+    store.drop_row(outs[3]);
+    assert_eq!(store.outputs(), OUTPUT_BYTES);
+    for &id in outs[4..].iter().chain([&newer]) {
+        store.open(id, true);
+    }
+    // The orphan in a background tab is evictable, as a file's is.
+    assert!(store.admit_output(MIB));
+    let last = store.hold_output(text.clone(), MIB, &owner);
+    assert!(!store.contains(outs[3]));
+    store.open(last, true);
+    // None evictable now: refused.
+    let before = (store.used(), store.outputs());
+    assert!(!store.admit_output(MIB), "nothing evictable");
+    assert_eq!((store.used(), store.outputs()), before, "a refusal evicts nothing");
+    assert!(store.contains(file));
+    // The whole ledger binds too: room among outputs, none in the whole.
+    let mut small = SourceStore::with_caps(4 * MIB + MIB / 2, 4 * MIB, 8 * MIB);
+    assert!(small.admit_shared(4 * MIB));
+    let f = small.hold(vec!["f".repeat(4 * MIB).into()], &owner);
+    assert!(small.admit_output(MIB / 4));
+    let o = small.hold_output("o".repeat(MIB / 4 - ENTRY_COST).into(), MIB / 4, &owner);
+    assert!(!small.admit_output(MIB), "the evictable outputs can't make the whole's room");
+    assert!(small.contains(o) && small.contains(f));
+}
+
+// ── retained output through Wire (O1b-2, WIP) ─────────────────────────
+
+fn bash_call(id: &str) -> Value {
+    json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {"command": "x"}}]})
+}
+
+fn bash_result(id: &str, text: &str) -> Value {
+    json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]})
+}
+
+/// A result past a row's preview.
+fn long(n: usize) -> String {
+    format!("output line {n}\n").repeat(600)
+}
+
+/// `n` calls and their long results.
+fn calls_history(ids: std::ops::Range<usize>) -> Vec<Value> {
+    ids.flat_map(|i| [bash_call(&format!("c{i}")), bash_result(&format!("c{i}"), &long(i))]).collect()
+}
+
+/// An attach of `history`, its replay `replay` (each event's `seq` from
+/// 100), proven by the reader's proof.
+fn attach_proven(wire: &mut Wire, l: &Lineage, history: &[Value], replay: &[Value]) {
+    let mut a = attached(history, replay);
+    a.hashed = Some(synaps_client::history::Hashed::of(history));
+    wire.attach(l, &mut a);
+}
+
+/// T1, T5: an attach's history results are captured once; the same
+/// history again (a reconnect, a resync) admits, copies and evicts
+/// nothing and leaves the index, its outputs and the ledger as they were.
+#[test]
+fn a_consumed_history_changes_nothing_through_wire() {
+    use synaps_client::retained::ENTRY_COST;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    let h = calls_history(0..4);
+    attach_proven(&mut wire, &l, &h, &[]);
+    assert_eq!(wire.churn, Churn { admitted: 4, refused: 0, evicted: 0 });
+    let o = wire.output(&l, "c2").expect("retained").clone();
+    assert_eq!((o.form, o.received, o.kept), (Form::History, long(2).len(), long(2).len()));
+    assert_eq!(wire.store.outputs(), (0..4).map(|i| long(i).len() + ENTRY_COST).sum::<usize>());
+    let (index, outputs, used) = (wire.retained.index(1).cloned(), wire.outputs.clone(), wire.store.used());
+    for _ in 0..3 {
+        attach_proven(&mut wire, &l, &h, &[]);
+        wire.replace(&l, CWD, &mut h.clone(), Some(&synaps_client::history::Hashed::of(&h).proof()));
+    }
+    assert_eq!(wire.churn, Churn { admitted: 4, refused: 0, evicted: 0 }, "nothing admitted, copied or evicted");
+    assert_eq!((wire.retained.index(1).cloned(), wire.outputs.clone(), wire.store.used()), (index, outputs, used));
+}
+
+/// T3: a live final retained, then its History: seen, never admitted.
+/// T4: a History retained, then its call's Live final from the ring's
+/// replay: one atomic upgrade, the Live admitted while the History is
+/// still held and charged, which goes once nothing holds it.
+#[test]
+fn live_and_history_take_turns_once_each() {
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let live = json!({"kind": "llm", "llm": "tool_result", "tool_id": "c0", "result": long(0)});
+    wire.event(&l, CWD, &ev(live), &at(1), Some(7));
+    assert_eq!(wire.output(&l, "c0").map(|o| o.form), Some(Form::Live));
+    let h = calls_history(0..1);
+    wire.history(&l, CWD, &h);
+    assert_eq!(wire.output(&l, "c0").map(|o| o.form), Some(Form::Live), "T3: History never replaces Live");
+    assert_eq!(wire.churn.admitted, 1);
+
+    // T4, by a new lineage's attach: History first, then the ring's Live.
+    let two = lineage("s1", 2);
+    let replay = [json!({"kind": "llm", "llm": "tool_result", "tool_id": "c5", "result": long(50)})];
+    let h = calls_history(5..6);
+    attach_proven(&mut wire, &two, &h, &[]);
+    let history = wire.output(&two, "c5").expect("its History").source;
+    wire.store.open(history, false);
+    let before = wire.store.outputs();
+    attach_proven(&mut wire, &two, &h, &replay);
+    let up = wire.output(&two, "c5").expect("upgraded").clone();
+    assert_eq!(up.form, Form::Live);
+    assert_ne!(up.source, history, "a new version, never the old token");
+    assert!(wire.store.contains(history), "the History, held by its tab, stays charged");
+    assert_eq!(wire.store.outputs(), before + long(50).len() + synaps_client::retained::ENTRY_COST);
+}
+
+/// T11: a rebasing replace admits nothing, not even a new call's first
+/// arrival; a read is never retained.
+#[test]
+fn a_rebase_admits_nothing_and_a_read_is_never_retained() {
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    let h = calls_history(0..2);
+    attach_proven(&mut wire, &l, &h, &[]);
+    let mut rewritten = calls_history(10..12);
+    rewritten.insert(0, json!({"role": "user", "content": "another start"}));
+    let churn = wire.churn;
+    wire.replace(&l, CWD, &mut rewritten.clone(), Some(&synaps_client::history::Hashed::of(&rewritten).proof()));
+    assert_eq!(wire.churn, churn, "a rebase admits nothing");
+    assert!(wire.output(&l, "c10").is_none());
+    // A long read result: its Open is the file's.
+    let reads = [calls(1, json!([call("r1", "read", read("/w/b"))])), results(2, json!([ok("r1", &long(1))]))];
+    let mut more = rewritten.clone();
+    more.extend(reads.iter().cloned());
+    wire.history(&l, CWD, &more[rewritten.len()..]);
+    assert!(wire.output(&l, "r1").is_none());
+}
+
+/// T6: a cancelled call's Live is the phrase alone, short enough for its
+/// row: seen, never blocking its History, which is retained as the
+/// model's copy. T7: a late job lands only on the version it was given.
+#[test]
+fn a_cancelled_calls_history_is_retained_and_late_jobs_land_on_nothing() {
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    wire.event(
+        &l,
+        CWD,
+        &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "c0", "result": "Cancelled by the user."})),
+        &at(1),
+        Some(3),
+    );
+    assert!(wire.output(&l, "c0").is_none(), "the phrase: its row holds it");
+    let partial = format!("{}\n\n[Cancelled by the user before the tool finished; the output above is partial.]", long(0));
+    let h = [bash_call("c0"), bash_result("c0", &partial)];
+    wire.history(&l, CWD, &h);
+    let o = wire.output(&l, "c0").expect("its History").clone();
+    assert_eq!(o.form, Form::History);
+    assert!(wire.lands(&l, "c0", o.source));
+    // Evicted (a full sub-budget of newer outputs): the old version lands
+    // on nothing, and nothing brings it back (T5).
+    let big = "x".repeat(synaps_client::retained::OUTPUT_PAYLOAD_MAX - synaps_client::retained::ENTRY_COST);
+    for i in 1..=8 {
+        let id = format!("n{i}");
+        wire.event(&l, CWD, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": big})), &at(2), Some(10 + i));
+    }
+    assert!(!wire.lands(&l, "c0", o.source));
+    let churn = wire.churn;
+    wire.history(&l, CWD, &h);
+    assert_eq!(wire.churn, churn, "an evicted output is never retried");
+    // A closed lineage's versions land on nothing.
+    let n1 = wire.output(&l, "n8").expect("kept").source;
+    wire.closed(&l.endpoint, &l.session);
+    assert!(!wire.lands(&l, "n8", n1));
+}
+
+/// §7's measurement (Shady's gate): four sessions, 64 outputs each at the
+/// live ceiling (262,144 B and its 55-byte marker), beside a 24 MiB file
+/// set; every session's history replaced five times with eight outputs
+/// pinned in tabs. Bytes stay inside the ledger and its sub-budget, and
+/// after the first pass the churn counters don't move: a resync of
+/// history this desk has consumed admits, copies and evicts nothing.
+#[test]
+fn four_sessions_at_the_ceiling_churn_nothing_after_the_first_pass() {
+    use synaps_client::history::Hashed;
+    use synaps_client::retained::OUTPUT_BYTES;
+    let ceiling = format!("{}\n\n[preview truncated — 262144 of 300000 bytes shown]", "y".repeat(262_144));
+    let mut wire = Wire::default();
+    // The file set: 24 MiB of row payloads of a fifth session.
+    let files = lineage("files", 99);
+    for _ in 0..24 {
+        assert!(wire.store.admit_shared(1 << 20));
+        wire.store.hold(vec!["f".repeat(1 << 20).into()], &files);
+    }
+    let sessions: Vec<(Lineage, Vec<Value>)> = (0..4u64)
+        .map(|s| {
+            let h: Vec<Value> = (0..64)
+                .flat_map(|i| {
+                    let id = format!("s{s}c{i}");
+                    [bash_call(&id), bash_result(&id, &format!("{i}{ceiling}"))]
+                })
+                .collect();
+            (lineage(&format!("s{s}"), s + 1), h)
+        })
+        .collect();
+    let a = |wire: &mut Wire, l: &Lineage, h: &[Value]| {
+        let mut snap = attached(h, &[]);
+        snap.hashed = Some(Hashed::of(h));
+        wire.attach(l, &mut snap);
+    };
+    for (l, h) in &sessions {
+        a(&mut wire, l, h);
+    }
+    let first = wire.churn;
+    eprintln!(
+        "MEASURE first pass: {first:?}, outputs {} B of {OUTPUT_BYTES}, ledger {} B, peak {} B",
+        wire.store.outputs(),
+        wire.store.used(),
+        wire.store.peak()
+    );
+    assert!(wire.store.outputs() <= OUTPUT_BYTES);
+    assert!(wire.store.used() <= FILE_SOURCE_BYTES);
+    assert!(first.admitted > 0);
+    // Eight pinned in tabs, then five replaces of every history.
+    let pinned: Vec<SourceId> = wire.outputs.values().flat_map(|e| e.values().map(|o| o.source)).take(8).collect();
+    for &id in &pinned {
+        wire.store.open(id, false);
+    }
+    for _ in 0..5 {
+        for (l, h) in &sessions {
+            wire.replace(l, CWD, &mut h.clone(), Some(&Hashed::of(h).proof()));
+        }
+    }
+    eprintln!("MEASURE after 5 replaces × 4 sessions: {:?}, peak {} B", wire.churn, wire.store.peak());
+    assert_eq!(wire.churn, first, "no admission, copy or eviction after the first pass");
+    assert!(wire.store.peak() <= FILE_SOURCE_BYTES);
+    for &id in &pinned {
+        assert!(wire.store.contains(id), "pinned outputs stay");
+    }
+}
+
+/// What one retained output costs beside its text, measured against
+/// `ENTRY_COST` (§7): its entry (twice, for a map's load), its ledger
+/// record (twice), its id at its cap, its label at its cap (O1b-3's), and
+/// the shared text's header.
+#[test]
+fn entry_cost_covers_the_real_entry() {
+    use synaps_client::retained::{CALL_ID_MAX, ENTRY_COST, LABEL_MAX};
+    let entry = 2 * std::mem::size_of::<(Arc<str>, Output)>();
+    let record = 2 * std::mem::size_of::<(SourceId, Source)>();
+    let arcs = 2 * 2 * std::mem::size_of::<usize>();
+    let layout = entry + record + CALL_ID_MAX + LABEL_MAX + arcs + std::mem::size_of::<Box<[Arc<str>]>>() + std::mem::size_of::<Arc<str>>();
+    eprintln!("MEASURE entry: {layout} B of {ENTRY_COST} (entry {entry}, record {record})");
+    assert!(layout <= ENTRY_COST, "{layout}");
 }
