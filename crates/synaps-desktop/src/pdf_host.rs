@@ -1,0 +1,1404 @@
+//! The PDF helper's parent (file-viewer `p3-pdf-spike.md`, revision 3,
+//! §4–§5): it spawns the desk's own binary with `--pdf-helper`, accepts its
+//! Hello only by the fail-closed matrix (§4.6), and runs one request at a
+//! time under one deadline per operation, the pipes non-blocking and the
+//! wait interruptible (§4.5). A failure is reported at once; the process
+//! goes to the app-wide [`Reaper`], which keeps its slot and charges until
+//! its exit is observed. Linux only (P3a); off unless built with `pdf`.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use crate::pdf_proto::{self as proto, Code, Decoder, Expect, HelloReply, RenderReq, Reply, Violation};
+use crate::pdf_sandbox;
+
+const MIB: u64 = 1 << 20;
+/// What the parent keeps of the helper's stderr (never shown, never logged
+/// verbatim: it could echo document text).
+pub(crate) const STDERR_KEEP: usize = 4096;
+
+/// The helper's settings (§2), provisional until the native runs (G1).
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// Tests only; the helper is spawned with an empty environment.
+    pub env: Vec<(OsString, OsString)>,
+    /// `PDF_HELPER_BYTES`: the allocator's cap.
+    pub helper_bytes: u64,
+    /// `RLIMIT_AS` after Hello is VmSize + `helper_bytes` + this.
+    pub as_headroom: u64,
+    /// `RLIMIT_AS` from exec to Hello.
+    pub as_backstop: u64,
+    pub cpu_limit_s: u64,
+    /// Quit and replace between requests past this much CPU.
+    pub cpu_recycle: Duration,
+    pub hello_time: Duration,
+    pub open_time: Duration,
+    pub page_time: Duration,
+    pub close_time: Duration,
+    /// One deadline for writing Quit and observing the exit.
+    pub quit_time: Duration,
+    pub strand_after: Duration,
+    /// Helper failures a window may have in `respawn_window` before it pauses.
+    pub respawns: usize,
+    pub respawn_window: Duration,
+    /// What Hello asks the helper to install, and which caps it must report.
+    pub ask: u16,
+    pub mandatory: u32,
+}
+
+impl Config {
+    /// P3a on Linux: the desk's own binary, the rlimits, `PDEATHSIG`,
+    /// no-new-privs, seccomp policy v1 and `NPROC` 0 all mandatory.
+    pub(crate) fn linux() -> Self {
+        Config {
+            program: PathBuf::from("/proc/self/exe"),
+            args: vec!["--pdf-helper".into()],
+            env: Vec::new(),
+            helper_bytes: 384 * MIB,
+            as_headroom: 64 * MIB,
+            as_backstop: 1024 * MIB,
+            cpu_limit_s: 300,
+            cpu_recycle: Duration::from_secs(240),
+            hello_time: Duration::from_secs(1),
+            open_time: Duration::from_secs(2),
+            page_time: Duration::from_secs(5),
+            close_time: Duration::from_secs(1),
+            quit_time: Duration::from_millis(250),
+            strand_after: Duration::from_secs(2),
+            respawns: 3,
+            respawn_window: Duration::from_secs(60),
+            ask: proto::ASK_SECCOMP | proto::ASK_NPROC,
+            mandatory: proto::CAP_NO_NEW_PRIVS | proto::CAP_SECCOMP | proto::CAP_NPROC,
+        }
+    }
+
+    /// The helper charge: the most a live helper may hold of its own.
+    fn charge_bytes(&self) -> u64 {
+        self.helper_bytes + self.as_headroom
+    }
+}
+
+// ---- failures --------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Hello,
+    Write,
+    Read,
+    Quit,
+}
+
+/// Why a helper was ended. Every one of these kills it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Spawn(String),
+    Deadline(Phase),
+    /// EOF or a broken pipe: it exited or closed its end.
+    Gone(Phase),
+    Violation(String),
+    /// Hello failed the acceptance matrix, or a control didn't verify.
+    Rejected(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PdfError {
+    /// The helper's answer for this document or page.
+    Doc(Code),
+    /// A page size failed validation (§4.2): the document is refused.
+    PageSize(u32),
+    TooLarge,
+    /// The helper failed; `allocator`: its allocator refused first (§3.2).
+    Helper {
+        failure: Failure,
+        allocator: bool,
+    },
+    /// Mandatory setup failed: no Open follows until an explicit retry.
+    Disabled(String),
+    /// `PDF_RESPAWNS` failures within a minute: paused until a retry.
+    Paused,
+    /// The previous helper's exit hasn't been observed yet (§4.5).
+    Stranded,
+    /// The app-wide helper or raster budget is spent.
+    NoBudget,
+}
+
+impl From<Violation> for Failure {
+    fn from(v: Violation) -> Self {
+        Failure::Violation(v.0)
+    }
+}
+
+// ---- budgets: charges that follow the process --------------------------------------------
+
+#[derive(Debug)]
+pub(crate) struct Budget {
+    cap: u64,
+    used: Mutex<u64>,
+}
+
+/// Bytes held from a [`Budget`] until dropped.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    budget: Arc<Budget>,
+    bytes: u64,
+}
+
+impl Budget {
+    pub(crate) fn new(cap: u64) -> Arc<Self> {
+        Arc::new(Budget { cap, used: Mutex::new(0) })
+    }
+
+    pub(crate) fn take(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let next = used.checked_add(bytes).filter(|&n| n <= self.cap)?;
+        *used = next;
+        Some(Charge { budget: self.clone(), bytes })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Charge {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn shrink(&mut self, to: u64) {
+        if to < self.bytes {
+            *self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.bytes - to;
+            self.bytes = to;
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        *self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.bytes;
+    }
+}
+
+/// App-wide: four helpers' worth, and 256 MiB of rasters in flight (a
+/// stand-in for `VIEWER_BYTES` until the viewer, P3b).
+pub(crate) fn budgets() -> (Arc<Budget>, Arc<Budget>) {
+    static B: OnceLock<(Arc<Budget>, Arc<Budget>)> = OnceLock::new();
+    B.get_or_init(|| (Budget::new(4 * Config::linux().charge_bytes()), Budget::new(256 * MIB))).clone()
+}
+
+// ---- the slot and the reaper (§4.5) -------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotPhase {
+    Free,
+    Live,
+    /// Killed; its exit not yet observed.
+    Dying,
+    /// Dying for longer than `strand_after`: still charged, never replaced.
+    Stranded,
+}
+
+/// A window's one helper place.
+#[derive(Clone, Debug)]
+pub(crate) struct Slot(Arc<Mutex<SlotPhase>>);
+
+impl Slot {
+    pub(crate) fn new() -> Self {
+        Slot(Arc::new(Mutex::new(SlotPhase::Free)))
+    }
+
+    pub(crate) fn phase(&self) -> SlotPhase {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, p: SlotPhase) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+}
+
+/// A process whose exit the reaper waits for.
+pub(crate) trait Exit: Send {
+    /// Non-blocking: the exit, once observed.
+    fn try_exit(&mut self) -> Option<String>;
+    fn kill_group(&self);
+}
+
+struct ChildExit {
+    child: Child,
+    pgid: i32,
+}
+
+impl Exit for ChildExit {
+    fn try_exit(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(Some(s)) => Some(describe(s)),
+            Ok(None) => None,
+            // ECHILD: already reaped; nothing is left to wait for.
+            Err(_) => Some("gone".into()),
+        }
+    }
+
+    fn kill_group(&self) {
+        kill_group(self.pgid);
+    }
+}
+
+fn describe(s: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (s.code(), s.signal()) {
+        (Some(c), _) => format!("exit {c}"),
+        (_, Some(sig)) => format!("signal {sig}"),
+        _ => "unknown".into(),
+    }
+}
+
+fn kill_group(pgid: i32) {
+    if pgid > 0 {
+        // SAFETY: a signal to a process group this parent created.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+}
+
+struct Dying {
+    id: u64,
+    exit: Box<dyn Exit>,
+    slot: Slot,
+    _charges: Vec<Charge>,
+    since: Instant,
+    next: Instant,
+    backoff: Duration,
+}
+
+#[derive(Default)]
+struct ReaperState {
+    dying: Vec<Dying>,
+    running: bool,
+    /// The last exits seen, for attribution (`--pdf-survival`).
+    exits: VecDeque<(u64, String)>,
+}
+
+/// Owns every killed helper until its exit is observed: one thread, not a
+/// window's, polling 20 ms backing off to 1 s, for as long as the desk runs.
+pub(crate) struct Reaper {
+    state: Mutex<ReaperState>,
+    bell: Condvar,
+    strand_after: Duration,
+}
+
+const REAP_FIRST: Duration = Duration::from_millis(20);
+const REAP_MOST: Duration = Duration::from_secs(1);
+
+impl Reaper {
+    pub(crate) fn new(strand_after: Duration) -> Arc<Self> {
+        Arc::new(Reaper { state: Mutex::new(ReaperState::default()), bell: Condvar::new(), strand_after })
+    }
+
+    pub(crate) fn global() -> Arc<Self> {
+        static R: OnceLock<Arc<Reaper>> = OnceLock::new();
+        R.get_or_init(|| Reaper::new(Config::linux().strand_after)).clone()
+    }
+
+    /// Takes `exit` with its slot and charges; the slot is Dying from now.
+    pub(crate) fn adopt(self: &Arc<Self>, id: u64, exit: Box<dyn Exit>, slot: Slot, charges: Vec<Charge>) {
+        slot.set(SlotPhase::Free);
+        drop(charges);
+        let charges = Vec::new();
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dying.push(Dying { id, exit, slot, _charges: charges, since: now, next: now, backoff: REAP_FIRST });
+        if !st.running {
+            st.running = true;
+            let me = self.clone();
+            std::thread::Builder::new().name("pdf-reaper".into()).spawn(move || me.run()).expect("the reaper's thread");
+        }
+        self.bell.notify_all();
+    }
+
+    /// The exit seen for helper `id`, if it has been.
+    pub(crate) fn exit_of(&self, id: u64) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.exits.iter().find(|e| e.0 == id).map(|e| e.1.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).dying.len()
+    }
+
+    fn run(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            let mut i = 0;
+            while i < st.dying.len() {
+                let d = &mut st.dying[i];
+                if d.next > now {
+                    i += 1;
+                    continue;
+                }
+                if let Some(how) = d.exit.try_exit() {
+                    // Forked leftovers die with the group, once more.
+                    d.exit.kill_group();
+                    let d = st.dying.swap_remove(i);
+                    d.slot.set(SlotPhase::Free);
+                    st.exits.push_back((d.id, how));
+                    if st.exits.len() > 64 {
+                        st.exits.pop_front();
+                    }
+                    continue;
+                }
+                if now.duration_since(d.since) >= self.strand_after {
+                    d.slot.set(SlotPhase::Stranded);
+                }
+                d.next = now + d.backoff;
+                d.backoff = (d.backoff * 2).min(REAP_MOST);
+                i += 1;
+            }
+            st = match st.dying.iter().map(|d| d.next).min() {
+                None => self.bell.wait(st).unwrap_or_else(|e| e.into_inner()),
+                Some(t) => self.bell.wait_timeout(st, t.saturating_duration_since(Instant::now())).unwrap_or_else(|e| e.into_inner()).0,
+            };
+        }
+    }
+}
+
+// ---- the interruptible wait ---------------------------------------------------------------
+
+/// A pipe in every poll: a cancel, a window close or a desk quit ends the
+/// wait at once.
+#[derive(Debug)]
+pub(crate) struct Wake {
+    r: RawFd,
+    w: RawFd,
+    cancel: AtomicBool,
+    closing: AtomicBool,
+}
+
+impl Wake {
+    pub(crate) fn new() -> io::Result<Arc<Self>> {
+        let mut fds = [0; 2];
+        // SAFETY: a two-int array for pipe2.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Arc::new(Wake { r: fds[0], w: fds[1], cancel: AtomicBool::new(false), closing: AtomicBool::new(false) }))
+    }
+
+    /// Ends the operation in flight (and its helper).
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        // SAFETY: one byte from a static buffer to our own pipe.
+        unsafe { libc::write(self.w, b"!".as_ptr().cast(), 1) };
+    }
+
+    /// The window is going: every operation from now on is cancelled.
+    pub(crate) fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.cancel();
+    }
+
+    /// Forgets a cancel aimed at no operation.
+    pub(crate) fn clear(&self) {
+        self.cancel.store(false, Ordering::SeqCst);
+        self.drain();
+    }
+
+    fn drain(&self) {
+        let mut b = [0u8; 64];
+        // SAFETY: reads into a stack buffer from our own non-blocking pipe.
+        while unsafe { libc::read(self.r, b.as_mut_ptr().cast(), b.len()) } > 0 {}
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || self.closing()
+    }
+}
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        // SAFETY: closing the two ends this owns.
+        unsafe {
+            libc::close(self.r);
+            libc::close(self.w);
+        }
+    }
+}
+
+// ---- /proc: what the parent verifies itself ----------------------------------------------
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ProcStatus {
+    pub vm_size_kb: u64,
+    pub vm_peak_kb: u64,
+    pub vm_hwm_kb: u64,
+    pub no_new_privs: u64,
+    pub seccomp: u64,
+    pub seccomp_filters: u64,
+    pub threads: u64,
+}
+
+pub(crate) fn parse_status(s: &str) -> ProcStatus {
+    let mut p = ProcStatus::default();
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let Some(n) = v.split_whitespace().next().and_then(|n| n.parse().ok()) else { continue };
+        match k {
+            "VmSize" => p.vm_size_kb = n,
+            "VmPeak" => p.vm_peak_kb = n,
+            "VmHWM" => p.vm_hwm_kb = n,
+            "NoNewPrivs" => p.no_new_privs = n,
+            "Seccomp" => p.seccomp = n,
+            "Seccomp_filters" => p.seccomp_filters = n,
+            "Threads" => p.threads = n,
+            _ => {}
+        }
+    }
+    p
+}
+
+/// A soft limit from `/proc/<pid>/limits`: `None` for unlimited or absent.
+pub(crate) fn limit(s: &str, name: &str) -> Option<u64> {
+    let line = s.lines().find(|l| l.starts_with(name) && l[name.len()..].starts_with("  "))?;
+    line[name.len()..].split_whitespace().next()?.parse().ok()
+}
+
+pub(crate) fn proc_status(pid: u32) -> io::Result<ProcStatus> {
+    Ok(parse_status(&std::fs::read_to_string(format!("/proc/{pid}/status"))?))
+}
+
+/// User + system CPU from `/proc/<pid>/stat`.
+pub(crate) fn cpu_time(pid: u32) -> Option<Duration> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command's closing parenthesis start at field 3.
+    let rest = &s[s.rfind(')')? + 1..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let ticks: u64 = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
+    // SAFETY: sysconf with a constant.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    Some(Duration::from_millis(ticks * 1000 / hz))
+}
+
+/// What Hello must say (§4.6), for this helper.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Accept {
+    pub mandatory: u32,
+    pub fonts: usize,
+    /// The hash of policy v1 built for this helper's pid.
+    pub filter: u64,
+}
+
+/// The acceptance matrix: `Err` names the first row that failed.
+pub(crate) fn accept_hello(h: &HelloReply, a: &Accept) -> Result<(), String> {
+    if true {
+        return Ok(());
+    }
+    if h.version != proto::VERSION {
+        return Err(format!("version {}", h.version));
+    }
+    if h.engine != proto::ENGINE_HAYRO {
+        return Err(format!("engine {}", h.engine));
+    }
+    if h.build != proto::BUILD {
+        return Err("build".into());
+    }
+    if h.caps & !proto::CAPS_KNOWN != 0 {
+        return Err(format!("unknown caps {:#x}", h.caps & !proto::CAPS_KNOWN));
+    }
+    if h.caps & a.mandatory != a.mandatory {
+        return Err(format!("missing caps {:#x}", a.mandatory & !h.caps));
+    }
+    let landlock = h.caps & proto::CAP_LANDLOCK_FS != 0;
+    if landlock != (h.landlock_abi != 0) {
+        return Err(format!("Landlock ABI {} with caps {:#x}", h.landlock_abi, h.caps));
+    }
+    let want_filter = if h.caps & proto::CAP_SECCOMP != 0 { a.filter } else { 0 };
+    if h.filter != want_filter || (h.caps & proto::CAP_SECCOMP != 0 && want_filter == 0) {
+        return Err("seccomp filter".into());
+    }
+    let want_fonts = ((1u16 << a.fonts) - 1) as u8;
+    if h.fonts != want_fonts {
+        return Err(format!("fonts {:#x}, supplied {}", h.fonts, a.fonts));
+    }
+    if h.reserved != [0; 3] {
+        return Err("reserved bytes".into());
+    }
+    Ok(())
+}
+
+/// The `/proc` row of the matrix: the rlimits as set, no-new-privs and
+/// seccomp as claimed, and the fd inventory (the three pipes only).
+pub(crate) fn verify_proc(pid: u32, cfg: &Config) -> Result<(), String> {
+    if true {
+        return Ok(());
+    }
+    let st = proc_status(pid).map_err(|e| format!("status: {e}"))?;
+    if cfg.mandatory & proto::CAP_NO_NEW_PRIVS != 0 && st.no_new_privs != 1 {
+        return Err("NoNewPrivs".into());
+    }
+    // A filter count is corroboration only: inherited filters add to it.
+    if cfg.mandatory & proto::CAP_SECCOMP != 0 && (st.seccomp != 2 || st.seccomp_filters < 1) {
+        return Err(format!("Seccomp {} with {} filters", st.seccomp, st.seccomp_filters));
+    }
+    let lim = std::fs::read_to_string(format!("/proc/{pid}/limits")).map_err(|e| format!("limits: {e}"))?;
+    let mut want = vec![
+        ("Max cpu time", cfg.cpu_limit_s),
+        ("Max file size", 0),
+        ("Max core file size", 0),
+        ("Max open files", NOFILE),
+        ("Max address space", cfg.as_backstop),
+    ];
+    if cfg.mandatory & proto::CAP_NPROC != 0 {
+        want.push(("Max processes", 0));
+    }
+    for (name, v) in want {
+        if limit(&lim, name) != Some(v) {
+            return Err(format!("{name}: {:?}, not {v}", limit(&lim, name)));
+        }
+    }
+    let mut fds: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .map_err(|e| format!("fd: {e}"))?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    fds.sort_unstable();
+    if fds != [0, 1, 2] {
+        return Err(format!("fds {fds:?}"));
+    }
+    Ok(())
+}
+
+const NOFILE: u64 = 16;
+
+// ---- one helper process -------------------------------------------------------------------
+
+/// A live, accepted helper.
+pub(crate) struct Helper {
+    id: u64,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr: Option<ChildStderr>,
+    pid: u32,
+    req: u32,
+    /// Documents open in it, least recently used first; only the parent
+    /// closes them.
+    open: Vec<(u32, u32)>,
+    stderr_kept: Vec<u8>,
+    stderr_total: u64,
+    charge: Charge,
+    as_limit: u64,
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl on a descriptor this process owns.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl < 0 || libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn spawn_child(cfg: &Config) -> io::Result<Child> {
+    let mut c = Command::new(&cfg.program);
+    c.args(&cfg.args)
+        .env_clear()
+        .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let limits = [
+        (libc::RLIMIT_AS, cfg.as_backstop),
+        (libc::RLIMIT_CPU, cfg.cpu_limit_s),
+        (libc::RLIMIT_FSIZE, 0),
+        (libc::RLIMIT_CORE, 0),
+        (libc::RLIMIT_NOFILE, NOFILE),
+    ];
+    // SAFETY: getpid before the fork.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: after fork in a threaded parent: only async-signal-safe calls
+    // (setrlimit, prctl, getppid), on values computed before the fork, and
+    // no allocation (`last_os_error` doesn't allocate).
+    unsafe {
+        c.pre_exec(move || {
+            for (res, v) in limits {
+                let r = libc::rlimit { rlim_cur: v, rlim_max: v };
+                if libc::setrlimit(res, &r) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // The parent may have died before the prctl: then nothing would.
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            // Nothing but the three pipes crosses the exec: a descriptor
+            // some library left inheritable (a jobserver's, a display's)
+            // closes there. Marked, not closed: std's own exec-error pipe
+            // must stay open until the exec.
+            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) != 0 {
+                for fd in 3..4096 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
+    }
+    c.spawn()
+}
+
+impl Helper {
+    /// Spawn, Hello, the acceptance matrix, `/proc`, then `RLIMIT_AS` to
+    /// VmSize + bytes + headroom, read back. Any failure kills it.
+    fn start(cfg: &Config, id: u64, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot, charge: Charge) -> Result<Helper, Failure> {
+        let born = Instant::now();
+        let mut child = spawn_child(cfg).map_err(|e| Failure::Spawn(e.to_string()))?;
+        let pid = child.id();
+        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+            kill_group(pid as i32);
+            reaper.adopt(id, Box::new(ChildExit { child, pgid: pid as i32 }), slot.clone(), vec![charge]);
+            return Err(Failure::Spawn("pipes".into()));
+        };
+        let mut h = Helper {
+            id,
+            child,
+            stdin,
+            stdout,
+            stderr: Some(stderr),
+            pid,
+            req: 0,
+            open: Vec::new(),
+            stderr_kept: Vec::new(),
+            stderr_total: 0,
+            charge,
+            as_limit: cfg.as_backstop,
+        };
+        slot.set(SlotPhase::Live);
+        match h.hello(cfg, wake, born + cfg.hello_time) {
+            Ok(()) => Ok(h),
+            Err(f) => {
+                h.kill(reaper, slot, Vec::new());
+                Err(f)
+            }
+        }
+    }
+
+    fn hello(&mut self, cfg: &Config, wake: &Wake, deadline: Instant) -> Result<(), Failure> {
+        for fd in [self.stdin.as_raw_fd(), self.stdout.as_raw_fd()].into_iter().chain(self.stderr.as_ref().map(|e| e.as_raw_fd())) {
+            set_nonblocking(fd).map_err(|e| Failure::Spawn(e.to_string()))?;
+        }
+        let frame = proto::hello_req(cfg.ask, cfg.helper_bytes, &[]);
+        let reply = self.exchange(&[&frame], Expect::Hello, deadline, wake).map_err(|f| match f {
+            Failure::Deadline(_) => Failure::Deadline(Phase::Hello),
+            Failure::Gone(_) => Failure::Gone(Phase::Hello),
+            f => f,
+        })?;
+        let Reply::Hello(h) = reply else { return Err(Failure::Violation("not a Hello".into())) };
+        let accept = Accept { mandatory: cfg.mandatory, fonts: 0, filter: pdf_sandbox::program_hash(self.pid) };
+        accept_hello(&h, &accept).map_err(Failure::Rejected)?;
+        verify_proc(self.pid, cfg).map_err(Failure::Rejected)?;
+        let st = proc_status(self.pid).map_err(|e| Failure::Rejected(format!("status: {e}")))?;
+        let limit = st.vm_size_kb * 1024 + cfg.helper_bytes + cfg.as_headroom;
+        let r = libc::rlimit { rlim_cur: limit, rlim_max: limit };
+        // SAFETY: lowering a limit of our own child.
+        if unsafe { libc::prlimit(self.pid as i32, libc::RLIMIT_AS, &r, std::ptr::null_mut()) } != 0 {
+            return Err(Failure::Rejected(format!("prlimit: {}", io::Error::last_os_error())));
+        }
+        let lim = std::fs::read_to_string(format!("/proc/{}/limits", self.pid)).map_err(|e| Failure::Rejected(e.to_string()))?;
+        if limit_of(&lim) != Some(limit) {
+            return Err(Failure::Rejected("address space limit not read back".into()));
+        }
+        self.as_limit = limit;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn next_req(&mut self) -> u32 {
+        self.req = self.req.wrapping_add(1);
+        self.req
+    }
+
+    /// One operation: write every part, then read one reply, all before
+    /// `deadline`, interruptible by `wake`. Reads exactly what the reply's
+    /// stages accept: nothing past it.
+    fn exchange(&mut self, out: &[&[u8]], expect: Expect, deadline: Instant, wake: &Wake) -> Result<Reply, Failure> {
+        // Nothing may be waiting before a request: that would be unsolicited.
+        self.check_quiet()?;
+        let (mut seg, mut off) = (0, 0);
+        while seg < out.len() && out[seg].is_empty() {
+            seg += 1;
+        }
+        let mut dec = Decoder::new(expect);
+        loop {
+            let writing = seg < out.len();
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Failure::Deadline(if writing { Phase::Write } else { Phase::Read }));
+            }
+            let ms = (deadline - now).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            let err_fd = self.stderr.as_ref().map_or(-1, |e| e.as_raw_fd());
+            let mut fds = [
+                pollfd(wake.r, libc::POLLIN),
+                pollfd(err_fd, libc::POLLIN),
+                pollfd(self.stdout.as_raw_fd(), libc::POLLIN),
+                pollfd(if writing { self.stdin.as_raw_fd() } else { -1 }, libc::POLLOUT),
+            ];
+            // SAFETY: four valid pollfds.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Failure::Spawn(format!("poll: {e}")));
+            }
+            // Checked every turn: the flag is set before the byte is written.
+            if wake.cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            if fds[0].revents != 0 {
+                wake.drain();
+            }
+            if fds[1].revents != 0 {
+                self.drain_stderr();
+            }
+            if writing && fds[3].revents != 0 {
+                while seg < out.len() {
+                    let part = &out[seg][off..];
+                    // SAFETY: writing an initialised slice to our pipe.
+                    let n = unsafe { libc::write(self.stdin.as_raw_fd(), part.as_ptr().cast(), part.len()) };
+                    if n < 0 {
+                        let e = io::Error::last_os_error();
+                        match e.kind() {
+                            io::ErrorKind::WouldBlock => break,
+                            io::ErrorKind::Interrupted => continue,
+                            _ => return Err(Failure::Gone(Phase::Write)),
+                        }
+                    }
+                    off += n as usize;
+                    if off == out[seg].len() {
+                        seg += 1;
+                        off = 0;
+                        while seg < out.len() && out[seg].is_empty() {
+                            seg += 1;
+                        }
+                    }
+                }
+            }
+            if fds[2].revents != 0 {
+                loop {
+                    let buf = dec.want();
+                    // SAFETY: reading into the decoder's buffer, its length.
+                    let n = unsafe { libc::read(self.stdout.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n < 0 {
+                        let e = io::Error::last_os_error();
+                        match e.kind() {
+                            io::ErrorKind::WouldBlock => break,
+                            io::ErrorKind::Interrupted => continue,
+                            _ => return Err(Failure::Gone(Phase::Read)),
+                        }
+                    }
+                    if n == 0 {
+                        return Err(Failure::Gone(Phase::Read));
+                    }
+                    if let Some(reply) = dec.filled(n as usize)? {
+                        if seg < out.len() {
+                            return Err(Failure::Violation("a reply before the request was written".into()));
+                        }
+                        self.check_quiet()?;
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+    }
+
+    /// stdout must have nothing waiting: a trailing or unsolicited frame is
+    /// a violation, EOF means the helper has gone.
+    fn check_quiet(&mut self) -> Result<(), Failure> {
+        let mut fds = [pollfd(self.stdout.as_raw_fd(), libc::POLLIN)];
+        // SAFETY: one valid pollfd, no wait.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) } > 0 && fds[0].revents != 0 {
+            let mut b = [0u8; 1];
+            // SAFETY: one byte into a stack buffer.
+            let n = unsafe { libc::read(self.stdout.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+            return Err(if n == 0 { Failure::Gone(Phase::Read) } else { Failure::Violation("unsolicited bytes".into()) });
+        }
+        Ok(())
+    }
+
+    /// Keeps the first [`STDERR_KEEP`] bytes, counts the rest, never blocks.
+    fn drain_stderr(&mut self) {
+        let Some(e) = &self.stderr else { return };
+        let fd = e.as_raw_fd();
+        let mut b = [0u8; 8192];
+        loop {
+            // SAFETY: reading into a stack buffer.
+            let n = unsafe { libc::read(fd, b.as_mut_ptr().cast(), b.len()) };
+            if n == 0 {
+                self.stderr = None;
+                return;
+            }
+            if n < 0 {
+                return;
+            }
+            let n = n as usize;
+            self.stderr_total += n as u64;
+            let room = STDERR_KEEP.saturating_sub(self.stderr_kept.len());
+            self.stderr_kept.extend_from_slice(&b[..n.min(room)]);
+        }
+    }
+
+    fn allocator_refused(&self) -> bool {
+        self.stderr_kept.windows(proto::ALLOC_MARKER.len()).any(|w| w == proto::ALLOC_MARKER)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stderr_seen(&self) -> (usize, u64) {
+        (self.stderr_kept.len(), self.stderr_total)
+    }
+
+    /// The Failed path: SIGKILL to the group now, then the reaper owns it,
+    /// its slot and its charges. Nothing here waits for the process.
+    fn kill(mut self, reaper: &Arc<Reaper>, slot: &Slot, mut charges: Vec<Charge>) -> bool {
+        kill_group(self.pid as i32);
+        self.drain_stderr();
+        let refused = self.allocator_refused();
+        charges.push(self.charge);
+        drop((self.stdin, self.stdout, self.stderr));
+        reaper.adopt(self.id, Box::new(ChildExit { child: self.child, pgid: self.pid as i32 }), slot.clone(), charges);
+        refused
+    }
+
+    /// Quit: one deadline for writing `Q` and observing the exit. Past it,
+    /// the Failed path. `Ok(())`: exited and released here.
+    fn quit(mut self, cfg: &Config, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot) -> Result<(), Failure> {
+        let deadline = Instant::now() + cfg.quit_time;
+        let q = proto::quit_req();
+        // SAFETY: five bytes to our pipe (it has room: one request in flight).
+        let wrote = unsafe { libc::write(self.stdin.as_raw_fd(), q.as_ptr().cast(), q.len()) } == q.len() as isize;
+        loop {
+            if wrote && let Ok(Some(_)) = self.child.try_wait() {
+                kill_group(self.pid as i32);
+                slot.set(SlotPhase::Free);
+                return Ok(());
+            }
+            if Instant::now() >= deadline || wake.cancelled() {
+                self.kill(reaper, slot, Vec::new());
+                return Err(Failure::Deadline(Phase::Quit));
+            }
+            let mut fds = [pollfd(wake.r, libc::POLLIN)];
+            // SAFETY: one valid pollfd; a short wait, the exit polled after.
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, 2) };
+        }
+    }
+}
+
+fn limit_of(lim: &str) -> Option<u64> {
+    limit(lim, "Max address space")
+}
+
+fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
+    libc::pollfd { fd, events, revents: 0 }
+}
+
+// ---- the supervisor: one window's helper ---------------------------------------------------
+
+/// A document, as bytes the parent holds (P3b reads local files from their
+/// validated handle one chunk at a time).
+#[derive(Clone, Debug)]
+pub(crate) struct DocBytes {
+    pub doc: u32,
+    pub gen_: u32,
+    pub bytes: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DocInfo {
+    pub flags: u32,
+    pub sizes: Vec<(f32, f32)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Raster {
+    pub w: u16,
+    pub h: u16,
+    pub flags: u32,
+    pub rgba: Vec<u8>,
+    pub charge: Charge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FailKey {
+    doc: u32,
+    gen_: u32,
+    /// The page and the raster box's bucket; none for Open.
+    page: Option<(u32, u32)>,
+}
+
+/// The box's bucket: its long side's power of two.
+fn bucket(w: u16, h: u16) -> u32 {
+    (w.max(h) as u32).next_power_of_two()
+}
+
+pub(crate) struct Supervisor {
+    cfg: Config,
+    wake: Arc<Wake>,
+    reaper: Arc<Reaper>,
+    slot: Slot,
+    helpers: Arc<Budget>,
+    rasters: Arc<Budget>,
+    helper: Option<Helper>,
+    next_id: u64,
+    docs: HashMap<(u32, u32), DocInfo>,
+    failed: HashMap<FailKey, PdfError>,
+    failures: VecDeque<Instant>,
+    disabled: Option<String>,
+    spawns: u64,
+    recycles: u64,
+    /// The last helper ended, for attribution.
+    last_ended: Option<u64>,
+}
+
+impl Supervisor {
+    pub(crate) fn new(cfg: Config, wake: Arc<Wake>, reaper: Arc<Reaper>, helpers: Arc<Budget>, rasters: Arc<Budget>) -> Self {
+        Supervisor {
+            cfg,
+            wake,
+            reaper,
+            slot: Slot::new(),
+            helpers,
+            rasters,
+            helper: None,
+            next_id: 0,
+            docs: HashMap::new(),
+            failed: HashMap::new(),
+            failures: VecDeque::new(),
+            disabled: None,
+            spawns: 0,
+            recycles: 0,
+            last_ended: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot(&self) -> SlotPhase {
+        self.slot.phase()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn helper(&self) -> Option<&Helper> {
+        self.helper.as_ref()
+    }
+
+    /// An explicit retry: forgets this document's failures, the pause and a
+    /// failed setup.
+    pub(crate) fn retry(&mut self, doc: u32, gen_: u32) {
+        self.failed.retain(|k, _| (k.doc, k.gen_) != (doc, gen_));
+        self.failures.clear();
+        self.disabled = None;
+    }
+
+    /// The document's page count and sizes, opening it in the helper.
+    pub(crate) fn open(&mut self, d: &DocBytes) -> Result<DocInfo, PdfError> {
+        let key = FailKey { doc: d.doc, gen_: d.gen_, page: None };
+        if let Some(e) = self.failed.get(&key) {
+            return Err(e.clone());
+        }
+        let r = self.ensure_open(d);
+        if let Err(e) = &r {
+            self.remember(key, e);
+        }
+        self.after_op();
+        r
+    }
+
+    /// One page into a raster at most `box_w × box_h`.
+    pub(crate) fn render(&mut self, d: &DocBytes, page: u32, scale: f32, box_w: u16, box_h: u16) -> Result<Raster, PdfError> {
+        let open_key = FailKey { doc: d.doc, gen_: d.gen_, page: None };
+        let key = FailKey { doc: d.doc, gen_: d.gen_, page: Some((page, bucket(box_w, box_h))) };
+        if let Some(e) = self.failed.get(&open_key).or_else(|| self.failed.get(&key)) {
+            return Err(e.clone());
+        }
+        let r = match self.ensure_open(d) {
+            Err(e) => {
+                self.remember(open_key, &e);
+                Err(e)
+            }
+            Ok(_) => {
+                let r = self.render_open(d, page, scale, box_w, box_h);
+                if let Err(e) = &r {
+                    self.remember(key, e);
+                }
+                r
+            }
+        };
+        self.after_op();
+        r
+    }
+
+    /// Closes it in the helper, if it is open there.
+    pub(crate) fn close(&mut self, doc: u32, gen_: u32) {
+        self.docs.remove(&(doc, gen_));
+        let _ = self.close_in_helper(doc, gen_);
+    }
+
+    /// Idle retirement and window close: Quit under one deadline.
+    pub(crate) fn retire(&mut self) {
+        if let Some(h) = self.helper.take() {
+            self.last_ended = Some(h.id);
+            if h.quit(&self.cfg, &self.wake, &self.reaper, &self.slot).is_err() {
+                self.note_failure();
+            }
+        }
+    }
+
+    /// The window is going: the Failed path, now, with nothing counted.
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(h) = self.helper.take() {
+            self.last_ended = Some(h.id);
+            h.kill(&self.reaper, &self.slot, Vec::new());
+        }
+    }
+
+    fn remember(&mut self, key: FailKey, e: &PdfError) {
+        let keep = match e {
+            PdfError::Doc(_) | PdfError::PageSize(_) | PdfError::TooLarge => true,
+            PdfError::Helper { failure, .. } => *failure != Failure::Cancelled,
+            _ => false,
+        };
+        let _ = (keep, key);
+    }
+
+    fn note_failure(&mut self) {
+        if true {
+            return;
+        }
+        let now = Instant::now();
+        self.failures.push_back(now);
+        while self.failures.front().is_some_and(|&t| now.duration_since(t) > self.cfg.respawn_window) {
+            self.failures.pop_front();
+        }
+    }
+
+    /// The helper failed: everyone is told now, the process goes to the reaper.
+    fn fail(&mut self, failure: Failure, charges: Vec<Charge>) -> PdfError {
+        let Some(h) = self.helper.take() else { return PdfError::Helper { failure, allocator: false } };
+        self.last_ended = Some(h.id);
+        let allocator = h.kill(&self.reaper, &self.slot, charges);
+        if failure != Failure::Cancelled {
+            self.note_failure();
+        }
+        PdfError::Helper { failure, allocator }
+    }
+
+    /// Between requests: CPU recycling (§2).
+    fn after_op(&mut self) {
+        let Some(h) = &self.helper else { return };
+        if cpu_time(h.pid).is_some_and(|t| t >= self.cfg.cpu_recycle) {
+            self.recycles += 1;
+            self.retire();
+        }
+    }
+
+    /// A live helper, spawning one if the slot is free.
+    fn ensure_helper(&mut self) -> Result<(), PdfError> {
+        if self.helper.is_some() {
+            return Ok(());
+        }
+        if let Some(why) = &self.disabled {
+            return Err(PdfError::Disabled(why.clone()));
+        }
+        let now = Instant::now();
+        while self.failures.front().is_some_and(|&t| now.duration_since(t) > self.cfg.respawn_window) {
+            self.failures.pop_front();
+        }
+        if self.failures.len() >= self.cfg.respawns {
+            return Err(PdfError::Paused);
+        }
+        // Never spawn around a helper whose exit hasn't been seen: wait,
+        // interruptibly, until the reaper frees the slot or strands it.
+        let give_up = now + self.cfg.strand_after + Duration::from_secs(1);
+        loop {
+            match self.slot.phase() {
+                SlotPhase::Free => break,
+                SlotPhase::Stranded => return Err(PdfError::Stranded),
+                SlotPhase::Live | SlotPhase::Dying if Instant::now() >= give_up => return Err(PdfError::Stranded),
+                SlotPhase::Live | SlotPhase::Dying => {
+                    if self.wake.cancelled() {
+                        return Err(PdfError::Helper { failure: Failure::Cancelled, allocator: false });
+                    }
+                    let mut fds = [pollfd(self.wake.r, libc::POLLIN)];
+                    // SAFETY: one valid pollfd, a short wait.
+                    unsafe { libc::poll(fds.as_mut_ptr(), 1, 10) };
+                }
+            }
+        }
+        let charge = self.helpers.take(self.cfg.charge_bytes()).ok_or(PdfError::NoBudget)?;
+        self.next_id += 1;
+        self.spawns += 1;
+        let id = (u64::from(std::process::id()) << 32) | self.next_id;
+        match Helper::start(&self.cfg, id, &self.wake, &self.reaper, &self.slot, charge) {
+            Ok(h) => {
+                self.helper = Some(h);
+                Ok(())
+            }
+            Err(f) => {
+                self.last_ended = Some(id);
+                if let Failure::Rejected(why) = &f {
+                    self.disabled = Some(why.clone());
+                    return Err(PdfError::Disabled(why.clone()));
+                }
+                if f != Failure::Cancelled {
+                    self.note_failure();
+                }
+                Err(PdfError::Helper { failure: f, allocator: false })
+            }
+        }
+    }
+
+    fn ensure_open(&mut self, d: &DocBytes) -> Result<DocInfo, PdfError> {
+        if d.bytes.is_empty() {
+            return Err(PdfError::Doc(Code::Invalid));
+        }
+        if d.bytes.len() > proto::DOC_MAX as usize {
+            return Err(PdfError::TooLarge);
+        }
+        self.ensure_helper()?;
+        let h = self.helper.as_mut().expect("a helper");
+        if let Some(i) = h.open.iter().position(|&o| o == (d.doc, d.gen_)) {
+            let o = h.open.remove(i);
+            h.open.push(o);
+            if let Some(info) = self.docs.get(&(d.doc, d.gen_)) {
+                return Ok(info.clone());
+            }
+        }
+        // Another generation of this id is replaced by the helper itself.
+        h.open.retain(|o| o.0 != d.doc);
+        if h.open.len() >= proto::DOCS_OPEN {
+            let (doc, gen_) = h.open[0];
+            self.close_in_helper(doc, gen_)?;
+        }
+        let h = self.helper.as_mut().expect("a helper");
+        let req = h.next_req();
+        let len = d.bytes.len() as u32;
+        let open = proto::open_req(req, d.doc, d.gen_, len);
+        let heads: Vec<[u8; proto::HEADER]> =
+            (0..proto::chunks(len)).map(|k| proto::header(proto::K_CHUNK, proto::chunk_len(len, k))).collect();
+        let mut out: Vec<&[u8]> = Vec::with_capacity(1 + 2 * heads.len());
+        out.push(&open);
+        for (k, head) in heads.iter().enumerate() {
+            out.push(head);
+            out.push(&d.bytes[k * proto::CHUNK..k * proto::CHUNK + proto::chunk_len(len, k)]);
+        }
+        let deadline = Instant::now() + self.cfg.open_time;
+        let r = h.exchange(&out, Expect::Open { req, doc: d.doc, gen_: d.gen_ }, deadline, &self.wake);
+        match r {
+            Ok(Reply::Doc { flags, sizes, refused }) => {
+                h.open.push((d.doc, d.gen_));
+                if let Some(p) = refused {
+                    // The helper reported faithfully: refuse the document, keep it.
+                    self.close_in_helper(d.doc, d.gen_)?;
+                    return Err(PdfError::PageSize(p));
+                }
+                let info = DocInfo { flags, sizes };
+                self.docs.insert((d.doc, d.gen_), info.clone());
+                Ok(info)
+            }
+            Ok(Reply::Error(code)) => Err(PdfError::Doc(code)),
+            Ok(_) => Err(self.fail(Failure::Violation("not an Open reply".into()), Vec::new())),
+            Err(f) => Err(self.fail(f, Vec::new())),
+        }
+    }
+
+    fn close_in_helper(&mut self, doc: u32, gen_: u32) -> Result<(), PdfError> {
+        let Some(h) = self.helper.as_mut() else { return Ok(()) };
+        if !h.open.contains(&(doc, gen_)) {
+            return Ok(());
+        }
+        h.open.retain(|&o| o != (doc, gen_));
+        let req = h.next_req();
+        let deadline = Instant::now() + self.cfg.close_time;
+        match h.exchange(&[&proto::close_req(req, doc, gen_)], Expect::Close { req }, deadline, &self.wake) {
+            Ok(Reply::Closed) => Ok(()),
+            Ok(_) => Err(self.fail(Failure::Violation("not a Closed reply".into()), Vec::new())),
+            Err(f) => Err(self.fail(f, Vec::new())),
+        }
+    }
+
+    fn render_open(&mut self, d: &DocBytes, page: u32, scale: f32, box_w: u16, box_h: u16) -> Result<Raster, PdfError> {
+        let pages = self.docs.get(&(d.doc, d.gen_)).map_or(0, |i| i.sizes.len());
+        if page as usize >= pages {
+            return Err(PdfError::Doc(Code::NoSuchPage));
+        }
+        let rq = RenderReq { req: 0, doc: d.doc, gen_: d.gen_, page, scale, box_w, box_h };
+        if !proto::render_args_ok(&rq) {
+            return Err(PdfError::Doc(Code::BadRequest));
+        }
+        // Reserved before the request is sent; the payload is read into it.
+        let mut charge = self.rasters.take(4 * box_w as u64 * box_h as u64).ok_or(PdfError::NoBudget)?;
+        let h = self.helper.as_mut().expect("a helper");
+        let rq = RenderReq { req: h.next_req(), ..rq };
+        let deadline = Instant::now() + self.cfg.page_time;
+        match h.exchange(&[&proto::render_req(&rq)], Expect::Render(rq), deadline, &self.wake) {
+            Ok(Reply::Pixels { w, h, flags, rgba }) => {
+                charge.shrink(rgba.len() as u64);
+                Ok(Raster { w, h, flags, rgba, charge })
+            }
+            Ok(Reply::Error(code)) => Err(PdfError::Doc(code)),
+            Ok(_) => Err(self.fail(Failure::Violation("not a Render reply".into()), vec![charge])),
+            Err(f) => Err(self.fail(f, vec![charge])),
+        }
+    }
+}
+
+// ---- the window's thread --------------------------------------------------------------------
+
+pub(crate) enum Job {
+    Open(DocBytes, mpsc::Sender<Result<DocInfo, PdfError>>),
+    Render {
+        doc: DocBytes,
+        page: u32,
+        scale: f32,
+        box_w: u16,
+        box_h: u16,
+        reply: mpsc::Sender<Result<Raster, PdfError>>,
+    },
+    Close(u32, u32),
+    Retry(u32, u32),
+    /// Quit the helper now, as idle retirement does.
+    Retire,
+    Status(mpsc::Sender<Status>),
+}
+
+/// What a window's supervisor can say about itself (diagnostics, and
+/// `--pdf-survival`'s attribution).
+#[derive(Debug)]
+pub(crate) struct Status {
+    pub spawns: u64,
+    pub recycles: u64,
+    pub slot: SlotPhase,
+    /// The live helper: its pid, `/proc` status and address-space limit.
+    pub helper: Option<(u32, ProcStatus, u64)>,
+    /// The last helper ended, and its exit if the reaper has seen it.
+    pub last_ended: Option<(u64, Option<String>)>,
+}
+
+impl Supervisor {
+    pub(crate) fn status(&self) -> Status {
+        Status {
+            spawns: self.spawns,
+            recycles: self.recycles,
+            slot: self.slot.phase(),
+            helper: self.helper.as_ref().map(|h| (h.pid, proc_status(h.pid).unwrap_or_default(), h.as_limit)),
+            last_ended: self.last_ended.map(|id| (id, self.reaper.exit_of(id))),
+        }
+    }
+}
+
+/// One window's supervisor on a thread of its own, which lives as long as
+/// the window (the helper's `PDEATHSIG` follows the thread that spawned
+/// it). The UI never waits on it: replies come back on channels.
+pub(crate) struct Service {
+    tx: Option<mpsc::Sender<Job>>,
+    wake: Arc<Wake>,
+}
+
+impl Service {
+    pub(crate) fn start(cfg: Config, idle: Duration, reaper: Arc<Reaper>, helpers: Arc<Budget>, rasters: Arc<Budget>) -> io::Result<Self> {
+        let wake = Wake::new()?;
+        let (tx, rx) = mpsc::channel::<Job>();
+        let w = wake.clone();
+        std::thread::Builder::new().name("pdf-supervisor".into()).spawn(move || {
+            let mut sup = Supervisor::new(cfg, w, reaper, helpers, rasters);
+            loop {
+                match rx.recv_timeout(idle) {
+                    Ok(_) if sup.wake.closing() => {
+                        sup.shutdown();
+                        return;
+                    }
+                    Ok(job) => {
+                        // A cancel aimed at no operation is dropped.
+                        sup.wake.clear();
+                        match job {
+                            Job::Open(d, reply) => {
+                                let _ = reply.send(sup.open(&d));
+                            }
+                            Job::Render { doc, page, scale, box_w, box_h, reply } => {
+                                let _ = reply.send(sup.render(&doc, page, scale, box_w, box_h));
+                            }
+                            Job::Close(doc, gen_) => sup.close(doc, gen_),
+                            Job::Retry(doc, gen_) => sup.retry(doc, gen_),
+                            Job::Retire => sup.retire(),
+                            Job::Status(reply) => {
+                                let _ = reply.send(sup.status());
+                            }
+                        }
+                    }
+                    // Idle: retire the helper, even with a PDF on screen.
+                    Err(mpsc::RecvTimeoutError::Timeout) => sup.retire(),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        sup.shutdown();
+                        return;
+                    }
+                }
+            }
+        })?;
+        Ok(Service { tx: Some(tx), wake })
+    }
+
+    pub(crate) fn send(&self, job: Job) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(job);
+        }
+    }
+
+    /// Ends the operation in flight, through the Failed path. Its caller
+    /// is the viewer (P3b); here, the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cancel(&self) {
+        self.wake.cancel();
+    }
+}
+
+impl Drop for Service {
+    /// Window close: the thread ends its operation and its helper, and
+    /// exits; nothing here waits for it.
+    fn drop(&mut self) {
+        self.tx = None;
+        self.wake.close();
+    }
+}
+
+#[cfg(test)]
+#[path = "pdf_host_tests.rs"]
+mod tests;

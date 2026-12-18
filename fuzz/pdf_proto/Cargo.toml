@@ -1,0 +1,25 @@
+[package]
+name = "synaps-pdf-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# Its own workspace: not built with the desk's.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "reply"
+path = "fuzz_targets/reply.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

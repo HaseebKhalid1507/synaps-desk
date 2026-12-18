@@ -35,6 +35,11 @@ stills = ["dep:gpui-pre-platform"]
 # trace is the process's, so these tests run one at a time:
 # `cargo test -p synaps-desktop --features measure -- measure_tests:: --test-threads=1`.
 measure = []
+# The PDF helper and its parent (file-viewer p3-pdf-spike.md, P3a): the
+# desk re-executed with `--pdf-helper`, hayro inside it (D2), and
+# `--pdf-survival`. Off by default: no hayro in the shipped desk until every
+# applicable gate (G1–G7) passes. Linux only for now (`pdf_*`, cfg'd).
+pdf = ["dep:hayro"]
 
 [dependencies]
 synaps-client.workspace = true
@@ -92,6 +97,10 @@ similar = { version = "2.7", features = ["unicode"] }
 # marks, or inside an emoji's sequence. Already in the tree (similar's
 # `unicode`, above), the same version.
 unicode-segmentation = "1.13"
+# The PDF engine (D2), in the helper only (`src/pdf_helper.rs`), with the
+# `pdf` feature: pure Rust (Apache-2.0 OR MIT). Its default features embed
+# the standard fonts (Foxit's, BSD-3) and the CJK CMaps; `NOTICE` lists them.
+hayro = { version = "=0.10.0", optional = true }
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the

@@ -136,6 +136,62 @@ jobs:
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
 
+  # The PDF helper and its parent (`--features pdf`, file-viewer
+  # p3-pdf-spike.md P3a): off by default, so no other lane builds it.
+  # Its clippy and tests (the real helper's code re-executed from the test
+  # binary, locked down; a scripted misbehaving helper; the lockdown
+  # probes), then G1 on Linux: the release desk, re-executed as its own
+  # helper under the shipped limits, through the hostile set and a few
+  # ordinary documents (scripts/pdf-survival.py, its table in the summary).
+  pdf:
+    name: PDF helper (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pdf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: Clippy (the desktop with the PDF helper, -D warnings)
+        run: cargo clippy -p synaps-desktop --all-targets --locked --features pdf -- -D warnings
+      # Run even when clippy failed: a lint never hides a test result.
+      - name: The PDF helper's tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p synaps-desktop --locked --features pdf -- pdf_ 2>&1 | tee pdf-tests.log
+          # A filter that matched nothing would pass: some ran, none failed.
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' pdf-tests.log
+      - name: Build release (with the PDF helper)
+        run: cargo build --release --locked -p synaps-desktop --features pdf
+      - name: PDF survival (G1 on Linux, the re-executed desk)
+        run: python3 scripts/pdf-survival.py target/release/synaps-desktop --out=pdf-survival.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-survival
+          path: pdf-survival.jsonl
+          if-no-files-found: ignore
+      # The release desk with the helper, for runs elsewhere (the full
+      # corpus on a test machine).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synaps-desktop-pdf-Linux
+          path: target/release/synaps-desktop
+          retention-days: 7
+          if-no-files-found: error
+
   # Text drawn with this platform's real text system and its fallback
   # fonts (`--features stills` links the real platform; no GPU is used):
   # Noto CJK, Noto Color Emoji and DejaVu Sans (the fallback that draws
@@ -269,7 +325,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, real-text, release, macos]
+    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, pdf, real-text, release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

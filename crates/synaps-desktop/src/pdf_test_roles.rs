@@ -1,0 +1,365 @@
+//! Test roles for the PDF helper's tests: the test binary re-executed as
+//! the real helper (`pdf_helper`'s code), as a misbehaving helper (the
+//! protocol witnesses, p3-pdf-spike.md §4.5) or as a lockdown probe
+//! (§5.1). The role is chosen by an `.init_array` entry, before libtest's
+//! `main`, so nothing has written to stdout when the role starts.
+//!
+//! Also the PDFs the tests use, built here (no files in the tree).
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::pdf_host::Config;
+use crate::pdf_proto::{self as proto, HelloReply};
+
+pub(crate) const ROLE: &str = "SYNAPS_PDF_TEST_ROLE";
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static ENTRY: extern "C" fn() = entry;
+
+extern "C" fn entry() {
+    let Some(role) = std::env::var_os(ROLE) else { return };
+    let role = role.to_string_lossy().into_owned();
+    let code = if role == "helper" {
+        crate::pdf_helper::main()
+    } else if let Some(c) = role.strip_prefix("fake:") {
+        fake(c)
+    } else if let Some(m) = role.strip_prefix("probe:") {
+        probe(m)
+    } else {
+        99
+    };
+    std::process::exit(code);
+}
+
+/// The helper's settings for a role: this test binary, the role in its
+/// environment, shorter deadlines. The fakes install nothing, so nothing
+/// is mandatory for them unless a test says so.
+pub(crate) fn config(role: &str) -> Config {
+    let mut c = Config::linux();
+    c.program = crate::test_exe::this_binary();
+    c.args = Vec::new();
+    c.env = vec![(ROLE.into(), role.into())];
+    // The test binary is far larger than the desk's: its own backstop.
+    c.as_backstop = 16 << 30;
+    c.hello_time = Duration::from_secs(5);
+    c.open_time = Duration::from_millis(1500);
+    c.page_time = Duration::from_millis(1500);
+    c.close_time = Duration::from_millis(1500);
+    c.strand_after = Duration::from_millis(300);
+    if role != "helper" {
+        c.ask = 0;
+        c.mandatory = 0;
+    }
+    c
+}
+
+/// Runs a role directly (no parent protocol): its stdout.
+pub(crate) fn run_role(role: &str, args: &[&str]) -> String {
+    let out = Command::new(crate::test_exe::this_binary()).args(args).env_clear().env(ROLE, role).output().expect("the role ran");
+    assert!(out.status.success(), "{role}: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("utf-8")
+}
+
+// ---- PDFs -------------------------------------------------------------------------------
+
+/// A PDF of `objs` (numbered from 1, the catalog first) with a correct xref.
+pub(crate) fn build(objs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+pub(crate) fn stream(data: &[u8], extra: &str) -> Vec<u8> {
+    let mut s = format!("<< /Length {} {extra} >>\nstream\n", data.len()).into_bytes();
+    s.extend_from_slice(data);
+    s.extend_from_slice(b"\nendstream");
+    s
+}
+
+/// Pages of the given sizes, each with a blue square and a line of text.
+pub(crate) fn pages(sizes: &[(f32, f32)]) -> Vec<u8> {
+    let n = sizes.len();
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + i)).collect();
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes(),
+        stream(b"0 0 1 rg 20 20 100 100 re f BT /F1 24 Tf 30 150 Td (Hello) Tj ET", ""),
+    ];
+    for (w, h) in sizes {
+        objs.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents 3 0 R \
+                 /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
+            )
+            .into_bytes(),
+        );
+    }
+    build(&objs)
+}
+
+pub(crate) fn letter() -> Vec<u8> {
+    pages(&[(612.0, 792.0), (792.0, 612.0), (300.0, 300.0)])
+}
+
+/// Form XObjects nine deep, ten calls each: 10^9 fills (the spike's
+/// `hang-render-xobject-laughs`). Opens at once, never finishes a page.
+pub(crate) fn laughs() -> Vec<u8> {
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream(b"/X0 Do", ""),
+    ];
+    for lv in 0..9 {
+        let calls = ["/X Do"; 10].join(" ");
+        objs.push(stream(
+            calls.as_bytes(),
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /X {} 0 R >> >>", 6 + lv),
+        ));
+    }
+    objs.push(stream(b"0 0 1 rg 72 72 100 100 re f", "/Type /XObject /Subtype /Form /BBox [0 0 612 792]"));
+    build(&objs)
+}
+
+/// One page, non-embedded Japanese text (Adobe-Japan1): no font is passed
+/// in P3a, so the page warns.
+pub(crate) fn japanese() -> Vec<u8> {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /KozMinPr6N-Regular /Encoding /UniJIS-UTF16-H \
+                /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /KozMinPr6N-Regular \
+                /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> \
+                /FontDescriptor << /Type /FontDescriptor /FontName /KozMinPr6N-Regular /Flags 4 \
+                /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >> >>] >>";
+    build(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} >> >> /Contents 4 0 R >>")
+            .into_bytes(),
+        stream(b"BT /F1 36 Tf 72 700 Td <65E5672C8A9E> Tj ET", ""),
+    ])
+}
+
+// ---- the misbehaving helper -----------------------------------------------------------------
+
+fn rd(r: &mut File) -> Option<(u8, Vec<u8>)> {
+    let mut h = [0u8; 5];
+    r.read_exact(&mut h).ok()?;
+    let mut p = vec![0; proto::u32_at(&h, 0) as usize];
+    r.read_exact(&mut p).ok()?;
+    Some((h[4], p))
+}
+
+fn wr(w: &mut File, b: &[u8]) {
+    if w.write_all(b).is_err() {
+        std::process::exit(4);
+    }
+}
+
+fn sleep() -> ! {
+    std::thread::sleep(Duration::from_secs(60));
+    std::process::exit(0)
+}
+
+/// A scripted helper: a Hello (wrong in the `h_` cases), then the case's
+/// behaviour. Doc replies are one 612 × 792 page; Pixels 2 × 2.
+fn fake(case: &str) -> i32 {
+    // SAFETY: the parent's pipes, for the life of the process.
+    let mut r = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
+    let mut w = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
+    let (r, w) = (&mut *r, &mut *w);
+    if rd(r).is_none() {
+        return 2;
+    }
+    if case == "no_hello" {
+        sleep();
+    }
+    let pid = std::process::id();
+    let mut h = HelloReply { version: 1, engine: 1, landlock_abi: 0, caps: 0, fonts: 0, reserved: [0; 3], build: proto::BUILD, filter: 0 };
+    match case {
+        "h_version" => h.version = 2,
+        "h_engine" => h.engine = 2,
+        "h_build" => h.build ^= 1,
+        "h_unknown_cap" => h.caps = 1 << 6,
+        "h_landlock_abi" => h.landlock_abi = 3,
+        "h_landlock_cap" => h.caps = proto::CAP_LANDLOCK_FS,
+        "h_filter" => {
+            h.caps = proto::CAP_SECCOMP;
+            h.filter = crate::pdf_sandbox::program_hash(pid) ^ 1;
+        }
+        "h_filter_unclaimed" => h.filter = crate::pdf_sandbox::program_hash(pid),
+        "h_fonts" => h.fonts = 1,
+        "h_reserved" => h.reserved = [0, 1, 0],
+        "h_claims_seccomp" => {
+            h.caps = proto::CAP_SECCOMP | proto::CAP_NO_NEW_PRIVS;
+            h.filter = crate::pdf_sandbox::program_hash(pid);
+        }
+        _ => {}
+    }
+    wr(w, &proto::hello_reply(&h));
+    if case.starts_with("h_") {
+        // Any request after a refused Hello is the parent's bug: say so by
+        // exiting 42 (the reaper records it).
+        return if rd(r).is_some() { 42 } else { 0 };
+    }
+    match case {
+        "exit_after_hello" => return 0,
+        "stop_reading" => sleep(),
+        _ => {}
+    }
+    loop {
+        let Some((k, p)) = rd(r) else { return 0 };
+        if case == "stderr_flood" {
+            let block = [b'x'; 64 << 10];
+            for _ in 0..256 {
+                // SAFETY: a stack buffer to stderr, blocking.
+                unsafe { libc::write(2, block.as_ptr().cast(), block.len()) };
+            }
+        }
+        match k {
+            proto::K_QUIT => {
+                if case == "ignore_quit" {
+                    sleep();
+                }
+                return 0;
+            }
+            proto::K_OPEN => {
+                let (req, doc, gen_, len) = (proto::u32_at(&p, 0), proto::u32_at(&p, 4), proto::u32_at(&p, 8), proto::u32_at(&p, 12));
+                let mut got = 0;
+                while got < len as usize {
+                    let Some((_, c)) = rd(r) else { return 3 };
+                    got += c.len();
+                }
+                if case == "grandchild" || case == "setsid" {
+                    // SAFETY: fork in a single-threaded process; the child
+                    // only sleeps and exits.
+                    let child = unsafe { libc::fork() };
+                    if child == 0 {
+                        if case == "setsid" {
+                            // SAFETY: plain syscall.
+                            unsafe { libc::setsid() };
+                        }
+                        // SAFETY: plain syscalls.
+                        unsafe {
+                            libc::sleep(60);
+                            libc::_exit(0)
+                        };
+                    }
+                    let line = format!("grandchild {child}\n");
+                    // SAFETY: a buffer of its length to stderr.
+                    unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
+                }
+                let ok = proto::doc_reply(req, doc, gen_, 0, &[(612.0, 792.0)]);
+                match case {
+                    "never_reply" => sleep(),
+                    "unknown_kind" => wr(w, &proto::header(b'z', 0)),
+                    "len_4gib" => {
+                        wr(w, &[0xff, 0xff, 0xff, 0xff, proto::K_DOC]);
+                        sleep();
+                    }
+                    "stale_req" => wr(w, &proto::doc_reply(req.wrapping_sub(1), doc, gen_, 0, &[(612.0, 792.0)])),
+                    "doc_zero_pages" => wr(w, &proto::doc_reply(req, doc, gen_, 0, &[])),
+                    "nan_size" => wr(w, &proto::doc_reply(req, doc, gen_, 0, &[(f32::NAN, 792.0)])),
+                    "extra_doc" => wr(w, &[ok.clone(), ok].concat()),
+                    _ => wr(w, &ok),
+                }
+            }
+            proto::K_RENDER => {
+                let rq = proto::parse_request(k, &p).ok();
+                let Some(proto::Request::Render(rq)) = rq else { return 3 };
+                let (pw, ph) = match case {
+                    "pixels_zero_wide" => (0, 2),
+                    "pixels_wide" => (rq.box_w + 1, 2),
+                    _ => (2, 2),
+                };
+                let mut f = proto::pixels_head(&rq, pw, ph, 0);
+                let body = vec![255u8; 4 * pw as usize * ph as usize];
+                if case == "pixels_short" {
+                    f.extend_from_slice(&body[..body.len() / 2]);
+                    wr(w, &f);
+                    sleep();
+                }
+                f.extend_from_slice(&body);
+                wr(w, &f);
+            }
+            proto::K_CLOSE => wr(w, &proto::closed_reply(proto::u32_at(&p, 0))),
+            _ => return 3,
+        }
+    }
+}
+
+// ---- the lockdown probe ----------------------------------------------------------------------
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn outcome(ok: bool) -> String {
+    if ok {
+        return "ok".into();
+    }
+    match errno() {
+        libc::EPERM => "EPERM".into(),
+        libc::EAGAIN => "EAGAIN".into(),
+        e => format!("errno {e}"),
+    }
+}
+
+/// `full`: the helper's own lockdown (NPROC 0, then seccomp); `nproc`:
+/// NPROC 0 alone. Then what the process can still do, one line each.
+fn probe(mode: &str) -> i32 {
+    let nproc = crate::pdf_sandbox::nproc_zero();
+    let sec = mode == "full" && crate::pdf_sandbox::seccomp();
+    println!("setup nproc={} seccomp={}", nproc as u8, sec as u8);
+    // SAFETY (the block): probing syscalls with valid or deliberately
+    // impossible arguments; a forked child exits at once.
+    unsafe {
+        let s = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        println!("socket_inet {}", outcome(s >= 0));
+        let pid = libc::fork();
+        if pid == 0 {
+            libc::_exit(0);
+        }
+        if pid > 0 {
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        println!("fork {}", outcome(pid > 0));
+        if mode != "full" {
+            return 0;
+        }
+        println!("socket_unix {}", outcome(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) >= 0));
+        let mut sv = [0; 2];
+        println!("socketpair {}", outcome(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) == 0));
+        println!("clone3 {}", outcome(libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0usize) >= 0));
+        // A path that doesn't exist: ENOENT unfiltered, EPERM filtered.
+        let none = c"/nonexistent/synaps-pdf-probe";
+        println!("execve {}", outcome(libc::syscall(libc::SYS_execve, none.as_ptr(), std::ptr::null::<u8>(), std::ptr::null::<u8>()) >= 0));
+        println!("truncate {}", outcome(libc::truncate(none.as_ptr(), 0) == 0));
+        println!("kill_parent {}", outcome(libc::kill(libc::getppid(), 0) == 0));
+        println!("kill_group {}", outcome(libc::kill(0, 0) == 0));
+        println!("kill_self {}", outcome(libc::kill(libc::getpid(), 0) == 0));
+        println!("ptrace {}", outcome(libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) == 0));
+        println!("io_uring {}", outcome(libc::syscall(libc::SYS_io_uring_setup, 1u32, std::ptr::null::<u8>()) >= 0));
+        println!("unshare {}", outcome(libc::unshare(libc::CLONE_NEWUSER) == 0));
+        // No Landlock until P3c: files can still be read.
+        let f = libc::open(c"/proc/self/status".as_ptr(), libc::O_RDONLY);
+        println!("read_file {}", outcome(f >= 0));
+    }
+    0
+}
