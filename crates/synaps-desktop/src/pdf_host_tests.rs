@@ -1001,15 +1001,28 @@ fn a_document_goes_over_in_chunks_in_order() {
 }
 
 /// A helper that dies after its allocator refused says so on stderr; the
-/// parent attributes the death to it, and to nothing else.
+/// parent attributes the death to it, and to nothing else. Which label
+/// the stop gets is the clock's: EOF, or on a loaded machine the Open
+/// deadline, checked before the read that would see EOF (R199-01). The
+/// attribution doesn't depend on it; either way the answer is bounded
+/// and the helper is reaped.
 #[test]
 fn an_allocator_refusal_is_told_from_another_death() {
     for (case, allocator) in [("fake:alloc_marker", true), ("fake:abort", false)] {
-        let mut s = sup(case);
+        let cfg = config(case);
+        let bound = cfg.hello_time + cfg.open_time + Duration::from_secs(1);
+        let mut s = sup_with(cfg);
+        let t = Instant::now();
         match s.open(&doc(1, vec![1])) {
-            Err(PdfError::Helper { failure: Failure::Gone(Phase::Read), allocator: a }) => assert_eq!(a, allocator, "{case}"),
+            Err(PdfError::Helper { failure: Failure::Gone(Phase::Read) | Failure::Deadline(Phase::Read), allocator: a }) => {
+                assert_eq!(a, allocator, "{case}")
+            }
             other => panic!("{case}: {other:?}"),
         }
+        assert!(t.elapsed() < bound, "{case}: {:?}", t.elapsed());
+        let id = s.last_ended.unwrap();
+        wait_for("the reaper", Duration::from_secs(10), || s.slot() == SlotPhase::Free);
+        assert!(s.reaper.exit_of(id).is_some(), "{case}: its exit seen");
     }
 }
 
@@ -1457,12 +1470,15 @@ fn a_wait_sleeps_and_a_signal_only_restarts_it() {
 }
 
 /// Admission under an inherited seccomp filter that denies `close_range`:
-/// `Seccomp 2` with two filters is a helper's (the count corroborates, it
-/// isn't exact), and the fallback marks every inherited descriptor
-/// close-on-exec, so the helper still has only its three pipes.
+/// `Seccomp 2` with more than one filter is a helper's (admission needs at
+/// least one: the count corroborates, it isn't exact), and the fallback
+/// marks every inherited descriptor close-on-exec, so the helper still
+/// has only its three pipes.
 #[test]
 fn a_helper_with_an_inherited_filter_and_no_close_range_is_accepted() {
     std::thread::spawn(|| {
+        // Whatever filters the test runs under already (a container's).
+        let ambient = parse_status(&std::fs::read_to_string("/proc/thread-self/status").unwrap()).seccomp_filters;
         // SAFETY: an inheritable descriptor, closed below.
         let leak = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
         assert!(leak > 2);
@@ -1491,7 +1507,7 @@ fn a_helper_with_an_inherited_filter_and_no_close_range_is_accepted() {
         unsafe { libc::close(leak) };
         assert!(r.is_ok(), "{r:?}");
         let st = st.unwrap();
-        assert_eq!((st.seccomp, st.seccomp_filters), (2, 2), "the inherited filter and its own");
+        assert_eq!((st.seccomp, st.seccomp_filters), (2, ambient + 2), "the inherited filter and its own");
     })
     .join()
     .unwrap();
