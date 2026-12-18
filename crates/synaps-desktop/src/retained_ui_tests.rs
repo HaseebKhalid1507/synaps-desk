@@ -40,6 +40,10 @@ fn history(rounds: std::ops::Range<usize>) -> Vec<Value> {
     rounds.flat_map(round).collect()
 }
 
+/// A first fold's frontier: its oldest result kept (§4 rule 2), every
+/// one of these fitting: the first round's, message 2.
+const OLDEST: Pos = Pos { msg: 2, block: 0 };
+
 /// An attach snapshot of `sid`'s conversation `conv` holding `messages`,
 /// from daemon life `pid`, with what the client's reader hashed of it.
 fn attached(seq: u64, sid: &str, conv: &str, messages: &[Value], pid: u32) -> Event {
@@ -117,13 +121,13 @@ fn the_index_takes_the_readers_proof_through_every_hook(cx: &mut TestAppContext)
     let (seq, sid) = attachment(cx, &view);
     let h0 = history(0..3);
     let n0 = h0.len();
-    let (hash0, end0) = (messages_hash(&h0), Pos::end(&h0));
+    let (hash0, frontier0) = (messages_hash(&h0), OLDEST);
 
     // A first attach of the conversation: a first fold, proven.
     let event = attached(seq, &sid, "conv-1", &h0, 7);
     assert_eq!(apply(cx, &view, vec![event]), 0, "attach: nothing hashed on the UI thread");
     let first = index(cx, &view, &sid);
-    assert_eq!((first.folded(), first.digest(), first.frontier()), (n0, Some(hash0), end0));
+    assert_eq!((first.folded(), first.digest(), first.frontier()), (n0, Some(hash0), frontier0));
     let held = view.read_with(cx, |v, _| v.model.lives[v.panes.cur.live].transcript.history_len());
     assert_eq!(held, n0, "the transcript took it (its rows hold its text now)");
 
@@ -146,7 +150,7 @@ fn the_index_takes_the_readers_proof_through_every_hook(cx: &mut TestAppContext)
     let hash1 = messages_hash(&h1);
     assert_eq!(apply(cx, &view, vec![event]), 0, "extension: nothing hashed on the UI thread");
     let ext = index(cx, &view, &sid);
-    assert_eq!((ext.folded(), ext.digest(), ext.frontier()), (h1.len(), Some(hash1), end0), "an extension keeps its frontier");
+    assert_eq!((ext.folded(), ext.digest(), ext.frontier()), (h1.len(), Some(hash1), frontier0), "an extension keeps its frontier");
 
     // An append onto it, proven by its prefix's hash.
     let more = history(5..6);
@@ -156,7 +160,7 @@ fn the_index_takes_the_readers_proof_through_every_hook(cx: &mut TestAppContext)
     let hash2 = messages_hash(&h2);
     assert_eq!(apply(cx, &view, vec![event]), 0, "append: nothing hashed on the UI thread");
     let app = index(cx, &view, &sid);
-    assert_eq!((app.folded(), app.digest(), app.frontier()), (h2.len(), Some(hash2), end0));
+    assert_eq!((app.folded(), app.digest(), app.frontier()), (h2.len(), Some(hash2), frontier0));
 
     // A rewritten prefix (its first prompt changed), as long and longer:
     // a rebase, its frontier at its end. Nothing in it is new.
@@ -188,7 +192,7 @@ fn a_missing_or_mismatched_handoff_rebases_the_next_replace(cx: &mut TestAppCont
     wrong.as_mut().unwrap().onto ^= 1;
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Append { base_len: h0.len(), messages: more.clone() }, wrong)]);
     let ix = index(cx, &view, &sid);
-    assert_eq!((ix.folded(), ix.digest(), ix.frontier()), (h1.len(), None, Pos::end(&h0)));
+    assert_eq!((ix.folded(), ix.digest(), ix.frontier()), (h1.len(), None, OLDEST));
     // Its next replace, of the very history it holds: rebased.
     apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h1.clone() }, whole(&h1))]);
     let ix = index(cx, &view, &sid);
@@ -228,6 +232,72 @@ fn another_conversation_starts_a_fresh_index_and_closes_the_old(cx: &mut TestApp
     let new = view.read_with(cx, |v, _| v.model.open_files.lineage(&sid).unwrap().retained_id());
     assert_ne!(new, old);
     let ix = index(cx, &view, &sid);
-    assert_eq!((ix.folded(), ix.digest(), ix.frontier()), (h1.len(), Some(messages_hash(&h1)), Pos::end(&h1)));
+    assert_eq!((ix.folded(), ix.digest(), ix.frontier()), (h1.len(), Some(messages_hash(&h1)), OLDEST));
     view.read_with(cx, |v, _| assert!(v.model.open_files.wire.retained.index(old).is_none(), "the old lineage's index closed"));
+}
+
+/// The window's retained outputs' churn: admitted, refused, evicted.
+fn churn(cx: &mut TestAppContext, view: &Entity<AppView>) -> (u64, u64, u64) {
+    view.read_with(cx, |v, _| {
+        let c = v.model.open_files.wire.churn;
+        (c.admitted, c.refused, c.evicted)
+    })
+}
+
+fn outputs(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, usize) {
+    view.read_with(cx, |v, _| (v.model.open_files.wire.outputs.values().map(|e| e.len()).sum(), v.model.open_files.wire.store.outputs()))
+}
+
+/// Shady r4's gate 2, its capture half, through the real hooks: the
+/// attach captures its results once; a consumed history (an unchanged
+/// resync in an open turn, a same-life reconnect) admits, copies and
+/// evicts nothing; an extension and an append capture only what's new;
+/// a rewrite admits nothing, not even its new call; a live final is
+/// captured as Live. Nothing hashed on the UI thread.
+#[gpui_kit::test]
+fn the_hooks_capture_each_result_once(cx: &mut TestAppContext) {
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let (seq, sid) = attachment(cx, &view);
+    // What the demo's own attach captured: counted from here.
+    let (a0, r0, e0) = churn(cx, &view);
+    let since = |c: (u64, u64, u64)| (c.0 - a0, c.1 - r0, c.2 - e0);
+    let h0 = history(0..3);
+    assert_eq!(apply(cx, &view, vec![attached(seq, &sid, "conv-1", &h0, 7)]), 0);
+    let first = churn(cx, &view);
+    assert_eq!(since(first), (3, 0, 0), "each eligible result once");
+    let held = outputs(cx, &view);
+    turn(cx, w, &view);
+    assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h0.clone() }, whole(&h0))]), 0);
+    assert_eq!(apply(cx, &view, vec![attached(seq, &sid, "conv-1", &h0, 7)]), 0);
+    assert_eq!((churn(cx, &view), outputs(cx, &view)), (first, held), "a consumed history changes nothing");
+    let h1 = history(0..5);
+    assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h1.clone() }, whole(&h1))]), 0);
+    assert_eq!(since(churn(cx, &view)), (5, 0, 0), "the extension's two");
+    let more = history(5..6);
+    let event = update(seq, &sid, HistoryUpdate::Append { base_len: h1.len(), messages: more.clone() }, appended(&h1, &more));
+    assert_eq!(apply(cx, &view, vec![event]), 0);
+    assert_eq!(since(churn(cx, &view)), (6, 0, 0), "the append's one");
+    let mut h3 = h1.clone();
+    h3.extend(more);
+    h3[0] = json!({"role": "user", "content": "a different first prompt"});
+    h3.extend(history(6..7));
+    assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h3.clone() }, whole(&h3))]), 0);
+    assert_eq!(since(churn(cx, &view)), (6, 0, 0), "a rewrite admits nothing");
+    // A live final, through the session's events.
+    let id = "toolu_live";
+    heard(
+        cx,
+        w,
+        &view,
+        vec![
+            llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": id, "input": {"command": "x"}})),
+            llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "live line\n".repeat(800)})),
+        ],
+    );
+    assert_eq!(since(churn(cx, &view)), (7, 0, 0), "the live final");
+    let form = view.read_with(cx, |v, _| {
+        let l = v.model.open_files.lineage(&sid).unwrap();
+        v.model.open_files.wire.output(&l, id).map(|o| o.form)
+    });
+    assert_eq!(form, Some(synaps_client::retained::receipts::Form::Live));
 }
