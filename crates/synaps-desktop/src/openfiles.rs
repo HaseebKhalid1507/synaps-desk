@@ -376,6 +376,13 @@ impl OpenFiles {
                     look.version = self.wire.text_version(&file.lineage, key);
                     look.versions = usize::from(look.version.is_some());
                 }
+                // A call's retained output (`retained-output.md` §9): its
+                // entry's copy, by its call, while it's kept; else none,
+                // and its tab says why.
+                Target::Output(key) => {
+                    look.version = self.wire.output_version(&file.lineage, key);
+                    look.versions = usize::from(look.version.is_some());
+                }
             }
         } else if now == Now::Replaced {
             look.version = self.held.get(&tab).and_then(|h| h.version.clone());

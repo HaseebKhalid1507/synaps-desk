@@ -2257,6 +2257,41 @@ impl AppView {
         v_flex().w_full().child(line).child(self.plain_text(id, row, p, m, cx)).into_any_element()
     }
 
+    /// A landed call's cut well's Open retained output
+    /// (`retained-output.md` §8): beside what the well leaves out, in the
+    /// well's own face, the action's colour; its row's session attached and
+    /// its own (a worker view's outputs are O2's). A click opens its tab
+    /// ([`AppView::open_output`]), Ctrl/Cmd or a middle click its own tab.
+    fn output_open(&self, id: u64, row: &RowCache, p: &Palette, m: &Metrics, cx: &Context<Self>) -> Option<AnyElement> {
+        row.retained.as_ref()?;
+        let live = &self.model.lives[self.panes.cur.live];
+        if live.active.is_none() || live.watch.focus_key().is_some() {
+            return None;
+        }
+        let open = div()
+            .id(("retained-open", id))
+            .debug_selector(move || format!("retained-open {id}"))
+            .flex_none()
+            .pt(px(2.))
+            .font_family(fonts::SANS)
+            .text_px(m.meta)
+            .text_color(p.you)
+            .cursor_pointer()
+            .child("Open retained output")
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let own = crate::tabstrip::click_place(ev, cx) == crate::tabs::Place::New;
+                this.open_output(id, own, cx);
+            }))
+            .on_aux_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.is_middle_click() {
+                    cx.stop_propagation();
+                    this.open_output(id, true, cx);
+                }
+            }));
+        Some(open.into_any_element())
+    }
+
     /// Row `id`'s text drawn as plain text (its Markdown's while pending or
     /// refused, a row of the plain rows mode, thinking), find's matches
     /// lit: whole, or its head ([`crate::plain`]) and a line saying what's
@@ -3243,7 +3278,8 @@ impl AppView {
                     .into_any_element()
             } else {
                 let failed = matches!(st, Some(ToolStatus::Failed | ToolStatus::Denied));
-                well(row, failed, id, &streamed, p, m, self.find_well(id, item, p, m)).into_any_element()
+                let open = self.output_open(id, row, p, m, cx);
+                well(row, failed, id, &streamed, p, m, self.find_well(id, item, p, m), open).into_any_element()
             }
         });
         let body = body.map(|b| revealed(b, reveal, sink).debug_selector(move || format!("reveal {id}")));
@@ -3611,6 +3647,7 @@ pub(crate) fn revealed(body: AnyElement, shown: Option<f32>, sink: std::rc::Rc<s
 /// dropped event need not have been its output.
 pub(crate) const GAP_WORDS: &str = "output after this point may be missing (connection lagged)";
 
+#[allow(clippy::too_many_arguments)]
 fn well(
     row: &RowCache,
     failed: bool,
@@ -3619,6 +3656,7 @@ fn well(
     p: &Palette,
     m: &Metrics,
     mut find: crate::find_view::WellMarks<'_>,
+    mut open: Option<AnyElement>,
 ) -> Div {
     let g = crate::cards::Geo::of(m);
     let inset = (10. * m.r).round();
@@ -3637,7 +3675,16 @@ fn well(
     let pad = (6. * m.r).round();
     let more_el = |t: SharedString| div().px(px(inset)).pt(px(2.)).font_family(fonts::SANS).text_px(m.meta).text_color(p.dim_o).child(t);
     let more = |n: usize| more_el(format!("{n} more lines").into());
-    let left_out = |c: &crate::plain::Cut| more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}"));
+    // What's left out, and beside it a landed call's Open retained output
+    // (`retained-output.md` §8).
+    let mut left_out = |c: &crate::plain::Cut| {
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_start()
+            .child(more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}")))
+            .children(open.take())
+    };
     // A lag's gap: the line under the output the well holds, until its
     // result (a read's numbered lines too: its output, if they streamed;
     // Shady #198 R198-03). Never under a diff: a preview is the call's

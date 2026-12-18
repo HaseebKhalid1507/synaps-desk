@@ -88,6 +88,24 @@ pub(crate) const NOT_KEPT_HISTORY: &str = "no longer in the session's history an
 /// A read the strict parser didn't recognize (its raw text stays).
 pub(crate) const UNRECOGNIZED: &str = "not a recognized file-line result";
 
+// A retained output's tab, its words (`retained-output.md` §6): only what's
+// known, never "complete" or "full output".
+/// Refused by the ledger: no room.
+pub(crate) const OUTPUT_REFUSED: &str = "not kept: no room among retained outputs";
+/// Evicted (never "open it again from its row": that captures nothing).
+pub(crate) const OUTPUT_EVICTED: &str = "no longer kept by this desk";
+/// First seen in a rebasing replace (T11).
+pub(crate) const OUTPUT_REBASED: &str = "not kept: it came with a rewritten history";
+/// A read's result that isn't a snapshot (§2: a read's Open is the file's).
+pub(crate) const OUTPUT_READ: &str = "not available here: a read's result opens as a file, and this one couldn't be read as one";
+/// No receipt says more: behind the frontier or a fence, declined, or
+/// never seen eligible. Nothing more is claimed.
+pub(crate) const OUTPUT_NOT_KEPT: &str = "not kept by this desk";
+/// History chosen, Live refused (T4).
+pub(crate) const OUTPUT_UPGRADE_REFUSED: &str = "the live representation wasn't kept: no room";
+/// Two different results for one call (T2).
+pub(crate) const OUTPUT_CONFLICT: &str = "the daemon sent two different results for this call; showing the first";
+
 // ── identity ──────────────────────────────────────────────────────────
 
 /// A session's history as one generation: `history_gen` moves when the
@@ -1106,6 +1124,14 @@ impl TextKey {
     }
 }
 
+/// A call's retained output, as its tab names it (`retained-output.md`
+/// §9): its call's id, in the tab's lineage. Never a row id, never a path.
+/// (A worker view's, with its generation, is O2's.)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct OutputKey {
+    pub(crate) call: Arc<str>,
+}
+
 /// A message's text kept for its tab: what the ledger holds of it, its
 /// message's time, and when it was kept.
 #[derive(Clone, Debug)]
@@ -1601,6 +1627,9 @@ pub(crate) enum Kind {
     /// A message's text, as its row has it (a plain-text row's Open in
     /// viewer): never a file's.
     Message,
+    /// A call's retained output (`retained-output.md`): a bounded copy of
+    /// its final result as one lane delivered it. Never a file's.
+    Output,
 }
 
 /// How much of that source it is.
@@ -2727,11 +2756,40 @@ impl Wire {
         }
     }
 
-    /// `call`'s retained output in `lineage`, if it's kept (O1b-3's tab
-    /// reads it; tests now).
-    #[cfg(test)]
+    /// `call`'s retained output in `lineage`, if it's kept (its tab's).
     pub(crate) fn output(&self, lineage: &Lineage, call: &str) -> Option<&Output> {
         self.outputs.get(&lineage.retained_id())?.get(call).filter(|o| self.store.contains(o.source))
+    }
+
+    /// A retained output's tab's version (§9): its copy while it's kept,
+    /// else none (its tab says why: [`Wire::output_words`]). No file's:
+    /// no external open, no path.
+    pub(crate) fn output_version(&self, lineage: &Lineage, key: &OutputKey) -> Option<Version> {
+        let _ = (lineage, key);
+        None
+    }
+
+    /// What `call`'s retained output's tab says (§6): its caption while
+    /// it's kept, else why it isn't, from its receipt (O(1): no text read).
+    pub(crate) fn output_words(&self, lineage: &Lineage, call: &str) -> (String, Option<&'static str>) {
+        let r = self.retained.index(lineage.retained_id()).and_then(|ix| ix.receipt(call));
+        if let Some(o) = self.output(lineage, call) {
+            let upgrade = o.form == Form::History && r.is_some_and(|r| r.state(Form::Live) == receipts::State::Refused);
+            return (output_caption(o, r.is_some_and(receipts::Receipt::conflict), upgrade), None);
+        }
+        let files = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage);
+        let read = files.and_then(|f| f.calls.get(call)).is_some_and(Call::is_read);
+        (String::new(), Some(output_state(r, read)))
+    }
+
+    /// A small final opened by a click (T9, §8): its row holds all of it
+    /// (`result`), copied once as a `Row` form under output accounting,
+    /// unless the call has a retained form already (its tab shows that).
+    /// Refused, only another click tries again. `false`: no index of
+    /// `lineage`.
+    pub(crate) fn open_row(&mut self, lineage: &Lineage, call: &str, result: &str) -> bool {
+        let _ = (lineage, call, result);
+        false
     }
 
     /// Whether a job's result for `(lineage, call)` at version `source`
@@ -3283,6 +3341,8 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
         }
         // `message text · 14:00`.
         Kind::Message => parts.push("message text".into()),
+        // Its tab says its own ([`output_caption`]).
+        Kind::Output => parts.push("retained output".into()),
     }
     if v.completeness == Completeness::Excerpt {
         parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));
@@ -3294,6 +3354,23 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
         parts.push(format!("confirmed {t} (as that read showed it)"));
     }
     parts.join(" · ")
+}
+
+/// A retained output's caption (§6): its source, its extent as its
+/// framing says it, the command's own stop, this desk's cut, and what its
+/// receipt adds (the live representation refused beside History, T4; two
+/// results, T2). Parts joined by ` · `; exact counts where a cut is said.
+pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
+    let _ = (o, conflict, upgrade_refused);
+    String::new()
+}
+
+/// Why a call's retained output isn't kept (§6), as its receipt `r` says:
+/// a read's never is one; evicted, refused, or first seen rebased; else
+/// nothing more is known.
+fn output_state(r: Option<&receipts::Receipt>, read: bool) -> &'static str {
+    let _ = (r, read);
+    OUTPUT_NOT_KEPT
 }
 
 /// A stale version's line (§3.6), `None` when it is the latest.

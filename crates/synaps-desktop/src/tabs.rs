@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use synaps_client::protocol::SessionMeta;
 use synaps_client::transcript::docs::DocKey;
 
-use crate::wirefiles::{Lineage, PathKey, TextKey};
+use crate::wirefiles::{Lineage, OutputKey, PathKey, TextKey};
 
 /// Tabs Ctrl+Shift+T can bring back (closed ones, newest last).
 pub const CLOSED_MAX: usize = 10;
@@ -167,14 +167,16 @@ pub enum FileMode {
 }
 
 /// What a file tab is of (DESIGN §6): a path of its lineage's index, a
-/// document its history carried (P2b), or a message's text (a plain-text
-/// row too long to draw whole, [`crate::plain`]). A document or a text is
+/// document its history carried (P2b), a message's text (a plain-text
+/// row too long to draw whole, [`crate::plain`]), or a call's retained
+/// output (`retained-output.md` §9). A document, a text or an output is
 /// never matched to a path: its title is a name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Path(PathKey),
     Doc(DocKey),
     Text(TextKey),
+    Output(OutputKey),
 }
 
 /// What a file tab shows (DESIGN §6): a path of a session's history, or a
@@ -216,7 +218,7 @@ impl FileTab {
     pub fn path(&self) -> Option<&PathKey> {
         match &self.target {
             Target::Path(k) => Some(k),
-            Target::Doc(_) | Target::Text(_) => None,
+            Target::Doc(_) | Target::Text(_) | Target::Output(_) => None,
         }
     }
 
@@ -224,7 +226,7 @@ impl FileTab {
     pub fn doc(&self) -> Option<DocKey> {
         match self.target {
             Target::Doc(k) => Some(k),
-            Target::Path(_) | Target::Text(_) => None,
+            Target::Path(_) | Target::Text(_) | Target::Output(_) => None,
         }
     }
 }
@@ -243,6 +245,7 @@ impl std::fmt::Debug for FileTab {
             Target::Path(k) => write!(f, "FileTab({} {} {:?} own={})", self.lineage.session, k.as_str(), self.mode, self.own),
             Target::Doc(k) => write!(f, "FileTab({} doc {}#{} {:?} own={})", self.lineage.session, k.message, k.block, self.mode, self.own),
             Target::Text(k) => write!(f, "FileTab({} text {}:{} {:?} own={})", self.lineage.session, k.row, k.len, self.mode, self.own),
+            Target::Output(k) => write!(f, "FileTab({} output {} {:?} own={})", self.lineage.session, k.call, self.mode, self.own),
         }
     }
 }
