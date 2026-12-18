@@ -289,6 +289,15 @@ fn fake(case: &str) -> i32 {
                             libc::_exit(0)
                         };
                     }
+                    if case == "setsid" {
+                        // Reported once it has left: a group kill that
+                        // lands before its setsid would reach it.
+                        let until = std::time::Instant::now() + Duration::from_secs(5);
+                        // SAFETY: plain syscall on our own child.
+                        while unsafe { libc::getsid(child) } != child && std::time::Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                     let line = format!("grandchild {child}\n");
                     // SAFETY: a buffer of its length to stderr.
                     unsafe { libc::write(2, line.as_ptr().cast(), line.len()) };
