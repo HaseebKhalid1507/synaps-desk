@@ -686,12 +686,11 @@ impl SourceStore {
     }
 
     /// A release's sweep (`p3b-source.md` §5): every source nothing holds
-    /// any more (no row, no tab, not opened, not pinned) goes, then the
-    /// orphans are trimmed.
+    /// any more (no row, never opened, so no tab, and not pinned) goes,
+    /// then the orphans are trimmed.
     #[cfg_attr(not(test), allow(dead_code))] // P3b-1b slice 2 calls it
     pub(crate) fn sweep(&mut self) {
-        let free: Vec<SourceId> =
-            self.sources.iter().filter(|(_, s)| !s.rows && s.tabs == 0 && !s.opened && !s.pinned()).map(|(id, _)| *id).collect();
+        let free: Vec<SourceId> = self.sources.iter().filter(|(_, s)| !s.rows && !s.opened && !s.pinned()).map(|(id, _)| *id).collect();
         for id in free {
             self.evict(id);
         }

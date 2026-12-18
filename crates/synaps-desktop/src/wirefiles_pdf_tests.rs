@@ -60,11 +60,15 @@ fn watch(l: &Lend) -> Weak<String> {
 fn a_pdf_is_admitted_by_its_capacity_and_held_as_that_allocation() {
     let l = lineage("s1");
     let mut s = SourceStore::with_caps(100_000, 50_000, 1000);
+    // A fold's text admitted and not yet held: its reservation stays its.
+    assert_eq!(s.admit(10, Prov::ReadResult), Admission::Keep);
     let base64 = src(100, 3000);
     let (at, cap) = (base64.as_ptr(), base64.capacity());
     let id = s.admit_pdf(base64, &l).expect("room");
     // Its capacity, not its length, and its entry's cost.
-    assert_eq!((s.used(), s.pdfs()), (cap + PDF_ENTRY_COST, cap + PDF_ENTRY_COST));
+    assert_eq!((s.used(), s.pdfs()), (10 + cap + PDF_ENTRY_COST, cap + PDF_ENTRY_COST));
+    s.settle();
+    assert_eq!(s.used(), cap + PDF_ENTRY_COST);
     sums(&s);
     // Lent, it's that allocation: nothing was copied.
     let lend = s.lend_pdf(id).expect("kept");
@@ -277,6 +281,31 @@ fn the_last_release_alone_sweeps_and_trims_coalesced() {
     dead.sort();
     assert_eq!(dead, ids[..3].to_vec());
     assert_eq!(bytes.iter().map(|b| b.upgrade().is_some()).collect::<Vec<_>>(), vec![false, false, false, true]);
+    sums(&s);
+}
+
+#[test]
+fn a_release_sweeps_only_what_nothing_holds_within_the_keep() {
+    let l = lineage("s1");
+    let mut s = SourceStore::with_caps(100_000, 100_000, 1000);
+    let ids: Vec<SourceId> = (0..4).map(|_| pdf(&mut s, &l, 1000)).collect();
+    let mut lends: Vec<Lend> = ids.iter().map(|&id| s.lend_pdf(id).expect("kept")).collect();
+    // Never opened; opened this run; in a background tab; never opened
+    // and still lent. Their rows go while they're lent.
+    s.open(ids[1], false);
+    s.close(ids[1], false);
+    s.open(ids[2], false);
+    s.drop_rows(&l, &HashSet::new());
+    let still = lends.pop().expect("four");
+    drop(lends);
+    assert_eq!(s.woken().try_recv(), Ok(()));
+    // Well within the keep: only what nothing holds goes.
+    s.sweep();
+    assert_eq!(ids.iter().map(|id| s.contains(*id)).collect::<Vec<_>>(), vec![false, true, true, true]);
+    assert_eq!(s.take_dead_pdfs(), vec![ids[0]]);
+    drop(still);
+    s.sweep();
+    assert!(!s.contains(ids[3]));
     sums(&s);
 }
 
