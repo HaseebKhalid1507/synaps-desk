@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use serde_json::Value;
 
 use super::{ATTACH_ELIGIBLE, ENTRY_COST, RECEIPTS_MAX, RECEIPTS_WINDOW_MAX};
-use crate::history::{FNV_OFFSET, PrefixProof, feed};
+use crate::history::{FNV_OFFSET, PrefixProof};
 
 /// A lineage, as the caller names it (the desk: its index's generation).
 pub type LineageId = u64;
@@ -649,8 +649,9 @@ impl Window {
     /// Hashes nothing.
     pub fn append(&mut self, lineage: LineageId, at: usize, n: usize, proof: Option<&PrefixProof>) {
         let ix = self.indexes.entry(lineage).or_default();
-        let _ = proof;
-        ix.take_end(at.saturating_add(n), None);
+        let end = at.saturating_add(n);
+        let fits = proof.filter(|p| ix.proven && ix.folded == at && p.onto == ix.digest && p.len == end);
+        ix.take_end(end, fits.map(|p| p.hash));
     }
 
     /// A replace of `lineage`'s history with `messages`, with the reader's
@@ -660,10 +661,13 @@ impl Window {
     /// these messages' whole history's, or leaves the index unproven.
     pub fn replace(&mut self, lineage: LineageId, messages: &[Value], proof: Option<&PrefixProof>) -> Proof {
         let ix = self.indexes.entry(lineage).or_default();
-        let _ = proof;
-        if messages.len() >= ix.folded && feed(FNV_OFFSET, &messages[..ix.folded]) == ix.digest {
+        let whole = proof.filter(|p| p.len == messages.len() && p.prefix(0).is_some());
+        if let Some(p) = whole
+            && ix.proven
+            && p.prefix(ix.folded) == Some(ix.digest)
+        {
             let from = ix.folded;
-            ix.take_end(messages.len(), Some(feed(FNV_OFFSET, messages)));
+            ix.take_end(p.len, Some(p.hash));
             return Proof::Extension { from };
         }
         let mut found = vec![false; ix.len()];
@@ -687,7 +691,7 @@ impl Window {
             }
         }
         ix.frontier = Pos::end(messages);
-        ix.take_end(messages.len(), Some(feed(FNV_OFFSET, messages)));
+        ix.take_end(messages.len(), whole.map(|p| p.hash));
         Proof::Rebased
     }
 
@@ -715,8 +719,8 @@ impl Window {
         }
         let ix = self.indexes.entry(lineage).or_default();
         ix.frontier = ix.frontier.max(frontier);
-        let _ = proof;
-        ix.take_end(messages.len(), Some(feed(FNV_OFFSET, messages)));
+        let whole = proof.filter(|p| p.onto == FNV_OFFSET && p.len == messages.len());
+        ix.take_end(messages.len(), whole.map(|p| p.hash));
         ix.frontier
     }
 }

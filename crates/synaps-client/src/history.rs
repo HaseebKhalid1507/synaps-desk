@@ -135,7 +135,7 @@ impl Hashed {
             hash: prefixes[messages.len()],
             first: first_generation(messages),
             images: ImageBodies::of(messages, 0),
-            prefixes: None,
+            prefixes: Some(prefixes),
         }
     }
 
@@ -404,8 +404,7 @@ impl HistoryMirror {
     /// replacement's boundaries recorded as it's hashed.
     pub fn update_hashed(&mut self, messages: Vec<Value>) -> (HistoryUpdate, Hashed) {
         let onto = self.hash;
-        let (update, _) = self.classify(messages);
-        let prefixes = None;
+        let (update, prefixes) = self.classify(messages);
         let (onto, first, images) = match &update {
             HistoryUpdate::Append { base_len, messages } => {
                 (onto, if *base_len == 0 { first_generation(messages) } else { None }, ImageBodies::of(messages, *base_len))
@@ -422,8 +421,7 @@ impl HistoryMirror {
         let prefixes = self.reset_bounds(&messages);
         self.distrust_if(digest);
         let update = HistoryUpdate::Replace { messages };
-        let _ = prefixes;
-        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images, prefixes: None })
+        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images, prefixes: Some(prefixes) })
     }
 
     /// Whether `digest` describes the mirrored messages, as
