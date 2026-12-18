@@ -232,9 +232,12 @@ fn another_conversation_starts_a_fresh_index_and_closes_the_old(cx: &mut TestApp
     view.read_with(cx, |v, _| assert!(v.model.open_files.wire.retained.index(old).is_none(), "the old lineage's index closed"));
 }
 
-/// The window's retained outputs now.
-fn churn(cx: &mut TestAppContext, view: &Entity<AppView>) -> crate::wirefiles::Churn {
-    view.read_with(cx, |v, _| v.model.open_files.wire.churn)
+/// The window's retained outputs' churn: admitted, refused, evicted.
+fn churn(cx: &mut TestAppContext, view: &Entity<AppView>) -> (u64, u64, u64) {
+    view.read_with(cx, |v, _| {
+        let c = v.model.open_files.wire.churn;
+        (c.admitted, c.refused, c.evicted)
+    })
 }
 
 fn outputs(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, usize) {
@@ -251,10 +254,13 @@ fn outputs(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, usize) {
 fn the_hooks_capture_each_result_once(cx: &mut TestAppContext) {
     let (w, view, _e) = open(cx, IMAGES, 2400.);
     let (seq, sid) = attachment(cx, &view);
+    // What the demo's own attach captured: counted from here.
+    let (a0, r0, e0) = churn(cx, &view);
+    let since = |c: (u64, u64, u64)| (c.0 - a0, c.1 - r0, c.2 - e0);
     let h0 = history(0..3);
     assert_eq!(apply(cx, &view, vec![attached(seq, &sid, "conv-1", &h0, 7)]), 0);
     let first = churn(cx, &view);
-    assert_eq!((first.admitted, first.refused, first.evicted), (3, 0, 0), "each eligible result once");
+    assert_eq!(since(first), (3, 0, 0), "each eligible result once");
     let held = outputs(cx, &view);
     turn(cx, w, &view);
     assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h0.clone() }, whole(&h0))]), 0);
@@ -262,17 +268,17 @@ fn the_hooks_capture_each_result_once(cx: &mut TestAppContext) {
     assert_eq!((churn(cx, &view), outputs(cx, &view)), (first, held), "a consumed history changes nothing");
     let h1 = history(0..5);
     assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h1.clone() }, whole(&h1))]), 0);
-    assert_eq!(churn(cx, &view).admitted, 5, "the extension's two");
+    assert_eq!(since(churn(cx, &view)), (5, 0, 0), "the extension's two");
     let more = history(5..6);
     let event = update(seq, &sid, HistoryUpdate::Append { base_len: h1.len(), messages: more.clone() }, appended(&h1, &more));
     assert_eq!(apply(cx, &view, vec![event]), 0);
-    assert_eq!(churn(cx, &view).admitted, 6, "the append's one");
+    assert_eq!(since(churn(cx, &view)), (6, 0, 0), "the append's one");
     let mut h3 = h1.clone();
     h3.extend(more);
     h3[0] = json!({"role": "user", "content": "a different first prompt"});
     h3.extend(history(6..7));
     assert_eq!(apply(cx, &view, vec![update(seq, &sid, HistoryUpdate::Replace { messages: h3.clone() }, whole(&h3))]), 0);
-    assert_eq!(churn(cx, &view).admitted, 6, "a rewrite admits nothing");
+    assert_eq!(since(churn(cx, &view)), (6, 0, 0), "a rewrite admits nothing");
     // A live final, through the session's events.
     let id = "toolu_live";
     heard(
@@ -284,7 +290,7 @@ fn the_hooks_capture_each_result_once(cx: &mut TestAppContext) {
             llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "live line\n".repeat(800)})),
         ],
     );
-    assert_eq!(churn(cx, &view).admitted, 7);
+    assert_eq!(since(churn(cx, &view)), (7, 0, 0), "the live final");
     let form = view.read_with(cx, |v, _| {
         let l = v.model.open_files.lineage(&sid).unwrap();
         v.model.open_files.wire.output(&l, id).map(|o| o.form)
