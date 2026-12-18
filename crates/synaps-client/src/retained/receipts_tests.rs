@@ -64,8 +64,7 @@ impl Desk {
                         At::History(_) => Form::History,
                         At::Row => Form::Row,
                     };
-                    if let Some(old) = self.w().settle(lineage, id, form, true) {
-                        let _ = old;
+                    if self.w().settle(lineage, id, form, true).is_some() {
                         let t = self.owner.iter().find(|(t, (l, c))| **t != token && *l == lineage && c == id).map(|(t, _)| *t);
                         if let Some(t) = t {
                             self.owner.remove(&t);
@@ -238,10 +237,10 @@ fn receipts_past_the_cap_incrementally_then_identical_folds_change_nothing() {
     for i in 0..n {
         d.append(L, vec![result(&call(i), &big(i))], kept);
         // Pin every 20th admitted one in a tab with its row: never evicted.
-        if i % 20 == 0 {
-            if let Some((&t, _)) = d.owner.iter().find(|(_, (_, c))| *c == call(i)) {
-                d.ledger.hold(t, Hold::Tab);
-            }
+        if i % 20 == 0
+            && let Some((&t, _)) = d.owner.iter().find(|(_, (_, c))| *c == call(i))
+        {
+            d.ledger.hold(t, Hold::Tab);
         }
     }
     let churn = d.ledger.churn();

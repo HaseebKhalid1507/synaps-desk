@@ -155,30 +155,28 @@ fn extent(tail: &str, from: usize, lane: Lane) -> Extent {
         Lane::Live | Lane::Journal => Extent::NoneRecognised,
         Lane::History => Extent::Unknown,
     };
-    if lane == Lane::Journal {
-        if let Some(at) = marked(tail, JOURNAL_CUT.0, JOURNAL_CUT.1) {
-            let kept = from + at;
-            return match framed(&tail[at..], JOURNAL_CUT.0, &[JOURNAL_CUT.1]) {
-                Some([n]) if n > 0 => {
-                    kept.checked_add(n).map_or(Extent::Unknown, |of| Extent::Cut(Cut { kept, of, scope: Scope::Journal }))
-                }
-                _ => Extent::Unknown,
-            };
-        }
+    if lane == Lane::Journal
+        && let Some(at) = marked(tail, JOURNAL_CUT.0, JOURNAL_CUT.1)
+    {
+        let kept = from + at;
+        return match framed(&tail[at..], JOURNAL_CUT.0, &[JOURNAL_CUT.1]) {
+            Some([n]) if n > 0 => kept.checked_add(n).map_or(Extent::Unknown, |of| Extent::Cut(Cut { kept, of, scope: Scope::Journal })),
+            _ => Extent::Unknown,
+        };
     }
-    if lane != Lane::History {
-        if let Some(e) = cut(tail, from, PREVIEW_TRUNCATED, Scope::Preview, |x, y| (x, y)) {
-            return e;
-        }
+    if lane != Lane::History
+        && let Some(e) = cut(tail, from, PREVIEW_TRUNCATED, Scope::Preview, |x, y| (x, y))
+    {
+        return e;
     }
     let scope = if lane == Lane::History { Scope::HistoryCutInput } else { Scope::AfterHook };
     if let Some(e) = cut(tail, from, TRUNCATED, scope, |n, m| (m, n)) {
         return e;
     }
-    if lane == Lane::History {
-        if let Some(e) = virtualised(tail, from) {
-            return e;
-        }
+    if lane == Lane::History
+        && let Some(e) = virtualised(tail, from)
+    {
+        return e;
     }
     if opens_a_framing(tail) { Extent::Unknown } else { none }
 }
