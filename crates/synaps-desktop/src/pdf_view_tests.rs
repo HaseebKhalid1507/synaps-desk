@@ -87,6 +87,17 @@ fn a_column_keeps_the_sizes_the_parent_takes_and_makes_up_none() {
         assert_eq!(c.visible(Frame { corner: (0., t), per_pt: 1. }, (800., 1e-3)), i..i + 1, "page {i}");
         assert_eq!(c.visible(Frame { corner: (0., t - 1.), per_pt: 1. }, (800., 1.)), 0..0, "page {i}");
     }
+    // A page's bottom isn't its top plus its height, rounded: (1 + 2^-23)
+    // × 2^-28 pt under a top near 2^20 pt ends 2^-51 pt past where that
+    // sum rounds to, and from there it is still in view.
+    let h = (1. + f32::EPSILON) * 2f32.powi(-28);
+    let mut sizes = vec![(612., PAGE_PT_MAX); 70];
+    sizes.push((612., h));
+    let s = col(&sizes);
+    let (_, t, _, ph) = s.page(70);
+    let y0 = t + ph;
+    assert!(y0 - t < ph, "the sum rounds down: {}", y0 - t);
+    assert_eq!(s.visible(Frame { corner: (0., y0), per_pt: 1. }, (800., 1.)), 70..71);
     // What the parent refuses, the column refuses: no page is made up.
     for bad in [0., -0., -1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY, PAGE_PT_MAX * 1.0001] {
         assert!(!crate::pdf_proto::side_ok(bad), "{bad}");
