@@ -306,13 +306,25 @@ fn fake(case: &str) -> i32 {
                     if case == "reply_then_stderr_forever" {
                         wr(w, &ok);
                     }
-                    // stderr that never stops: the parent's drain must still
-                    // yield to the deadline and to a cancel.
-                    let block = [b'y'; 64 << 10];
-                    loop {
-                        // SAFETY: a stack buffer to stderr, blocking.
-                        unsafe { libc::write(2, block.as_ptr().cast(), block.len()) };
+                    // stderr that never runs dry: a 1 MiB pipe kept full by
+                    // five writers, so a drain that reads until EAGAIN never
+                    // gets one. The parent's must still yield to the deadline
+                    // and to a cancel.
+                    // SAFETY: fcntl on our own stderr.
+                    unsafe { libc::fcntl(2, libc::F_SETPIPE_SZ, 1 << 20) };
+                    fn flood() -> ! {
+                        let block = [b'y'; 64 << 10];
+                        loop {
+                            // SAFETY: a stack buffer to stderr, blocking.
+                            unsafe { libc::write(2, block.as_ptr().cast(), block.len()) };
+                        }
                     }
+                    for _ in 0..4 {
+                        std::thread::spawn(|| {
+                            flood();
+                        });
+                    }
+                    flood();
                 }
                 match case {
                     "never_reply" => sleep(),

@@ -1160,3 +1160,68 @@ fn helper_ids_are_unique_across_windows() {
     a.shutdown();
     b.shutdown();
 }
+
+/// R199-01, deterministically: the parent's end of the helper's stderr is
+/// swapped for /dev/zero, which never runs dry (a drain that reads until
+/// EAGAIN never returns), then a page is asked for. The operation must
+/// still end with its reply, at its deadline, or at a cancel.
+fn under_a_stderr_that_never_runs_dry(case: &'static str) -> (Result<(), PdfError>, Duration) {
+    let (started, go) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = sup("helper");
+        let d = doc(1, if case == "reply" { roles::letter() } else { roles::laughs() });
+        s.open(&d).unwrap();
+        let zero = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/zero").unwrap());
+        s.helper.as_mut().expect("a helper").stderr = Some(std::process::ChildStderr::from(zero));
+        let _ = started.send(s.wake.clone());
+        let t = Instant::now();
+        let r = s.render(&d, 0, 1.0, 64, 64).map(|_| ());
+        let _ = tx.send((r, t.elapsed()));
+        s.shutdown();
+    });
+    let wake = go.recv_timeout(Duration::from_secs(10)).expect("opened");
+    if case == "cancel" {
+        std::thread::sleep(Duration::from_millis(200));
+        wake.cancel();
+    }
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{case}: held by the drain"))
+}
+
+#[test]
+fn a_reply_is_not_held_by_a_stderr_that_never_runs_dry() {
+    let (r, took) = under_a_stderr_that_never_runs_dry("reply");
+    assert!(r.is_ok(), "{r:?}");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+#[test]
+fn the_deadline_is_met_under_a_stderr_that_never_runs_dry() {
+    let (r, took) = under_a_stderr_that_never_runs_dry("deadline");
+    assert_eq!(failure(r), Failure::Deadline(Phase::Read));
+    assert!(took < Duration::from_millis(2000), "page_time 1500 ms: {took:?}");
+}
+
+#[test]
+fn a_cancel_lands_under_a_stderr_that_never_runs_dry() {
+    let (r, took) = under_a_stderr_that_never_runs_dry("cancel");
+    assert_eq!(failure(r), Failure::Cancelled);
+    assert!(took < Duration::from_millis(700), "cancelled at 200 ms: {took:?}");
+}
+
+/// R199-01: the wake pipe's drain is bounded too.
+#[test]
+fn the_wake_drain_is_bounded() {
+    use std::os::fd::IntoRawFd;
+    let mut w = Wake::new().unwrap();
+    let zero = std::fs::File::open("/dev/zero").unwrap().into_raw_fd();
+    let old = std::mem::replace(&mut Arc::get_mut(&mut w).unwrap().r, zero);
+    // SAFETY: the pipe's read end, ours and no longer referenced.
+    unsafe { libc::close(old) };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        w.drain();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect("the drain returned");
+}
