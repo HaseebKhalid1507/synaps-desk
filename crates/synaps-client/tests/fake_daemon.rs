@@ -736,6 +736,87 @@ async fn a_lag_notice_and_check_again_ask_for_the_history_on_this_connection_alo
     client.shutdown().unwrap();
 }
 
+/// Shady #196 R196-02 through the client: a call's output streams, the
+/// daemon drops events for this connection (its lag notice), the client
+/// asks for the history again and gets the round checkpoint (the daemon's
+/// `Messages` reply: the open round is never in it). The call's row is
+/// kept, the same one, holding what came before the gap; output after the
+/// gap isn't put after that hole; its result is what it holds, and its
+/// round's checkpoint makes it the history's, one row.
+#[tokio::test]
+async fn a_lag_mid_stream_keeps_the_open_call() {
+    use synaps_client::transcript::{ToolCall, Transcript};
+    let mut fake = Fake::start("midstream").await;
+    let (client, events) = fake.client();
+    client.attach(SID, AttachMode::Mirror).unwrap();
+    let mut conn = fake.next_attach().await;
+    let mut frame = attached_frame(2);
+    frame["replay"] = json!([]);
+    conn.send(frame.clone()).await;
+    let mut attached = wait(&events, "attached", |e| match e {
+        Event::Attached { attached, .. } => Some(attached.clone()),
+        _ => None,
+    })
+    .await;
+    let mut t = Transcript::new();
+    t.take_attached(&mut attached).unwrap();
+    let mut checkpoint = frame["conversation"]["api_messages"].as_array().unwrap().clone();
+    checkpoint.push(json!({"role": "user", "content": "again"}));
+    let llm = |v: Value| json!({"ev": "stream", "event": v});
+    let delta = |d: &str| llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": "a", "delta": d}));
+    conn.event(20, json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": "again"})).await;
+    conn.event(21, llm(json!({"kind": "session", "session": "message_history", "messages": checkpoint}))).await;
+    conn.event(22, llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "bash", "tool_id": "a"}))).await;
+    conn.event(23, llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": "a", "input": {"command": "make"}}))).await;
+    conn.event(24, delta("before\n")).await;
+    conn.event(u64::MAX, json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"})).await;
+    let q = conn.recv_cmd().await;
+    assert_eq!(q["query"]["query"], "messages");
+    conn.event(30, delta("after\n")).await;
+    conn.event(31, json!({"ev": "query_result", "id": q["id"], "value": checkpoint})).await;
+    conn.event(32, delta("more\n")).await;
+    let all = "before\nlost\nafter\nmore\n[exit 0]";
+    conn.event(33, llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": "a", "result": all}))).await;
+    let mut round = checkpoint.clone();
+    round.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "make"}}]}));
+    round.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": all}]}));
+    conn.event(34, llm(json!({"kind": "session", "session": "message_history", "messages": round}))).await;
+    conn.event(35, json!({"ev": "idle"})).await;
+    // Every event folded as the app folds it; the call's rows after each.
+    let rows = |t: &Transcript| -> Vec<(u64, ToolCall)> {
+        t.items().iter().filter_map(|i| i.tool.clone().filter(|c| c.tool_id == "a").map(|c| (i.id, c))).collect()
+    };
+    let mut seen = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(T, events.recv()).await.expect("events").expect("open");
+        match ev {
+            Event::Session { seq, ts, event, meta, .. } => {
+                let idle = matches!(event, synaps_client::SessionEvent::Idle);
+                t.apply_seq(&event, seq, &ts, &meta);
+                if idle {
+                    break;
+                }
+            }
+            Event::History { mut update, hashed, .. } => {
+                let replace = matches!(update, HistoryUpdate::Replace { .. });
+                t.take_hashed(&mut update, hashed).unwrap();
+                if replace {
+                    seen.push(rows(&t));
+                }
+            }
+            _ => {}
+        }
+    }
+    let kept = seen.first().and_then(|r| r.first()).map(|(id, c)| (*id, c.result.clone(), c.landed));
+    assert_eq!(seen.len(), 1, "one replacement");
+    let id = kept.as_ref().map(|k| k.0);
+    assert_eq!(kept.map(|k| (k.1, k.2)), Some(("before\n".to_string(), false)), "the resync kept the call, what came before the gap");
+    let now = rows(&t);
+    assert_eq!(now.len(), 1, "one row: {now:?}");
+    assert_eq!((Some(now[0].0), now[0].1.result.as_str(), now[0].1.landed), (id, all, true), "the same row, its result");
+    client.shutdown().unwrap();
+}
+
 /// H2: a `Refused` addressed to this client is a typed error (so the app
 /// can give the text back); one for another client is not. A daemon
 /// "refused: ..." / reload-drain `Error` frame is a refusal too.

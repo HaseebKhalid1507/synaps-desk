@@ -3254,6 +3254,10 @@ thread_local! {
 mod card_sync_tests;
 
 #[cfg(test)]
+#[path = "resync_tests.rs"]
+mod resync_tests;
+
+#[cfg(test)]
 mod outcome_tests {
     use serde_json::json;
 
