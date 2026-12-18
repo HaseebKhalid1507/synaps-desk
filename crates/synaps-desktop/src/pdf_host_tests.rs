@@ -1198,6 +1198,9 @@ fn queued_work_fails_while_the_exit_is_withheld() {
     reaper.hold.store(true, Ordering::SeqCst);
     let mut cfg = config("fake:never_reply");
     cfg.open_time = Duration::from_millis(300);
+    // Room for the reaper's backoff once the exit is let go (its looks
+    // are 640 ms apart by then): new work waits, it isn't Stranded.
+    cfg.strand_after = Duration::from_secs(3);
     let svc = service(cfg, reaper.clone());
     let (tx, rx) = mpsc::channel();
     let (rtx, rrx) = mpsc::channel();
