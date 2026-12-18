@@ -9,7 +9,7 @@
 //! the fixed part, then at most 80,000 B for a Doc's sizes or the box's
 //! `w × h × 4` for Pixels); a reply only within its request (identities,
 //! page, sizes, flags, codes); the same result read in one piece or a byte
-//! at a time; and after a violation, nothing more. Also the helper's side:
+//! at a time. Also the helper's side:
 //! Hello and every request parsed from the same bytes never panic.
 #![no_main]
 
@@ -71,12 +71,28 @@ fn check(e: &Expect, r: &Reply) {
     }
 }
 
+/// The identities in the frame's bytes are the request's.
+fn check_ids(e: &Expect, r: &Reply, frame: &[u8]) {
+    let w = |i: usize| u32_at(frame, HEADER + i);
+    let (req, doc, gen_, page) = match e {
+        Expect::Hello => return,
+        Expect::Close { req } => return assert_eq!(w(0), *req),
+        Expect::Open { req, doc, gen_ } => (*req, *doc, *gen_, None),
+        Expect::Render(rq) => (rq.req, rq.doc, rq.gen_, Some(rq.page)),
+    };
+    assert_eq!((w(0), w(4), w(8)), (req, doc, gen_), "{r:?}");
+    if let (Some(p), Reply::Pixels { .. }) = (page, r) {
+        assert_eq!(w(12), p);
+    }
+}
+
 /// Reads `stream` for `expects` in turn, each read at most `step` bytes.
 /// The replies, then the violation that ended it, if one did.
 fn run(expects: &[Expect], stream: &[u8], step: usize) -> (Vec<Reply>, Option<Violation>) {
     let mut at = 0;
     let mut out = Vec::new();
     for e in expects {
+        let start = at;
         let mut d = Decoder::new(*e);
         loop {
             let want = d.want();
@@ -92,6 +108,7 @@ fn run(expects: &[Expect], stream: &[u8], step: usize) -> (Vec<Reply>, Option<Vi
                 Ok(None) => {}
                 Ok(Some(r)) => {
                     check(e, &r);
+                    check_ids(e, &r, &stream[start..at]);
                     assert!(d.want().is_empty());
                     out.push(r);
                     break;
