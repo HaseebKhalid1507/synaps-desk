@@ -99,20 +99,21 @@ fn live_tool_events_are_folded_and_nothing_else() {
     let mut o = OpenFiles::default();
     o.attached(&mut attached("s", "c1", &[], &[]));
     let g0 = o.wire_gen;
-    o.event("s", &ev(json!({"kind": "llm", "llm": "text_delta", "text": "hi"})), &at(3));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "text_delta", "text": "hi"})), &at(3), None);
     assert_eq!(o.wire_gen, g0, "a text delta isn't the files'");
     o.event(
         "s",
         &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w1", "input": {"path": "/w/a", "content": "x\n"}})),
         &at(3),
+        None,
     );
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"})), &at(4));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"})), &at(4), None);
     assert_eq!(o.wire_gen, g0 + 2);
     let t = tab(&o, "s", "/w/a");
     let look = o.look(1, &t, false);
     assert_eq!(look.version.map(|v| (v.kind, v.status)), Some((Kind::WritePayload, Status::Latest)));
     // Another session's event, not folded here: nothing.
-    o.event("x", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"})), &at(4));
+    o.event("x", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w1", "result": "ok"})), &at(4), None);
     assert_eq!(o.wire_gen, g0 + 2);
 }
 
@@ -131,7 +132,7 @@ fn a_replaced_conversation_is_a_new_lineage_and_its_tabs_keep_what_they_showed()
     assert_eq!(o.now(&t.lineage), Now::Current);
     assert_eq!(o.look(7, &t, true).versions, 1);
     // Compacted: another conversation, another lineage.
-    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(5));
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(5), None);
     o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] }, None);
     assert_eq!(o.now(&t.lineage), Now::Replaced);
     let look = o.look(7, &t, true);
@@ -313,8 +314,8 @@ fn what_was_found_before_a_change_is_never_found_again() {
     assert_eq!(text(&o, &v), "one\n");
     let call =
         json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "w2", "input": {"path": "/w/a", "content": "two\n"}});
-    o.event("s", &ev(call), &at(3));
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w2", "result": "ok"})), &at(3));
+    o.event("s", &ev(call), &at(3), None);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "w2", "result": "ok"})), &at(3), None);
     o.listed(&HashSet::from(["s"]), &HashSet::new());
     let v = o.look(1, &t, true).version.unwrap();
     assert_eq!(text(&o, &v), "two\n");
@@ -337,8 +338,8 @@ fn a_change_by_a_session_gone_stays_known() {
     assert!(elsewhere(&mut o), "still: B's change is known, whatever B is now");
     // A edits it after: not built on A's old text (B's came between).
     let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": "e1", "input": {"path": "/w/a.rs", "old_string": "x=1", "new_string": "x=2"}});
-    o.event("s", &ev(call), &at(5));
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(5));
+    o.event("s", &ev(call), &at(5), None);
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(5), None);
     let l = o.look(1, &t, true);
     let v = l.version.unwrap();
     assert_eq!(l.versions, 1, "no version built from A's old text and the edit");
@@ -433,9 +434,9 @@ fn a_session_unlisted_is_seen_at_once_by_the_others() {
 // ── P1c: a tab's last change, a change under way, its path's walk ──────
 
 fn live(o: &mut OpenFiles, id: &str, tool: &str, input: Value, result: Option<&str>, m: u32) {
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": tool, "tool_id": id, "input": input})), &at(m));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": tool, "tool_id": id, "input": input})), &at(m), None);
     if let Some(r) = result {
-        o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": r})), &at(m));
+        o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": r})), &at(m), None);
     }
 }
 
@@ -468,7 +469,7 @@ fn a_tabs_last_change_is_from_what_it_showed_to_the_next() {
     let c = o.look(1, &t, true).change.expect("a change");
     assert_eq!((text(&o, &c.from), c.to.completeness), ("three\n".into(), crate::wirefiles::Completeness::Excerpt));
     // Replaced: no change of it is claimed.
-    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6), None);
     o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] }, None);
     assert_eq!(o.look(1, &t, true).change, None);
 }
@@ -482,17 +483,17 @@ fn a_withdrawn_projection_is_no_change() {
     o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "a\nb\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     assert!(o.look(1, &t, true).version.is_some());
-    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2), None);
     for id in ["x", "y"] {
         let (old, new) = if id == "x" { ("a", "A") } else { ("b", "B") };
         let input = json!({"path": "/w/a", "old_string": old, "new_string": new});
-        o.event("s", &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": id, "input": input})), &at(2));
+        o.event("s", &ev(json!({"kind": "llm", "llm": "tool_use", "tool_name": "edit", "tool_id": id, "input": input})), &at(2), None);
     }
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "x", "result": "ok"})), &at(3));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "x", "result": "ok"})), &at(3), None);
     let look = o.look(1, &t, true);
     assert_eq!(look.version.as_ref().map(|v| v.kind), Some(Kind::EditProjection));
     assert!(look.change.is_some(), "x's projection: a change");
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "y", "result": "ok"})), &at(3));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "y", "result": "ok"})), &at(3), None);
     let look = o.look(1, &t, true);
     assert_eq!(look.version.as_ref().map(|v| v.kind), Some(Kind::WritePayload));
     assert_eq!(look.change, None, "the write again: not a change");
@@ -514,12 +515,12 @@ fn a_look_says_a_change_is_under_way_and_carries_the_paths_calls() {
     assert_eq!(text(&o, look.version.as_ref().unwrap()), "one\n", "the content as it was");
     assert_eq!(look.walk.entries.len(), 2);
     assert!(Arc::ptr_eq(&look.walk, &o.walk(&t.lineage, t.path().unwrap())), "found once");
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(3));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "e1", "result": "ok"})), &at(3), None);
     let look = o.look(1, &t, true);
     assert!(!look.changing);
     assert_eq!(text(&o, look.version.as_ref().unwrap()), "1\n");
     // Replaced: no walk of it.
-    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6), None);
     o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] }, None);
     let look = o.look(1, &t, true);
     assert!(look.walk.entries.is_empty() && !look.changing);
@@ -543,7 +544,7 @@ fn a_tab_given_another_file_keeps_nothing_of_the_last() {
     let c = tab(&o, "s", "/w/c");
     assert!(o.look(1, &a, true).version.is_some());
     assert_eq!(o.look(1, &c, true).version, None);
-    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6));
+    o.event("s", &SessionEvent::Conversation { digest: serde_json::from_value(json!({"header": {"id": "c2"}})).unwrap() }, &at(6), None);
     o.history("s", &mut HistoryUpdate::Replace { messages: vec![json!({"role": "user", "content": "summary"})] }, None);
     let look = o.look(1, &c, true);
     assert_eq!((look.now, look.version), (Now::Replaced, None));
@@ -595,7 +596,7 @@ fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
     o.attached(&mut attached("s", "c1", &write_call(1, "w1", "/w/a", "one\n"), &[]));
     let t = tab(&o, "s", "/w/a");
     o.look(1, &t, true);
-    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(2), None);
     live(&mut o, "w2", "write", json!({"path": "/w/a", "content": "two\n"}), Some("ok"), 2);
     assert!(o.look(1, &t, true).change.is_some(), "one → two");
     corrected(&mut o, "w2", json!({"path": "/w/a", "content": "three\n"}), 3);
@@ -605,7 +606,7 @@ fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
     assert_eq!(Some(&c.to), look.version.as_ref(), "its target is what it draws");
     // Seen, then another write corrected: from what it showed.
     o.seen(1);
-    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(4));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(4), None);
     live(&mut o, "w3", "write", json!({"path": "/w/a", "content": "four\n"}), Some("ok"), 4);
     assert!(o.look(1, &t, true).change.is_some());
     o.seen(1);
@@ -619,7 +620,7 @@ fn a_history_correction_of_what_a_tab_shows_is_a_change_to_it() {
     }
     // Another input, the same text: no change.
     o.seen(1);
-    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(6));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "response_start"})), &at(6), None);
     live(&mut o, "w4", "write", json!({"path": "/w/a", "content": "six\n"}), Some("ok"), 6);
     o.look(1, &t, true);
     o.seen(1);
@@ -787,7 +788,7 @@ fn a_document_is_held_once_across_the_attach_the_history_and_live() {
     more.push(json!({"role": "assistant", "content": "done", "_synaps_at": at(1)}));
     o.history("s", &mut HistoryUpdate::Append { base_len: 0, messages: more }, None);
     o.wire.run_doc_jobs();
-    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"})), &at(2));
+    o.event("s", &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "t1", "result": "ok"})), &at(2), None);
     assert_eq!((o.wire.doc_count(&l), o.wire.store.used()), (2, used));
     // A resync: the same lineage folded anew, the same documents, the
     // same source (R187-02).
@@ -1450,4 +1451,34 @@ fn a_running_document_counts_toward_the_queues_max() {
     assert_eq!(o.wire.doc(&l2, &k2[1]).unwrap().text, Held::Refused(Refused::NoRoom, 2));
     assert_eq!(o.wire.run_doc_jobs(), DOC_JOBS_MAX);
     assert_eq!((o.wire.work.held(), o.wire.store.waiting(), o.wire.doc_jobs.queued(), o.wire.doc_jobs.running()), (0, 0, 0, 0));
+}
+
+/// R203-03: an output the ledger lets go of outside a capture (here for a
+/// payload admitted straight through it, as a projection's is) leaves its
+/// entry and receipt by the window's next frame.
+#[test]
+fn a_frame_reconciles_an_output_the_ledger_let_go() {
+    use synaps_client::retained::receipts::{Form, State};
+    use synaps_client::transcript::capture::Provenance;
+    let mut o = OpenFiles::default();
+    let id = "toolu_1";
+    let h = [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {"command": "x"}}], "_synaps_at": at(1)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "line\n".repeat(2000)}], "_synaps_at": at(1)}),
+    ];
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    let lid = o.lineage("s").expect("folded").retained_id();
+    let source = o.wire.outputs[&lid][id].source;
+    // All of the window's room, in payloads its cap allows.
+    for _ in 0..crate::wirefiles::FILE_SOURCE_BYTES / crate::wirefiles::FILE_PAYLOAD_MAX {
+        let _ = o.wire.store.admit(crate::wirefiles::FILE_PAYLOAD_MAX, Provenance::Projection);
+    }
+    o.wire.store.settle();
+    assert!(!o.wire.store.contains(source), "evicted for the payload");
+    assert!(o.wire.outputs[&lid].contains_key(id), "not yet reconciled");
+    o.frame(&[], &HashSet::new());
+    assert!(o.wire.outputs.get(&lid).is_none_or(|e| !e.contains_key(id)));
+    assert_eq!(o.wire.churn.evicted, 1);
+    let ix = o.wire.retained.index(lid).expect("its index");
+    assert_eq!(ix.receipt(id).map(|r| r.state(Form::History)), Some(State::Evicted));
 }

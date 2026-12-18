@@ -240,7 +240,7 @@ impl OpenFiles {
 
     /// A live event of `session`'s: a tool's (its call, what was heard of
     /// it, its result), a response reset; the rest isn't the files'.
-    pub(crate) fn event(&mut self, session: &str, ev: &SessionEvent, ts: &str) {
+    pub(crate) fn event(&mut self, session: &str, ev: &SessionEvent, ts: &str, seq: Option<u64>) {
         if let SessionEvent::Conversation { digest } = ev
             && let Some(id) = header_id(&digest.header)
         {
@@ -259,7 +259,7 @@ impl OpenFiles {
         );
         let Some(lineage) = self.lineage(session).filter(|_| files) else { return };
         let cwd = self.sessions[session].cwd.clone();
-        self.wire.event(&lineage, &cwd, ev, ts);
+        self.wire.event(&lineage, &cwd, ev, ts, seq);
         self.wire_gen += 1;
     }
 
@@ -495,6 +495,9 @@ impl OpenFiles {
             }
             self.shown_sessions = sessions.clone();
         }
+        // An output a closed tab let go of leaves its entry and receipt
+        // (R203-03).
+        self.wire.sweep_outputs();
         // Views no tab holds go (a closed tab's, a version no longer
         // shown: §9.1's after-close), and those of sources let go of.
         let store = &self.wire.store;

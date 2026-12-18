@@ -141,7 +141,13 @@ pub struct Framing {
 /// bytes of its end.
 pub fn parse(text: &str, lane: Lane) -> Framing {
     let from = text.ceil_char_boundary(text.len().saturating_sub(FRAMING_SCAN_MAX));
-    let tail = &text[from..];
+    parse_at(&text[from..], from, lane)
+}
+
+/// [`parse`] of a text's end `tail`, which starts at its byte `from` (a
+/// char boundary, at most [`FRAMING_SCAN_MAX`] bytes from its end): the
+/// same answer for a text read in parts, never joined.
+pub fn parse_at(tail: &str, from: usize, lane: Lane) -> Framing {
     let extent = extent(tail, from, lane);
     let stopped = match &extent {
         Extent::NoneRecognised | Extent::Unknown => stopped(tail),

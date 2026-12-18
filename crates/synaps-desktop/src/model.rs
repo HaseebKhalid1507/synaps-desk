@@ -2129,7 +2129,7 @@ impl Model {
                 }
             }
             Event::Session { attach_seq, session_id, seq, ts, event, meta, raw, .. } if self.lives[lid].current(attach_seq) => {
-                self.open_files.event(&session_id, &event, &ts);
+                self.open_files.event(&session_id, &event, &ts, Some(seq));
                 // The engine's note of a worker steer in the main conversation.
                 if raw["ev"] == "external" && raw["event"]["content"]["content_type"] == "subagent_steer" {
                     self.lives[lid].watch.steer_accepted(raw["event"]["content"]["data"]["handle_id"].as_str().unwrap_or(""));
