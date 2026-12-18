@@ -520,6 +520,11 @@ impl Window {
         self.indexes.get(&lineage)
     }
 
+    /// The daemon life its Live fences belong to.
+    pub fn life(&self) -> u64 {
+        self.life
+    }
+
     /// Receipts held, all lineages.
     pub fn total(&self) -> usize {
         self.total
