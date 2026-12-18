@@ -518,8 +518,8 @@ fn closing_the_window_ends_its_helper() {
     let (tx, rx) = mpsc::channel();
     svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
     svc.send(Job::Open(doc(2, vec![1]), tx));
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(helpers.used(), config("x").charge_bytes(), "one helper, charged");
+    // The first Open in flight, within its deadline.
+    wait_for("one helper, charged", Duration::from_secs(2), || helpers.used() == config("x").charge_bytes());
     let t = Instant::now();
     drop(svc);
     assert!(t.elapsed() < Duration::from_millis(50), "the UI never waits");
@@ -863,7 +863,7 @@ fn cpu_time_is_user_and_system() {
     while t.elapsed() < Duration::from_millis(150) {
         x = x.wrapping_add(std::hint::black_box(1));
     }
-    std::hint::black_box(x);
+    assert!(std::hint::black_box(x) > 0);
     let mut z = std::fs::File::open("/dev/zero").unwrap();
     let mut buf = vec![0u8; 1 << 20];
     for _ in 0..300 {

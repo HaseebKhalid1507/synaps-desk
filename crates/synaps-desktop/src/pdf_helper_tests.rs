@@ -135,10 +135,10 @@ fn an_annotation_without_an_appearance_is_reported() {
     let flags = |annots: &str| {
         let d = open(page_doc("", &format!("/Annots [{annots}]"), b"", &[]), 1, 1).unwrap();
         let pages = d.pdf.pages();
-        annot_flags(pages.get(0).unwrap())
+        annot_flags(pages.first().unwrap())
     };
     let none = open(page_doc("", "", b"", &[]), 1, 1).unwrap();
-    assert_eq!(annot_flags(none.pdf.pages().get(0).unwrap()), 0, "no /Annots");
+    assert_eq!(annot_flags(none.pdf.pages().first().unwrap()), 0, "no /Annots");
     let not_drawn = proto::P_ANNOT_NOT_DRAWN;
     assert_eq!(flags("<< /Subtype /Square /Rect [0 0 9 9] >>"), not_drawn);
     assert_eq!(flags("<< /Subtype /Square /Rect [0 0 9 9] /F 4 >>"), not_drawn, "printable is visible");
