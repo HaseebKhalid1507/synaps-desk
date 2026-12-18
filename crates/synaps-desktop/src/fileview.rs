@@ -50,6 +50,12 @@ pub(crate) const REPLACED: &str = "older snapshot from before the conversation w
 pub(crate) const VIEW_REFUSED: &str = "not shown: too large with the other open files' views";
 /// An empty file.
 pub(crate) const EMPTY: &str = "an empty file";
+/// A retained output's lines being found off the UI thread (Shady #205
+/// R205-01): its rows once they are.
+pub(crate) const INDEXING: &str = "being indexed: its lines show once they're found";
+/// A retained output's index refused for room (its view's, or its job's
+/// work): asked for again once it's shown again.
+pub(crate) const INDEX_NO_ROOM: &str = "not shown: no room to index it with the other open files (tried again when it's shown again)";
 /// A document being read (R187-01): its card until its text is here.
 pub(crate) const DOC_READING: &str = "being read: its text shows once it's read";
 /// A PDF's info card (P2b, §7.8): why there's no preview.

@@ -4,11 +4,18 @@
 //! only what's known; a small final's (its row holds all of it) is copied
 //! on the click; a well that holds all of it, or a running call's, offers
 //! none.
+//!
+//! Shady #205: its lines are found off the UI thread, under the work
+//! budget, landing only on the version still asked for (R205-01); it is
+//! no file, with no Changes and no change between its forms (R205-02); a
+//! small final's click copies its row's result only once it's admitted
+//! (R205-03).
 
 use gpui_kit::{AnyWindowHandle, Entity, ListOffset, Modifiers, MouseButton, TestAppContext, VisualTestContext, px};
 use serde_json::{Value, json};
 use synaps_client::history::{Hashed, hashed_here};
 use synaps_client::protocol::{DaemonFrame, DaemonLife, LlmEvent, SessionEvent, StreamEvent, decode_frame};
+use synaps_client::retained::OUTPUT_BYTES;
 use synaps_client::retained::receipts::Form;
 use synaps_client::{Event, HistoryUpdate};
 
@@ -18,8 +25,10 @@ use super::images_ui_tests::open;
 use super::{open_at, settle};
 use crate::app::AppView;
 use crate::demo::IMAGES;
+use crate::fileview::{INDEX_NO_ROOM, INDEXING};
 use crate::tabs::{FileMode, FileTab, Target};
-use crate::wirefiles::{Content, Kind, OUTPUT_NOT_KEPT, OutputKey};
+use crate::viewcache::ViewKey;
+use crate::wirefiles::{Content, Kind, Lineage, OUTPUT_NOT_KEPT, OUTPUT_REFUSED, OutputKey, SourceId};
 
 /// A history: a prompt, then each `bash` call `id` and its result `out`.
 fn history(calls: &[(&str, &str)]) -> Vec<Value> {
@@ -103,6 +112,60 @@ fn on_screen(cx: &mut TestAppContext, view: &Entity<AppView>) -> (Target, String
         let Content::Kept(id) = version.content else { panic!("{:?}: not kept", version.content) };
         (f.target.clone(), f.raw.to_string(), says, version.kind, v.model.open_files.wire.store.get(id).expect("held").concat())
     })
+}
+
+/// Call `call`'s output tab in `lineage` (its title as a row's).
+fn output_tab(lineage: Lineage, call: &str) -> FileTab {
+    let target = Target::Output(OutputKey { call: call.into() });
+    FileTab {
+        lineage,
+        target,
+        raw: format!("{call} (bash output)").into(),
+        mode: FileMode::Source,
+        own: false,
+        anchor: None,
+        col: None,
+        sel: None,
+    }
+}
+
+/// Call `call`'s live final, `result`, as the window gets it.
+fn live_final(call: &str, result: &str) -> SessionEvent {
+    SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id: call.into(), result: result.into() }) }
+}
+
+/// Session `sid`'s lineage.
+fn lineage_of(cx: &mut TestAppContext, view: &Entity<AppView>, sid: &str) -> Lineage {
+    view.read_with(cx, |v, _| v.model.open_files.lineage(sid).expect("its index"))
+}
+
+/// Call `call`'s retained output's version (its source).
+fn source_of(v: &AppView, lineage: &Lineage, call: &str) -> SourceId {
+    v.model.open_files.wire.output(lineage, call).expect("kept").source
+}
+
+/// The tab on screen: its id and what it says (its caption, its lines,
+/// and its body's view and lines, if it has one).
+#[allow(clippy::type_complexity)]
+fn tab_words(cx: &mut TestAppContext, view: &Entity<AppView>) -> (u64, String, Vec<String>, Option<(ViewKey, u64)>) {
+    view.update(cx, |v, _| {
+        let t = v.model.tabs.visible().cloned().expect("a tab");
+        let f = t.file.clone().expect("a file tab");
+        let w = v.file_words(t.id, &f);
+        (t.id, w.says, w.lines, w.body.map(|(k, _, l)| (k, l.lines())))
+    })
+}
+
+/// Jobs on threads of their own run till none is left.
+fn land(cx: &mut TestAppContext, view: &Entity<AppView>) {
+    for _ in 0..6000 {
+        cx.run_until_parked();
+        if view.read_with(cx, |v, _| v.model.open_files.wire.work.queued() == 0 && !v.files_busy()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("its job never landed");
 }
 
 /// A cut well offers Open retained output; one that holds all of it
@@ -292,4 +355,265 @@ fn a_replaced_conversations_output_tab_keeps_what_it_showed(cx: &mut TestAppCont
     assert!(says.starts_with("retained output"), "{says}");
     assert_eq!(kind, Some(Kind::Output), "what it showed, kept by its tab");
     assert!(lines.first().is_some_and(|l| l.starts_with(crate::fileview::REPLACED)), "{lines:?}");
+}
+
+/// Shady #205 R205-01: a sizeable retained output's lines (long ones in
+/// parts) are found off the UI thread, its job on a thread of its own: no
+/// parted layout is built on the UI thread, cold or in Raw. Under work
+/// pressure its job is refused and its tab says so, never indexed here
+/// instead, nor asked again while it's shown; shown again once there's
+/// room, it's asked for again and shown. Every reservation given back.
+#[gpui_kit::test]
+fn a_cold_outputs_lines_are_found_off_the_ui_thread(cx: &mut TestAppContext) {
+    let out: String = (0..6000usize)
+        .map(|i| if i.is_multiple_of(50) { format!("{}\n", "w".repeat(4500)) } else { format!("line {i} of its output\n") })
+        .collect();
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    attach(cx, w, &view, &history(&[("toolu_big", &out)]));
+    let big = call_row(cx, &view, "toolu_big");
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        v.toggle(big);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    cx.executor().allow_parking();
+    crate::app::jobs_on_threads(true);
+    let built = crate::filetext::parted_here();
+    click(cx, w, &view, format!("retained-open {big}"));
+    land(cx, &view);
+    settle(cx, w, 8);
+    let (id, says, lines, body) = tab_words(cx, &view);
+    assert_eq!(crate::filetext::parted_here(), built, "its index built on its job's thread, never the UI's");
+    assert!(says.starts_with("the model's copy") && says.ends_with("· 6,000 lines"), "{says}");
+    assert_eq!((lines, body.map(|b| b.1)), (Vec::<String>::new(), Some(6000)));
+
+    // Its Raw view under work pressure: refused and said, not indexed
+    // here; shown on, not asked again.
+    let pressure = view.update(cx, |v, _| {
+        let work = &mut v.model.open_files.wire.work;
+        let held = work.held();
+        work.guard(crate::work::FILE_WORK_BYTES - held).expect("the rest of the budget")
+    });
+    let refused = view.read_with(cx, |v, _| v.model.open_files.wire.work.refused);
+    view.update(cx, |v, cx| {
+        v.file_mode(id, FileMode::Raw);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let (_, _, lines, body) = tab_words(cx, &view);
+    assert_eq!((lines, body), (vec![INDEX_NO_ROOM.to_string()], None));
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.refused), refused + 1, "asked once while it's shown");
+    assert_eq!(crate::filetext::parted_here(), built, "never indexed here instead");
+
+    // Room again, and shown again: asked for, found, shown.
+    back(cx, w, &view);
+    drop(pressure);
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.id == id).expect("its tab");
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    land(cx, &view);
+    settle(cx, w, 8);
+    crate::app::jobs_on_threads(false);
+    let (_, _, lines, body) = tab_words(cx, &view);
+    assert_eq!(lines, Vec::<String>::new());
+    assert_eq!(body.map(|(k, n)| (k.raw, n)), Some((true, 6000)));
+    assert_eq!(crate::filetext::parted_here(), built, "none on the UI thread");
+    let (views, held, work) = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        (of.views.keys().iter().map(|k| of.views.bytes_of(*k).unwrap_or(0)).sum::<usize>(), of.views.held(), of.wire.work.held())
+    });
+    assert_eq!((held, work), (views, 0), "every reservation given back");
+}
+
+/// R205-01, T7: an output tab's index lands only on the very version a tab
+/// still asks for. Cold, it says it's being indexed, and nothing's built
+/// where it's asked for. Its call's Live final lands while its History's
+/// job runs: a newer version, asked for in turn; the History's job lands
+/// on nothing, the Live's is shown. Its tab closed while its job runs:
+/// that one lands on nothing. Every reservation and borrow given back.
+#[gpui_kit::test]
+fn an_outputs_index_lands_only_on_the_version_still_asked_for(cx: &mut TestAppContext) {
+    let out = "a line of its output\n".repeat(400);
+    let live = format!("{out}and its live tail\n");
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let sid = attach(cx, w, &view, &history(&[("toolu_big", &out)]));
+    let lineage = lineage_of(cx, &view, &sid);
+    let tab = output_tab(lineage.clone(), "toolu_big");
+    let (id, history, now) = view.update(cx, |v, cx| {
+        v.model.tabs.open_file(tab.clone(), "toolu_big (bash output)");
+        let id = v.model.tabs.visible().map(|t| t.id).expect("its tab");
+        let words = v.file_words(id, &tab);
+        assert!(words.body.is_none(), "cold: not built where it's asked for");
+        assert_eq!(words.lines, vec![INDEXING.to_string()]);
+        assert!(!words.says.contains(" lines"), "{}", words.says);
+        // Its job runs, the History's version borrowed.
+        v.file_pump(cx);
+        assert!(v.files_busy());
+        let history = source_of(v, &lineage, "toolu_big");
+        assert_eq!(v.model.open_files.wire.store.borrowed(history), Some(1));
+        // Meanwhile its Live final: a newer version, asked for in turn.
+        v.model.open_files.event(&sid, &live_final("toolu_big", &live), "2026-12-12T14:02:00Z", Some(1000));
+        let now = source_of(v, &lineage, "toolu_big");
+        assert_ne!(now, history, "a new version, never the old token");
+        assert_eq!(v.file_words(id, &tab).lines, vec![INDEXING.to_string()]);
+        // The frame: the History no tab holds is let go of.
+        v.files_frame(cx);
+        (id, history, now)
+    });
+    settle(cx, w, 8);
+    let (_, says, lines, body) = tab_words(cx, &view);
+    let key = ViewKey { source: now, raw: false };
+    assert!(says.starts_with("final result as the daemon reported it"), "{says}");
+    assert_eq!((lines, body), (Vec::<String>::new(), Some((key, 401))), "the Live's, shown");
+    let held = |cx: &mut TestAppContext, v: SourceId| {
+        view.read_with(cx, |v2, _| {
+            let of = &v2.model.open_files;
+            (of.views.keys(), of.views.held(), of.wire.work.held(), of.wire.store.borrowed(v).unwrap_or(0), v2.files_busy())
+        })
+    };
+    let bytes = view.read_with(cx, |v, _| v.model.open_files.views.bytes_of(key).expect("held"));
+    assert_eq!(held(cx, history), (vec![key], bytes, 0, 0, false), "the History's landed on nothing");
+
+    // Closed while its Raw view's job runs: it lands on nothing.
+    view.update(cx, |v, cx| {
+        v.file_mode(id, FileMode::Raw);
+        let raw = FileTab { mode: FileMode::Raw, ..tab.clone() };
+        assert_eq!(v.file_words(id, &raw).lines, vec![INDEXING.to_string()]);
+        v.file_pump(cx);
+        assert!(v.files_busy());
+        let ix = v.model.tabs.iter().position(|t| t.id == id).expect("its tab");
+        v.close_tab(ix);
+        v.files_frame(cx);
+    });
+    settle(cx, w, 8);
+    assert_eq!(held(cx, now), (vec![], 0, 0, 0, false), "nothing of it held");
+}
+
+/// Shady #205 R205-02: an output tab is no file. It offers no Changes,
+/// and asked for them it stays as it is (a missing output's tab keeps its
+/// receipt's words). Its History, then its call's Live final: the tab
+/// shows the Live and its caption, never a change of a file (no banner,
+/// no diff asked for, no marks), whether or not something else still
+/// holds the History.
+#[gpui_kit::test]
+fn an_output_tab_has_no_file_changes(cx: &mut TestAppContext) {
+    let out = "a line of its output\n".repeat(400);
+    let live = format!("{out}and its live tail\n");
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let sid = attach(cx, w, &view, &history(&[("toolu_a", &out), ("toolu_b", &out)]));
+    let lineage = lineage_of(cx, &view, &sid);
+    let rows = ["toolu_a", "toolu_b"].map(|t| call_row(cx, &view, t));
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        for id in rows {
+            v.toggle(id);
+        }
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    for (seq, (row, call, holder)) in [(rows[0], "toolu_a", false), (rows[1], "toolu_b", true)].into_iter().enumerate() {
+        click(cx, w, &view, format!("retained-open {row}"));
+        assert!(drawn(cx, w, "file-mode Source".into()));
+        assert!(!drawn(cx, w, "file-mode Changes".into()), "{call}: no Changes");
+        let (id, says, ..) = tab_words(cx, &view);
+        assert!(says.starts_with("the model's copy"), "{says}");
+        let mode = view.update(cx, |v, cx| {
+            v.file_mode(id, FileMode::Changes);
+            cx.notify();
+            v.model.tabs.visible().and_then(|t| t.file.as_ref().map(|f| f.mode))
+        });
+        assert_eq!(mode, Some(FileMode::Source), "{call}: Changes refused");
+        // Its Live final, the History held by another (a job) or not.
+        let held = view.update(cx, |v, cx| {
+            let history = source_of(v, &lineage, call);
+            let held = holder.then(|| v.model.open_files.wire.store.borrow(history).map(|_| history)).flatten();
+            v.model.open_files.event(&sid, &live_final(call, &live), "2026-12-12T14:02:00Z", Some(1000 + seq as u64));
+            cx.notify();
+            held
+        });
+        settle(cx, w, 8);
+        let (id, says, lines, body) = tab_words(cx, &view);
+        assert!(says.starts_with("final result as the daemon reported it"), "{call}: {says}");
+        assert_eq!((lines, body.map(|b| b.1)), (Vec::<String>::new(), Some(401)), "{call}: no change of a file");
+        let (change, extras, jobs, marks) = view.update(cx, |v, _| {
+            let t = v.model.tabs.visible().cloned().expect("a tab");
+            let f = t.file.clone().expect("a file tab");
+            let words = v.file_words(id, &f);
+            let busy = usize::from(v.files_busy());
+            let of = &mut v.model.open_files;
+            let change = of.look(id, &f, true).change.is_some();
+            (change, of.views.extras(), of.wire.work.queued() + busy, words.marks.is_some())
+        });
+        assert_eq!((change, extras, jobs, marks), (false, 0, 0, false), "{call}: no change, no diff, no marks");
+        if let Some(h) = held {
+            view.update(cx, |v, _| v.model.open_files.wire.store.give_back(h));
+        }
+        back(cx, w, &view);
+    }
+    // A call kept nothing of: Changes refused, its receipt's words kept.
+    let words = view.update(cx, |v, _| {
+        let f = output_tab(lineage.clone(), "toolu_gone");
+        v.model.tabs.open_file(f, "toolu_gone (bash output)");
+        let id = v.model.tabs.visible().map(|t| t.id).expect("its tab");
+        v.file_mode(id, FileMode::Changes);
+        let f = v.model.tabs.visible().and_then(|t| t.file.clone()).expect("a file tab");
+        let w = v.file_words(id, &f);
+        (f.mode, w.says, w.lines, w.walk.is_none())
+    });
+    assert_eq!(words, (FileMode::Source, String::new(), vec![OUTPUT_NOT_KEPT.to_string()], true));
+}
+
+/// Shady #205 R205-03: a small final's click copies its row's result
+/// only once it's admitted, and only once: counted at the click, the
+/// heap of the thread it runs on. Refused (the outputs' budget pinned
+/// full), it copies nothing and its tab says so; another click once
+/// there's room copies it, once; clicked again (it's retained), nothing.
+#[gpui_kit::test]
+fn a_small_finals_click_copies_only_what_is_admitted(cx: &mut TestAppContext) {
+    crate::heap::mine();
+    // Its row holds all of it (4 KiB at most), its well is cut.
+    let small = "a short line\n".repeat(300);
+    let len = small.len() as isize;
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let sid = attach(cx, w, &view, &history(&[("toolu_small", &small)]));
+    let lineage = lineage_of(cx, &view, &sid);
+    let sm = call_row(cx, &view, "toolu_small");
+    super::motion_level(cx, &view, crate::motion::Level::Off);
+    view.update(cx, |v, cx| {
+        v.toggle(sm);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    // The outputs' budget pinned full (a tab holds all of it).
+    let pin = view.update(cx, |v, _| {
+        let store = &mut v.model.open_files.wire.store;
+        let pin = store.hold_output("".into(), OUTPUT_BYTES, &lineage);
+        assert!(store.open(pin, false));
+        pin
+    });
+    click(cx, w, &view, format!("retained-open {sm}"));
+    let form = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.open_files.wire.output(&lineage, "toolu_small").map(|o| o.form));
+    assert_eq!(form(cx), None);
+    assert_eq!(tab_words(cx, &view).2, vec![OUTPUT_REFUSED.to_string()]);
+    // The click's handler, its tab on screen: what it copies.
+    let copy = |cx: &mut TestAppContext| view.update(cx, |v, cx| crate::heap::rise(|| v.open_output(sm, false, cx)));
+    let (opened, refused) = copy(cx);
+    assert!(opened);
+    assert_eq!(form(cx), None, "refused again");
+    view.update(cx, |v, _| v.model.open_files.wire.store.close(pin, false));
+    let (opened, first) = copy(cx);
+    assert!(opened);
+    assert_eq!(form(cx), Some(Form::Row), "room again: another click copies it");
+    let (opened, again) = copy(cx);
+    assert!(opened);
+    println!("MEASURE a small final's click ({len} bytes): refused {refused}, admitted {first}, again {again}");
+    assert!(refused < len / 2, "refused: no copy ({refused})");
+    assert!(first >= len && first < 2 * len, "admitted: one copy ({first})");
+    assert!(again < len / 2, "retained: no copy ({again})");
+    assert_eq!(form(cx), Some(Form::Row));
 }
