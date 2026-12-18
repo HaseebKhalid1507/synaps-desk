@@ -410,9 +410,6 @@ pub(crate) struct MdFiles {
     /// a tab drawn each frame starts within its place's worth of tabs'
     /// jobs, each followed by at most one ordinary job (R195-02).
     owed: bool,
-    /// Ordinary work's next job waited for a tab's since the last frame
-    /// ended: pumped again as the next ends.
-    deferred: bool,
     /// The mode last chosen for a Markdown file (D10).
     pub(crate) chosen: Option<FileMode>,
     /// The mode last chosen for an HTML file (D10: per type).
@@ -428,11 +425,10 @@ impl MdFiles {
     }
 
     /// Whether ordinary file work's next job waits for a tab's (owed the
-    /// turn): if so, it's pumped again as the frame ends.
-    pub(crate) fn yields(&mut self) -> bool {
-        let first = self.owed && !self.waiting.is_empty();
-        self.deferred |= first;
-        first
+    /// turn). Only [`AppView::md_turn`] takes a tab off the queue, so it's
+    /// pumped again as the frame ends.
+    pub(crate) fn yields(&self) -> bool {
+        self.owed && !self.waiting.is_empty()
     }
 
     /// An ordinary job started: a waiting tab's turn is next.
@@ -578,15 +574,16 @@ impl AppView {
     }
 
     /// The frame drawn (R195-02): tabs that didn't ask for a turn in it
-    /// leave the queue; with the turn free, ordinary file work's next job
+    /// leave the queue (switched to Source, closed, off screen: only here,
+    /// so ordinary work that waited for one is pumped here too); with the
+    /// turn free, ordinary file work's next job
     /// if it's owed the turn, then the first waiting tab's (one that can't
     /// start goes, and the next is asked), then ordinary work's.
     pub(crate) fn md_turn(&mut self, cx: &mut Context<Self>) {
         let md = &mut self.file_views.md;
-        if md.waiting.is_empty() && !std::mem::take(&mut md.deferred) {
+        if md.waiting.is_empty() {
             return;
         }
-        md.deferred = false;
         md.waiting.retain_mut(|w| std::mem::take(&mut w.asked));
         self.file_pump(cx);
         while !self.files_busy()
@@ -903,7 +900,6 @@ impl AppView {
     /// ([`AppView::md_lost`]).
     pub(crate) fn md_drop(&mut self, tab: u64) {
         let md = &mut self.file_views.md;
-        md.waiting.retain(|w| w.tab != tab);
         let Some(t) = md.tabs.remove(&tab) else { return };
         let key = ViewKey { source: t.source(), raw: false };
         let views = &mut self.model.open_files.views;

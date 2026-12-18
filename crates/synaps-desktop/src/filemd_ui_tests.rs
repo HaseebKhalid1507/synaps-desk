@@ -747,6 +747,11 @@ fn a_parse_outlives_its_window_until_it_lands(cx: &mut TestAppContext) {
         assert_eq!(parsed.get(), 0, "{case}: its parse not landed yet");
         assert_eq!(budget.held(), held, "{case}: its reservation outlives the window");
         assert!(owner.upgrade().is_some(), "{case}: so does the view that owns its parse");
+        // The view saying it changed before its parse lands is not its
+        // parse landing.
+        owner.upgrade().expect("kept").update(cx, |_, cx| cx.notify());
+        cx.update(|_| {});
+        assert_eq!(budget.held(), held, "{case}: kept past a change that isn't its parse landing");
         let mut ticks = 0;
         while cx.executor().tick() {
             ticks += 1;

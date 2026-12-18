@@ -409,6 +409,7 @@ fn a_waiting_tabs_new_version_keeps_its_place(cx: &mut TestAppContext) {
         wrote(cx, &view, "docs/a.md", "a1", next);
         frame(cx, w, &view);
         assert_eq!(view.read_with(cx, |v, _| (v.md_phase(a), v.md_phase(b))), (None, None), "{pa}: both wait");
+        let from = view.read_with(cx, |v, _| v.file_views.md.started);
         let mut first = None;
         for _ in 0..4000 {
             let (sa, sb) = view.read_with(cx, |v, _| (v.md_phase(a), v.md_phase(b)));
@@ -424,6 +425,8 @@ fn a_waiting_tabs_new_version_keeps_its_place(cx: &mut TestAppContext) {
         done(cx, w, &view);
         assert_eq!(rendered(cx, &view, a).map(|r| r.0).as_deref(), Some(next), "{pa}: its new version");
         assert_eq!(rendered(cx, &view, b).map(|r| r.0).as_deref(), Some(GUIDE), "{pa}: then the other");
+        let started = view.read_with(cx, |v, _| v.file_views.md.started) - from;
+        assert_eq!(started, 2, "{pa}: one job each, the first's for its new version");
         assert_eq!(work(cx, &view).0, 0, "{pa}");
     }
 }
