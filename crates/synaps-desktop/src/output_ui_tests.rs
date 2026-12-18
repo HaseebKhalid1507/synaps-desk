@@ -388,12 +388,14 @@ fn a_cold_outputs_lines_are_found_off_the_ui_thread(cx: &mut TestAppContext) {
     assert!(says.starts_with("the model's copy") && says.ends_with("· 6,000 lines"), "{says}");
     assert_eq!((lines, body.map(|b| b.1)), (Vec::<String>::new(), Some(6000)));
 
-    // Its Raw view under work pressure: refused and said, not indexed
-    // here; shown on, not asked again.
+    // Its Raw view under work pressure, one byte short of its job's
+    // scratch: refused and said, not indexed here; shown on, not asked
+    // again.
     let pressure = view.update(cx, |v, _| {
         let work = &mut v.model.open_files.wire.work;
+        let room = crate::filetext::parted_scratch(out.len()) - 1;
         let held = work.held();
-        work.guard(crate::work::FILE_WORK_BYTES - held).expect("the rest of the budget")
+        work.guard(crate::work::FILE_WORK_BYTES - held - room).expect("the rest of the budget")
     });
     let refused = view.read_with(cx, |v, _| v.model.open_files.wire.work.refused);
     view.update(cx, |v, cx| {
@@ -463,8 +465,12 @@ fn an_outputs_index_lands_only_on_the_version_still_asked_for(cx: &mut TestAppCo
         let now = source_of(v, &lineage, "toolu_big");
         assert_ne!(now, history, "a new version, never the old token");
         assert_eq!(v.file_words(id, &tab).lines, vec![INDEXING.to_string()]);
-        // The frame: the History no tab holds is let go of.
+        // The frame: the History no tab holds is let go of (its borrow
+        // keeps its text till its job lands), its reservation with it.
         v.files_frame(cx);
+        let views = &v.model.open_files.views;
+        assert!(!views.building(ViewKey { source: history, raw: false }), "no longer asked for");
+        assert!(views.building(ViewKey { source: now, raw: false }));
         (id, history, now)
     });
     settle(cx, w, 8);
@@ -491,9 +497,35 @@ fn an_outputs_index_lands_only_on_the_version_still_asked_for(cx: &mut TestAppCo
         let ix = v.model.tabs.iter().position(|t| t.id == id).expect("its tab");
         v.close_tab(ix);
         v.files_frame(cx);
+        assert!(!v.model.open_files.views.building(ViewKey { source: now, raw: true }), "its tab closed: not asked for");
     });
     settle(cx, w, 8);
     assert_eq!(held(cx, now), (vec![], 0, 0, 0, false), "nothing of it held");
+}
+
+/// R205-01 moved a file view's refusal beside the index's lines: a file's
+/// version kept with no room for its view still says so, and nothing's
+/// built (an output's says its own, above).
+#[gpui_kit::test]
+fn a_files_view_with_no_room_says_so(cx: &mut TestAppContext) {
+    let content = "a line of the file\n".repeat(400);
+    let mut h = history(&[]);
+    let call = json!({"role": "assistant", "_synaps_at": "2026-12-12T14:01:00Z",
+        "content": [{"type": "tool_use", "id": "toolu_w", "name": "write", "input": {"path": "/w/notes.txt", "content": content}}]});
+    h.insert(1, call);
+    h.insert(2, json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w", "content": "ok"}]}));
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    let sid = attach(cx, w, &view, &h);
+    let got = view.update(cx, |v, _| {
+        v.model.open_files.views = crate::viewcache::ViewCache::with_cap(64);
+        let (f, label) = v.file_tab_for(&sid, "/w/notes.txt", false, None).expect("its tab");
+        v.model.tabs.open_file(f.clone(), &label);
+        let id = v.model.tabs.visible().map(|t| t.id).expect("its tab");
+        let words = v.file_words(id, &f);
+        let kept = v.model.open_files.look(id, &f, true).version.is_some_and(|v| matches!(v.content, Content::Kept(_)));
+        (kept, words.lines, words.body.is_none(), v.model.open_files.views.refused)
+    });
+    assert_eq!(got, (true, vec![crate::fileview::VIEW_REFUSED.to_string()], true, 1));
 }
 
 /// Shady #205 R205-02: an output tab is no file. It offers no Changes,
