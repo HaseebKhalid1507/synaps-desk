@@ -254,6 +254,41 @@ fn the_engine_s_warnings_become_page_flags() {
         "/Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /LZWDecode",
     );
     assert_eq!(flags("/Resources << /XObject << /Im 5 0 R >> >>", b"q 100 0 0 100 0 0 cm /Im Do Q", &[image]), proto::P_IMAGE_FAILED);
+    // An appearance dictionary whose normal appearance isn't a stream.
+    assert_eq!(
+        flags("/Annots [<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] /AP << /N 7 >> >>]", b"", &[]),
+        proto::P_ANNOT_UNRESOLVED
+    );
+}
+
+/// §4.4: the font flags stay set for the document, every one of them.
+#[test]
+fn the_sticky_flags_are_the_font_ones() {
+    let font = [
+        proto::P_CJK_JAPAN1,
+        proto::P_CJK_GB1,
+        proto::P_CJK_CNS1,
+        proto::P_CJK_KOREA1,
+        proto::P_CID_UNRESOLVED,
+        proto::P_FONT_FAILED,
+        proto::P_FONT_SUBSTITUTED,
+    ];
+    for bit in font {
+        assert_ne!(FONT_STICKY & bit, 0, "{bit:#x}");
+    }
+    assert_eq!(FONT_STICKY.count_ones(), 7);
+}
+
+/// A Hello past its cap (four fonts) is refused from its header, before
+/// any of its payload is read.
+#[test]
+fn a_hello_past_its_cap_is_refused_from_its_header() {
+    let max = proto::HELLO_FIXED + proto::FONT_ENTRY * proto::FONTS_MAX;
+    let mut input = proto::header(proto::K_HELLO, max + 1).to_vec();
+    input.resize(HEADER + max + 1, 0);
+    let mut r = io::Cursor::new(input);
+    assert_eq!(serve_inner(&mut r, &mut Vec::<u8>::new()), Err(proto::EXIT_PROTOCOL));
+    assert_eq!(r.position(), HEADER as u64, "nothing past the header read");
 }
 
 // ---- a whole session, in this process --------------------------------------------------

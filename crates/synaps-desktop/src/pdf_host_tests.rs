@@ -1030,7 +1030,11 @@ fn stderr_that_never_stops_still_meets_the_deadline() {
         assert!(took < Duration::from_millis(1000), "{case}: {took:?}");
         match r {
             Ok(_) => assert!(replied, "{case}: accepted with no reply"),
-            Err(e) => assert_eq!(failure(Err::<(), _>(e)), Failure::Deadline(Phase::Read), "{case}"),
+            Err(e) => {
+                // Its stderr is no allocator's marker.
+                assert!(matches!(e, PdfError::Helper { allocator: false, .. }), "{case}: {e:?}");
+                assert_eq!(failure(Err::<(), _>(e)), Failure::Deadline(Phase::Read), "{case}");
+            }
         }
     }
 }
@@ -1146,6 +1150,8 @@ fn the_group_is_killed_before_its_leader_is_reaped() {
     wait_for("exited", Duration::from_secs(3), || e.look() == Look::Exited);
     assert_eq!(e.look(), Look::Exited, "looking doesn't reap");
     assert_eq!(e.reap(), "exit 0");
+    // Reaped: ECHILD is Gone, never Running.
+    assert_eq!(e.look(), Look::Gone);
 }
 
 /// N199-01: helper ids are unique across windows, for the app-wide exits.
