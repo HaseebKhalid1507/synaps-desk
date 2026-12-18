@@ -210,6 +210,14 @@ fn a_gapped_calls_well_says_its_output_may_be_missing(cx: &mut TestAppContext) {
     // No output before the gap: its well, opened, has the line alone.
     toggle(cx, b);
     assert!(gap(cx, b), "no output: the line alone");
+    // The output above the line where there is some: `a`'s well (two
+    // lines, then the line) is taller than `b`'s (the line alone).
+    let tall = |cx: &mut TestAppContext, id: u64| {
+        let b = VisualTestContext::from_window(w, cx).debug_bounds(String::leak(format!("well {id}"))).expect("drawn");
+        f32::from(b.size.height)
+    };
+    let (ha, hb) = (tall(cx, a), tall(cx, b));
+    assert!(ha > hb, "a's well {ha} px, b's {hb} px");
     // Its result: the line goes (its well opened again, as it folds).
     apply(cx, llm(LlmEvent::ToolResult { tool_id: "g-a".into(), result: "a\nb\nc\n".into() }));
     settle(cx, w, 8);
