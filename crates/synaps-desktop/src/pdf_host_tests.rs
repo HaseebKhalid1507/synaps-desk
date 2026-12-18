@@ -1001,3 +1001,123 @@ fn a_document_past_doc_max_is_refused_unsent() {
     assert!(s.open(&doc(2, vec![0; proto::DOC_MAX as usize])).is_ok(), "exactly DOC_MAX goes over");
     s.shutdown();
 }
+
+// ---- Shady round 1 (R199-01–03, N199-01) ------------------------------------------------------
+
+/// R199-01: stderr that never stops doesn't hold the parent past the
+/// operation's deadline, with no reply or with one already written.
+#[test]
+fn stderr_that_never_stops_still_meets_the_deadline() {
+    for (case, replied) in [("fake:stderr_forever", false), ("fake:reply_then_stderr_forever", true)] {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cfg = config(case);
+            cfg.open_time = Duration::from_millis(300);
+            let mut s = sup_with(cfg);
+            let t = Instant::now();
+            let r = s.open(&doc(1, vec![1]));
+            let _ = tx.send((r, t.elapsed()));
+            s.shutdown();
+        });
+        let (r, took) = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{case}: never told"));
+        assert!(took < Duration::from_millis(1000), "{case}: {took:?}");
+        match r {
+            Ok(_) => assert!(replied, "{case}: accepted with no reply"),
+            Err(e) => assert_eq!(failure(Err::<(), _>(e)), Failure::Deadline(Phase::Read), "{case}"),
+        }
+    }
+}
+
+/// R199-01: a cancel lands while stderr is being drained.
+#[test]
+fn a_cancel_lands_while_stderr_never_stops() {
+    let (helpers, rasters) = (Budget::new(1 << 40), Budget::new(1 << 40));
+    let svc = Service::start(config("fake:stderr_forever"), Duration::from_secs(60), Reaper::new(Duration::from_secs(2)), helpers, rasters)
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    svc.send(Job::Open(doc(1, vec![1]), tx));
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    svc.cancel();
+    let r = rx.recv_timeout(Duration::from_secs(3)).expect("told");
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    assert_eq!(failure(r), Failure::Cancelled);
+}
+
+/// R199-02: work queued before a deadline, a violation or a cancel fails
+/// with it, at once: never run, never on a replacement helper. Work sent
+/// after it runs.
+#[test]
+fn queued_work_fails_with_the_failure_before_it() {
+    use std::mem::discriminant;
+    for (case, cancel) in [("fake:never_reply", false), ("fake:unknown_kind", false), ("fake:never_reply", true)] {
+        let mut cfg = config(case);
+        cfg.open_time = Duration::from_millis(300);
+        let (helpers, rasters) = (Budget::new(1 << 40), Budget::new(1 << 40));
+        let svc = Service::start(cfg, Duration::from_secs(60), Reaper::new(Duration::from_secs(2)), helpers, rasters).unwrap();
+        let status = || {
+            let (tx, rx) = mpsc::channel();
+            svc.send(Job::Status(tx));
+            rx.recv().unwrap()
+        };
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
+        svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
+        svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+        if cancel {
+            std::thread::sleep(Duration::from_millis(100));
+            svc.cancel();
+        }
+        let first = failure(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        let t = Instant::now();
+        let second = failure(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        let third = failure(rrx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert!(t.elapsed() < Duration::from_millis(100), "{case}: queued work ran: {:?}", t.elapsed());
+        for f in [&second, &third] {
+            assert_eq!(discriminant(f), discriminant(&first), "{case}: {f:?} after {first:?}");
+        }
+        assert_eq!(status().spawns, 1, "{case}: no replacement for queued work");
+        let (tx, rx) = mpsc::channel();
+        svc.send(Job::Open(doc(4, vec![1]), tx));
+        let _ = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(status().spawns, 2, "{case}: new work runs");
+    }
+}
+
+/// R199-03: the group is killed while its leader is still unreaped, never
+/// after: a reaped leader's number may already be another process's.
+#[test]
+fn the_group_is_killed_before_its_leader_is_reaped() {
+    struct Recorded(Arc<Mutex<Vec<&'static str>>>);
+    impl Exit for Recorded {
+        fn try_exit(&mut self) -> Option<String> {
+            self.0.lock().unwrap().push("reaped");
+            Some("exit 0".into())
+        }
+        fn kill_group(&self) {
+            self.0.lock().unwrap().push("killed");
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let reaper = Reaper::new(Duration::from_secs(5));
+    let slot = Slot::new();
+    reaper.adopt(1, Box::new(Recorded(log.clone())), slot.clone(), Vec::new());
+    wait_for("freed", Duration::from_secs(2), || slot.phase() == SlotPhase::Free);
+    let log = log.lock().unwrap().clone();
+    let at = |what| log.iter().position(|&e| e == what);
+    assert!(at("killed").is_some() && at("killed") < at("reaped"), "{log:?}");
+}
+
+/// N199-01: helper ids are unique across windows, for the app-wide exits.
+#[test]
+fn helper_ids_are_unique_across_windows() {
+    let (mut a, mut b) = (sup("fake:ok"), sup("fake:ok"));
+    a.open(&doc(1, vec![1])).unwrap();
+    b.open(&doc(1, vec![1])).unwrap();
+    let (ia, ib) = (a.helper().unwrap().id(), b.helper().unwrap().id());
+    assert_ne!(ia, ib);
+    assert_eq!((ia >> 32, ib >> 32), (u64::from(std::process::id()), u64::from(std::process::id())));
+    a.shutdown();
+    b.shutdown();
+}

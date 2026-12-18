@@ -301,6 +301,18 @@ fn fake(case: &str) -> i32 {
                     std::process::abort();
                 }
                 let ok = proto::doc_reply(req, doc, gen_, 0, &[(612.0, 792.0)]);
+                if case == "stderr_forever" || case == "reply_then_stderr_forever" {
+                    if case == "reply_then_stderr_forever" {
+                        wr(w, &ok);
+                    }
+                    // stderr that never stops: the parent's drain must still
+                    // yield to the deadline and to a cancel.
+                    let block = [b'y'; 64 << 10];
+                    loop {
+                        // SAFETY: a stack buffer to stderr, blocking.
+                        unsafe { libc::write(2, block.as_ptr().cast(), block.len()) };
+                    }
+                }
                 match case {
                     "never_reply" => sleep(),
                     "unknown_kind" => wr(w, &proto::header(b'z', 0)),
