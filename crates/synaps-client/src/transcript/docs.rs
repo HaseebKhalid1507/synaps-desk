@@ -215,12 +215,26 @@ impl<'a> Decoder<'a> {
     /// The next decoded bytes into `buf`, as many as fit: fewer only at
     /// its end (0 once it's there). An error is [`decode`]'s, and it stays.
     pub fn pull(&mut self, buf: &mut [u8]) -> Result<usize, Unread> {
-        todo!("P3b-1b")
+        let mut n = self.held.min(buf.len());
+        buf[..n].copy_from_slice(&self.carry[..n]);
+        self.carry.copy_within(n.., 0);
+        self.held -= n;
+        while n < buf.len() && self.next < self.quads.len() {
+            let (group, len) = quad(&self.quads[self.next], self.next + 1 == self.quads.len())?;
+            self.next += 1;
+            let take = len.min(buf.len() - n);
+            buf[n..n + take].copy_from_slice(&group[..take]);
+            n += take;
+            self.held = len - take;
+            self.carry[..self.held].copy_from_slice(&group[take..len]);
+        }
+        DECODED.with(|c| c.set(c.get() + n as u64));
+        Ok(n)
     }
 
     /// Every group decoded and every byte handed on.
     pub fn done(&self) -> bool {
-        todo!("P3b-1b")
+        self.next == self.quads.len() && self.held == 0
     }
 }
 
