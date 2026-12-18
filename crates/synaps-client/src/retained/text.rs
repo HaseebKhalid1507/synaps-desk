@@ -13,10 +13,11 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::OUTPUT_PAYLOAD_MAX;
 use super::ledger::desk_cut;
 use super::receipts::{FINGERPRINT_EDGE, fingerprint, fingerprint_edges};
+use super::{OUTPUT_PAYLOAD_MAX, Outcome};
 use crate::transcript::framing::{self, FRAMING_SCAN_MAX, Framing, Lane};
+use crate::transcript::{OUTCOME_HEAD, ToolOutcome, cancel_alone, tool_outcome_ends};
 
 /// What joins two text parts.
 const LF: &str = "\n";
@@ -211,12 +212,59 @@ impl<'a> ResultText<'a> {
     /// bytes ([`framing::parse`], joined), and the scratch that took: none
     /// when one piece holds them, else those bytes assembled.
     pub fn framing(&self, lane: Lane) -> (Framing, usize) {
+        let (f, _, scratch) = self.ends(lane, false);
+        (f, scratch)
+    }
+
+    /// Its framing ([`ResultText::framing`]) and its outcome (`is_error`
+    /// as its block says), both read from its two ends: the framing's
+    /// tail, once, and its first [`OUTCOME_HEAD`] bytes, on the stack
+    /// ([`tool_outcome_ends`]); and the scratch that took, the tail's.
+    pub fn ends(&self, lane: Lane, is_error: bool) -> (Framing, Outcome, usize) {
         let from = self.tail_from();
+        let read = |tail: &str| (framing::parse_at(tail, from, lane), self.outcome(tail, from == 0, is_error));
         match self.within(from, self.len) {
-            Some(tail) => (framing::parse_at(tail, from, lane), 0),
+            Some(tail) => {
+                let (f, o) = read(tail);
+                (f, o, 0)
+            }
             None => {
                 let tail = self.assemble(from, self.len);
-                (framing::parse_at(&tail, from, lane), tail.len())
+                let (f, o) = read(&tail);
+                (f, o, tail.len())
+            }
+        }
+    }
+
+    /// Its outcome from `tail`, its framing's (all of it when `whole`),
+    /// and its first [`OUTCOME_HEAD`] bytes: a cancel's words alone only
+    /// when the tail holds all of it (they're far shorter).
+    fn outcome(&self, tail: &str, whole: bool, is_error: bool) -> Outcome {
+        let of = if whole {
+            tool_outcome_ends(tail, tail, true, is_error)
+        } else {
+            let mut buf = [0u8; OUTCOME_HEAD];
+            tool_outcome_ends(self.head(&mut buf), tail, false, is_error)
+        };
+        Outcome { of, alone: of == ToolOutcome::Cancelled && whole && cancel_alone(tail) }
+    }
+
+    /// Its first [`OUTCOME_HEAD`] bytes (to a char boundary): a string's
+    /// borrowed, parts' copied into `buf`.
+    fn head<'b>(&self, buf: &'b mut [u8; OUTCOME_HEAD]) -> &'b str
+    where
+        'a: 'b,
+    {
+        match self.parts {
+            Parts::One(s) => &s[..s.floor_char_boundary(OUTCOME_HEAD)],
+            Parts::Many(_) => {
+                let n = self.len.min(OUTCOME_HEAD);
+                self.copy_into(0, &mut buf[..n]);
+                let buf = &buf[..n];
+                match std::str::from_utf8(buf) {
+                    Ok(h) => h,
+                    Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or_default(),
+                }
             }
         }
     }

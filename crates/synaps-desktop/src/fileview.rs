@@ -96,6 +96,64 @@ pub(crate) fn card_facts(d: &Doc) -> (String, String, &'static str) {
     (kind, size, why)
 }
 
+/// A retained output's info card (`retained-output.md` §8): under the
+/// caption, a tool card's ground (`card_d`, square, no outline) and words
+/// (small Sans, its keys `dim_t`, its facts `prose_t`), a plain line each,
+/// wrapping. Its source's tooltip (Live's) on its source.
+fn output_card(card: wirefiles::OutputCard, p: &Palette, m: &Metrics) -> AnyElement {
+    let tip = card.tip;
+    // Its own id: its facts' (each its key's) never the caption's modes'.
+    v_flex()
+        .id("output-card")
+        .flex_none()
+        .w_full()
+        .px(px(16.))
+        .py(px(8.))
+        .gap(px(4.))
+        .bg(p.card_d)
+        .font_family(fonts::SANS)
+        .text_px(m.meta)
+        .debug_selector(|| "output-card".into())
+        .children(card.facts.into_iter().map(|(key, fact)| {
+            let fact = div()
+                .id(key)
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(p.prose_t)
+                .debug_selector(move || format!("output-card {key}"))
+                .child(shown(&fact))
+                .when_some(tip.filter(|_| key == "Source"), |d, tip| {
+                    d.tooltip(move |window, cx| source_tip(tip, "output-card-tip", window, cx))
+                });
+            h_flex().items_start().gap(px(12.)).child(div().w(px(80.)).flex_none().text_color(p.dim_t).child(key)).child(fact)
+        }))
+        .into_any_element()
+}
+
+/// A source's tooltip (`tip`, Live's: §6), as the house draws one with
+/// words of its own: the overlay box, its body `sel`.
+fn source_tip(tip: &'static str, sel: &'static str, window: &mut Window, cx: &mut App) -> AnyView {
+    crate::overlay::element(
+        move |_, cx| {
+            let p = crate::theme::palette(cx);
+            div()
+                .max_w(px(320.))
+                .px(px(8.))
+                .py(px(4.))
+                .font_family(fonts::SANS)
+                .text_px(fonts::size::TITLE)
+                .line_height(px(18.))
+                .text_color(p.prose_k)
+                .whitespace_normal()
+                .debug_selector(move || sel.into())
+                .child(tip)
+        },
+        window,
+        cx,
+    )
+}
+
 /// A row's chip's id, under its row's (R187-03): the row's, then its
 /// index, never packed together, so no two chips share one.
 pub(crate) fn chip_ids(item: u64, n: usize) -> (ElementId, ElementId) {
@@ -131,6 +189,9 @@ pub(crate) struct FileWords {
     pub(crate) open: Option<(&'static str, Option<String>, opener::Doc)>,
     /// The mode it draws ([`AppView::md_shows`]; Changes its own).
     pub(crate) shows: FileMode,
+    /// A retained output's info card while it's kept (§8): its facts and
+    /// its source's tooltip (Live's), the caption's too.
+    pub(crate) card: Option<wirefiles::OutputCard>,
 }
 
 /// What a tab's caption says while a change of its file is under way
@@ -151,6 +212,8 @@ pub(crate) const TOO_COMPLEX: &str = "not highlighted: a line too long, or too c
 #[derive(Default)]
 pub(crate) struct FileViews {
     pub(crate) scroll: HashMap<u64, UniformListScrollHandle>,
+    /// The tab whose retained output's info card is open (one at a time).
+    pub(crate) info: Option<u64>,
     /// The job running, and what stops it (a preparation's).
     pub(crate) running: Option<(FileJob, Arc<AtomicBool>)>,
     /// Each queued preparation's path (its language).
@@ -596,7 +659,8 @@ impl AppView {
             let Some(result) = items.iter().find(|i| i.id == id).and_then(|i| i.tool.as_ref()) else {
                 return false;
             };
-            if !self.model.open_files.wire.open_row(&lineage, &call, &result.result) {
+            let failed = result.status == Some(synaps_client::transcript::ToolStatus::Failed);
+            if !self.model.open_files.wire.open_row(&lineage, &call, &result.result, failed) {
                 return false;
             }
             self.model.open_files.wire_gen += 1;
@@ -1232,12 +1296,13 @@ impl AppView {
         let shows = self.md_shows(tab, f, look.version.as_ref());
         // A retained output's: its own caption, or why it isn't kept
         // (`retained-output.md` §6), from its entry and its receipt.
-        let (output, not_kept) = match &f.target {
+        let (output, not_kept, card) = match &f.target {
             Target::Output(k) if look.now == Now::Current => {
-                let (says, why) = self.model.open_files.wire.output_words(&f.lineage, &k.call);
-                (Some(says), why)
+                let wire = &self.model.open_files.wire;
+                let (says, why) = wire.output_words(&f.lineage, &k.call);
+                (Some(says), why, wire.output_card(&f.lineage, &k.call))
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
         let says = match output {
             Some(says) => says,
@@ -1336,7 +1401,7 @@ impl AppView {
             Some((words, warning, doc))
         });
         lines.extend(self.file_views.opener.said.get(&tab).cloned());
-        FileWords { says, lines, body, raw_ok, marks, walk: None, shows: shows.mode, open }
+        FileWords { says, lines, body, raw_ok, marks, walk: None, shows: shows.mode, open, card }
     }
 
     /// The file tab on screen in this pane (`w` × `h`): its caption (its
@@ -1365,7 +1430,7 @@ impl AppView {
         }
         // What it draws now is what it keeps (§9.1).
         self.file_views.changes.begin(tab);
-        let FileWords { says, lines, body, raw_ok, marks, walk, shows, open } = self.file_words(tab, &f);
+        let FileWords { says, lines, body, raw_ok, marks, walk, shows, open, card } = self.file_words(tab, &f);
         // An open asked for is its document's: this tab showing another
         // (a reused tab), or a newer version, drops it.
         let doc = open.as_ref().map(|o| o.2.clone());
@@ -1375,7 +1440,10 @@ impl AppView {
         }
         let asked = asking.as_ref().filter(|(t, _)| *t == tab).and_then(|(_, d)| Some((open.as_ref()?.1.clone()?, d.clone())));
         let consent = asked.map(|(w, d)| self.open_consent(tab, w, d, p, m, cx));
-        let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, marks, open, p, m, cx);
+        // A retained output's info card, under the caption when asked for.
+        let info = card.as_ref().map(|c| c.tip);
+        let card = card.filter(|_| self.file_views.info == Some(tab)).map(|c| output_card(c, p, m));
+        let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, marks, open, info, p, m, cx);
         let cap_h = m.mono_line + 16.;
         let banners: Vec<AnyElement> = lines
             .into_iter()
@@ -1413,6 +1481,7 @@ impl AppView {
             .debug_selector(move || format!("file-tab {tab}"))
             .child(caption)
             .children(consent)
+            .children(card)
             .children(banners)
             .children(list)
             .into_any_element()
@@ -1430,6 +1499,7 @@ impl AppView {
         raw_ok: bool,
         marks: Option<Arc<Diff>>,
         open: Option<(&'static str, Option<String>, opener::Doc)>,
+        info: Option<Option<&'static str>>,
         p: &Palette,
         m: &Metrics,
         cx: &Context<Self>,
@@ -1484,6 +1554,25 @@ impl AppView {
         // Changes is a path's calls: never a retained output's, a
         // document's or a message's text (R205-02).
         let changes = f.path().is_some();
+        // A retained output's: its info card, opened and closed here (§8),
+        // as a mode is; its source's tooltip on what it says.
+        let tip = info.flatten();
+        let info = info.map(|_| {
+            let on = self.file_views.info == Some(tab);
+            mono("Info", m.meta, if on { p.ink } else { p.dim })
+                .id("file-info")
+                .flex_none()
+                .px(px(6.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(p.raised).child(div().absolute().size_0().debug_selector(|| "file-info on".into())))
+                .debug_selector(|| "file-info".into())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let info = &mut this.file_views.info;
+                    *info = if *info == Some(tab) { None } else { Some(tab) };
+                    cx.notify();
+                }))
+        });
         // Its last change's marks: a chip to the next, and Mark seen.
         let marks = marks.map(|d| self.marks_chip(tab, &d, p, m, cx));
         let copy_lines = f.sel.map(|_| {
@@ -1525,18 +1614,21 @@ impl AppView {
             )
             .child(
                 mono(says, m.meta, p.dim)
+                    .id("file-says")
                     .flex_grow(1.)
                     .flex_shrink(1.)
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .debug_selector(|| "file-says".into()),
+                    .debug_selector(|| "file-says".into())
+                    .when_some(tip, |d, tip| d.tooltip(move |window, cx| source_tip(tip, "file-says-tip", window, cx))),
             )
             .children(marks)
             .when(crate::filemd::rendered(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
             .when(changes, |d| d.child(mode(FileMode::Changes, "Changes")))
+            .children(info)
             .children(copy_lines)
             .children(open)
             .child(copy_path)

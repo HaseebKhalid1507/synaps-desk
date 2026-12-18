@@ -11,6 +11,8 @@ pub mod ledger;
 pub mod receipts;
 pub mod text;
 
+use crate::transcript::ToolOutcome;
+
 /// Every retained output's bytes and entry costs in a window, inside the
 /// window ledger's `FILE_SOURCE_BYTES`: pinned, orphaned and borrowed
 /// outputs included. A ceiling for outputs, not a reservation for files.
@@ -41,3 +43,19 @@ pub const RECEIPT_BYTES_MAX: usize = 2 * RECEIPTS_WINDOW_MAX * std::mem::size_of
 /// Eligible History results a first fold considers, newest first. It
 /// bounds attempts, not what's retained, and not the ring's Live lane.
 pub const ATTACH_ELIGIBLE: usize = 64;
+
+/// How a retained result's call ended, as its text says
+/// (`retained-output.md` §3): its [`ToolOutcome`], read from the text's two
+/// ends ([`text::ResultText::ends`]), and for a cancel whether its words
+/// came alone, no output of the call's before them. Kept on the entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub of: ToolOutcome,
+    pub alone: bool,
+}
+
+impl Outcome {
+    /// No marker recognized ([`ToolOutcome::Ok`]): the default, not a
+    /// verified success.
+    pub const OK: Outcome = Outcome { of: ToolOutcome::Ok, alone: false };
+}

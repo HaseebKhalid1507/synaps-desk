@@ -239,12 +239,22 @@ impl OpenFiles {
     }
 
     /// A live event of `session`'s: a tool's (its call, what was heard of
-    /// it, its result), a response reset; the rest isn't the files'.
+    /// it, its result), a response reset, the daemon's word that it
+    /// dropped events (its calls open then may have lost their live
+    /// results: `retained-output.md` T8); the rest isn't the files'.
     pub(crate) fn event(&mut self, session: &str, ev: &SessionEvent, ts: &str, seq: Option<u64>) {
         if let SessionEvent::Conversation { digest } = ev
             && let Some(id) = header_id(&digest.header)
         {
             self.conversations.insert(session.into(), id);
+            return;
+        }
+        if let SessionEvent::SystemNotice { text } = ev
+            && synaps_client::protocol::stream_lagged(text)
+        {
+            if let Some(lineage) = self.lineage(session) {
+                self.wire.lagged(&lineage);
+            }
             return;
         }
         let SessionEvent::Stream { event: StreamEvent::Llm(llm) } = ev else { return };
