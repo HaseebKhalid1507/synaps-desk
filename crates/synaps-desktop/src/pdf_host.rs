@@ -1043,8 +1043,12 @@ impl Helper {
     fn quit(mut self, cfg: &Config, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot) -> Result<(), PdfError> {
         let deadline = Instant::now() + cfg.quit_time;
         let q = proto::quit_req();
+        // Exited before `Q`: it didn't quit, whatever the write says (a
+        // fork on another thread may hold its pipe's read end till that
+        // fork's exec, and the write lands there).
+        let dead = self.exit.look() == Look::Exited;
         // SAFETY: five bytes to our pipe (it has room: one request in flight).
-        let wrote = unsafe { libc::write(self.stdin.as_raw_fd(), q.as_ptr().cast(), q.len()) } == q.len() as isize;
+        let wrote = !dead && unsafe { libc::write(self.stdin.as_raw_fd(), q.as_ptr().cast(), q.len()) } == q.len() as isize;
         loop {
             match self.exit.look() {
                 // Reaped elsewhere (ECHILD): its number may be anyone's
