@@ -234,6 +234,28 @@ fn a_parted_layout_holds_at_most_its_estimate() {
     }
 }
 
+/// R205-01: a parted layout built off the UI thread (a retained
+/// output's) takes at most its two reservations at once: what it holds
+/// (its view's, [`Layout::estimate_parted`]) and its vectors' room as they
+/// grow (its job's, [`parted_scratch`]).
+#[test]
+fn a_parted_layouts_build_takes_at_most_its_reservations() {
+    crate::heap::mine();
+    let just_over = format!("{}\n", "x".repeat(LINE_DRAW_MAX + 1)).repeat(400);
+    let one = "y".repeat(8 << 20);
+    let backed: String = std::iter::repeat_n(format!("{}e\u{301}", "x".repeat(LINE_DRAW_MAX - 1)), 300).collect();
+    let short = "a line of its output\n".repeat(50_000);
+    let mixed: String =
+        (0..2000usize).map(|i| if i.is_multiple_of(10) { format!("{}\n", "z".repeat(5000)) } else { "a short one\n".into() }).collect();
+    for (name, t) in [("just over", &just_over), ("one line", &one), ("backed", &backed), ("short", &short), ("mixed", &mixed)] {
+        let (l, took) = crate::heap::rise(|| Layout::whole_parted(t));
+        let (view, scratch) = (Layout::estimate_parted(t.len()), parted_scratch(t.len()));
+        println!("MEASURE whole_parted {name} ({} bytes): rose {took}, holds {}, view {view} + scratch {scratch}", t.len(), l.bytes());
+        assert!(took >= 0 && took as usize <= view + scratch, "{name}: {took} > {view} + {scratch}");
+        assert!(l.bytes() <= view, "{name}");
+    }
+}
+
 #[test]
 fn a_range_has_what_it_didnt_read_around_it() {
     let (text, s) = numbered(40, &["forty", "forty-one"]);

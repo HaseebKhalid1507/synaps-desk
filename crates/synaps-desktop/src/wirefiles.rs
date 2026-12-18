@@ -2811,7 +2811,10 @@ impl Wire {
     /// Whether a job's result for `(lineage, call)` at version `source`
     /// lands (T7): only on that very version while it's `call`'s entry. A
     /// version is never reused, so one replaced, evicted or of a closed
-    /// lineage lands on nothing. (O1b-3's jobs; tests now.)
+    /// lineage lands on nothing. Tests only: no job writes into an entry.
+    /// An output tab's jobs are its view's, keyed by that version's source
+    /// ([`crate::viewcache::ViewKey`]): its line index lands only while a
+    /// tab still asks for that very version (Shady #205's ruling).
     #[cfg(test)]
     pub(crate) fn lands(&self, lineage: &Lineage, call: &str, source: SourceId) -> bool {
         self.output(lineage, call).is_some_and(|o| o.source == source)

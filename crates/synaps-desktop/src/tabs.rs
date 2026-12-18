@@ -222,7 +222,9 @@ impl FileTab {
         }
     }
 
-    /// Its document's key, if it's a document's tab.
+    /// Its document's key, if it's a document's tab (tests: the caption
+    /// asks for a path, R205-02).
+    #[cfg(test)]
     pub fn doc(&self) -> Option<DocKey> {
         match self.target {
             Target::Doc(k) => Some(k),

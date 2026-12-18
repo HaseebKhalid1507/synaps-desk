@@ -452,8 +452,10 @@ fn an_outputs_index_lands_only_on_the_version_still_asked_for(cx: &mut TestAppCo
         assert_eq!(words.lines, vec![INDEXING.to_string()]);
         assert!(!words.says.contains(" lines"), "{}", words.says);
         // Its job runs, the History's version borrowed.
+        let started = v.file_views.started;
         v.file_pump(cx);
         assert!(v.files_busy());
+        assert_eq!(v.file_views.started, started + 1);
         let history = source_of(v, &lineage, "toolu_big");
         assert_eq!(v.model.open_files.wire.store.borrowed(history), Some(1));
         // Meanwhile its Live final: a newer version, asked for in turn.

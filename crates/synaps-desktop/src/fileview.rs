@@ -40,7 +40,7 @@ use crate::opener;
 use crate::openfiles::{Look, Now};
 use crate::tabs::{FileMode, FileTab, Kind, Target};
 use crate::theme::{Metrics, Palette};
-use crate::viewcache::{self, FileJob, Hl, Tones, ViewKey};
+use crate::viewcache::{self, Cold, FileJob, Hl, Tones, ViewKey};
 use crate::wirefiles::{self, Attempt, Content, Doc, FileView, Held, OutputKey, PathKey};
 use synaps_client::transcript::docs::{DocChip, DocKind, Unread};
 
@@ -589,11 +589,14 @@ impl AppView {
             return false;
         };
         if small {
+            // Its row's result borrowed through the admission (the window's
+            // lives beside its open files): copied once, only if admitted,
+            // never on another click (Shady #205 R205-03).
             let items = self.model.lives[self.panes.cur.live].shown().items();
-            let Some(result) = items.iter().find(|i| i.id == id).and_then(|i| Some(i.tool.as_ref()?.result.clone())) else {
+            let Some(result) = items.iter().find(|i| i.id == id).and_then(|i| i.tool.as_ref()) else {
                 return false;
             };
-            if !self.model.open_files.wire.open_row(&lineage, &call, &result) {
+            if !self.model.open_files.wire.open_row(&lineage, &call, &result.result) {
                 return false;
             }
             self.model.open_files.wire_gen += 1;
@@ -843,6 +846,10 @@ impl AppView {
     /// File tab `tab` shows `mode`.
     pub(crate) fn file_mode(&mut self, tab: u64, mode: FileMode) {
         if let Some(f) = self.file_tab_mut(tab) {
+            // Changes: a path's only (R205-02).
+            if mode == FileMode::Changes && f.path().is_none() {
+                return;
+            }
             f.mode = mode;
             let f = f.clone();
             self.md_mode(tab, &f, mode);
@@ -922,9 +929,23 @@ impl AppView {
         let of = &mut self.model.open_files;
         let text = of.wire.store.get(id)?.first()?.clone();
         let key = ViewKey { source: id, raw };
-        // A message's text, a retained output: their long lines in parts
-        // (all of it readable, R192-01). A file's: as §7.1 draws them.
-        let parted = matches!(f.target, Target::Text(_) | Target::Output(_));
+        // A retained output's: found off the UI thread, never here
+        // (R205-01); its job queued the first time it's asked for (the
+        // frame's pump starts it).
+        if matches!(f.target, Target::Output(_)) {
+            let estimate = Layout::estimate_parted(text.len());
+            return match of.views.cold(key, estimate) {
+                Cold::Held(layout) => Some((key, text, layout)),
+                Cold::Asked => {
+                    of.wire.work.queue(FileJob::Layout(key), filetext::parted_scratch(text.len()));
+                    None
+                }
+                Cold::Pending | Cold::NoRoom => None,
+            };
+        }
+        // A message's text: its long lines in parts (all of it readable,
+        // R192-01). A file's: as §7.1 draws them.
+        let parted = matches!(f.target, Target::Text(_));
         let estimate = if parted { Layout::estimate_parted(text.len()) } else { Layout::estimate(text.len()) };
         let layout = of.views.layout(key, estimate, || match lines {
             Some(l) => Layout::read(&text, l),
@@ -981,6 +1002,7 @@ impl AppView {
             FileJob::Prepare(k) => views.hl(*k).is_some(),
             FileJob::Tones(k, _) => views.prepared(*k).is_some(),
             FileJob::Make(x) => views.pending(*x),
+            FileJob::Layout(k) => views.building(*k),
             // A document's: until it starts (one gone is dropped then).
             FileJob::Doc(_) => true,
         };
@@ -1028,6 +1050,46 @@ impl AppView {
         true
     }
 
+    /// A retained output's line index (R205-01), off the UI thread: its
+    /// source borrowed from the ledger (charged, never evicted) until it
+    /// lands, its scratch (`budget`) reserved from the work budget. It
+    /// lands only if its version's view is still asked for
+    /// ([`viewcache::ViewCache::built`]). `false`: no longer wanted, or its
+    /// text let go of (its reservation given back; the next may start).
+    fn start_layout(&mut self, key: ViewKey, budget: crate::work::Job, cx: &Context<Self>) -> bool {
+        let of = &mut self.model.open_files;
+        let job = FileJob::Layout(key);
+        let parts = if of.views.building(key) { of.wire.store.borrow(key.source) } else { None };
+        let Some(parts) = parts else {
+            of.wire.work.done(&job, budget);
+            return false;
+        };
+        self.file_views.running = Some((job, Arc::new(AtomicBool::new(false))));
+        self.file_views.started += 1;
+        cx.spawn(async move |this, cx| {
+            let ex = cx.background_executor().clone();
+            let layout = crate::app::off_ui(ex, move || {
+                let text = parts.first().map_or("", |t| &**t);
+                Layout::whole_parted(text)
+            })
+            .await;
+            let _ = this.update(cx, |v, cx| {
+                let of = &mut v.model.open_files;
+                of.wire.store.give_back(key.source);
+                of.wire.work.done(&job, budget);
+                of.views.built(key, layout);
+                v.file_views.running = None;
+                v.file_pump(cx);
+                // Its scratch freed: a trim once the window is quiet (one
+                // still busy waits for it: `Trim::due`).
+                v.decode_ended(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
     /// Start the next highlighting job, if none runs and no waiting
     /// rendered tab is owed the turn (R195-02): its text borrowed
     /// from the ledger (charged, never evicted, until it lands), its
@@ -1060,6 +1122,12 @@ impl AppView {
                     fv.changes.making.remove(&x);
                     continue;
                 }
+                Err(FileJob::Layout(key)) => {
+                    // No room in the work budget: not indexed, and it says
+                    // so (never indexed here instead).
+                    of.views.no_room_to_build(key);
+                    continue;
+                }
                 Err(j) => {
                     // No room in the work budget: plain, and it says so.
                     let key = j.view().expect("a view's");
@@ -1084,13 +1152,19 @@ impl AppView {
                     }
                     continue;
                 }
+                FileJob::Layout(key) => {
+                    if self.start_layout(key, budget, cx) {
+                        return;
+                    }
+                    continue;
+                }
             };
             let layout = of.views.held_layout(key);
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
                 FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
-                FileJob::Make(_) | FileJob::Doc(_) => None,
+                FileJob::Make(_) | FileJob::Doc(_) | FileJob::Layout(_) => None,
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {
@@ -1203,9 +1277,22 @@ impl AppView {
             lines.push(wirefiles::LINES_NOT_BYTES.into());
         }
         let body = self.file_text(&look, f);
-        // Kept, but no room for its view; or for its highlighting.
-        if body.is_none() && look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_))) {
-            lines.push(VIEW_REFUSED.into());
+        // A retained output's index being found off the UI thread, or
+        // refused for room (R205-01).
+        let unbuilt = match (&f.target, look.version.as_ref().map(|v| v.content)) {
+            (Target::Output(_), Some(Content::Kept(source))) => {
+                self.model.open_files.views.unbuilt(ViewKey { source, raw: f.mode == FileMode::Raw })
+            }
+            _ => None,
+        };
+        match unbuilt {
+            Some(false) => lines.push(INDEXING.into()),
+            Some(true) => lines.push(INDEX_NO_ROOM.into()),
+            // Kept, but no room for its view; or for its highlighting.
+            None if body.is_none() && look.version.as_ref().is_some_and(|v| matches!(v.content, Content::Kept(_))) => {
+                lines.push(VIEW_REFUSED.into());
+            }
+            None => {}
         }
         if shows.mode == FileMode::Source && body.as_ref().is_some_and(|(key, ..)| self.model.open_files.views.no_room(*key)) {
             lines.push(NO_ROOM.into());
@@ -1394,7 +1481,9 @@ impl AppView {
                     cx.notify();
                 }))
         });
-        let doc = f.doc().is_some();
+        // Changes is a path's calls: never a retained output's, a
+        // document's or a message's text (R205-02).
+        let changes = f.path().is_some();
         // Its last change's marks: a chip to the next, and Mark seen.
         let marks = marks.map(|d| self.marks_chip(tab, &d, p, m, cx));
         let copy_lines = f.sel.map(|_| {
@@ -1447,7 +1536,7 @@ impl AppView {
             .when(crate::filemd::rendered(&f.raw), |d| d.child(mode(FileMode::Rendered, "Rendered")))
             .child(mode(FileMode::Source, "Source"))
             .when(raw_ok, |d| d.child(mode(FileMode::Raw, "Raw")))
-            .when(!doc, |d| d.child(mode(FileMode::Changes, "Changes")))
+            .when(changes, |d| d.child(mode(FileMode::Changes, "Changes")))
             .children(copy_lines)
             .children(open)
             .child(copy_path)
