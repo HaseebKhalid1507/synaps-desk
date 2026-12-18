@@ -1302,6 +1302,55 @@ fn work_queued_before_a_rejected_hello_stays_failed_across_a_retry() {
     assert_eq!(status(&svc).spawns, 2);
 }
 
+/// Shady #199 round 3 (before P3b wires cancel): a cancel that lands
+/// while Quit waits is the user's stop, not a renderer crash. Quit ends at
+/// once as `Cancelled`, not `Deadline(Quit)`, the helper goes the Failed
+/// way (killed, reaped), and it is never counted: more of them than the
+/// respawn cap pause nothing. `note_failure` sets no boundary for it
+/// either (a cancel sets its own when it is asked for).
+#[test]
+fn a_cancel_during_quit_is_cancelled_and_never_counted() {
+    let mut cfg = config("fake:ignore_quit");
+    cfg.quit_time = Duration::from_secs(5);
+    let mut s = sup_with(cfg);
+    for n in 1..=s.cfg.respawns + 1 {
+        assert!(s.open(&doc(n as u32, vec![1])).is_ok(), "round {n}: not paused");
+        let pid = s.helper().unwrap().pid();
+        let epoch = s.wake.epoch();
+        let wake = s.wake.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            wake.cancel();
+        });
+        let t = Instant::now();
+        let quit = s.helper.take().unwrap().quit(&s.cfg, &s.wake, &s.reaper, &s.slot);
+        let took = t.elapsed();
+        canceller.join().unwrap();
+        assert_eq!(quit, Err(PdfError::Helper { failure: Failure::Cancelled, allocator: false }), "round {n}");
+        assert!(took >= Duration::from_millis(150) && took < Duration::from_secs(2), "round {n}: ended by the cancel: {took:?}");
+        // And through `retire`, the way idle retirement and `Job::Retire` go.
+        s.wake.clear();
+        assert!(s.open(&doc(100 + n as u32, vec![1])).is_ok(), "round {n}: not paused");
+        let wake = s.wake.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            wake.cancel();
+        });
+        let t = Instant::now();
+        s.retire();
+        let took = t.elapsed();
+        canceller.join().unwrap();
+        assert!(took < Duration::from_secs(2), "round {n}: retire ended by the cancel: {took:?}");
+        assert!(s.failures.is_empty(), "round {n}: a cancel is never counted");
+        assert_eq!(s.wake.epoch(), epoch, "round {n}: and sets no boundary here");
+        let id = s.last_ended.unwrap();
+        wait_for("the reaper", Duration::from_secs(5), || s.slot() == SlotPhase::Free);
+        assert_eq!(s.reaper.exit_of(id).as_deref(), Some("signal 9"), "round {n}: killed, the Failed way");
+        assert!(gone(pid), "round {n}");
+        s.wake.clear();
+    }
+}
+
 /// A helper that died before its Quit didn't quit: `Q` can't be written,
 /// and its exit is a failure (counted, and a boundary), not a graceful end.
 #[test]
