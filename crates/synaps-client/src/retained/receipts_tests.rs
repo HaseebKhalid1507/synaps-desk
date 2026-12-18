@@ -137,7 +137,7 @@ fn check(w: &Window) {
             "lineage {l}: capacity"
         );
         assert_eq!(ix.bytes(), ix.receipts.capacity() * 64);
-        assert_eq!(ix.is_empty(), ix.len() == 0);
+        assert_eq!(ix.is_empty(), ix.receipts.is_empty());
         total += ix.len();
     }
     assert_eq!(w.total(), total);
