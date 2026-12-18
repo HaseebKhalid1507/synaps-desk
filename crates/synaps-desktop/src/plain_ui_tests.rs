@@ -881,6 +881,124 @@ fn a_match_drawn_past_the_extent_widens_it_and_is_put_right(cx: &mut TestAppCont
     in_view(cx, w, &view, (2, p), LINE_DRAW_MAX, at % LINE_DRAW_MAX);
 }
 
+/// Shady #192 R192-08: a part wider than the row the list measures its
+/// width from (put so on purpose, as a fallback font can draw one), never
+/// brought into view by an anchor (the tab opened at a short line): scrolled
+/// down to by hand, its row as drawn is held in the list's extent, and
+/// scrolled across as far as the list goes, its end is seen.
+#[gpui_kit::test]
+fn a_wide_part_scrolled_to_by_hand_is_held_in_the_extent(cx: &mut TestAppContext) {
+    // 600 short lines, then one of 64 KiB: the head its first 512 lines.
+    let text = format!("{}{}", big(600 * 27), one_line(64 << 10));
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    view.update(cx, |v, _| v.file_views.ruler = Some((0, 0)));
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    assert!(bounds(cx, w, "file-line 513".into()).is_some(), "opened at the first line left out");
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let ix = drawn(cx, &view).1.row_of_line(601).expect("the long line's row");
+    // Down to its third part, by hand.
+    view.update(cx, |v, cx| {
+        v.file_views.scroll[&tab].scroll_to_item_strict(ix + 2, gpui_kit::ScrollStrategy::Top);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    // Across as far as the list goes, by hand.
+    view.update(cx, |v, cx| {
+        let s = v.file_views.scroll[&tab].0.borrow();
+        let max = s.base_handle.max_offset();
+        s.base_handle.set_offset(gpui_kit::point(-max.x, s.base_handle.offset().y));
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let rows = bounds(cx, w, format!("file-rows {tab}")).expect("its rows");
+    let part = bounds(cx, w, "file-text 601.2".into()).expect("its part");
+    assert!(part.right() >= rows.left() && part.right() <= rows.right() + px(1.), "{part:?}: its end seen in {rows:?}");
+}
+
+/// How wide what file tab `tab`'s list scrolls across is.
+fn extent(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, tab: u64) -> gpui_kit::Pixels {
+    let rows = bounds(cx, w, format!("file-rows {tab}")).expect("its rows");
+    view.read_with(cx, |v, _| v.file_views.scroll[&tab].0.borrow().base_handle.max_offset().x) + rows.size.width
+}
+
+/// Across as far as file tab `tab`'s list goes now, by hand (its width as
+/// last laid out), drawn once.
+fn across(cx: &mut TestAppContext, view: &Entity<AppView>, tab: u64) {
+    view.update(cx, |v, cx| {
+        let s = v.file_views.scroll[&tab].0.borrow();
+        let max = s.base_handle.max_offset();
+        s.base_handle.set_offset(gpui_kit::point(-max.x, s.base_handle.offset().y));
+        cx.notify();
+    });
+}
+
+/// R192-08 frame by frame: scrolled to by hand, the long line's full parts
+/// and then its last, narrower, both drawn wider than the list: the widest
+/// is held the frame after they're drawn (across as far as the list goes
+/// then, a full part's end is seen); held, no row asks for a frame again.
+#[gpui_kit::test]
+fn a_wide_part_is_held_the_frame_after_its_drawn_then_no_frame_is_asked(cx: &mut TestAppContext) {
+    let text = format!("{}{}", big(600 * 27), one_line(64 << 10));
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    view.update(cx, |v, _| v.file_views.ruler = Some((0, 0)));
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let ix = drawn(cx, &view).1.row_of_line(601).expect("the long line's row");
+    // Drawn (the update's frame), then the frame after.
+    view.update(cx, |v, cx| {
+        v.file_views.scroll[&tab].scroll_to_item_strict(ix + 2, gpui_kit::ScrollStrategy::Top);
+        cx.notify();
+    });
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    let last = bounds(cx, w, format!("file-text 601.{}", (64 << 10) / LINE_DRAW_MAX)).expect("its last part");
+    let part = bounds(cx, w, "file-text 601.2".into()).expect("a full part");
+    assert!(last.size.width < part.size.width - px(100.), "{last:?}: narrower than {part:?}");
+    across(cx, &view, tab);
+    let (rows, part) =
+        (bounds(cx, w, format!("file-rows {tab}")).expect("its rows"), bounds(cx, w, "file-text 601.2".into()).expect("its part"));
+    assert!(part.right() >= rows.left() && part.right() <= rows.right() + px(1.), "{part:?}: its end seen in {rows:?}");
+    let frames = settle(cx, w, 8);
+    let asked = view.read_with(cx, |v, _| v.file_views.asked(tab));
+    assert_eq!(asked, None, "held: no row says it's drawn wider again ({frames} frames)");
+}
+
+/// R192-08 at the edge: a part only two columns wider than the measured
+/// row, scrolled to by hand: held (its end seen as far across as the list
+/// goes), and then no row asks for a frame again.
+#[gpui_kit::test]
+fn a_part_just_wider_than_the_measured_row_is_held_too(cx: &mut TestAppContext) {
+    let text = format!("{}{}", big(600 * 27), one_line(64 << 10));
+    let (w, view, _e) = window(cx, history(&text), 1200.);
+    let id = row(cx, &view, ItemKind::User);
+    view.update(cx, |v, _| v.file_views.ruler = Some((LINE_DRAW_MAX - 2, 0)));
+    view.update(cx, |v, cx| assert!(v.open_text(id, false, cx)));
+    settle(cx, w, 8);
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id)).expect("a tab");
+    let short = extent(cx, w, &view, tab);
+    let ix = drawn(cx, &view).1.row_of_line(601).expect("the long line's row");
+    view.update(cx, |v, cx| {
+        v.file_views.scroll[&tab].scroll_to_item_strict(ix + 2, gpui_kit::ScrollStrategy::Top);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    across(cx, &view, tab);
+    settle(cx, w, 8);
+    let rows = bounds(cx, w, format!("file-rows {tab}")).expect("its rows");
+    let part = bounds(cx, w, "file-text 601.2".into()).expect("its part");
+    assert!(part.right() >= rows.left() && part.right() <= rows.right() + px(1.), "{part:?}: its end seen in {rows:?}");
+    // Two columns short before (as laid out from the ruler), no more.
+    let col = part.size.width / LINE_DRAW_MAX as f32;
+    let grew = extent(cx, w, &view, tab) - short;
+    assert!(grew > px(1.) && grew < col * 4., "the extent grew {grew:?} (a column {col:?})");
+    let frames = settle(cx, w, 8);
+    let asked = view.read_with(cx, |v, _| v.file_views.asked(tab));
+    assert_eq!(asked, None, "held: no row says it's drawn wider again ({frames} frames)");
+}
+
 /// Shady #192 R192-06 with this platform's real text system and its
 /// fallback fonts (`--features stills` links the real platform; CI's real
 /// text job installs Noto CJK and Noto Color Emoji): find's match late in

@@ -326,8 +326,9 @@ fn both(h: &[Value], ops: &[Op], what: &str) -> Transcript {
 }
 
 /// A delivered event sent again goes last again, and the rows under it
-/// move up: a call changed before it moved (its result streamed on,
-/// binding now), or a card answered after, is read where it is now.
+/// move up: a call changed before it moved (its result came again, whole:
+/// binding now), or a card answered after, is read where it is now. (A
+/// delta after its result no longer changes it: Shady #196 R196-01.)
 #[test]
 fn a_row_that_moved_is_read_where_it_is() {
     let e = || {
@@ -335,13 +336,12 @@ fn a_row_that_moved_is_read_where_it_is() {
         Op::Event(ev(external(&mut r)))
     };
     let shown = showing(CARDS[1], &ship());
-    let (head, rest) = shown.split_at(10);
     let mut ops = vec![e(), Op::Event(turn(Some("go")))];
     ops.extend(call("cards_ui", "x1", ship()).map(Op::Event));
-    ops.push(Op::Event(result("x1", head)));
-    ops.push(Op::Event(llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": "x1", "delta": rest}))));
+    ops.push(Op::Event(result("x1", &shown[..10])));
+    ops.push(Op::Event(result("x1", &shown)));
     ops.push(e());
-    let t = both(&with_a_card(), &ops, "its result streamed on");
+    let t = both(&with_a_card(), &ops, "its result came again");
     let x1 = t.items().iter().find(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == "x1")).unwrap();
     assert!(matches!(x1.card.as_deref(), Some(CardRow::Ask(a)) if a.state == State::Open), "it binds now");
 

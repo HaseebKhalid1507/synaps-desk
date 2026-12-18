@@ -535,12 +535,55 @@ pub struct ToolCall {
     /// row says what the whole result held from it (a read's last line, a
     /// note the engine ends with), not from the preview's slice.
     pub tail: String,
+    /// The whole result's size when `result` holds less of it ([`preview`]
+    /// cut it, or a live call's deltas went past [`PREVIEW_MAX`]: `result`
+    /// then ends `…`), so a row can say what it leaves out; `None`:
+    /// `result` is all of it.
+    pub whole: Option<Whole>,
+    /// Its final result came (live, or the history's): `result`, `tail` and
+    /// `whole` are that result's, and a delta after it writes none of them.
+    /// The daemon forwards a call's deltas apart from its result, with
+    /// nothing between them, so one can come after it (Shady #196
+    /// R196-01). Not `Item::streaming`: a call the history holds without
+    /// its result, still running, has that false too.
+    pub landed: bool,
     pub status: Option<ToolStatus>,
     /// Its place among the calls this transcript heard start
     /// (`ToolStarted`, 1 for the first; 0: none heard). The rail's NOW
     /// names the earliest-started call still running (synaps-cards
     /// `docs/blocks.md` §4), so parallel calls never trade the label.
     pub started: u64,
+}
+
+/// A tool result's size, for what a row says its text leaves out: its
+/// bytes and its lines (as `str::lines` counts them: a last line without
+/// its LF is one, and CRLF one end).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Whole {
+    pub bytes: usize,
+    pub lines: usize,
+    /// It ends inside a line (not at an LF): what comes next goes on in it.
+    open: bool,
+}
+
+impl Whole {
+    pub fn of(s: &str) -> Self {
+        let mut w = Self::default();
+        w.add(s);
+        w
+    }
+
+    /// `s` more of it (a live call's delta).
+    fn add(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let ends = s.bytes().filter(|&b| b == b'\n').count();
+        let open = !s.ends_with('\n');
+        self.lines = self.lines - usize::from(self.open) + ends + usize::from(open);
+        self.bytes += s.len();
+        self.open = open;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2477,6 +2520,8 @@ impl Transcript {
                                 input: preview(&compact(b.get("input").unwrap_or(&Value::Null))),
                                 result: String::new(),
                                 tail: String::new(),
+                                whole: None,
+                                landed: false,
                                 status: Some(ToolStatus::Running),
                                 started: 0,
                             };
@@ -2497,6 +2542,8 @@ impl Transcript {
                                     t.status = Some(outcome.status());
                                     t.result = preview(&result);
                                     t.tail = tail(&result);
+                                    t.whole = whole(&result);
+                                    t.landed = true;
                                 }
                                 let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
                                 let message = self.fold_at;
@@ -2971,15 +3018,15 @@ impl Transcript {
                     }
                 }
                 LlmEvent::ToolResultDelta { tool_id, delta } => {
+                    // Output came: the call ran, even after its result.
                     if !delta.is_empty() && self.tool_mut(tool_id).is_some() {
                         self.note_past_gate(tool_id);
                     }
-                    if let Some(ix) = self.tool_mut(tool_id) {
-                        if let Some(t) = self.items[ix].tool.as_mut()
-                            && t.result.len() < PREVIEW_MAX
-                        {
-                            t.result.push_str(delta);
-                        }
+                    // Its result, once it came, is what it holds.
+                    if let Some(ix) = self.tool_mut(tool_id)
+                        && let Some(t) = self.items[ix].tool.as_mut().filter(|t| !t.landed)
+                    {
+                        stream_into(t, delta);
                         self.touch(ix);
                     }
                 }
@@ -2993,6 +3040,8 @@ impl Transcript {
                         if let Some(t) = self.items[ix].tool.as_mut() {
                             t.result = preview(result);
                             t.tail = tail(result);
+                            t.whole = whole(result);
+                            t.landed = true;
                             t.status = Some(outcome.status());
                         }
                         self.items[ix].streaming = false;
@@ -3142,6 +3191,32 @@ fn preview(s: &str) -> String {
     format!("{}…", &s[..end])
 }
 
+/// A result's size when [`preview`] cuts it (`None`: it holds all of it).
+fn whole(s: &str) -> Option<Whole> {
+    (s.len() > PREVIEW_MAX).then(|| Whole::of(s))
+}
+
+/// A live call's `delta` onto its row's result: whole while that stays
+/// within [`PREVIEW_MAX`]; past it, cut there (at a character) and marked
+/// `…`, as [`preview`] cuts a landed one, taking nothing more but counting
+/// what comes in `whole`. Whatever the deltas, the result is `preview` of
+/// all of them (one 8 MiB delta was held, and drawn, whole until the call
+/// ended).
+fn stream_into(t: &mut ToolCall, delta: &str) {
+    match &mut t.whole {
+        Some(w) => w.add(delta),
+        None if t.result.len() + delta.len() <= PREVIEW_MAX => t.result.push_str(delta),
+        None => {
+            let mut w = Whole::of(&t.result);
+            w.add(delta);
+            let end = delta.floor_char_boundary(PREVIEW_MAX - t.result.len());
+            t.result.push_str(&delta[..end]);
+            t.result.push('…');
+            t.whole = Some(w);
+        }
+    }
+}
+
 /// The end of a result [`preview`] cuts: its last whole lines in at most
 /// `TAIL_MAX` bytes (the line the window starts in is left out).
 fn tail(s: &str) -> String {
@@ -3193,6 +3268,184 @@ mod outcome_tests {
         assert!(t.len() <= TAIL_MAX && t.ends_with("600\tline 600\n\n... (64 more lines)"), "{t}");
         assert!(t.split('\n').next().is_some_and(|l| l.split_once('\t').is_some_and(|(n, l)| l == format!("line {n}"))), "{t}");
         assert_eq!(tail(&"x".repeat(9000)), "", "no whole line: nothing");
+    }
+
+    /// A result's size: its bytes, and its lines as `str::lines` counts
+    /// them (an unended last line one, CRLF one end), whole or a piece at a
+    /// time, split anywhere.
+    #[test]
+    fn a_results_whole_is_its_bytes_and_lines() {
+        for s in ["", "a", "a\n", "a\nb", "a\n\nb\n", "\n", "\n\n", "a\r\nb\r\n", "a\r\nb", "é\n😀"] {
+            assert_eq!((Whole::of(s).bytes, Whole::of(s).lines), (s.len(), s.lines().count()), "{s:?}");
+            let at = || (0..=s.len()).filter(|&i| s.is_char_boundary(i));
+            for i in at() {
+                for j in at().filter(|&j| j >= i) {
+                    let mut w = Whole::of(&s[..i]);
+                    w.add(&s[i..j]);
+                    w.add(&s[j..]);
+                    assert_eq!(w, Whole::of(s), "{s:?} split at {i} and {j}");
+                }
+            }
+        }
+    }
+
+    /// A live call's output streaming in is held as its preview whatever
+    /// its deltas (one of 8 MiB; many across the bound; a character across
+    /// it; exactly the bound, then more or nothing), its whole counted. Its
+    /// landed result replaces both. A history's result: its preview, its
+    /// whole when cut (exactly the bound is all of it).
+    #[test]
+    fn a_streaming_result_is_held_as_its_preview() {
+        let ev = |v: Value| crate::protocol::decode_event(&v).unwrap();
+        let big = "x".repeat(8 << 20);
+        let lines: String = (0..1500).map(|n| format!("line {n}\n")).collect();
+        let bound = "y".repeat(PREVIEW_MAX);
+        let across = format!("{}😀 and on", "z".repeat(PREVIEW_MAX - 2));
+        let cases: Vec<Vec<&str>> = vec![
+            vec![&big],
+            lines.split_inclusive('\n').collect(),
+            vec!["a\r", "\nb", &big, "", "c\n"],
+            vec![&across],
+            vec![&bound],
+            vec![&bound, "", "more"],
+            vec!["short\n", "and done"],
+        ];
+        for (k, deltas) in cases.iter().enumerate() {
+            let mut t = Transcript::new();
+            let id = format!("t{k}");
+            t.apply(&ev(
+                json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": id, "input": {}}}),
+            ));
+            let mut all = String::new();
+            for d in deltas {
+                t.apply(&ev(json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result_delta", "tool_id": id, "delta": d}})));
+                all.push_str(d);
+                let call = t.items().iter().rev().find_map(|i| i.tool.as_ref()).unwrap();
+                assert!(call.result == preview(&all), "case {k}: {} bytes held of {}", call.result.len(), all.len());
+                assert_eq!(call.whole, (all.len() > PREVIEW_MAX).then(|| Whole::of(&all)), "case {k}");
+            }
+            let landed = format!("{all}\n[exit 0]");
+            t.apply(&ev(json!({"ev": "stream", "event": {"kind": "llm", "llm": "tool_result", "tool_id": id, "result": landed}})));
+            let call = t.items().iter().rev().find_map(|i| i.tool.as_ref()).unwrap();
+            assert!(call.result == preview(&landed), "case {k}: landed");
+            assert_eq!(call.whole, whole(&landed), "case {k}: landed");
+            assert_eq!(call.whole.is_some(), landed.len() > PREVIEW_MAX, "case {k}: landed");
+        }
+        // A history's.
+        let mut t = Transcript::new();
+        let call = |id: &str| json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {}}]});
+        let result =
+            |id: &str, text: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]});
+        t.apply_history(&[call("a"), result("a", &lines), call("b"), result("b", "a\nb\n"), call("c"), result("c", &bound)]);
+        let wholes: Vec<_> = t.items().iter().filter_map(|i| i.tool.as_ref().map(|t| t.whole)).collect();
+        assert_eq!(wholes, [Some(Whole { bytes: lines.len(), lines: 1500, open: false }), None, None], "exactly the bound: all of it");
+    }
+
+    /// Shady #196 R196-01: a call's final result is its result. A delta
+    /// after it (the daemon forwards deltas apart from its result, unfenced)
+    /// writes nothing: not its preview, tail, whole or status, and the row
+    /// is not touched; it still says the call ran (past its gate). Results
+    /// below, exactly at and past `PREVIEW_MAX`, live and the history's; a
+    /// call the history holds without its result (not streaming) and a live
+    /// one still running take their deltas. Every case runs; those a delta
+    /// wrote to are said together.
+    #[test]
+    fn a_finished_result_takes_no_later_delta() {
+        let ev = |v: Value| crate::protocol::decode_event(&v).unwrap();
+        let llm = |v: Value| ev(json!({"ev": "stream", "event": v}));
+        let use_ = |id: &str| llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": id, "input": {}}));
+        let delta = |id: &str, d: &str| llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": id, "delta": d}));
+        let result = |id: &str, r: &str| llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": r}));
+        let row = |t: &Transcript, id: &str| {
+            let i = t.items().iter().find(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == id)).expect("its row");
+            (i.rev, i.streaming, i.tool.clone().unwrap())
+        };
+        let turn = || {
+            let mut t = Transcript::new();
+            t.apply(&SessionEvent::TurnStarted { turn_baseline: 0, trigger: String::new(), user_text: None });
+            t
+        };
+        let lines: String = (0..1500).map(|n| format!("line {n}\n")).collect();
+        let finals = [
+            "done\n".to_string(),
+            "y".repeat(PREVIEW_MAX - 1),
+            "y".repeat(PREVIEW_MAX),
+            "y".repeat(PREVIEW_MAX + 1),
+            "x".repeat(2 * PREVIEW_MAX),
+            lines,
+        ];
+        let late = ["\nlate\n", "!", "", "more\nand more", "\r"];
+        let more = "x".repeat(PREVIEW_MAX);
+        // Late deltas onto `id`'s finished row in `t`: how many wrote to
+        // it, then (with `run`'s after each) whether it's still `was`.
+        let mut wrote = Vec::new();
+        let mut late_onto = |t: &mut Transcript, id: &str, what: String, run: &mut dyn FnMut(&mut Transcript, &str)| {
+            let was = row(t, id);
+            let mut n = 0;
+            for d in late.into_iter().chain([more.as_str()]) {
+                let before = row(t, id);
+                t.apply(&delta(id, d));
+                n += usize::from(row(t, id) != before);
+                run(t, d);
+            }
+            let now = row(t, id);
+            if n > 0 || now != was {
+                let it = (now.2.result.len(), now.2.whole.map(|w| (w.bytes, w.lines)));
+                wrote.push(format!("{what}: {n} of {} late deltas wrote; it holds {} B, whole {:?}", late.len() + 1, it.0, it.1));
+            }
+        };
+        // Live: streamed, then its result, then late deltas; another call
+        // still running takes its own.
+        for (k, last) in finals.iter().enumerate() {
+            let mut t = turn();
+            t.apply(&use_("a"));
+            t.apply(&use_("b"));
+            t.apply(&delta("a", "partial\n"));
+            t.apply(&result("a", last));
+            let landed = row(&t, "a").2;
+            assert_eq!((landed.result, landed.whole), (preview(last), whole(last)), "case {k}");
+            let mut b = String::new();
+            late_onto(&mut t, "a", format!("live, its result {} B", last.len()), &mut |t, d| {
+                t.apply(&delta("b", d));
+                b.push_str(d);
+                let running = row(t, "b").2;
+                assert_eq!((running.result, running.whole), (preview(&b), whole(&b)), "case {k}: the running call");
+            });
+        }
+        // The history's: a call with its result, and one without (it runs;
+        // not streaming, as the history folds it).
+        let call = |id: &str| json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {}}]});
+        let res = |id: &str, r: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": r}]});
+        for (k, last) in finals.iter().enumerate() {
+            let mut t = turn();
+            t.apply_history(&[json!({"role": "user", "content": "go"}), call("a"), res("a", last), call("b")]);
+            let folded = row(&t, "a");
+            assert_eq!((&folded.2.result, folded.2.whole), (&preview(last), whole(last)), "case {k}");
+            let running = row(&t, "b");
+            assert_eq!((running.1, running.2.status), (false, Some(ToolStatus::Running)), "case {k}");
+            let mut b = String::new();
+            late_onto(&mut t, "a", format!("the history's, its result {} B", last.len()), &mut |t, d| {
+                t.apply(&delta("b", d));
+                b.push_str(d);
+                let running = row(t, "b").2;
+                assert_eq!((running.result, running.whole), (preview(&b), whole(&b)), "case {k}: the history's running call");
+            });
+        }
+        // A live call landed, then the history refolded with it: its result.
+        let mut t = turn();
+        t.apply(&use_("a"));
+        t.apply(&result("a", &finals[2]));
+        t.apply_history(&[json!({"role": "user", "content": "go"}), call("a"), res("a", &finals[2])]);
+        assert_eq!(row(&t, "a").2.whole, None);
+        late_onto(&mut t, "a", "live, refolded, its result 4096 B".into(), &mut |_, _| {});
+        // A bare cancel's result, then its output: it ran; the result stays.
+        let mut t = turn();
+        t.apply(&use_("c"));
+        t.apply(&result("c", "Canceled by user"));
+        assert!(!t.past_gate("c"));
+        late_onto(&mut t, "c", "a bare cancel".into(), &mut |_, _| {});
+        assert!(t.past_gate("c"), "output came: it ran");
+        assert!(wrote.is_empty(), "a delta wrote to a finished result:\n{}", wrote.join("\n"));
     }
 
     /// The engine's own result texts (agent-engine origin/dev): none of them
