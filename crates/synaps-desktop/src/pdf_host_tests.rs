@@ -1057,6 +1057,10 @@ fn stderr_that_never_stops_still_meets_the_deadline() {
             let mut cfg = config(case);
             cfg.open_time = Duration::from_millis(300);
             let mut s = sup_with(cfg);
+            // The helper up first: what's timed is the Open, not a spawn
+            // and its Hello (slow on a loaded machine, under their own
+            // deadline).
+            s.ensure_helper().unwrap();
             let t = Instant::now();
             let r = s.open(&doc(1, vec![1]));
             let _ = tx.send((r, t.elapsed()));
