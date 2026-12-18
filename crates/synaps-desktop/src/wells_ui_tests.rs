@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use synaps_client::protocol::{LlmEvent, SessionEvent, StreamEvent};
 use synaps_client::{Event, HistoryUpdate};
 
-use super::answer_tests::attachment;
+use super::answer_tests::{attachment, heard};
 use super::images_ui_tests::open;
 use super::{open_at, settle};
 use crate::app::{AppView, RESULT_LINES};
@@ -229,4 +229,80 @@ fn a_gapped_calls_well_says_its_output_may_be_missing(cx: &mut TestAppContext) {
     assert!(drawn(cx, w, format!("well {a}")), "its well open");
     assert!(!gap(cx, a), "its result landed: no line");
     assert_eq!(well_of(cx, &view, a).0, "a\nb\nc");
+}
+
+/// Shady #198 R198-03: the gap's line is under a call's output only. An
+/// edit's well draws its diff preview, the call's input whole (nothing of
+/// it can be missing): no line, though the lag gapped the call, nor once
+/// its result came. A read's numbered lines that streamed in before the
+/// lag are output, gapped as a command's are: the line, until its result
+/// (the renderer says so; it doesn't count on a read's result coming
+/// whole). The events come as the client hands them over (the call's
+/// preview is the desk's ledger's, as live).
+#[gpui_kit::test]
+fn a_diff_preview_never_says_its_output_may_be_missing(cx: &mut TestAppContext) {
+    let (w, view, _events) = open_at(cx, (1200., 1400.), crate::theme::Panels::default().text_size);
+    view.update(cx, |v, _| v.client = None);
+    let llm = |e: Value| json!({"ev": "stream", "event": e});
+    let edit = json!({"path": "crates/relay/src/gap.rs", "old_string": "let x = 1;", "new_string": "let x = 2;"});
+    let mut evs = vec![
+        json!({"ev": "turn_started", "turn_baseline": 13, "trigger": "user", "user_text": "go on"}),
+        llm(json!({"kind": "llm", "llm": "response_start"})),
+    ];
+    for (tool, name, input) in
+        [("d-e", "edit", edit), ("d-b", "bash", json!({"command": "make"})), ("d-r", "read", json!({"path": "crates/relay/src/gap.rs"}))]
+    {
+        evs.push(llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": name, "tool_id": tool})));
+        evs.push(llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": name, "tool_id": tool, "input": input})));
+    }
+    let numbered = "1\tfn a() {}\n2\tfn b() {}\n";
+    evs.push(llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": "d-b", "delta": "a\nb\n"})));
+    evs.push(llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": "d-r", "delta": numbered})));
+    evs.push(json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"}));
+    heard(cx, w, &view, evs);
+    let [e, b, r] = ["d-e", "d-b", "d-r"].map(|t| call(cx, &view, t));
+    let opened = |cx: &mut TestAppContext, id: u64| {
+        if !drawn(cx, w, format!("well {id}")) {
+            view.update(cx, |v, cx| {
+                v.toggle(id);
+                cx.notify();
+            });
+            settle(cx, w, 8);
+        }
+        assert!(drawn(cx, w, format!("well {id}")), "row {id}'s well open");
+    };
+    // What the row holds: a diff preview or numbered lines, and the gap.
+    let held = |cx: &mut TestAppContext, id: u64| {
+        view.read_with(cx, |v, _| {
+            let r = v.panes.cur.rows.iter().find(|r| r.id_is(id)).expect("its row");
+            (r.preview.is_some(), r.card.numbered.is_some(), r.gap)
+        })
+    };
+    let gap = |cx: &mut TestAppContext, id: u64| drawn(cx, w, format!("well-gap {id}"));
+    for id in [e, b, r] {
+        opened(cx, id);
+    }
+    assert_eq!(held(cx, e), (true, false, true), "the edit: its diff preview, its call gapped");
+    assert!(!gap(cx, e), "a diff preview: no line");
+    assert!(gap(cx, b), "a command's output: the line");
+    assert_eq!(held(cx, r), (false, true, true), "the read: numbered lines, gapped");
+    assert!(gap(cx, r), "a read's numbered output before the lag: the line");
+    // Their results: the edit's preview stays, no line; the read's lines
+    // are its result's, no line.
+    heard(
+        cx,
+        w,
+        &view,
+        vec![
+            llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": "d-e", "result": "Edited crates/relay/src/gap.rs"})),
+            llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": "d-r", "result": numbered})),
+        ],
+    );
+    for id in [e, r] {
+        opened(cx, id);
+    }
+    assert_eq!(held(cx, e), (true, false, false), "the edit's result: its preview");
+    assert_eq!(held(cx, r), (false, true, false), "the read's result: its lines");
+    assert!(!gap(cx, e) && !gap(cx, r), "results: no line");
+    assert!(gap(cx, b), "the command's still");
 }

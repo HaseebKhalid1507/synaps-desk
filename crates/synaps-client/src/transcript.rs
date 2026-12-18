@@ -2029,17 +2029,20 @@ impl Transcript {
     /// [`Transcript::replace_history`]'s rule 4: the running turn's live
     /// calls (since the last fold) that `calls` doesn't hold, taken out
     /// whole, in order; with `all` (rule 1's fold of the history folded
-    /// already), every row it made since, its notes too (each stays where
-    /// it was; one not delivered yet is the last row still). And, a
-    /// response started since the last fold (each fold ends one), how many
-    /// of them came before it.
+    /// already), every row it made since, its notes too, each to stay
+    /// where it was. Not an event's row not delivered yet: those are the
+    /// last rows, an earlier turn's held among them, and the fold puts
+    /// them all back last, in their order ([`Transcript::push_pending`];
+    /// Shady #198 R198-01). And, a response started since the last fold
+    /// (each fold ends one), how many of them came before it.
     fn take_open_rows(&mut self, calls: &HashSet<String>, all: bool) -> (Vec<Item>, Option<usize>) {
         let (from, turn_from, start) = (self.history_end.min(self.items.len()), self.turn_from, self.response_start);
         let (mut at, mut before) = (from, 0);
+        let pending = &self.pending;
         let kept = self
             .items
             .extract_if(from.., |it| {
-                let take = it.id > turn_from && it.tool.as_ref().map_or(all, |t| !calls.contains(&t.tool_id));
+                let take = it.id > turn_from && !pending.contains(&it.id) && it.tool.as_ref().map_or(all, |t| !calls.contains(&t.tool_id));
                 before += usize::from(take && start.is_some_and(|s| at < s));
                 at += 1;
                 take
@@ -2084,11 +2087,10 @@ impl Transcript {
     /// if one was open; the live log hears them again as it heard them, a
     /// round after the history: a prompt, a response's text and thinking,
     /// its calls. (A delivered steer has no row: a log renewed here lacks
-    /// its user message until the checkpoint, whose history has it.)
+    /// its user message until the checkpoint, whose history has it.) An
+    /// open response with no row to keep keeps its start all the same: a
+    /// reset takes what comes after it (Shady #198 R198-02).
     fn keep_open_rows(&mut self, kept: Vec<Item>, response: Option<usize>) {
-        if kept.is_empty() {
-            return;
-        }
         let (from, n) = (self.live_end(), kept.len());
         if let Some(k) = response {
             self.response_start = Some(from + k);
