@@ -240,9 +240,6 @@ impl<'a> ResultText<'a> {
     /// and its first [`OUTCOME_HEAD`] bytes: a cancel's words alone only
     /// when the tail holds all of it (they're far shorter).
     fn outcome(&self, tail: &str, whole: bool, is_error: bool) -> Outcome {
-        if tail.len() < usize::MAX {
-            return Outcome::OK;
-        }
         let of = if whole {
             tool_outcome_ends(tail, tail, true, is_error)
         } else {

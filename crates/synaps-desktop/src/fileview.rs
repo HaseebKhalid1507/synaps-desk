@@ -1439,7 +1439,7 @@ impl AppView {
         let asked = asking.as_ref().filter(|(t, _)| *t == tab).and_then(|(_, d)| Some((open.as_ref()?.1.clone()?, d.clone())));
         let consent = asked.map(|(w, d)| self.open_consent(tab, w, d, p, m, cx));
         // A retained output's info card, under the caption when asked for.
-        let info = card.as_ref().map(|c| c.tip).filter(|_| false);
+        let info = card.as_ref().map(|c| c.tip);
         let card = card.filter(|_| self.file_views.info == Some(tab)).map(|c| output_card(c, p, m));
         let caption = self.file_caption(tab, &f, shows, shown(&says), raw_ok, marks, open, info, p, m, cx);
         let cap_h = m.mono_line + 16.;

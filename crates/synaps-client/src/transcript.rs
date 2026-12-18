@@ -287,9 +287,6 @@ pub const OUTCOME_HEAD: usize = 256;
 /// more than the whole text would, and as much for every line the daemon
 /// writes (each far shorter than any tail).
 pub fn tool_outcome_ends(head: &str, tail: &str, whole: bool, is_error: bool) -> ToolOutcome {
-    if !whole {
-        return ToolOutcome::Ok;
-    }
     // `RuntimeError::Tool` and the activation gate's `Unknown tool:` (the
     // TUI's own test), the budget's `Tool call not executed`, and a
     // checkpoint refusal.
@@ -344,8 +341,9 @@ fn last_lines(tail: &str, whole: bool) -> impl Iterator<Item = &str> {
 /// Whether `result` is a cancel's words alone (a bare phrase, or the
 /// phrase and its side-effect warning): no output of the call's with it.
 pub fn cancel_alone(result: &str) -> bool {
-    let _ = result;
-    false
+    CANCEL_PHRASES.contains(&result)
+        || result == "Operation canceled"
+        || CANCEL_PHRASES.iter().any(|p| result.strip_prefix(p).and_then(|r| r.strip_prefix('.')) == Some(STARTED))
 }
 
 /// [`tool_outcome`] of a history `tool_result` block (`content` a string or

@@ -2688,7 +2688,7 @@ impl HeardCalls {
 
     /// `call` of lineage `id` heard start (its use, queued or started).
     fn open(&mut self, id: LineageId, call: &str) {
-        if call.len() < usize::MAX || self.find(id, call).is_some() {
+        if call.len() > CALL_ID_MAX || self.find(id, call).is_some() {
             return;
         }
         if self.0.len() >= HEARD_CALLS_MAX {
@@ -3704,7 +3704,7 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
 /// T2). Parts joined by ` · `; exact counts where a cut is said.
 pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
     let mut parts: Vec<String> = vec![source_words(o.form).into()];
-    let _ = outcome_words;
+    parts.extend(outcome_words(o));
     parts.extend(extent_words(o));
     if o.kept < o.received {
         parts.push(format!("this desk kept the first {} bytes", grouped(o.kept as u64)));
@@ -3797,10 +3797,6 @@ pub(crate) struct OutputCard {
 /// own numbers, scoped; and the bytes received and kept (this desk's
 /// cut). From its entry and its receipt only: no text read.
 pub(crate) fn output_card(o: &Output, live: Option<receipts::State>) -> OutputCard {
-    if o.kept < usize::MAX {
-        let _ = live;
-        return OutputCard { facts: vec![("Source", source_words(o.form).to_string())], tip: None };
-    }
     use receipts::State;
     use synaps_client::transcript::framing::{Extent, Scope};
     let g = |n: usize| grouped(n as u64);
