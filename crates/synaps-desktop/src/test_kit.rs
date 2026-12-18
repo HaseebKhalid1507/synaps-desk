@@ -46,6 +46,8 @@ mod filechanges_ui_tests;
 mod filedocs_ui_tests;
 #[path = "filefind_ui_tests.rs"]
 mod filefind_ui_tests;
+#[path = "filehtml_ui_tests.rs"]
+mod filehtml_ui_tests;
 #[path = "filemd_ui_tests.rs"]
 mod filemd_ui_tests;
 #[path = "fileview_ui_tests.rs"]

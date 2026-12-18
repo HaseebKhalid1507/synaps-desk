@@ -28,8 +28,6 @@
 //! - **Memory:** [`reserve`], what a parse may hold, is at most
 //!   [`HTML_TREE_MAX`] for any source it reads.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "option A's slices 2 and 3 read these: the converter and the wiring (DESIGN §7.2)"))]
-
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -149,9 +147,12 @@ pub struct Live {
 pub(crate) enum Data {
     Document,
     /// Its name, public and system ids (kept only when keeping all).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the differential gate's dump reads it, as RcDom's"))]
     Doctype([StrTendril; 3]),
     Text(StrTendril),
+    #[cfg_attr(not(test), expect(dead_code, reason = "the differential gate's dump reads it, as RcDom's"))]
     Comment(StrTendril),
+    #[cfg_attr(not(test), expect(dead_code, reason = "the differential gate's dump reads it, as RcDom's"))]
     Pi(StrTendril, StrTendril),
     Element(Box<Elem>),
 }
@@ -172,6 +173,7 @@ pub(crate) struct Elem {
 #[derive(Debug)]
 pub(crate) struct Attr {
     pub(crate) name: QualName,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the differential gate's projection reads it"))]
     pub(crate) len: usize,
     pub(crate) value: Option<StrTendril>,
 }
@@ -1204,4 +1206,4 @@ pub(crate) fn survival_main(args: impl Iterator<Item = String>) -> i32 {
 
 #[cfg(test)]
 #[path = "html_tree_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -459,7 +459,7 @@ fn s1(k: usize, n: usize) -> String {
 
 /// Every reproducer of Shady's #184 review (B1–B3, S1) and the rest of
 /// the gate's list (DESIGN §7.2): each as he gave it, at `n` units.
-fn reproducers(n: usize) -> Vec<(String, String)> {
+pub(crate) fn reproducers(n: usize) -> Vec<(String, String)> {
     let divs = "<div>".repeat(n);
     let mut out = Vec::new();
     for p in

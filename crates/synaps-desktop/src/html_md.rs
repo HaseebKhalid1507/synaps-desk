@@ -25,8 +25,6 @@
 //!   checked before its line grows or a value is copied; what a
 //!   conversion holds beyond its arena is at most [`reserve`].
 
-#![cfg_attr(not(test), expect(dead_code, reason = "option A's slice 3 wires the converter (DESIGN §7.2); the survival entry converts"))]
-
 use std::collections::HashMap;
 
 use html5ever::{LocalName, local_name, namespace_url, ns};
