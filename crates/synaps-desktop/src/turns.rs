@@ -4328,6 +4328,7 @@ mod tests {
             result: result.into(),
             tail: String::new(),
             whole: None,
+            landed: true,
             status: Some(ToolStatus::Done),
             started: 0,
         };

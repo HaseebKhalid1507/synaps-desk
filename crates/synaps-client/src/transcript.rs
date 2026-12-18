@@ -540,6 +540,13 @@ pub struct ToolCall {
     /// then ends `…`), so a row can say what it leaves out; `None`:
     /// `result` is all of it.
     pub whole: Option<Whole>,
+    /// Its final result came (live, or the history's): `result`, `tail` and
+    /// `whole` are that result's, and a delta after it writes none of them.
+    /// The daemon forwards a call's deltas apart from its result, with
+    /// nothing between them, so one can come after it (Shady #196
+    /// R196-01). Not `Item::streaming`: a call the history holds without
+    /// its result, still running, has that false too.
+    pub landed: bool,
     pub status: Option<ToolStatus>,
     /// Its place among the calls this transcript heard start
     /// (`ToolStarted`, 1 for the first; 0: none heard). The rail's NOW
@@ -2514,6 +2521,7 @@ impl Transcript {
                                 result: String::new(),
                                 tail: String::new(),
                                 whole: None,
+                                landed: false,
                                 status: Some(ToolStatus::Running),
                                 started: 0,
                             };
@@ -2535,6 +2543,7 @@ impl Transcript {
                                     t.result = preview(&result);
                                     t.tail = tail(&result);
                                     t.whole = whole(&result);
+                                    t.landed = true;
                                 }
                                 let read = self.items[ix].tool.as_ref().is_some_and(|t| t.name == "read");
                                 let message = self.fold_at;
@@ -3009,13 +3018,15 @@ impl Transcript {
                     }
                 }
                 LlmEvent::ToolResultDelta { tool_id, delta } => {
+                    // Output came: the call ran, even after its result.
                     if !delta.is_empty() && self.tool_mut(tool_id).is_some() {
                         self.note_past_gate(tool_id);
                     }
-                    if let Some(ix) = self.tool_mut(tool_id) {
-                        if let Some(t) = self.items[ix].tool.as_mut() {
-                            stream_into(t, delta);
-                        }
+                    // Its result, once it came, is what it holds.
+                    if let Some(ix) = self.tool_mut(tool_id)
+                        && let Some(t) = self.items[ix].tool.as_mut().filter(|t| !t.landed)
+                    {
+                        stream_into(t, delta);
                         self.touch(ix);
                     }
                 }
@@ -3030,6 +3041,7 @@ impl Transcript {
                             t.result = preview(result);
                             t.tail = tail(result);
                             t.whole = whole(result);
+                            t.landed = true;
                             t.status = Some(outcome.status());
                         }
                         self.items[ix].streaming = false;
