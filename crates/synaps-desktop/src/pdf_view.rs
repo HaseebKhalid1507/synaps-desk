@@ -201,7 +201,7 @@ impl Column {
     pub(crate) fn pan(&self, port: (f32, f32), at: Spot, d: (f32, f32)) -> Spot {
         let room = self.room(port);
         let scale = at.scale.map(|s| s.clamp(room.floor(), zoom::MAX));
-        let s = self.per_pt(port, Spot { scale, ..at });
+        let s = self.per_pt(port, at);
         let c = self.clamp(port, s, at.centre);
         Spot { scale, centre: self.clamp(port, s, (c.0 - f64::from(d.0) / s, c.1 - f64::from(d.1) / s)) }
     }
