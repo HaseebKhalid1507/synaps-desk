@@ -275,7 +275,7 @@ struct Dying {
     id: u64,
     exit: Box<dyn Exit>,
     slot: Slot,
-    _charges: Vec<Charge>,
+    charges: Vec<Charge>,
     since: Instant,
     next: Instant,
     backoff: Duration,
@@ -315,7 +315,7 @@ impl Reaper {
         slot.set(SlotPhase::Dying);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.dying.push(Dying { id, exit, slot, _charges: charges, since: now, next: now, backoff: REAP_FIRST });
+        st.dying.push(Dying { id, exit, slot, charges, since: now, next: now, backoff: REAP_FIRST });
         if !st.running {
             st.running = true;
             let me = self.clone();
@@ -349,9 +349,12 @@ impl Reaper {
                 if let Some(how) = d.exit.try_exit() {
                     // Forked leftovers die with the group, once more.
                     d.exit.kill_group();
-                    let d = st.dying.swap_remove(i);
-                    d.slot.set(SlotPhase::Free);
-                    st.exits.push_back((d.id, how));
+                    let Dying { id, slot, charges, .. } = st.dying.swap_remove(i);
+                    // The charges go back before the slot reads Free:
+                    // whoever sees it free sees the budget released.
+                    drop(charges);
+                    slot.set(SlotPhase::Free);
+                    st.exits.push_back((id, how));
                     if st.exits.len() > 64 {
                         st.exits.pop_front();
                     }
@@ -936,6 +939,7 @@ impl Helper {
         loop {
             if wrote && let Ok(Some(_)) = self.child.try_wait() {
                 kill_group(self.pid as i32);
+                drop(self.charge);
                 slot.set(SlotPhase::Free);
                 return Ok(());
             }
