@@ -376,6 +376,13 @@ impl OpenFiles {
                     look.version = self.wire.text_version(&file.lineage, key);
                     look.versions = usize::from(look.version.is_some());
                 }
+                // A call's retained output (`retained-output.md` §9): its
+                // entry's copy, by its call, while it's kept; else none,
+                // and its tab says why.
+                Target::Output(key) => {
+                    look.version = self.wire.output_version(&file.lineage, key);
+                    look.versions = usize::from(look.version.is_some());
+                }
             }
         } else if now == Now::Replaced {
             look.version = self.held.get(&tab).and_then(|h| h.version.clone());
@@ -427,8 +434,12 @@ impl OpenFiles {
             h.shown = shown;
         }
         // Another text than it last showed (another call made it, and it
-        // has text): its last change, from that to this.
-        if let (Some(old), Some(new)) = (&h.version, &version) {
+        // has text): its last change, from that to this. A retained
+        // output's versions are one result's forms (History, then Live),
+        // never a file's edits: none (Shady #205 R205-02).
+        if matches!(file.target, Target::Output(_)) {
+            h.change = None;
+        } else if let (Some(old), Some(new)) = (&h.version, &version) {
             let drawn = matches!(new.content, Content::Kept(_) | Content::Empty);
             if old.chain != new.chain {
                 // An earlier version again (a projection withdrawn: its
@@ -503,6 +514,11 @@ impl OpenFiles {
         let store = &self.wire.store;
         let held: HashSet<SourceId> = self.held.values().filter_map(|h| h.source).collect();
         let views = self.views.retain(|k| store.contains(k.source) && held.contains(&k.source));
+        // Layouts asked for of versions no tab holds go (a late job lands
+        // on nothing); one refused that no tab shows is asked for again
+        // when one does (R205-01).
+        let shown: HashSet<SourceId> = self.held.values().filter(|h| h.shown).filter_map(|h| h.source).collect();
+        self.views.retain_building(|k| store.contains(k.source) && held.contains(&k.source), |k| shown.contains(&k.source));
         // Paths' versions of lineages no longer here go.
         let sessions = &self.sessions;
         self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));

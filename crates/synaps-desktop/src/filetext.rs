@@ -342,6 +342,10 @@ impl Layout {
     }
 
     fn whole_as(text: &str, parted: bool) -> Self {
+        #[cfg(test)]
+        if parted {
+            parted_built();
+        }
         if text.contains('\0') {
             return Layout { binary: true, ..Default::default() };
         }
@@ -565,6 +569,31 @@ impl Layout {
     pub(crate) fn estimate_parted(len: usize) -> usize {
         Layout::estimate(len) + len / 32
     }
+}
+
+/// The scratch [`Layout::whole_parted`] of a `len`-byte text takes beside
+/// what it holds (a retained output's job, R205-01): its vectors' room
+/// as they grow, before they're shrunk to what they hold, at most what it
+/// holds again ([`Layout::estimate_parted`]).
+pub(crate) fn parted_scratch(len: usize) -> usize {
+    Layout::estimate_parted(len)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn parted_built() {
+    PARTED_HERE.set(PARTED_HERE.get() + 1);
+}
+
+/// Tests: the parted layouts built on this thread ([`Layout::whole_parted`]):
+/// a UI thread that builds none never indexed a retained output.
+#[cfg(test)]
+pub(crate) fn parted_here() -> u64 {
+    PARTED_HERE.get()
 }
 
 // ── a line as drawn ───────────────────────────────────────────────────

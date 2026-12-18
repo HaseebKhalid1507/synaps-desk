@@ -83,6 +83,11 @@ pub(crate) struct RowCache {
     /// A file tool's first path, as its call spelled it, and the line a
     /// read started at: its target opens it ([`crate::fileview`]).
     pub(crate) file: Option<(Arc<str>, Option<u64>)>,
+    /// A landed call whose well is cut (`retained-output.md` §8): its id
+    /// (its retained output's key), its tab's title (its label, never a
+    /// path), and whether its row holds all of it (a small final, copied
+    /// on a click: T9). A running call's has none.
+    pub(crate) retained: Option<(Arc<str>, Arc<str>, bool)>,
 }
 
 impl RowCache {
@@ -94,6 +99,7 @@ impl RowCache {
             + self.head.as_ref().map_or(0, |h| h.0.len())
             + self.arg.len()
             + self.result.len()
+            + self.retained.as_ref().map_or(0, |(c, l, _)| c.len() + l.len())
             + self.card.bytes()
             + self.images.as_deref().map_or(0, |v| v.iter().map(|s| std::mem::size_of_val(s) + s.name.len()).sum())
     }
@@ -9659,6 +9665,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
         images: None,
         docs: item.docs.clone(),
         file: None,
+        retained: None,
     };
     r.retime(item);
     match item.kind {
@@ -9691,6 +9698,12 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
             };
             let (shown, cut) = crate::plain::well(&t.result, t.whole, RESULT_LINES);
             (r.result, r.result_cut, r.gap) = (shown.into(), cut, t.gap);
+            // Landed and cut: its Open retained output (§8), titled by its
+            // label (`cargo test (bash output)`), never a path.
+            r.retained = (t.landed && r.result_cut.is_some()).then(|| {
+                let label = format!("{} ({} output)", one_line(&r.arg, 60), t.name);
+                (Arc::from(t.tool_id.as_str()), Arc::from(label), t.whole.is_none())
+            });
             r.card = turns::Card::of(t, r.preview.as_deref(), &r.arg, input.as_ref());
             // A card's close (synaps-cards design §2.3): the card it
             // closed, by its question, not by an id.

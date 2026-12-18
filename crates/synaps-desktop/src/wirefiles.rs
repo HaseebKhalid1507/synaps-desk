@@ -88,6 +88,24 @@ pub(crate) const NOT_KEPT_HISTORY: &str = "no longer in the session's history an
 /// A read the strict parser didn't recognize (its raw text stays).
 pub(crate) const UNRECOGNIZED: &str = "not a recognized file-line result";
 
+// A retained output's tab, its words (`retained-output.md` §6): only what's
+// known, never "complete" or "full output".
+/// Refused by the ledger: no room.
+pub(crate) const OUTPUT_REFUSED: &str = "not kept: no room among retained outputs";
+/// Evicted (never "open it again from its row": that captures nothing).
+pub(crate) const OUTPUT_EVICTED: &str = "no longer kept by this desk";
+/// First seen in a rebasing replace (T11).
+pub(crate) const OUTPUT_REBASED: &str = "not kept: it came with a rewritten history";
+/// A read's result that isn't a snapshot (§2: a read's Open is the file's).
+pub(crate) const OUTPUT_READ: &str = "not available here: a read's result opens as a file, and this one couldn't be read as one";
+/// No receipt says more: behind the frontier or a fence, declined, or
+/// never seen eligible. Nothing more is claimed.
+pub(crate) const OUTPUT_NOT_KEPT: &str = "not kept by this desk";
+/// History chosen, Live refused (T4).
+pub(crate) const OUTPUT_UPGRADE_REFUSED: &str = "the live representation wasn't kept: no room";
+/// Two different results for one call (T2).
+pub(crate) const OUTPUT_CONFLICT: &str = "the daemon sent two different results for this call; showing the first";
+
 // ── identity ──────────────────────────────────────────────────────────
 
 /// A session's history as one generation: `history_gen` moves when the
@@ -1106,6 +1124,14 @@ impl TextKey {
     }
 }
 
+/// A call's retained output, as its tab names it (`retained-output.md`
+/// §9): its call's id, in the tab's lineage. Never a row id, never a path.
+/// (A worker view's, with its generation, is O2's.)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct OutputKey {
+    pub(crate) call: Arc<str>,
+}
+
 /// A message's text kept for its tab: what the ledger holds of it, its
 /// message's time, and when it was kept.
 #[derive(Clone, Debug)]
@@ -1601,6 +1627,9 @@ pub(crate) enum Kind {
     /// A message's text, as its row has it (a plain-text row's Open in
     /// viewer): never a file's.
     Message,
+    /// A call's retained output (`retained-output.md`): a bounded copy of
+    /// its final result as one lane delivered it. Never a file's.
+    Output,
 }
 
 /// How much of that source it is.
@@ -2727,17 +2756,65 @@ impl Wire {
         }
     }
 
-    /// `call`'s retained output in `lineage`, if it's kept (O1b-3's tab
-    /// reads it; tests now).
-    #[cfg(test)]
+    /// `call`'s retained output in `lineage`, if it's kept (its tab's).
     pub(crate) fn output(&self, lineage: &Lineage, call: &str) -> Option<&Output> {
         self.outputs.get(&lineage.retained_id())?.get(call).filter(|o| self.store.contains(o.source))
+    }
+
+    /// A retained output's tab's version (§9): its copy while it's kept,
+    /// else none (its tab says why: [`Wire::output_words`]). No file's:
+    /// no external open, no path.
+    pub(crate) fn output_version(&self, lineage: &Lineage, key: &OutputKey) -> Option<Version> {
+        let o = self.output(lineage, &key.call)?;
+        Some(Version {
+            kind: Kind::Output,
+            completeness: Completeness::Complete,
+            status: Status::Latest,
+            chain: vec![key.call.clone()],
+            at: None,
+            content: Content::Kept(o.source),
+            lines: None,
+            len: o.kept,
+            confirmed: None,
+            seeds: false,
+            edit: None,
+        })
+    }
+
+    /// What `call`'s retained output's tab says (§6): its caption while
+    /// it's kept, else why it isn't, from its receipt (O(1): no text read).
+    pub(crate) fn output_words(&self, lineage: &Lineage, call: &str) -> (String, Option<&'static str>) {
+        let r = self.retained.index(lineage.retained_id()).and_then(|ix| ix.receipt(call));
+        if let Some(o) = self.output(lineage, call) {
+            let upgrade = o.form == Form::History && r.is_some_and(|r| r.state(Form::Live) == receipts::State::Refused);
+            return (output_caption(o, r.is_some_and(receipts::Receipt::conflict), upgrade), None);
+        }
+        let files = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage);
+        let read = files.and_then(|f| f.calls.get(call)).is_some_and(Call::is_read);
+        (String::new(), Some(output_state(r, read)))
+    }
+
+    /// A small final opened by a click (T9, §8): its row holds all of it
+    /// (`result`), copied once as a `Row` form under output accounting,
+    /// unless the call has a retained form already (its tab shows that).
+    /// Refused, only another click tries again. `false`: no index of
+    /// `lineage`.
+    pub(crate) fn open_row(&mut self, lineage: &Lineage, call: &str, result: &str) -> bool {
+        let Some(f) = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return false };
+        let ok = call.len() <= CALL_ID_MAX && !f.calls.get(call).is_some_and(Call::is_read);
+        if self.output(lineage, call).is_none() {
+            self.capture(lineage, call, At::Row, ResultText::str(result), ok);
+        }
+        true
     }
 
     /// Whether a job's result for `(lineage, call)` at version `source`
     /// lands (T7): only on that very version while it's `call`'s entry. A
     /// version is never reused, so one replaced, evicted or of a closed
-    /// lineage lands on nothing. (O1b-3's jobs; tests now.)
+    /// lineage lands on nothing. Tests only: no job writes into an entry.
+    /// An output tab's jobs are its view's, keyed by that version's source
+    /// ([`crate::viewcache::ViewKey`]): its line index lands only while a
+    /// tab still asks for that very version (Shady #205's ruling).
     #[cfg(test)]
     pub(crate) fn lands(&self, lineage: &Lineage, call: &str, source: SourceId) -> bool {
         self.output(lineage, call).is_some_and(|o| o.source == source)
@@ -3283,6 +3360,8 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
         }
         // `message text · 14:00`.
         Kind::Message => parts.push("message text".into()),
+        // Its tab says its own ([`output_caption`]).
+        Kind::Output => parts.push("retained output".into()),
     }
     if v.completeness == Completeness::Excerpt {
         parts.push(format!("excerpt: the first {} of {}", size(FILE_PAYLOAD_MAX), size(v.len)));
@@ -3294,6 +3373,79 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
         parts.push(format!("confirmed {t} (as that read showed it)"));
     }
     parts.join(" · ")
+}
+
+/// A retained output's caption (§6): its source, its extent as its
+/// framing says it, the command's own stop, this desk's cut, and what its
+/// receipt adds (the live representation refused beside History, T4; two
+/// results, T2). Parts joined by ` · `; exact counts where a cut is said.
+pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
+    use synaps_client::transcript::framing::{Extent, Scope};
+    let g = |n: usize| grouped(n as u64);
+    let mut parts: Vec<String> = vec![
+        match o.form {
+            Form::Live => "final result as the daemon reported it",
+            Form::History => "the model's copy",
+            Form::Row => "the call's whole result, as its row holds it",
+        }
+        .into(),
+    ];
+    match &o.framing.extent {
+        Extent::NoneRecognised => parts.push(size(o.received)),
+        Extent::Unknown => parts.push(format!("{} bytes retained · original extent unknown", g(o.kept))),
+        Extent::Cut(c) => parts.push(match c.scope {
+            Scope::AfterHook => format!("first {} of {} bytes", g(c.kept), g(c.of)),
+            Scope::HistoryCutInput => format!("first {} bytes · original extent unknown", g(c.kept)),
+            Scope::Preview => {
+                format!("first {} of {} bytes the daemon previewed · the output may have been longer", g(c.kept), g(c.of))
+            }
+            Scope::Journal => format!("first {} bytes of what the journal got", g(c.kept)),
+        }),
+        Extent::HeadTail(h) => {
+            parts.push(format!(
+                "head and tail · lines {}–{} of {} partly or wholly omitted · the daemon recorded a spill file; not read by this desk",
+                g(*h.omitted.start()),
+                g(*h.omitted.end()),
+                g(h.lines)
+            ));
+            if let Some(c) = h.spill_cap {
+                parts.push(format!("it recorded keeping the first {} bytes in it", g(c)));
+            }
+        }
+    }
+    if let Some(n) = o.framing.stopped {
+        parts.push(format!("the command was stopped at its output limit ({} bytes)", g(n)));
+    }
+    if o.kept < o.received {
+        parts.push(format!("this desk kept the first {} bytes", g(o.kept)));
+    }
+    if upgrade_refused {
+        parts.push(OUTPUT_UPGRADE_REFUSED.into());
+    }
+    if conflict {
+        parts.push(OUTPUT_CONFLICT.into());
+    }
+    parts.join(" · ")
+}
+
+/// Why a call's retained output isn't kept (§6), as its receipt `r` says:
+/// a read's never is one; evicted, refused, or first seen rebased; else
+/// nothing more is known.
+fn output_state(r: Option<&receipts::Receipt>, read: bool) -> &'static str {
+    use receipts::State;
+    if read {
+        return OUTPUT_READ;
+    }
+    let states = r.map(|r| [Form::Live, Form::History, Form::Row].map(|f| r.state(f))).unwrap_or([State::Unseen; 3]);
+    if states.contains(&State::Evicted) {
+        OUTPUT_EVICTED
+    } else if states.contains(&State::Refused) {
+        OUTPUT_REFUSED
+    } else if states.contains(&State::Rebased) {
+        OUTPUT_REBASED
+    } else {
+        OUTPUT_NOT_KEPT
+    }
 }
 
 /// A stale version's line (§3.6), `None` when it is the latest.

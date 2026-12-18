@@ -24,7 +24,8 @@ fn prepared(text: &str, l: &Layout) -> Prepared {
 
 /// What the cache charges is what its views, its extras and its pins hold.
 fn books(c: &ViewCache) {
-    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>() + c.extra_bytes() + c.pinned());
+    let building: usize = c.building.values().map(|b| b.reserved).sum();
+    assert_eq!(c.held(), c.keys().iter().map(|k| c.bytes_of(*k).unwrap()).sum::<usize>() + c.extra_bytes() + c.pinned() + building);
     assert!(c.held() <= c.cap);
 }
 
@@ -851,4 +852,75 @@ fn room_on_screen_goes_rendered_then_highlighting_then_extras_pins_untouched() {
     // The pin given back: all of it accounted for.
     c.unpin(5000);
     books(&c);
+}
+
+/// Shady #205 R205-01: a retained output's layout is never built where
+/// it's asked for. Asked, its view is reserved (its estimate) and its job
+/// is the caller's to queue; asked again, it's pending; landed, it's held
+/// at what it holds, its reservation settled; landing again, or once no
+/// tab asks for it (its version let go of, its tab closed), it's dropped.
+/// Refused for room (its view's, or its job's work), it's said, and asked
+/// for again only once no tab shows it.
+#[test]
+fn a_cold_layout_is_reserved_built_elsewhere_and_lands_only_while_asked() {
+    let text = format!("{}\n", "x".repeat(filetext::LINE_DRAW_MAX + 1)).repeat(40);
+    let est = Layout::estimate_parted(text.len());
+    let slot = std::mem::size_of::<Entry>();
+    let mut c = ViewCache::with_cap(1 << 20);
+    assert!(matches!(c.cold(key(1), est), Cold::Asked));
+    assert_eq!((c.held(), c.len(), c.building(key(1)), c.unbuilt(key(1))), (slot + est, 0, true, Some(false)));
+    books(&c);
+    assert!(matches!(c.cold(key(1), est), Cold::Pending), "asked once");
+    assert_eq!(c.held(), slot + est);
+    let l = Layout::whole_parted(&text);
+    let (rows, bytes) = (l.rows(), slot + l.bytes());
+    assert!(bytes < slot + est, "settled to what it holds");
+    assert!(c.built(key(1), l));
+    assert_eq!((c.held(), c.bytes_of(key(1)), c.unbuilt(key(1)), c.building(key(1))), (bytes, Some(bytes), None, false));
+    books(&c);
+    let Cold::Held(held) = c.cold(key(1), est) else { panic!("held") };
+    assert_eq!(held.rows(), rows);
+    // Found: used now (the least recently used off screen go first).
+    assert!(matches!(c.cold(key(4), est), Cold::Asked));
+    assert!(c.built(key(4), Layout::whole_parted(&text)));
+    let used = |c: &ViewCache, k: u64| c.entries[&key(k)].used;
+    assert!(used(&c, 4) > used(&c, 1));
+    assert!(matches!(c.cold(key(1), est), Cold::Held(_)));
+    assert!(used(&c, 1) > used(&c, 4), "found: used");
+    assert_eq!(c.retain(|k| *k != key(4)), 1);
+    assert!(!c.built(key(1), Layout::whole_parted(&text)), "landed again: dropped");
+    assert_eq!((c.held(), c.len()), (bytes, 1));
+
+    // Late: its version let go of while it was built.
+    assert!(matches!(c.cold(key(2), est), Cold::Asked));
+    assert_eq!(c.retain_building(|k| *k != key(2), |_| true), 1);
+    assert_eq!(c.held(), bytes, "its reservation with it");
+    assert!(!c.built(key(2), Layout::whole_parted(&text)), "late: it lands on nothing");
+    assert_eq!((c.held(), c.len(), c.unbuilt(key(2))), (bytes, 1, None));
+
+    // Its job refused for work: said, its reservation given back, never
+    // asked again while it's shown...
+    assert!(matches!(c.cold(key(3), est), Cold::Asked));
+    let refused = c.refused;
+    c.no_room_to_build(key(3));
+    c.no_room_to_build(key(3));
+    assert_eq!((c.held(), c.unbuilt(key(3)), c.building(key(3)), c.refused), (bytes, Some(true), false, refused + 1));
+    assert!(matches!(c.cold(key(3), est), Cold::NoRoom), "said, not asked again");
+    assert!(!c.built(key(3), Layout::whole_parted(&text)), "refused: nothing of it lands");
+    assert_eq!(c.retain_building(|_| true, |_| true), 0);
+    // ...and once no tab shows it, asked for again; a pending one off
+    // screen stays (its tab still holds it).
+    assert_eq!(c.retain_building(|_| true, |_| false), 1);
+    assert!(matches!(c.cold(key(3), est), Cold::Asked));
+    assert_eq!(c.retain_building(|_| true, |_| false), 0);
+    assert_eq!(c.held(), bytes + slot + est);
+    books(&c);
+
+    // No room for its view: said, nothing reserved; just room: asked.
+    let mut small = ViewCache::with_cap(slot + est - 1);
+    assert!(matches!(small.cold(key(1), est), Cold::NoRoom));
+    assert_eq!((small.held(), small.unbuilt(key(1)), small.refused), (0, Some(true), 1));
+    let mut exact = ViewCache::with_cap(slot + est);
+    assert!(matches!(exact.cold(key(1), est), Cold::Asked));
+    assert_eq!(exact.held(), exact.cap);
 }
