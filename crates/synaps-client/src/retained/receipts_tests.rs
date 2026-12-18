@@ -408,6 +408,145 @@ fn a_live_final_without_a_usable_seq_is_not_captured() {
     assert_eq!(d.offer(L, "a", pos(1), &big(1), 10), Decision::Attempt, "its History is attempted");
 }
 
+/// Life 1's live finals, with high seqs, then a restart; old receipts
+/// retire under life 2's pressure. None of their seqs fences life 2's own
+/// low ones (Shady, R201-01).
+#[test]
+fn a_new_life_keeps_no_old_seq_so_a_later_retirement_brings_back_no_old_fence() {
+    let mut d = Desk::new();
+    let old = |i: usize| 1_000_000 + i as u64;
+    for i in 0..4 {
+        assert_eq!(d.offer(L, &call(i), At::Live { seq: Some(old(i)) }, &big(i), 10), Decision::Attempt);
+        d.w().evicted(L, &call(i));
+    }
+    // Calls 1 to 3 checkpointed in life 1.
+    for i in 1..4 {
+        assert_eq!(d.offer(L, &call(i), pos(i as u32), &big(i), 10), Decision::Skip(Why::Blocked));
+    }
+    let seqs = |d: &Desk| (0..4).map(|i| d.window.as_ref().unwrap().index(L).unwrap().receipt(&call(i)).unwrap().seq).collect::<Vec<_>>();
+    d.w().set_life(1);
+    assert_eq!(seqs(&d), (0..4).map(|i| old(i) + 1).collect::<Vec<_>>(), "a reconnect within a life keeps them");
+    d.w().set_life(2);
+    // What was seen and decided stays: a replay is still a duplicate.
+    let r = *d.w().index(L).unwrap().receipt(&call(1)).unwrap();
+    assert_eq!((r.state(Form::Live), r.state(Form::History), r.pos()), (State::Evicted, State::Blocked, Some(Pos { msg: 1, block: 0 })));
+    assert_eq!(d.offer(L, &call(1), pos(1), &big(1), 10), Decision::Skip(Why::Duplicate));
+    // Call 0 is checkpointed only in life 2, at the smallest position: the
+    // first to retire.
+    assert_eq!(d.offer(L, &call(0), pos(0), &big(0), 10), Decision::Skip(Why::Blocked));
+    assert_eq!(d.w().index(L).unwrap().retirable(), 4);
+    // Life 2's finals, from seq 0, fill the lineage; past its cap each
+    // retires an old receipt, and the next fresh low seq is still new.
+    let mut seq = 0;
+    for _ in 4..RECEIPTS_MAX {
+        assert_eq!(d.offer(L, &format!("life2-{seq}"), At::Live { seq: Some(seq) }, &big(5), 10), Decision::Attempt);
+        seq += 1;
+    }
+    let admitted = d.ledger.churn().admitted;
+    for gone in 0..4 {
+        assert_eq!(d.offer(L, &format!("life2-{seq}"), At::Live { seq: Some(seq) }, &big(5), 10), Decision::Attempt, "seq {seq}");
+        seq += 1;
+        let ix = d.w().index(L).unwrap();
+        assert!(ix.receipt(&call(gone)).is_none(), "call {gone} retired");
+        assert_eq!(ix.fence(), None, "no seq of life 1 fences life 2");
+    }
+    assert_eq!(d.ledger.churn().admitted, admitted + 4);
+}
+
+/// A declined Live, then its History makes the call's receipt, then the
+/// same Live replayed: the receipt is the call's, not a pass for its Live
+/// (Shady, R201-02). Above the fence, History → Live still upgrades (T4).
+#[test]
+fn a_declined_live_stays_fenced_when_its_history_makes_the_receipt() {
+    let mut d = Desk::new();
+    for i in 0..RECEIPTS_MAX {
+        assert_eq!(d.offer(L, &call(i), At::Live { seq: Some(i as u64) }, &big(i), 10), Decision::Attempt);
+        d.w().evicted(L, &call(i));
+    }
+    let next = call(5_000);
+    assert_eq!(d.offer(L, &next, At::Live { seq: Some(5_000) }, &big(1), 10), Decision::Skip(Why::Declined));
+    // The checkpoint: positions come, a receipt retires, and the declined
+    // call's History gets its own first attempt.
+    let mut msgs: Vec<Value> = (0..RECEIPTS_MAX).map(|i| result(&call(i), &big(i + 100_000))).collect();
+    msgs.push(result(&next, &big(7)));
+    d.append(L, msgs, |_| 10);
+    let r = *d.w().index(L).unwrap().receipt(&next).expect("History made the receipt");
+    assert_eq!((r.chosen(), r.state(Form::Live)), (Some(Form::History), State::Unseen));
+    assert_eq!(d.w().index(L).unwrap().fence(), Some(5_000));
+    // Its Live replayed (a re-attach's ring): behind the fence, every time.
+    let (copies, churn) = (d.copies, d.ledger.churn());
+    assert_eq!(d.offer(L, &next, At::Live { seq: Some(5_000) }, &big(1), 10), Decision::Skip(Why::BehindFence));
+    let window = d.window.clone();
+    for _ in 0..2 {
+        assert_eq!(d.offer(L, &next, At::Live { seq: Some(5_000) }, &big(1), 10), Decision::Skip(Why::BehindFence));
+    }
+    assert_eq!((d.window.clone(), d.copies, d.ledger.churn()), (window, copies, churn));
+    let r = *d.w().index(L).unwrap().receipt(&next).unwrap();
+    assert_eq!((r.chosen(), r.state(Form::Live)), (Some(Form::History), State::Unseen));
+    // Another call, History first, then its Live above the fence: upgraded.
+    d.append(L, vec![result("up", &big(8))], |_| 10);
+    assert_eq!(d.w().index(L).unwrap().receipt("up").unwrap().chosen(), Some(Form::History));
+    let (copies, admitted) = (d.copies, d.ledger.churn().admitted);
+    assert_eq!(d.offer(L, "up", At::Live { seq: Some(5_001) }, &big(9), 20), Decision::Attempt);
+    assert_eq!(d.w().index(L).unwrap().receipt("up").unwrap().chosen(), Some(Form::Live));
+    assert_eq!((d.copies, d.ledger.churn().admitted), (copies + 1, admitted + 1));
+    assert_eq!(d.offer(L, "up", At::Live { seq: Some(5_001) }, &big(9), 20), Decision::Skip(Why::Duplicate));
+}
+
+/// No usable seq, no automatic Live capture, whichever form made the
+/// receipt (Shady, R201-02); its first usable seq is its first attempt.
+#[test]
+fn a_live_with_no_usable_seq_is_not_captured_whoever_made_the_receipt() {
+    let mut d = Desk::new();
+    assert_eq!(d.offer(L, "a", pos(1), &big(1), 10), Decision::Attempt);
+    assert_eq!(d.offer(L, "b", At::Row, &big(2), 10), Decision::Attempt);
+    let (window, copies, churn) = (d.window.clone(), d.copies, d.ledger.churn());
+    for _ in 0..2 {
+        for id in ["a", "b"] {
+            assert_eq!(d.offer(L, id, At::Live { seq: None }, &big(3), 20), Decision::Skip(Why::NoSeq), "{id}");
+        }
+    }
+    assert_eq!((d.window.clone(), d.copies, d.ledger.churn()), (window, copies, churn));
+    assert_eq!(d.offer(L, "a", At::Live { seq: Some(3) }, &big(3), 20), Decision::Attempt);
+    assert_eq!(d.w().index(L).unwrap().receipt("a").unwrap().chosen(), Some(Form::Live));
+}
+
+/// A declined Live and a declined History, then a click makes each call's
+/// receipt: a click is explicit, and opens neither fence to a later
+/// automatic form (Shady, R201-02, the frontier's side too).
+#[test]
+fn a_clicked_receipt_opens_neither_fence_to_a_declined_form() {
+    let mut d = Desk::new();
+    for i in 0..RECEIPTS_MAX {
+        assert_eq!(d.offer(L, &call(i), At::Live { seq: Some(i as u64) }, &big(i), 10), Decision::Attempt);
+        d.w().evicted(L, &call(i));
+    }
+    assert_eq!(d.offer(L, "live", At::Live { seq: Some(5_000) }, &big(1), 10), Decision::Skip(Why::Declined));
+    assert_eq!(d.offer(L, "hist", pos(9_000), &big(2), 10), Decision::Skip(Why::Declined));
+    let ix = d.w().index(L).unwrap();
+    assert_eq!((ix.fence(), ix.frontier()), (Some(5_000), Pos { msg: 9_000, block: 1 }));
+    // Two finals checkpointed past the frontier: room for two clicks.
+    for i in 0..2 {
+        assert_eq!(d.offer(L, &call(i), pos(9_001 + i as u32), &big(i), 10), Decision::Skip(Why::Blocked));
+    }
+    for id in ["live", "hist"] {
+        assert_eq!(d.offer(L, id, At::Row, &big(3), 10), Decision::Attempt, "{id}");
+        assert_eq!(d.w().index(L).unwrap().receipt(id).unwrap().chosen(), Some(Form::Row));
+    }
+    let (copies, churn) = (d.copies, d.ledger.churn());
+    for _ in 0..2 {
+        assert_eq!(d.offer(L, "live", At::Live { seq: Some(5_000) }, &big(1), 10), Decision::Skip(Why::BehindFence));
+        assert_eq!(d.offer(L, "hist", pos(9_000), &big(2), 10), Decision::Skip(Why::BehindFrontier));
+    }
+    assert_eq!((d.copies, d.ledger.churn()), (copies, churn));
+    for id in ["live", "hist"] {
+        let r = *d.w().index(L).unwrap().receipt(id).unwrap();
+        assert_eq!((r.chosen(), r.state(Form::Live), r.state(Form::History)), (Some(Form::Row), State::Unseen, State::Unseen), "{id}");
+    }
+    // The position it learned stands, so its receipt can retire.
+    assert_eq!(d.w().index(L).unwrap().receipt("hist").unwrap().pos(), Some(Pos { msg: 9_000, block: 0 }));
+}
+
 #[test]
 fn a_replace_proves_its_prefix_or_rebases_and_admits_nothing() {
     let mut d = Desk::new();
