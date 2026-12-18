@@ -33,6 +33,14 @@
 //!   when its job lands ([`ViewCache::got`]; a late one's dropped), let go
 //!   of off screen first; one on screen there's no room for is said so,
 //!   never asked again while it's held.
+//! - **Built off the UI thread** ([`ViewCache::cold`]): a retained output's
+//!   line index (Shady #205 R205-01) is never built on a frame. Its view
+//!   is reserved when a tab first shows it, its job queued under the work
+//!   budget, its source borrowed while it runs; it lands only on that very
+//!   version while one is still asked for ([`ViewCache::built`]: a version
+//!   is never reused, so a replaced or closed tab's lands on nothing).
+//!   Meanwhile its tab says it's being indexed; refused for room, it says
+//!   so, and it's asked for again only once no tab shows it.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -56,13 +64,16 @@ pub(crate) enum FileJob {
     Make(Extra),
     /// A text document's one read ([`crate::wirefiles::DocInput`]).
     Doc(u64),
+    /// A retained output's line index, built off the UI thread
+    /// ([`ViewCache::cold`], R205-01).
+    Layout(ViewKey),
 }
 
 impl FileJob {
     /// The view it's for (none: an extra's, a document's).
     pub(crate) fn view(&self) -> Option<ViewKey> {
         match self {
-            FileJob::Prepare(k) | FileJob::Tones(k, _) => Some(*k),
+            FileJob::Prepare(k) | FileJob::Tones(k, _) | FileJob::Layout(k) => Some(*k),
             FileJob::Make(_) | FileJob::Doc(_) => None,
         }
     }
@@ -181,6 +192,30 @@ pub(crate) struct ViewCache {
     /// frame's).
     extras: HashMap<Extra, Side>,
     shown_extras: HashSet<Extra>,
+    /// Layouts asked for, to be built off the UI thread ([`Cold`]): what
+    /// each reserved, or no room for it.
+    building: HashMap<ViewKey, Building>,
+}
+
+/// A layout being built off the UI thread: what its view reserved, or
+/// (`no_room`) none, refused.
+#[derive(Debug)]
+struct Building {
+    reserved: usize,
+    no_room: bool,
+}
+
+/// A layout built off the UI thread as a tab finds it ([`ViewCache::cold`]).
+#[derive(Clone, Debug)]
+pub(crate) enum Cold {
+    /// Held: drawn.
+    Held(Arc<Layout>),
+    /// Asked for now, its view reserved: its job to be queued.
+    Asked,
+    /// Its job is queued or running.
+    Pending,
+    /// No room for it (its view, or its job's work): said.
+    NoRoom,
 }
 
 impl Default for ViewCache {
@@ -219,6 +254,7 @@ impl ViewCache {
             refused: 0,
             extras: HashMap::new(),
             shown_extras: HashSet::new(),
+            building: HashMap::new(),
         }
     }
 
@@ -507,6 +543,95 @@ impl ViewCache {
             },
         );
         Some(layout)
+    }
+
+    /// `key`'s layout if it's held; else asked for, built off the UI
+    /// thread (R205-01), never here: `estimate` (at least what it will
+    /// hold) reserved now, settled when it lands ([`ViewCache::built`]).
+    /// Refused for room, it's said; asked again only once no tab shows it
+    /// ([`ViewCache::retain_building`]).
+    pub(crate) fn cold(&mut self, key: ViewKey, estimate: usize) -> Cold {
+        self.clock += 1;
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.used = self.clock;
+            return Cold::Held(e.layout.clone());
+        }
+        if let Some(b) = self.building.get(&key) {
+            return if b.no_room { Cold::NoRoom } else { Cold::Pending };
+        }
+        let reserve = std::mem::size_of::<Entry>() + estimate;
+        if !self.make_room(reserve, key) {
+            self.refused += 1;
+            self.building.insert(key, Building { reserved: 0, no_room: true });
+            return Cold::NoRoom;
+        }
+        self.charge(reserve);
+        self.building.insert(key, Building { reserved: reserve, no_room: false });
+        Cold::Asked
+    }
+
+    /// Whether `key`'s layout is asked for and not yet built (its job
+    /// wanted).
+    pub(crate) fn building(&self, key: ViewKey) -> bool {
+        self.building.get(&key).is_some_and(|b| !b.no_room)
+    }
+
+    /// `key`'s layout, while it's asked for and not held: `Some(false)`
+    /// being built, `Some(true)` no room for it.
+    pub(crate) fn unbuilt(&self, key: ViewKey) -> Option<bool> {
+        self.building.get(&key).map(|b| b.no_room)
+    }
+
+    /// `key`'s job refused (no room in the work budget): its reservation
+    /// given back, and its tab says so.
+    pub(crate) fn no_room_to_build(&mut self, key: ViewKey) {
+        if let Some(b) = self.building.get_mut(&key).filter(|b| !b.no_room) {
+            self.held -= std::mem::take(&mut b.reserved);
+            b.no_room = true;
+            self.refused += 1;
+        }
+    }
+
+    /// `key`'s layout, built off the UI thread, landed: held if it's
+    /// still asked for, its reservation settled to what it holds (never
+    /// more). `false`: dropped, a late one's (its version let go of, its
+    /// tab closed or showing another, while it was built).
+    pub(crate) fn built(&mut self, key: ViewKey, layout: Layout) -> bool {
+        if !self.building(key) {
+            return false;
+        }
+        let b = self.building.remove(&key).expect("present");
+        self.held -= b.reserved;
+        let bytes = std::mem::size_of::<Entry>() + layout.bytes();
+        self.charge(bytes);
+        self.entries.insert(
+            key,
+            Entry {
+                layout: Arc::new(layout),
+                hl: Hl::Unasked,
+                windows: HashMap::new(),
+                reserved: 0,
+                no_room: false,
+                too_complex: false,
+                rendered: HashMap::new(),
+                bytes,
+                used: self.clock,
+            },
+        );
+        true
+    }
+
+    /// Layouts asked for that `keep` says no to (no tab holds their
+    /// version) let go, their reservations with them; one refused for
+    /// room that `shown` says no to (no tab shows it) is forgotten, to be
+    /// asked for again when one does. How many went.
+    pub(crate) fn retain_building(&mut self, keep: impl Fn(&ViewKey) -> bool, shown: impl Fn(&ViewKey) -> bool) -> usize {
+        let gone: Vec<ViewKey> = self.building.iter().filter(|(k, b)| !keep(k) || (b.no_room && !shown(k))).map(|(k, _)| *k).collect();
+        for k in &gone {
+            let b = self.building.remove(k).expect("present");
+            self.held -= b.reserved;
+        }
+        gone.len()
     }
 
     /// `key`'s layout, if it's held (a job's: nothing is built).
