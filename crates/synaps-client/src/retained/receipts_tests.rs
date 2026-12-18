@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::history::{Hashed, PrefixProof, messages_hash};
 use crate::retained::ledger::{Admit, Hold, OutputLedger, Token};
 use crate::retained::{OUTPUT_BYTES, RECEIPT_BYTES_MAX};
 
@@ -87,28 +88,39 @@ impl Desk {
     }
 
     /// Fold `messages` appended to `lineage`'s history: each result
-    /// offered as History at its position.
+    /// offered as History at its position, then the index takes the
+    /// reader's proof of the append (its prefix's hash, its end's).
     fn append(&mut self, lineage: LineageId, messages: Vec<Value>, kept: impl Fn(&str) -> usize) {
-        let base = self.history.get(&lineage).map_or(0, Vec::len);
-        for (p, id) in tool_results(&messages) {
+        let held = self.history.get(&lineage).cloned().unwrap_or_default();
+        let base = held.len();
+        self.offer_from(lineage, base, &messages, kept);
+        let mut all = held.clone();
+        all.extend(messages.iter().cloned());
+        let proof = PrefixProof { len: all.len(), onto: messages_hash(&held), hash: messages_hash(&all), prefixes: None };
+        self.w().append(lineage, base, messages.len(), Some(&proof));
+        self.history.insert(lineage, all);
+    }
+
+    /// Each result of `messages`, the history's from `base` on, offered as
+    /// History at its position.
+    fn offer_from(&mut self, lineage: LineageId, base: usize, messages: &[Value], kept: impl Fn(&str) -> usize) {
+        for (p, id) in tool_results(messages) {
             let p = Pos { msg: p.msg + base as u32, block: p.block };
             let text = messages[(p.msg as usize) - base]["content"][p.block as usize]["content"].as_str().unwrap().to_string();
             self.offer(lineage, id, At::History(p), &text, kept(id));
         }
-        self.w().append(lineage, &messages);
-        self.history.entry(lineage).or_default().extend(messages);
     }
 
-    /// A replace of `lineage`'s history with `messages`, folded per its proof.
+    /// A replace of `lineage`'s history with `messages`, with the reader's
+    /// proof of it, folded per what it proved.
     fn replace(&mut self, lineage: LineageId, messages: Vec<Value>, kept: impl Fn(&str) -> usize) -> Proof {
-        let proof = self.w().replace(lineage, &messages);
-        if let Proof::Extension { from } = proof {
-            self.history.insert(lineage, messages[..from].to_vec());
-            self.append(lineage, messages[from..].to_vec(), kept);
-        } else {
-            self.history.insert(lineage, messages);
+        let proof = Hashed::of(&messages).proof();
+        let proved = self.w().replace(lineage, &messages, Some(&proof));
+        if let Proof::Extension { from } = proved {
+            self.offer_from(lineage, from, &messages[from..], kept);
         }
-        proof
+        self.history.insert(lineage, messages);
+        proved
     }
 
     /// Every result in `lineage`'s history offered again, as a careless
@@ -679,7 +691,7 @@ fn a_first_fold_keeps_the_newest_and_ages_follow_call_order() {
     // Every result eligible, 262,199 B kept: 31 fit the budget.
     let kept = 262_199;
     let newest_first = (0..n).rev().map(|i| (Pos { msg: i as u32, block: 0 }, kept));
-    let frontier = d.w().first_fold(L, &msgs, newest_first, OUTPUT_BYTES);
+    let frontier = d.w().first_fold(L, &msgs, newest_first, OUTPUT_BYTES, Some(&Hashed::of(&msgs).proof()));
     assert_eq!(frontier, Pos { msg: (n - 31) as u32, block: 0 });
     // Fold forward from the frontier.
     for (p, id) in tool_results(&msgs) {
@@ -690,7 +702,7 @@ fn a_first_fold_keeps_the_newest_and_ages_follow_call_order() {
     assert_eq!(d.ledger.churn().evicted, 0, "none evicted for an older one");
     // At most `ATTACH_ELIGIBLE` considered, however much room.
     let mut w = Window::new(1);
-    let f = w.first_fold(L, &msgs, (0..n).rev().map(|i| (Pos { msg: i as u32, block: 0 }, 1)), usize::MAX);
+    let f = w.first_fold(L, &msgs, (0..n).rev().map(|i| (Pos { msg: i as u32, block: 0 }, 1)), usize::MAX, None);
     assert_eq!(f, Pos { msg: (n - ATTACH_ELIGIBLE) as u32, block: 0 });
     // A later admission evicts the oldest first.
     d.offer(L, "later", pos(n as u32), &big(1), kept);
@@ -708,4 +720,119 @@ fn closing_an_index_ends_its_receipts_and_a_reopen_starts_fresh() {
     // charged on its own; the old one is never adopted.
     assert_eq!(d.offer(L, "a", pos(1), &big(1), 10), Decision::Attempt);
     assert_eq!(d.ledger.len(), 2);
+}
+
+/// The index state a fold may change: receipts, fences, the proof.
+fn state(w: &Window) -> Option<Index> {
+    w.index(L).cloned()
+}
+
+/// An append's proof as the reader makes it: `held`'s hash, then the
+/// whole's.
+fn appended(held: &[Value], more: &[Value]) -> PrefixProof {
+    let mut all = held.to_vec();
+    all.extend(more.iter().cloned());
+    PrefixProof { len: all.len(), onto: messages_hash(held), hash: messages_hash(&all), prefixes: None }
+}
+
+/// The proof is compared, never worked out: proven, an append takes its
+/// end, a replace that keeps the prefix is an extension, a consumed one
+/// changes nothing; none of it hashes a message (RDO-01/r3).
+#[test]
+fn proofs_are_compared_and_nothing_is_hashed_here() {
+    let msgs: Vec<Value> = (0..6).map(|i| result(&call(i), &big(i))).collect();
+    let (head, tail) = msgs.split_at(4);
+    let mut grown = msgs.clone();
+    grown.push(result(&call(6), &big(6)));
+    let (first, more, whole, extended) =
+        (Hashed::of(head).proof(), appended(head, tail), Hashed::of(&msgs).proof(), Hashed::of(&grown).proof());
+    let (h4, h6, h7) = (messages_hash(head), messages_hash(&msgs), messages_hash(&grown));
+    let before = crate::history::hashed_here();
+    let mut w = Window::new(1);
+    w.first_fold(L, head, std::iter::empty(), OUTPUT_BYTES, Some(&first));
+    assert_eq!(w.index(L).unwrap().digest(), Some(h4));
+    w.append(L, 4, 2, Some(&more));
+    assert_eq!((w.index(L).unwrap().folded(), w.index(L).unwrap().digest()), (6, Some(h6)));
+    // Consumed: the same history replaced again, any number of times.
+    let kept = state(&w);
+    for _ in 0..3 {
+        assert_eq!(w.replace(L, &msgs, Some(&whole)), Proof::Extension { from: 6 });
+        assert_eq!(state(&w), kept, "a consumed replace changes nothing");
+    }
+    assert_eq!(w.replace(L, &grown, Some(&extended)), Proof::Extension { from: 6 });
+    assert_eq!((w.index(L).unwrap().folded(), w.index(L).unwrap().digest()), (7, Some(h7)));
+    assert_eq!(crate::history::hashed_here(), before, "the index hashed nothing");
+}
+
+/// No proof, or one that doesn't fit, proves nothing: the index is
+/// unproven and its next replace rebases (admitting nothing), whatever it
+/// holds, until a rebase with a whole history's proof proves it again.
+#[test]
+fn a_missing_or_mismatched_handoff_leaves_the_index_unproven_and_its_next_replace_rebases() {
+    let msgs: Vec<Value> = (0..6).map(|i| result(&call(i), &big(i))).collect();
+    let (head, tail) = msgs.split_at(4);
+    let whole = Hashed::of(&msgs).proof();
+    let other: Vec<Value> = (0..6).map(|i| result(&call(i + 100), &big(i))).collect();
+    let good = appended(head, tail);
+    let unproven = |w: &Window| w.index(L).unwrap().digest().is_none();
+    // Appends: none, fed onto another prefix, ending elsewhere, part of an
+    // update (from another index than the one folded), onto an unproven one.
+    let appends: [(&str, usize, Option<PrefixProof>); 5] = [
+        ("none", 4, None),
+        ("another prefix", 4, Some(PrefixProof { onto: messages_hash(&head[..3]), ..good.clone() })),
+        ("another end", 4, Some(PrefixProof { len: 7, ..good.clone() })),
+        ("a whole history's", 4, Some(whole.clone())),
+        ("part of its update", 5, Some(good.clone())),
+    ];
+    for (what, at, proof) in appends {
+        let mut d = Desk::new();
+        d.w().first_fold(L, head, std::iter::empty(), OUTPUT_BYTES, Some(&Hashed::of(head).proof()));
+        d.w().append(L, at, 6 - at, proof.as_ref());
+        assert!(unproven(d.w()), "{what}");
+        assert_eq!(d.w().index(L).unwrap().folded(), 6, "{what}");
+        // Its next replace, the very history it holds: rebased, nothing new.
+        let copies = d.copies;
+        assert_eq!(d.replace(L, msgs.clone(), |_| 10), Proof::Rebased, "{what}");
+        assert_eq!(d.copies, copies, "{what}: a rebase admits nothing");
+        // A rebase with a whole history's proof proves it again.
+        assert_eq!(d.w().index(L).unwrap().digest(), Some(messages_hash(&msgs)), "{what}");
+        assert!(matches!(d.replace(L, msgs.clone(), |_| 10), Proof::Extension { from: 6 }), "{what}");
+    }
+    // Replaces: a proof of another length, an append's, boundaries cut
+    // short, boundaries of other messages' — all rebase; one not of these
+    // messages' whole history leaves the index unproven.
+    let replaces: [(&str, PrefixProof, bool); 4] = [
+        ("another length", Hashed::of(&msgs[..5]).proof(), false),
+        ("an append's", good.clone(), false),
+        ("its boundaries cut short", PrefixProof { prefixes: whole.prefixes.as_ref().map(|b| b[..6].into()), ..whole.clone() }, false),
+        ("other messages' (a rewritten prefix)", Hashed::of(&other).proof(), true),
+    ];
+    for (what, proof, proven) in replaces {
+        let mut w = Window::new(1);
+        w.first_fold(L, &msgs, std::iter::empty(), OUTPUT_BYTES, Some(&whole));
+        assert_eq!(w.replace(L, &msgs, Some(&proof)), Proof::Rebased, "{what}");
+        assert_eq!(w.index(L).unwrap().digest().is_some(), proven, "{what}");
+        assert_eq!(w.replace(L, &msgs, None), Proof::Rebased, "{what}: none");
+        assert!(unproven(&w), "{what}: none");
+    }
+    // A first fold with an append's proof, or another length's: unproven.
+    for proof in [good, Hashed::of(head).proof()] {
+        let mut w = Window::new(1);
+        w.first_fold(L, &msgs, std::iter::empty(), OUTPUT_BYTES, Some(&proof));
+        assert!(unproven(&w));
+        assert_eq!(w.replace(L, &msgs, Some(&whole)), Proof::Rebased);
+    }
+}
+
+/// The daemon life its Live fences belong to: as set, the same again
+/// changing nothing; none heard yet, 0.
+#[test]
+fn the_window_says_its_daemon_life() {
+    let mut w = Window::new(3);
+    assert_eq!(w.life(), 3);
+    w.set_life(7);
+    assert_eq!(w.life(), 7);
+    w.set_life(7);
+    assert_eq!(w.life(), 7);
+    assert_eq!(Window::default().life(), 0);
 }

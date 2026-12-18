@@ -2197,6 +2197,10 @@ impl Model {
                 }
             }
             Event::History { attach_seq, session_id, mut update, hashed, .. } if self.lives[lid].current(attach_seq) => {
+                // The reader's proof of the update as it was sent, cloned out
+                // before the transcript takes the rest (RDO-01/r3): what's
+                // left of the messages afterwards can't prove a prefix.
+                let proof = hashed.as_ref().map(synaps_client::history::Hashed::proof);
                 let l = &mut self.lives[lid];
                 if l.transcript.takes(&update) {
                     // Its stats first: the transcript takes its rows' text
@@ -2212,7 +2216,7 @@ impl Model {
                     effects.push(Effect::Resync(attach_seq));
                 }
                 // Last: its documents' sources go to their jobs (R187-01).
-                self.open_files.history(&session_id, &mut update);
+                self.open_files.history(&session_id, &mut update, proof.as_ref());
             }
             Event::Detached { attach_seq, reason, .. } if self.lives[lid].current(attach_seq) => {
                 self.saw_active(lid);

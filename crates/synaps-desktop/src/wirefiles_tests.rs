@@ -1821,7 +1821,7 @@ fn the_ledger_holds_its_caps() {
     let l = lineage("s1", 0);
     let mut wire = Wire::default();
     let before = crate::heap::here();
-    let ((), rise) = crate::heap::rise(|| wire.fold(&l, CWD, &mut history));
+    let ((), rise) = crate::heap::rise(|| wire.fold(&l, CWD, &mut history, None));
     let held = crate::heap::here() - before;
     let used = wire.store.used();
     assert!(used <= FILE_SOURCE_BYTES && wire.store.peak() <= FILE_SOURCE_BYTES, "{used}");
@@ -2350,12 +2350,61 @@ fn texts_kept_are_capped_and_carried_through_their_lineages_replace() {
         assert!(matches!(wire.text_version(&l, k).map(|v| v.content), Some(Content::Kept(_))));
     }
     // Its history replaced, the same lineage: carried, nothing admitted.
-    wire.replace(&l, CWD, &mut []);
+    wire.replace(&l, CWD, &mut [], None);
     assert_eq!(wire.store.used(), held);
     let Some(Content::Kept(id)) = wire.text_version(&l, &keys[1]).map(|v| v.content) else { panic!("carried") };
     assert!(wire.store.contains(id));
     // Another lineage: none of them.
     let next = lineage("s1", 1);
-    wire.replace(&next, CWD, &mut []);
+    wire.replace(&next, CWD, &mut [], None);
     assert_eq!(wire.text_version(&next, &keys[1]), None);
+}
+
+/// Retained output's index (O1b-1) lives as its lineage does: an attach
+/// sets the daemon life first and folds it proven by the reader's proof; a
+/// same-lineage attach carries it; an append takes its proof at the length
+/// the index folded; another lineage (by a replace's reopen, by a fold's
+/// new index) and a session closed each close it.
+#[test]
+fn the_retained_index_lives_and_ends_with_its_lineage() {
+    use synaps_client::history::{Hashed, messages_hash};
+    let history = vec![json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "yo"})];
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    let mut a = attached(&history, &[]);
+    a.daemon.pid = 7;
+    a.hashed = Some(Hashed::of(&history));
+    wire.attach(&l, &mut a.clone());
+    assert_eq!(wire.retained.life(), life_of(&a.daemon));
+    let ix = wire.retained.index(1).expect("its index");
+    assert_eq!((ix.folded(), ix.digest()), (2, Some(messages_hash(&history))));
+    // Another daemon life, the same lineage: the life first, the index carried.
+    let mut b = a.clone();
+    b.daemon.pid = 8;
+    assert_ne!(life_of(&b.daemon), life_of(&a.daemon));
+    wire.attach(&l, &mut b);
+    assert_eq!(wire.retained.life(), life_of(&b.daemon));
+    assert_eq!(wire.retained.index(1).unwrap().digest(), Some(messages_hash(&history)));
+    // An append, its proof fed onto what the index folded.
+    let more = vec![json!({"role": "user", "content": "more"})];
+    let mut all = history.clone();
+    all.extend(more.iter().cloned());
+    let mut proof = Hashed::of(&all).proof();
+    (proof.onto, proof.prefixes) = (messages_hash(&history), None);
+    wire.fold(&l, CWD, &mut more.clone(), Some(&proof));
+    let ix = wire.retained.index(1).unwrap();
+    assert_eq!((ix.folded(), ix.digest()), (3, Some(messages_hash(&all))));
+    // Another lineage by a replace (its reopen): the old index closed.
+    let two = lineage("s1", 2);
+    wire.replace(&two, CWD, &mut all.clone(), Some(&Hashed::of(&all).proof()));
+    assert!(wire.retained.index(1).is_none());
+    assert_eq!(wire.retained.index(2).unwrap().digest(), Some(messages_hash(&all)));
+    // Another lineage by a fold (its new index): closed too.
+    let three = lineage("s1", 3);
+    wire.fold(&three, CWD, &mut [], None);
+    assert!(wire.retained.index(2).is_none());
+    assert!(wire.retained.index(3).is_some());
+    // Its session closed: its index with it.
+    wire.closed(&three.endpoint, &three.session);
+    assert!(wire.retained.index(3).is_none());
 }

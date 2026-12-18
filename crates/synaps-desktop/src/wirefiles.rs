@@ -27,7 +27,9 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use serde_json::Value;
-use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
+use synaps_client::history::PrefixProof;
+use synaps_client::protocol::{Attached, DaemonLife, LlmEvent, SessionEvent, StreamEvent};
+use synaps_client::retained::receipts::{self, LineageId};
 use synaps_client::transcript::ToolOutcome;
 use synaps_client::transcript::capture::{
     self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
@@ -2293,6 +2295,25 @@ pub(crate) struct Wire {
     gone: Gone,
     /// Documents' jobs waiting to start (R187-01).
     pub(crate) doc_jobs: DocJobs,
+    /// Retained output's receipts (`retained-output.md` §4): one index per
+    /// lineage, its prefix proof taken from the client's reader with each
+    /// update, never worked out here.
+    pub(crate) retained: receipts::Window,
+}
+
+impl Lineage {
+    /// Its retained-output index's id: its generation, window-wide.
+    pub(crate) fn retained_id(&self) -> LineageId {
+        self.history_gen
+    }
+}
+
+/// A daemon lifetime as one number: another lifetime ends the Live fences
+/// (`retained-output.md` §4 rule 4).
+fn life_of(d: &DaemonLife) -> u64 {
+    let mut h = DefaultHasher::new();
+    (&d.boot_id, d.generation, d.pid).hash(&mut h);
+    h.finish()
 }
 
 /// A tab's hold on a version: the lineage it came from, the path, the
@@ -2327,6 +2348,7 @@ impl Wire {
         let key = lineage.session_key();
         if self.files.get(&key).is_some_and(|f| f.lineage != *lineage) {
             let old = self.files.remove(&key).expect("present");
+            self.retained.close(old.lineage.retained_id());
             old.close(&mut self.store, &HashSet::new());
             self.drop_doc_inputs();
         }
@@ -2336,29 +2358,47 @@ impl Wire {
     /// Tests: [`Wire::fold`] of a copy.
     #[cfg(test)]
     pub(crate) fn history(&mut self, lineage: &Lineage, cwd: &str, messages: &[Value]) {
-        self.fold(lineage, cwd, &mut messages.to_vec());
+        self.fold(lineage, cwd, &mut messages.to_vec(), None);
     }
 
     /// History messages appended to `lineage`'s index; its text
-    /// documents' sources taken for their jobs (R187-01).
-    pub(crate) fn fold(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value]) {
+    /// documents' sources taken for their jobs (R187-01). Its retained
+    /// outputs' index takes `proof`, the reader's of the update these
+    /// messages end (§4 rule 5): it fits only when they're all of it.
+    pub(crate) fn fold(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value], proof: Option<&PrefixProof>) {
         let key = lineage.session_key();
         self.files(lineage, cwd);
         let f = self.files.get_mut(&key).expect("made");
+        let at = f.fold.folded() as usize;
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
+        self.retained.append(lineage.retained_id(), at, messages.len(), proof);
         self.drop_doc_inputs();
         self.queue_docs();
     }
 
     /// `lineage`'s history replaced (a resync, a reload): folded anew, its
-    /// documents carried (R187-02).
-    pub(crate) fn replace(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value]) {
+    /// documents carried (R187-02), its retained outputs' index carried
+    /// and proven against `proof` (§4 rules 5, 6).
+    pub(crate) fn replace(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value], proof: Option<&PrefixProof>) {
         self.reopen(lineage, cwd);
         let f = self.files.get_mut(&lineage.session_key()).expect("made");
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
         f.sweep(&mut self.store);
+        self.retained_fold(lineage, messages, proof);
         self.drop_doc_inputs();
         self.queue_docs();
+    }
+
+    /// A whole history of `lineage`'s folded (a replace, an attach): its
+    /// index, carried, proves its prefix or rebases (§4 rule 5); a new
+    /// lineage's is a first fold (rule 2). Hashes nothing.
+    fn retained_fold(&mut self, lineage: &Lineage, messages: &[Value], proof: Option<&PrefixProof>) {
+        let id = lineage.retained_id();
+        if self.retained.index(id).is_some() {
+            self.retained.replace(id, messages, proof);
+        } else {
+            self.retained.first_fold(id, messages, std::iter::empty(), 0, proof);
+        }
     }
 
     /// A new index for `lineage`'s session, its last one's documents and
@@ -2369,7 +2409,12 @@ impl Wire {
         let key = lineage.session_key();
         let (carried, texts, kept_texts) = match self.files.get_mut(&key) {
             Some(f) if f.lineage == *lineage => (std::mem::take(&mut f.docs), std::mem::take(&mut f.texts), f.kept_texts),
-            _ => Default::default(),
+            Some(f) => {
+                // Another lineage: its retained outputs' index goes with it.
+                self.retained.close(f.lineage.retained_id());
+                Default::default()
+            }
+            None => Default::default(),
         };
         let keep: HashSet<SourceId> =
             carried.values().filter_map(|d| d.text.id()).chain(texts.values().filter_map(|t| t.text.id())).collect();
@@ -2551,9 +2596,16 @@ impl Wire {
     pub(crate) fn attach(&mut self, lineage: &Lineage, a: &mut Attached) {
         let key = lineage.session_key();
         let cwd = a.meta.cwd.clone().unwrap_or_default();
+        // Its daemon's life first, before anything of its replay: another
+        // one's Live fences mean nothing here (§4 rule 4).
+        self.retained.set_life(life_of(&a.daemon));
         self.reopen(lineage, &cwd);
         let f = self.files.get_mut(&key).expect("made");
         f.attach(a, &mut self.store, &mut self.doc_jobs, &mut self.work);
+        // The reader's proof of the snapshot's history, made before the
+        // transcript took its text (`take_attached` borrows it).
+        let proof = a.hashed.as_ref().map(synaps_client::history::Hashed::proof);
+        self.retained_fold(lineage, &a.conversation.api_messages, proof.as_ref());
         self.drop_doc_inputs();
         self.queue_docs();
     }
@@ -2656,6 +2708,10 @@ impl Wire {
     /// A session closed (or its history about to be replaced): its rows
     /// let go, when it changed what kept ([`Gone`]).
     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
+        if let Some(f) = self.files.get(&(endpoint.clone(), session.clone())) {
+            // Its retained outputs' receipts end with its index (§4 rule 7).
+            self.retained.close(f.lineage.retained_id());
+        }
         self.close_keeping(endpoint, session, &HashSet::new());
         self.drop_doc_inputs();
     }

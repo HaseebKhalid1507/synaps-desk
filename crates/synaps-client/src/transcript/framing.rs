@@ -1,10 +1,12 @@
 //! What a call's final result says about its own extent, read from the
 //! framing the daemon writes at its end (synaps-desk retained output,
-//! `retained-output.md` §3). Parsed strictly: a framing counts only at the
-//! text's very end, whole, once, with numbers that agree with the bytes
-//! before it. Anything else is [`Extent::Unknown`] on History and on a
-//! malformed tail, [`Extent::NoneRecognised`] on Live. Nothing here is
-//! [`Extent`] "complete": the strongest claim is that no cut was recognised.
+//! `retained-output.md` §3). Parsed strictly: only the last framing counts,
+//! whole at the text's very end, its numbers agreeing with every byte
+//! before it (an earlier marker those numbers count is text inside what
+//! it counts, not a second framing). Anything else is [`Extent::Unknown`]
+//! on History and on a malformed tail, [`Extent::NoneRecognised`] on Live.
+//! Nothing here is [`Extent`] "complete": the strongest claim is that no
+//! cut was recognised.
 //!
 //! What the daemon writes (agent-engine at `013d1c47`, its order):
 //! 1. the tool's result; `bash` may end it [`BASH_STOPPED`];

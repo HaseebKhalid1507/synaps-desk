@@ -1416,7 +1416,7 @@ fn historied(cx: &mut TestAppContext, view: &Entity<AppView>, id: &str, raw: &st
         ];
         let of = &mut v.model.open_files;
         let base_len = of.wire.folded(&of.lineage(SID).expect("its lineage")).expect("folded") as usize;
-        of.history(SID, &mut synaps_client::HistoryUpdate::Append { base_len, messages });
+        of.history(SID, &mut synaps_client::HistoryUpdate::Append { base_len, messages }, None);
         if notify {
             cx.notify();
         }
