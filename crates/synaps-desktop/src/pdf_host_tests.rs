@@ -664,8 +664,15 @@ fn exited_sees_an_unreaped_child_and_leaves_it_unreaped() {
     wait_for("exit", Duration::from_secs(5), || exited(pid));
     assert!(exited(pid), "still exited: not reaped by the check");
     assert!(child.wait().unwrap().success());
+    assert!(exited_within(pid, Duration::ZERO), "already exited: no wait");
     let mut live = std::process::Command::new("sleep").arg("5").spawn().unwrap();
     assert!(!exited(live.id()));
+    let t = Instant::now();
+    assert!(!exited_within(live.id(), Duration::from_millis(100)));
+    assert!(t.elapsed() >= Duration::from_millis(100) && t.elapsed() < Duration::from_secs(2), "bounded: {:?}", t.elapsed());
+    let mut short = std::process::Command::new("sleep").arg("0.1").spawn().unwrap();
+    assert!(exited_within(short.id(), Duration::from_secs(3)), "seen when it exits within the look");
+    short.wait().unwrap();
     live.kill().unwrap();
     live.wait().unwrap();
 }

@@ -587,6 +587,23 @@ pub(crate) fn exited(pid: u32) -> bool {
     r == 0 && unsafe { info.si_pid() } != 0
 }
 
+/// How long a helper that failed verification gets to show it was exiting.
+const EXIT_LOOK: Duration = Duration::from_millis(250);
+
+/// Whether `pid` has exited, or does within `limit`.
+pub(crate) fn exited_within(pid: u32, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    loop {
+        if exited(pid) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 // ---- one helper process -------------------------------------------------------------------
 
 /// A live, accepted helper.
@@ -722,8 +739,11 @@ impl Helper {
         accept_hello(&h, &accept).map_err(Failure::Rejected)?;
         // A helper that exits after its Hello takes its /proc with it: that
         // is a helper gone, not a control that didn't verify.
+        // An exiting process's /proc is root's from the moment its memory
+        // goes, before it is a zombie: the exit gets a short, bounded look.
         let pid = self.pid;
-        let unverified = |e: String| if exited(pid) { Failure::Gone(Phase::Hello) } else { Failure::Rejected(e) };
+        let look = deadline.saturating_duration_since(Instant::now()).min(EXIT_LOOK);
+        let unverified = |e: String| if exited_within(pid, look) { Failure::Gone(Phase::Hello) } else { Failure::Rejected(e) };
         verify_proc(self.pid, cfg).map_err(unverified)?;
         let st = proc_status(self.pid).map_err(|e| unverified(format!("status: {e}")))?;
         let limit = st.vm_size_kb * 1024 + cfg.helper_bytes + cfg.as_headroom;
