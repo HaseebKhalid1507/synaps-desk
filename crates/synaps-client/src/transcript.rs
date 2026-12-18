@@ -2079,8 +2079,9 @@ impl Transcript {
     /// as they were after the history's rows (above the events not
     /// delivered yet), its open response from the `response`th of them on,
     /// if one was open; the live log hears them again as it heard them, a
-    /// round after the history: a prompt, a response, its text and
-    /// thinking, its calls.
+    /// round after the history: a prompt, a response's text and thinking,
+    /// its calls. (A delivered steer has no row: a log renewed here lacks
+    /// its user message until the checkpoint, whose history has it.)
     fn keep_open_rows(&mut self, kept: Vec<Item>, response: Option<usize>) {
         if kept.is_empty() {
             return;
@@ -2089,22 +2090,21 @@ impl Transcript {
         if let Some(k) = response {
             self.response_start = Some(from + k);
         }
-        // A response heard since the last prompt.
-        let mut heard = false;
         // No call's row is at `from` or after (the fold's are all before
         // the events not delivered yet): no index moves.
         for (k, it) in kept.into_iter().enumerate() {
             let (at, row, kind, t) = (from + k, it.id, it.kind, it.tool.clone());
             self.items.insert(at, it);
             self.mark(at);
-            if response == Some(k) || (!heard && kind != ItemKind::User) {
+            // Where the open response started. The log, renewed or after a
+            // prompt, opens a round for what comes first all the same
+            // ([`crate::blocks::LiveLog::response`] tells it one after another's content).
+            if response == Some(k) {
                 self.live_log.response();
-                heard = true;
             }
             let Some(t) = t else {
                 if kind == ItemKind::User {
                     self.live_log.user(&self.blocks, &self.items[at].text, Some(row));
-                    heard = false;
                 } else {
                     self.live_log.content(&self.blocks);
                 }
