@@ -90,7 +90,7 @@ pub mod framing;
 pub mod reads;
 
 /// Bound on the tool input/result previews kept per tool row.
-const PREVIEW_MAX: usize = 4 * 1024;
+pub const PREVIEW_MAX: usize = 4 * 1024;
 /// How much of a cut result's end a call keeps ([`ToolCall::tail`]).
 const TAIL_MAX: usize = 512;
 /// How far ahead id reuse looks for a row of the same kind.

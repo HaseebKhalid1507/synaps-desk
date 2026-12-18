@@ -29,12 +29,16 @@ use chrono::DateTime;
 use serde_json::Value;
 use synaps_client::history::PrefixProof;
 use synaps_client::protocol::{Attached, DaemonLife, LlmEvent, SessionEvent, StreamEvent};
-use synaps_client::retained::receipts::{self, LineageId};
+use synaps_client::retained::ledger::desk_cut;
+use synaps_client::retained::receipts::{self, At, Decision, Form, LineageId, Pos, fingerprint, tool_results};
+use synaps_client::retained::{CALL_ID_MAX, ENTRY_COST, OUTPUT_BYTES, OUTPUTS_MAX};
+use synaps_client::transcript::PREVIEW_MAX;
 use synaps_client::transcript::ToolOutcome;
 use synaps_client::transcript::capture::{
     self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
 };
 use synaps_client::transcript::docs::{self, DocChip, DocKey, DocKind, Read};
+use synaps_client::transcript::framing::{self, Framing, Lane};
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
 use crate::diff::{self, Hunk};
@@ -269,6 +273,9 @@ struct Source {
     opened: bool,
     /// When it was held (oldest first).
     age: u64,
+    /// A retained output (`retained-output.md` §7): `bytes` are its kept
+    /// text and its `ENTRY_COST`, charged under `OUTPUT_BYTES` too.
+    output: bool,
 }
 
 impl Source {
@@ -311,6 +318,9 @@ pub(crate) struct SourceStore {
     shown_sessions: HashSet<(Arc<str>, Arc<str>)>,
     /// The most ever held and reserved at once.
     peak: usize,
+    /// Bytes held by retained outputs (inside `held`): pinned, orphaned
+    /// and borrowed ones included.
+    outputs: usize,
     budget: usize,
     keep: usize,
     payload_max: usize,
@@ -333,6 +343,7 @@ impl SourceStore {
             next: 1,
             shown_sessions: HashSet::new(),
             peak: 0,
+            outputs: 0,
             budget,
             keep,
             payload_max,
@@ -465,6 +476,9 @@ impl SourceStore {
     /// payloads not open; the shown sessions' not open. Oldest first in
     /// each. Never what is on screen or borrowed.
     fn victim(&self, among: impl Fn(&Source) -> bool) -> Option<SourceId> {
+        // Within each class, retained outputs go first (§7): the class
+        // comes first, so a file orphan goes before a shown session's
+        // unopened output.
         self.sources
             .iter()
             .filter(|(_, s)| among(s))
@@ -476,19 +490,111 @@ impl SourceStore {
     fn evict(&mut self, id: SourceId) {
         if let Some(s) = self.sources.remove(&id) {
             self.held -= s.bytes;
+            if s.output {
+                self.outputs -= s.bytes;
+            }
         }
+    }
+
+    /// Bytes held by retained outputs, whatever holds them (tests).
+    #[cfg(test)]
+    pub(crate) fn outputs(&self) -> usize {
+        self.outputs
+    }
+
+    /// What `OUTPUT_BYTES` could make room for: its free bytes and the
+    /// outputs it may evict (pinned and borrowed ones aren't room).
+    fn output_room(&self) -> usize {
+        let held: usize = self.sources.values().filter(|s| s.output && s.class(&self.shown_sessions).is_none()).map(|s| s.bytes).sum();
+        OUTPUT_BYTES.saturating_sub(held)
+    }
+
+    /// Whether source `id` may be evicted now.
+    fn evictable(&self, id: SourceId) -> bool {
+        self.sources.get(&id).is_some_and(|s| s.class(&self.shown_sessions).is_some())
+    }
+
+    /// Whether a retained output of `need` bytes (its kept text and
+    /// `ENTRY_COST`) may be kept, decided before it's copied (§7): within
+    /// `OUTPUT_BYTES` and the whole ledger, making room by evicting only
+    /// outputs, ones nothing holds, oldest first, and only when that makes
+    /// room in both. Refused, nothing is evicted. What it allows is
+    /// reserved, for [`SourceStore::hold_output`]. (Tests; the desk admits
+    /// through `admit_output_after`, its lineage's cap counted.)
+    #[cfg(test)]
+    pub(crate) fn admit_output(&mut self, need: usize) -> bool {
+        self.admit_output_after(need, None)
+    }
+
+    /// [`SourceStore::admit_output`], `first` (an evictable output: its
+    /// lineage's oldest entry, past `OUTPUTS_MAX`) evicted before any
+    /// other; refused, not even it.
+    fn admit_output_after(&mut self, need: usize, first: Option<SourceId>) -> bool {
+        let mut evictable: Vec<(u64, SourceId, usize)> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| s.class(&self.shown_sessions).is_some())
+            .map(|(id, s)| (if Some(*id) == first { 0 } else { s.age }, *id, s.bytes))
+            .collect();
+        evictable.sort_unstable();
+        if let Some(f) = first
+            && evictable.first().is_none_or(|e| e.1 != f)
+        {
+            return false;
+        }
+        let fits = |outputs: usize, used: usize| outputs + need <= OUTPUT_BYTES && used + need <= self.budget;
+        let (mut outputs, mut used) = (self.outputs, self.used());
+        let mut plan = Vec::new();
+        for (_, id, bytes) in evictable {
+            if fits(outputs, used) && (first.is_none() || !plan.is_empty()) {
+                break;
+            }
+            plan.push(id);
+            (outputs, used) = (outputs - bytes, used - bytes);
+        }
+        if !fits(outputs, used) {
+            return false;
+        }
+        for id in plan {
+            self.evict(id);
+        }
+        self.reserved += need;
+        self.peak = self.peak.max(self.used());
+        true
     }
 
     /// A row's payload, admitted: held from now on, its reservation spent.
     pub(crate) fn hold(&mut self, parts: Vec<Arc<str>>, owner: &Lineage) -> SourceId {
         let bytes = parts.iter().map(|p| p.len()).sum();
+        self.hold_charged(parts, bytes, owner, false)
+    }
+
+    /// A retained output admitted ([`SourceStore::admit_output`]): its
+    /// kept text held, `charged` (its length and `ENTRY_COST`) its
+    /// reservation spent.
+    pub(crate) fn hold_output(&mut self, text: Arc<str>, charged: usize, owner: &Lineage) -> SourceId {
+        self.outputs += charged;
+        self.hold_charged(vec![text], charged, owner, true)
+    }
+
+    fn hold_charged(&mut self, parts: Vec<Arc<str>>, bytes: usize, owner: &Lineage, output: bool) -> SourceId {
         let id = SourceId(self.next);
         self.next += 1;
         self.reserved = self.reserved.saturating_sub(bytes);
         self.held += bytes;
         self.peak = self.peak.max(self.used());
-        let source =
-            Source { parts: parts.into(), bytes, owner: owner.clone(), rows: true, tabs: 0, shown: 0, jobs: 0, opened: false, age: id.0 };
+        let source = Source {
+            parts: parts.into(),
+            bytes,
+            owner: owner.clone(),
+            rows: true,
+            tabs: 0,
+            shown: 0,
+            jobs: 0,
+            opened: false,
+            age: id.0,
+            output,
+        };
         self.sources.insert(id, source);
         id
     }
@@ -708,6 +814,12 @@ struct Call {
 }
 
 impl Call {
+    /// A `read`: its result's Open is the file's tab, never a retained
+    /// output (`retained-output.md` §2).
+    fn is_read(&self) -> bool {
+        matches!(self.op, Op::File(FileOp::Read(_)))
+    }
+
     /// When it ran, as far as its stamps prove: after `since` (unless that
     /// is later than its own time: a history out of order), by its
     /// result's time.
@@ -2299,6 +2411,45 @@ pub(crate) struct Wire {
     /// lineage, its prefix proof taken from the client's reader with each
     /// update, never worked out here.
     pub(crate) retained: receipts::Window,
+    /// Each lineage's retained outputs, by call (§4's entries), their
+    /// copies sources of the window's ledger.
+    pub(crate) outputs: HashMap<LineageId, HashMap<Arc<str>, Output>>,
+    /// Retained outputs' admissions (each one copy), refusals and
+    /// evictions: a cache that thrashes shows here first (§7).
+    pub(crate) churn: Churn,
+}
+
+/// How many retained outputs were admitted (and copied), refused and
+/// evicted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Churn {
+    pub(crate) admitted: u64,
+    pub(crate) refused: u64,
+    pub(crate) evicted: u64,
+}
+
+/// A retained output (`retained-output.md` §3): its copy, a source of the
+/// window's ledger (its id the version token: never reused, T7), the form
+/// it shows, what its text said of itself, and the bytes received and
+/// kept (the desk's cut).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Output {
+    pub(crate) source: SourceId,
+    pub(crate) form: Form,
+    pub(crate) framing: Framing,
+    pub(crate) received: usize,
+    pub(crate) kept: usize,
+}
+
+/// A `tool_result`'s text, if it's text: a string, or text parts only.
+fn result_text(block: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match &block["content"] {
+        Value::String(s) => Some(s.as_str().into()),
+        Value::Array(parts) if parts.iter().all(|p| p["type"] == "text") => {
+            Some(parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n").into())
+        }
+        _ => None,
+    }
 }
 
 impl Lineage {
@@ -2348,7 +2499,7 @@ impl Wire {
         let key = lineage.session_key();
         if self.files.get(&key).is_some_and(|f| f.lineage != *lineage) {
             let old = self.files.remove(&key).expect("present");
-            self.retained.close(old.lineage.retained_id());
+            self.close_retained(old.lineage.retained_id());
             old.close(&mut self.store, &HashSet::new());
             self.drop_doc_inputs();
         }
@@ -2372,6 +2523,8 @@ impl Wire {
         let at = f.fold.folded() as usize;
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
         self.retained.append(lineage.retained_id(), at, messages.len(), proof);
+        self.capture_history(lineage, at, messages);
+        self.sweep_outputs();
         self.drop_doc_inputs();
         self.queue_docs();
     }
@@ -2385,6 +2538,7 @@ impl Wire {
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
         f.sweep(&mut self.store);
         self.retained_fold(lineage, messages, proof);
+        self.sweep_outputs();
         self.drop_doc_inputs();
         self.queue_docs();
     }
@@ -2395,10 +2549,136 @@ impl Wire {
     fn retained_fold(&mut self, lineage: &Lineage, messages: &[Value], proof: Option<&PrefixProof>) {
         let id = lineage.retained_id();
         if self.retained.index(id).is_some() {
-            self.retained.replace(id, messages, proof);
+            // Proven, its suffix folds as an append's; a rebase admits
+            // nothing (T11).
+            if let receipts::Proof::Extension { from } = self.retained.replace(id, messages, proof) {
+                self.capture_history(lineage, from, &messages[from..]);
+            }
         } else {
-            self.retained.first_fold(id, messages, std::iter::empty(), 0, proof);
+            // A first fold: the newest eligible that fit, the frontier at
+            // the oldest of them, then forward from it (§4 rule 2).
+            let mut eligible: Vec<(Pos, usize)> = Vec::new();
+            for (p, call) in tool_results(messages) {
+                let block = &messages[p.msg as usize]["content"][p.block as usize];
+                if let Some(t) = result_text(block).filter(|t| self.eligible(lineage, call, t)) {
+                    eligible.push((p, desk_cut(&t)));
+                }
+            }
+            let room = self.store.output_room();
+            let frontier = self.retained.first_fold(id, messages, eligible.into_iter().rev(), room, proof);
+            let from = (frontier.msg as usize).min(messages.len());
+            self.capture_history(lineage, from, &messages[from..]);
         }
+    }
+
+    /// Whether `text`, call `call`'s result in `lineage`, may be retained
+    /// automatically (§2): longer than its row keeps, its id not too long,
+    /// and not a read (its Open is the file's tab).
+    fn eligible(&self, lineage: &Lineage, call: &str, text: &str) -> bool {
+        let read = self.files.get(&lineage.session_key()).and_then(|f| f.calls.get(call)).is_some_and(|c| c.is_read());
+        text.len() > PREVIEW_MAX && call.len() <= CALL_ID_MAX && !read
+    }
+
+    /// Each `tool_result` of `messages` (the history's from index `base`
+    /// on) seen as History at its place (§4).
+    fn capture_history(&mut self, lineage: &Lineage, base: usize, messages: &[Value]) {
+        for (p, call) in tool_results(messages) {
+            let Some(msg) = u32::try_from(base).ok().and_then(|b| b.checked_add(p.msg)) else { continue };
+            let block = &messages[p.msg as usize]["content"][p.block as usize];
+            let text = result_text(block);
+            let eligible = text.as_deref().is_some_and(|t| self.eligible(lineage, call, t));
+            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.as_deref().unwrap_or(""), eligible);
+        }
+    }
+
+    /// A form of `call`'s result seen in `lineage`: its receipt decides
+    /// (§4, §5); an attempt is admitted against the output sub-budget and
+    /// the whole ledger before one bounded copy is made (§2), else
+    /// refused, evicting nothing.
+    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: &str, eligible: bool) {
+        let id = lineage.retained_id();
+        let _ = self.retained.observe(id, call, at, fingerprint(text), eligible) != Decision::Attempt;
+        if !eligible {
+            return;
+        }
+        let (form, lane) = match at {
+            At::Live { .. } => (Form::Live, Lane::Live),
+            At::History(_) => (Form::History, Lane::History),
+            At::Row => (Form::Row, Lane::Live),
+        };
+        let framing = framing::parse(text, lane);
+        let kept = desk_cut(text);
+        let need = kept + ENTRY_COST;
+        let admitted = match self.cap_victim(id, call) {
+            Ok(first) => self.store.admit_output_after(need, first),
+            Err(()) => false,
+        };
+        if !admitted {
+            self.churn.refused += 1;
+            self.retained.settle(id, call, form, false);
+            self.sweep_outputs();
+            return;
+        }
+        self.churn.admitted += 1;
+        let source = self.store.hold_output(text[..kept].into(), need, lineage);
+        self.retained.settle(id, call, form, true);
+        let entry = Output { source, form, framing, received: text.len(), kept };
+        // An upgrade (T4): the form it replaces is let go once nothing
+        // holds it, charged till then; the new was admitted beside it.
+        if let Some(old) = self.outputs.entry(id).or_default().insert(call.into(), entry) {
+            self.store.drop_row(old.source);
+        }
+        self.sweep_outputs();
+    }
+
+    /// What another entry in lineage `id` costs past `OUTPUTS_MAX`: its
+    /// oldest evictable entry, evicted first if it's admitted; `Err`, none
+    /// is evictable (refused). A call's own entry (an upgrade) costs none.
+    fn cap_victim(&self, id: LineageId, call: &str) -> Result<Option<SourceId>, ()> {
+        let Some(entries) = self.outputs.get(&id) else { return Ok(None) };
+        if entries.len() < OUTPUTS_MAX || entries.contains_key(call) {
+            return Ok(None);
+        }
+        entries.values().map(|o| o.source).filter(|&s| self.store.evictable(s)).min().map(Some).ok_or(())
+    }
+
+    /// Entries whose copies the ledger let go: evicted, never retried (T5).
+    fn sweep_outputs(&mut self) {
+        for (&id, entries) in &mut self.outputs {
+            let store = &self.store;
+            let gone: Vec<Arc<str>> = entries.iter().filter(|(_, o)| !store.contains(o.source)).map(|(c, _)| c.clone()).collect();
+            for c in gone {
+                entries.remove(&c);
+                self.retained.evicted(id, &c);
+                self.churn.evicted += 1;
+            }
+        }
+        self.outputs.retain(|_, e| !e.is_empty());
+    }
+
+    /// Lineage `id`'s index closed: its receipts end, its outputs' rows go
+    /// (each kept as an orphan only by the ledger's rules: §4 rule 7).
+    fn close_retained(&mut self, id: LineageId) {
+        self.retained.close(id);
+        for (_, o) in self.outputs.remove(&id).unwrap_or_default() {
+            self.store.drop_row(o.source);
+        }
+    }
+
+    /// `call`'s retained output in `lineage`, if it's kept (O1b-3's tab
+    /// reads it; tests now).
+    #[cfg(test)]
+    pub(crate) fn output(&self, lineage: &Lineage, call: &str) -> Option<&Output> {
+        self.outputs.get(&lineage.retained_id())?.get(call).filter(|o| self.store.contains(o.source))
+    }
+
+    /// Whether a job's result for `(lineage, call)` at version `source`
+    /// lands (T7): only on that very version while it's `call`'s entry. A
+    /// version is never reused, so one replaced, evicted or of a closed
+    /// lineage lands on nothing. (O1b-3's jobs; tests now.)
+    #[cfg(test)]
+    pub(crate) fn lands(&self, lineage: &Lineage, call: &str, source: SourceId) -> bool {
+        self.output(lineage, call).is_some_and(|o| o.source == source)
     }
 
     /// A new index for `lineage`'s session, its last one's documents and
@@ -2411,13 +2691,16 @@ impl Wire {
             Some(f) if f.lineage == *lineage => (std::mem::take(&mut f.docs), std::mem::take(&mut f.texts), f.kept_texts),
             Some(f) => {
                 // Another lineage: its retained outputs' index goes with it.
-                self.retained.close(f.lineage.retained_id());
+                let old = f.lineage.retained_id();
+                self.close_retained(old);
                 Default::default()
             }
             None => Default::default(),
         };
+        // Its retained outputs are carried with their index (§4 rule 6).
+        let outputs = self.outputs.get(&lineage.retained_id()).into_iter().flat_map(|e| e.values().map(|o| o.source));
         let keep: HashSet<SourceId> =
-            carried.values().filter_map(|d| d.text.id()).chain(texts.values().filter_map(|t| t.text.id())).collect();
+            carried.values().filter_map(|d| d.text.id()).chain(texts.values().filter_map(|t| t.text.id())).chain(outputs).collect();
         // Its jobs' inputs stay: their documents are carried.
         self.close_keeping(&lineage.endpoint, &lineage.session, &keep);
         let f = self.files(lineage, cwd);
@@ -2584,11 +2867,23 @@ impl Wire {
         n
     }
 
-    pub(crate) fn event(&mut self, lineage: &Lineage, cwd: &str, ev: &SessionEvent, ts: &str) {
+    /// A live event of `lineage`'s, its envelope's `seq` with it: a final
+    /// `ToolResult` is a Live form (§2), seen after the files took it.
+    pub(crate) fn event(&mut self, lineage: &Lineage, cwd: &str, ev: &SessionEvent, ts: &str, seq: Option<u64>) {
         let key = lineage.session_key();
         self.files(lineage, cwd);
         let f = self.files.get_mut(&key).expect("made");
         f.event(ev, ts, &mut self.store);
+        if let SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id, result }) } = ev {
+            self.live(lineage, tool_id, result, seq);
+        }
+        self.sweep_outputs();
+    }
+
+    /// A live final `result` of `call`, with its envelope's `seq`.
+    fn live(&mut self, lineage: &Lineage, call: &str, result: &str, seq: Option<u64>) {
+        let eligible = self.eligible(lineage, call, result);
+        self.capture(lineage, call, At::Live { seq }, result, eligible);
     }
 
     /// An attach: its snapshot is the whole history, so a re-attach (a
@@ -2606,6 +2901,14 @@ impl Wire {
         // transcript took its text (`take_attached` borrows it).
         let proof = a.hashed.as_ref().map(synaps_client::history::Hashed::proof);
         self.retained_fold(lineage, &a.conversation.api_messages, proof.as_ref());
+        // Then the ring's Live finals, each with its `seq` (T4: History
+        // first, `wirefiles.rs`'s order).
+        for env in &a.replay {
+            if let Ok(SessionEvent::Stream { event: StreamEvent::Llm(LlmEvent::ToolResult { tool_id, result }) }) = env.decode() {
+                self.live(lineage, &tool_id, &result, Some(env.seq));
+            }
+        }
+        self.sweep_outputs();
         self.drop_doc_inputs();
         self.queue_docs();
     }
@@ -2708,9 +3011,9 @@ impl Wire {
     /// A session closed (or its history about to be replaced): its rows
     /// let go, when it changed what kept ([`Gone`]).
     pub(crate) fn closed(&mut self, endpoint: &Arc<str>, session: &Arc<str>) {
-        if let Some(f) = self.files.get(&(endpoint.clone(), session.clone())) {
+        if let Some(id) = self.files.get(&(endpoint.clone(), session.clone())).map(|f| f.lineage.retained_id()) {
             // Its retained outputs' receipts end with its index (§4 rule 7).
-            self.retained.close(f.lineage.retained_id());
+            self.close_retained(id);
         }
         self.close_keeping(endpoint, session, &HashSet::new());
         self.drop_doc_inputs();

@@ -420,8 +420,8 @@ fn a_long_files_tones_follow_the_rows_on_screen(cx: &mut TestAppContext) {
         let of = &mut v.model.open_files;
         let call =
             json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": "big1", "input": {"path": raw, "content": big}});
-        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
-        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "big1", "result": "ok"})), "2026-12-12T14:30:01Z");
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z", None);
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": "big1", "result": "ok"})), "2026-12-12T14:30:01Z", None);
         assert!(v.open_file(SID, &raw, false, None, cx));
         cx.notify();
     });
@@ -466,8 +466,8 @@ fn wrote(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, 
         let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
         let of = &mut v.model.open_files;
         let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw, "content": text}});
-        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
-        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z");
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z", None);
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z", None);
         cx.notify();
     });
     raw
@@ -845,8 +845,8 @@ fn fifty_rapid_changes_while_jobs_pend_install_only_the_latest(cx: &mut TestAppC
             let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
             let of = &mut v.model.open_files;
             let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw2, "content": version(n)}});
-            of.event(SID, &ev(call), "2026-12-12T14:31:00Z");
-            of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:31:01Z");
+            of.event(SID, &ev(call), "2026-12-12T14:31:00Z", None);
+            of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:31:01Z", None);
             cx.notify();
         });
     }

@@ -44,8 +44,8 @@ pub(super) fn call(
         let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
         let of = &mut v.model.open_files;
         let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": tool, "tool_id": id, "input": input});
-        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
-        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": result})), "2026-12-12T14:30:01Z");
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z", None);
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": result})), "2026-12-12T14:30:01Z", None);
         cx.notify();
     });
     raw
@@ -557,8 +557,8 @@ fn heard(cx: &mut TestAppContext, view: &Entity<AppView>, name: &str, id: &str, 
         let ev = |e: serde_json::Value| synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
         let of = &mut v.model.open_files;
         let call = json!({"kind": "llm", "llm": "tool_use", "tool_name": "write", "tool_id": id, "input": {"path": raw, "content": text}});
-        of.event(SID, &ev(call), "2026-12-12T14:30:00Z");
-        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z");
+        of.event(SID, &ev(call), "2026-12-12T14:30:00Z", None);
+        of.event(SID, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": "ok"})), "2026-12-12T14:30:01Z", None);
     });
     raw
 }
