@@ -9700,7 +9700,7 @@ pub(crate) fn row_cache(item: &Item, ledger: &files::Ledger, subs: &crate::subag
             (r.result, r.result_cut, r.gap) = (shown.into(), cut, t.gap);
             // Landed and cut: its Open retained output (§8), titled by its
             // label (`cargo test (bash output)`), never a path.
-            r.retained = (t.landed && r.result_cut.is_some() && t.name.is_empty() && !t.name.is_empty()).then(|| {
+            r.retained = (t.landed && r.result_cut.is_some()).then(|| {
                 let label = format!("{} ({} output)", one_line(&r.arg, 60), t.name);
                 (Arc::from(t.tool_id.as_str()), Arc::from(label), t.whole.is_none())
             });

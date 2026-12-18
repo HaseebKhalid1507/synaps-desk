@@ -229,7 +229,7 @@ fn raster(bytes: &[u8]) -> Option<Type> {
 /// projection or a document, kept; a message's text or a retained output
 /// is no file: no external open, `retained-output.md` §9).
 pub(crate) fn wire(v: &Version) -> Result<(), Refused> {
-    if matches!(v.kind, Kind::ReadSnapshot | Kind::Message) || v.completeness != Completeness::Complete {
+    if matches!(v.kind, Kind::ReadSnapshot | Kind::Message | Kind::Output) || v.completeness != Completeness::Complete {
         return Err(Refused::NotTheFile);
     }
     match v.content {
