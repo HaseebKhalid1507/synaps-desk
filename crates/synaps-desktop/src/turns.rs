@@ -2997,8 +2997,9 @@ impl AppView {
             // No worker yet: when it comes, its spawn row's bar draws.
             self.fx.col(self.panes.cur.id).change(Tag::Block, id, 0, self.fx.col(self.panes.cur.id).birth(id));
         }
+        let has_body = if think { !row.text.is_empty() } else { row.preview.is_some() || !row.result.is_empty() };
         // A gapped call with no output yet has a well too: its line alone.
-        let has_body = if think { !row.text.is_empty() } else { row.preview.is_some() || !row.result.is_empty() || row.gap };
+        let has_body = has_body || (!think && row.gap);
         let open = has_body && self.is_open(item, row);
         let target = if think {
             div()
@@ -3637,7 +3638,9 @@ fn well(
     let more_el = |t: SharedString| div().px(px(inset)).pt(px(2.)).font_family(fonts::SANS).text_px(m.meta).text_color(p.dim_o).child(t);
     let more = |n: usize| more_el(format!("{n} more lines").into());
     let left_out = |c: &crate::plain::Cut| more_el(crate::plain::words(c).into()).debug_selector(move || format!("well-more {id}"));
-    // A lag's gap: the line under what the well holds, until its result.
+    // A lag's gap: the line under the output the well holds, until its
+    // result. Not under a diff (a preview: the call's input, whole) nor a
+    // read's numbered lines (its result, which ends the gap).
     let gap = |d: Div| d.when(row.gap, |d| d.child(more_el(GAP_WORDS.into()).debug_selector(move || format!("well-gap {id}"))));
     // Find's: the call's input, on top while it holds the current match.
     let col = col.children(find.input.take());
@@ -3665,7 +3668,7 @@ fn well(
                         ),
                 );
             }
-            col.child(gap(lines.when(pv.more > 0, |d| d.child(more(pv.more)))))
+            col.child(lines.when(pv.more > 0, |d| d.child(more(pv.more))))
         }
         (None, Some(numbered)) if !failed => {
             let mut lines = v_flex().py(px(pad));
@@ -3681,7 +3684,7 @@ fn well(
                 );
             }
             let cut = row.card.more.clone().map(|t| SharedString::from(t.trim_start_matches("… ").to_string()));
-            col.child(gap(lines.children(cut.map(more_el))))
+            col.child(lines.children(cut.map(more_el)))
         }
         _ if !streamed.is_empty() => {
             // Streaming (§8 #4): line by line, a new one's clip growing

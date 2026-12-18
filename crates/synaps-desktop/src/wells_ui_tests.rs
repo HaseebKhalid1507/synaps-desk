@@ -196,6 +196,9 @@ fn a_gapped_calls_well_says_its_output_may_be_missing(cx: &mut TestAppContext) {
     let [a, b, c] = ["g-a", "g-b", "g-c"].map(|t| call(cx, &view, t));
     let gap = |cx: &mut TestAppContext, id: u64| drawn(cx, w, format!("well-gap {id}"));
     assert!(drawn(cx, w, format!("well {a}")) && !gap(cx, a), "no lag: no line");
+    // No output and no gap: no well, opened or not.
+    toggle(cx, b);
+    assert!(!drawn(cx, w, format!("well {b}")), "no output, no gap: no well");
     apply(cx, SessionEvent::SystemNotice { text: "event stream lagged; 9 dropped".into() });
     settle(cx, w, 8);
     assert!(gap(cx, a), "gapped: its well says so");
@@ -207,8 +210,7 @@ fn a_gapped_calls_well_says_its_output_may_be_missing(cx: &mut TestAppContext) {
     // Its result came before the lag: nothing.
     toggle(cx, c);
     assert!(drawn(cx, w, format!("well {c}")) && !gap(cx, c), "a result before the lag: no line");
-    // No output before the gap: its well, opened, has the line alone.
-    toggle(cx, b);
+    // No output before the gap: its well (opened above) has the line alone.
     assert!(gap(cx, b), "no output: the line alone");
     // The output above the line where there is some: `a`'s well (two
     // lines, then the line) is taller than `b`'s (the line alone).

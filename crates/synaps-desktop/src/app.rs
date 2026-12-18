@@ -55,7 +55,8 @@ pub(crate) struct RowCache {
     pub(crate) result_cut: Option<crate::plain::Cut>,
     /// A lag's gap ([`synaps_client::transcript::ToolCall::gap`]): the
     /// client wrote none of the call's output after the daemon dropped
-    /// events, until its result; its well says so ([`crate::turns::GAP_WORDS`]).
+    /// events, until its result; a well that shows its output says so
+    /// ([`crate::turns::GAP_WORDS`]).
     pub(crate) gap: bool,
     pub(crate) preview: Option<Arc<Preview>>,
     /// A file tool's committed counts (the ledger's: `None` until it
