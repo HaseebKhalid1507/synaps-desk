@@ -91,6 +91,8 @@ fn the_desk_cut_and_the_ends_read_across_parts() {
         vec!["x".repeat(max - 10), "y".repeat(100)],
         // A part's own LF, past the join's.
         vec!["x".repeat(max / 2), format!("{}\n{}", "y".repeat(max / 4), "z".repeat(max))],
+        // A later part's LFs, one within the cap and one past it.
+        vec!["x".repeat(max / 2), format!("{}\n{}\n{}", "y".repeat(max / 2 - 5), "z".repeat(100), "w".repeat(10))],
         // No LF within the cap: a char boundary.
         vec![format!("ab{wide}"), "tail".into()],
         vec![wide],
@@ -119,4 +121,16 @@ fn scratch_is_none_within_a_part_and_bounded_across() {
     assert_eq!(scratch, FRAMING_SCAN_MAX, "the tail spans the parts");
     let end = json!([{"type": "text", "text": "x"}, {"type": "text", "text": "y".repeat(20_000)}]);
     assert_eq!(ResultText::of(&end).unwrap().framing(Lane::History).1, 0, "the last part holds its tail");
+    // The tail exactly the last part, from its first byte: still its own.
+    let exact = json!([{"type": "text", "text": "x".repeat(10)}, {"type": "text", "text": "y".repeat(FRAMING_SCAN_MAX)}]);
+    let t = ResultText::of(&exact).unwrap();
+    assert_eq!(t.framing(Lane::History).1, 0, "a part's first byte starts it");
+    assert_eq!(t.prefix(10).1, 0);
+    // A tail starting inside a middle part, mid-char: its first char
+    // boundary there, then exactly the rest assembled.
+    let mid = json!([{"type": "text", "text": "a".repeat(100)}, {"type": "text", "text": "é".repeat(5000)}, {"type": "text", "text": "c".repeat(100)}]);
+    let t = ResultText::of(&mid).unwrap();
+    assert_eq!(t.len(), 10_202);
+    assert_eq!(t.framing(Lane::History).1, 10_202 - 2011, "from 2,010 up to the boundary at 2,011");
+    agrees(&mid, &format!("{}\n{}\n{}", "a".repeat(100), "é".repeat(5000), "c".repeat(100)));
 }

@@ -2684,9 +2684,9 @@ fn four_sessions_at_the_ceiling_churn_nothing_after_the_first_pass() {
     for (l, h) in &sessions {
         a(&mut wire, l, h);
     }
-    let first = wire.churn;
+    let (first, work) = (wire.churn, wire.capture_work);
     eprintln!(
-        "MEASURE first pass: {first:?}, outputs {} B of {OUTPUT_BYTES}, ledger {} B, peak {} B",
+        "MEASURE first pass: {first:?}, {work:?}, outputs {} B of {OUTPUT_BYTES}, ledger {} B, peak {} B",
         wire.store.outputs(),
         wire.store.used(),
         wire.store.peak()
@@ -2704,8 +2704,12 @@ fn four_sessions_at_the_ceiling_churn_nothing_after_the_first_pass() {
             wire.replace(l, CWD, &mut h.clone(), Some(&Hashed::of(h).proof()));
         }
     }
-    eprintln!("MEASURE after 5 replaces × 4 sessions: {:?}, peak {} B", wire.churn, wire.store.peak());
+    eprintln!("MEASURE after 5 replaces × 4 sessions: {:?}, {:?}, peak {} B", wire.churn, wire.capture_work, wire.store.peak());
     assert_eq!(wire.churn, first, "no admission, copy or eviction after the first pass");
+    // Each admission its one copy (the newest 31 of each: ids 33-63, two
+    // digits before the ceiling); no scratch (strings); nothing after.
+    assert_eq!(work.copied, first.admitted * (ceiling.len() as u64 + 2));
+    assert_eq!((work.scratch, wire.capture_work), (0, work));
     assert!(wire.store.peak() <= FILE_SOURCE_BYTES);
     for &id in &pinned {
         assert!(wire.store.contains(id), "pinned outputs stay");
