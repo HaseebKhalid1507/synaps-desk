@@ -1,0 +1,157 @@
+diff --git a/crates/synaps-client/src/retained/receipts.rs b/crates/synaps-client/src/retained/receipts.rs
+index fba1f6c6..81e4a5d9 100644
+--- a/crates/synaps-client/src/retained/receipts.rs
++++ b/crates/synaps-client/src/retained/receipts.rs
+@@ -4,12 +4,18 @@
+ //! no entry is retired, fail-closed, behind one of two fences:
+ //!
+ //! - **the history frontier**, a `tool_result` position: a History form
+-//!   with no receipt before it is never admitted automatically;
+-//! - **the Live fence**, an envelope `seq`: a Live form with no receipt at
++//!   not yet tracked before it is never admitted automatically;
++//! - **the Live fence**, an envelope `seq`: a Live form not yet tracked at
+ //!   or below it is never admitted automatically. Live forms have no
+ //!   history position until their round is checkpointed, so the frontier
+ //!   can't fence their replay (Shady r2, RDO-02 A).
+ //!
++//! A fence governs each form its receipt hasn't seen, not just a call with
++//! no receipt: another form's receipt (or a click's) opens no fence, and
++//! a Live with no usable `seq` is never captured automatically (Shady,
++//! R201-02). A new daemon life ends every Live fence and every `seq` the
++//! receipts kept (R201-01).
++//!
+ //! A receipt without a position is never retired. When none can be made,
+ //! the form is **declined** and fenced; what has no receipt is never
+ //! admitted. A replace proves the prefix it folded unchanged by its digest
+@@ -135,9 +141,11 @@ pub enum Why {
+     Duplicate,
+     /// Seen before with another fingerprint (T2): the first stays.
+     Conflict,
+-    /// No receipt, and before the history frontier.
++    /// Not seen by its receipt (or no receipt), and before the history
++    /// frontier.
+     BehindFrontier,
+-    /// No receipt, and at or below the Live fence.
++    /// Not seen by its receipt (or no receipt), and at or below the Live
++    /// fence.
+     BehindFence,
+     /// No receipt could be made (T10): fenced.
+     Declined,
+@@ -184,7 +192,7 @@ pub struct Receipt {
+     call: [u64; 2],
+     /// A fingerprint per form ([`fingerprint`]), 0 for unseen.
+     seen: [u64; 3],
+-    /// Live's envelope `seq` + 1; 0: none.
++    /// Live's envelope `seq` + 1, in the window's daemon life; 0: none.
+     seq: u64,
+     /// History position: its message (`NONE_MSG`: none) and block.
+     msg: u32,
+@@ -392,16 +400,36 @@ impl Index {
+         }
+     }
+ 
+-    /// A form seen again, or first seen, on `call`'s receipt `i`.
+-    fn again(&mut self, i: usize, at: At, fp: u64, eligible: bool) -> Decision {
+-        let form = at.form();
++    /// Why a form not yet tracked isn't attempted automatically: it's
++    /// behind its fence, or a Live with no usable `seq`. A click is
++    /// explicit: none applies.
++    fn gate(&self, at: At) -> Option<Why> {
++        match at {
++            At::History(p) if p < self.frontier => Some(Why::BehindFrontier),
++            At::Live { seq: None } => Some(Why::NoSeq),
++            At::Live { seq: Some(s) } if self.fence.is_some_and(|f| s <= f) => Some(Why::BehindFence),
++            _ => None,
++        }
++    }
++
++    /// What `at` teaches receipt `i`: a position or a `seq` it didn't
++    /// have, kept whatever is decided.
++    fn learn(&mut self, i: usize, at: At) {
+         let r = self.receipts[i];
+-        // A position or a `seq` the receipt didn't have: its first arrival.
+         match at {
+             At::History(p) if r.pos().is_none() => self.update(i, |r| r.set_pos(p)),
+             At::Live { seq: Some(s) } if r.seq == 0 => self.update(i, |r| r.seq = s.saturating_add(1)),
+             _ => {}
+         }
++    }
++
++    /// A form of `call` seen on its receipt `i`. One it has seen keeps its
++    /// outcome (T1, T2). One it hasn't meets its own gate, whichever form
++    /// made the receipt (R201-02), then gets its first attempt (§5).
++    fn again(&mut self, i: usize, at: At, fp: u64, eligible: bool) -> Decision {
++        self.learn(i, at);
++        let form = at.form();
++        let r = self.receipts[i];
+         let seen = r.seen[form.ix()];
+         if seen != 0 && !(form == Form::Row && r.state(Form::Row) == State::Refused) {
+             if seen == fp {
+@@ -410,11 +438,20 @@ impl Index {
+             self.update(i, |r| r.flags |= CONFLICT);
+             return Decision::Skip(Why::Conflict);
+         }
++        if let Some(why) = self.gate(at) {
++            return Decision::Skip(why);
++        }
++        self.first(i, form, fp, eligible)
++    }
++
++    /// A form's first arrival on receipt `i`, past its gate (§5).
++    fn first(&mut self, i: usize, form: Form, fp: u64, eligible: bool) -> Decision {
++        let r = self.receipts[i];
+         let (state, decision) = if !eligible {
+             (State::Short, Decision::Skip(Why::NotEligible))
+         } else {
+             match form {
+-                // An eligible Live always gets its own first attempt (T4).
++                // An eligible Live past its gate gets its own first attempt (T4).
+                 Form::Live => (State::Attempting, Decision::Attempt),
+                 Form::History if r.state(Form::Live).tried() => (State::Blocked, Decision::Skip(Why::Blocked)),
+                 Form::History => (State::Attempting, Decision::Attempt),
+@@ -459,12 +496,18 @@ impl Window {
+     }
+ 
+     /// The daemon life events now come from. Another one clears every Live
+-    /// fence: its actors' `seq` starts over and its rings are empty.
++    /// fence and every `seq` a receipt kept: its actors' `seq` starts over
++    /// and its rings are empty, so no old `seq` may fence it, not even by a
++    /// retirement later (R201-01). What was seen and decided, positions
++    /// and choices stay. The same life again (a reconnect) changes nothing.
+     pub fn set_life(&mut self, life: u64) {
+         if life != self.life {
+             self.life = life;
+             for ix in self.indexes.values_mut() {
+                 ix.fence = None;
++                for r in &mut ix.receipts {
++                    r.seq = 0;
++                }
+             }
+         }
+     }
+@@ -485,11 +528,8 @@ impl Window {
+         if let Some(i) = ix.find(key) {
+             return ix.again(i, at, fp, eligible);
+         }
+-        match at {
+-            At::History(p) if p < ix.frontier => return Decision::Skip(Why::BehindFrontier),
+-            At::Live { seq: None } => return Decision::Skip(Why::NoSeq),
+-            At::Live { seq: Some(s) } if ix.fence.is_some_and(|f| s <= f) => return Decision::Skip(Why::BehindFence),
+-            _ => {}
++        if let Some(why) = ix.gate(at) {
++            return Decision::Skip(why);
+         }
+         if !eligible {
+             return Decision::Skip(Why::NotEligible);
+@@ -506,7 +546,10 @@ impl Window {
+         let ix = self.indexes.get_mut(&lineage).expect("made");
+         let i = ix.insert(Receipt::new(key));
+         self.total += 1;
+-        ix.again(i, at, fp, eligible)
++        // Gated as it came: the retirement that made room may since have
++        // moved a fence past it.
++        ix.learn(i, at);
++        ix.first(i, at.form(), fp, eligible)
+     }
+ 
+     /// Room for one more receipt in `lineage`: retire within it at its cap,

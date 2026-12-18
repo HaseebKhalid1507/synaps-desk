@@ -1,0 +1,50 @@
+# Throwaway (branch mutants/retained-o1a only, never merged): cargo-mutants
+# on Shady round 3's fixes to retained output O1a, the lines they changed
+# in receipts.rs only (`--in-diff`, the diff from 556111db), each mutant's
+# build then the client's lib tests and its `retained` integration test.
+name: Mutants (retained output O1a)
+on:
+  push:
+    branches: ["mutants/retained-o1a"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CM: https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+  N: 4
+  FILES: -f crates/synaps-client/src/retained/receipts.rs --in-diff .github/mutants/r3-receipts.diff
+
+jobs:
+  client:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and cargo-mutants
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -sSL "$CM" | tar -xz -C "$HOME/.cargo/bin"
+          cargo mutants --version
+      - name: The mutants
+        run: cargo mutants -p synaps-client $FILES --list | tee list.txt | wc -l
+      - name: Mutants (shard ${{ matrix.shard }})
+        env:
+          CARGO_INCREMENTAL: 1
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          cargo mutants --in-place -p synaps-client $FILES \
+            --shard ${{ matrix.shard }}/$N --timeout 300 --build-timeout 1200 \
+            --cargo-test-arg=--lib --cargo-test-arg=--test --cargo-test-arg=retained || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            mutants.out
+            list.txt
