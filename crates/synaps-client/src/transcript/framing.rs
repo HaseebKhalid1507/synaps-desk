@@ -138,7 +138,7 @@ pub struct Framing {
 /// `text`'s framing, read as `lane`'s. Reads at most [`FRAMING_SCAN_MAX`]
 /// bytes of its end.
 pub fn parse(text: &str, lane: Lane) -> Framing {
-    let from = ceil_boundary(text, text.len().saturating_sub(FRAMING_SCAN_MAX));
+    let from = text.ceil_char_boundary(text.len().saturating_sub(FRAMING_SCAN_MAX));
     let tail = &text[from..];
     let extent = extent(tail, from, lane);
     let stopped = match &extent {
@@ -307,11 +307,4 @@ fn number(s: &str) -> Option<usize> {
         return None;
     }
     s.parse().ok()
-}
-
-fn ceil_boundary(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }

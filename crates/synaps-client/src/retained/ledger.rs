@@ -240,7 +240,7 @@ pub fn desk_cut(text: &str) -> usize {
     }
     match text.as_bytes()[..OUTPUT_PAYLOAD_MAX].iter().rposition(|&b| b == b'\n') {
         Some(nl) => nl + 1,
-        None => (0..=OUTPUT_PAYLOAD_MAX).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0),
+        None => text.floor_char_boundary(OUTPUT_PAYLOAD_MAX),
     }
 }
 

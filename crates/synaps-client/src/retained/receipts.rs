@@ -171,9 +171,8 @@ pub enum Proof {
 }
 
 const NONE_MSG: u32 = u32::MAX;
-const CHOSEN_MASK: u8 = 0b11;
-const CONFLICT: u8 = 1 << 2;
-const ENTRY: u8 = 1 << 3;
+const CONFLICT: u8 = 1 << 0;
+const ENTRY: u8 = 1 << 1;
 /// The fingerprint a form gets when it's first seen in a rebase.
 const REBASED_FP: u64 = 1;
 
@@ -192,7 +191,9 @@ pub struct Receipt {
     block: u16,
     /// A [`State`] per form.
     state: [u8; 3],
-    /// The chosen form + 1 (0: none), [`CONFLICT`], [`ENTRY`].
+    /// The chosen form + 1 (0: none).
+    chosen: u8,
+    /// [`CONFLICT`], [`ENTRY`].
     flags: u8,
 }
 
@@ -200,7 +201,7 @@ const _: () = assert!(std::mem::size_of::<Receipt>() == 64);
 
 impl Receipt {
     fn new(call: [u64; 2]) -> Self {
-        Receipt { call, seen: [0; 3], seq: 0, msg: NONE_MSG, block: 0, state: [0; 3], flags: 0 }
+        Receipt { call, seen: [0; 3], seq: 0, msg: NONE_MSG, block: 0, state: [0; 3], chosen: 0, flags: 0 }
     }
 
     fn pos(&self) -> Option<Pos> {
@@ -221,7 +222,7 @@ impl Receipt {
 
     /// The form its entry shows, if it has one.
     pub fn chosen(&self) -> Option<Form> {
-        match self.flags & CHOSEN_MASK {
+        match self.chosen {
             1 => Some(Form::Live),
             2 => Some(Form::History),
             3 => Some(Form::Row),
@@ -230,8 +231,7 @@ impl Receipt {
     }
 
     fn set_chosen(&mut self, form: Option<Form>) {
-        let bits = form.map_or(0, |f| f.ix() as u8 + 1);
-        self.flags = (self.flags & !CHOSEN_MASK) | bits;
+        self.chosen = form.map_or(0, |f| f.ix() as u8 + 1);
     }
 
     /// The daemon sent two different results for one of its forms (T2).
@@ -356,8 +356,9 @@ impl Index {
             let want = (cap * 2).clamp(INDEX_FLOOR, RECEIPTS_MAX);
             self.receipts.reserve_exact(want - cap);
         }
+        // A new receipt has no position yet: never retirable.
+        debug_assert!(!r.retirable());
         self.receipts.insert(at, r);
-        self.retirable += usize::from(r.retirable());
         at
     }
 

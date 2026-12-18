@@ -176,6 +176,23 @@ fn mutated_framings_are_unknown() {
     }
     let no_gap = virt.replace("[... lines 41-419 omitted ...]\n", "");
     assert!(unknown(&no_gap, Lane::History));
+    // The gap must start a line.
+    assert!(unknown(&virt.replace("\n[... lines 41-419", "x[... lines 41-419"), Lane::History));
+    // A head left empty: the gap starts the text.
+    let at = virt.find("[... lines").unwrap();
+    assert!(matches!(parse(&virt[at..], Lane::History).extent, Extent::HeadTail(_)));
+    // The whole can't be less than the head and tail kept: at least the
+    // body less the gap's line and three LFs.
+    let note = virt.rfind("[Output virtualised: ").unwrap();
+    let least = note - "[... lines 41-419 omitted ...]\n".len() - 3;
+    let with_of = |b: usize| virt.replace("44938 bytes, 450 lines", &format!("{b} bytes, 450 lines"));
+    assert!(matches!(parse(&with_of(least), Lane::History).extent, Extent::HeadTail(HeadTail { of, .. }) if of == least));
+    assert!(unknown(&with_of(least - 1), Lane::History));
+    // The file cap is below the whole.
+    let capped = fixture("virtualised_capped.history.txt");
+    assert!(unknown(&capped.replace("first 10000 bytes.]", "first 44938 bytes.]"), Lane::History));
+    assert!(matches!(parse(&capped.replace("first 10000 bytes.]", "first 44937 bytes.]"), Lane::History).extent, Extent::HeadTail(_)));
+    assert!(unknown(&capped.replace("first 10000 bytes.]", "first 10000 bytes]"), Lane::History));
     // Past the scan bound: the gap out of reach is Unknown, never a scan.
     let at = virt.find("[... lines").unwrap();
     let far = format!("{}{}{}", &virt[..at + 31], "t".repeat(FRAMING_SCAN_MAX), &virt[at + 31..]);
@@ -203,6 +220,9 @@ fn framings_hand_made_for_each_branch() {
     assert_eq!(parse(&t, Lane::Live), cut(3, 9, Scope::AfterHook));
     assert_eq!(parse(&t, Lane::History), cut(3, 9, Scope::HistoryCutInput));
     assert_eq!(parse(&format!("x{t}"), Lane::Live).extent, Extent::Unknown);
+    // A zero is a number: a cut that kept nothing.
+    let zero = format!("{}5{}0{}", TRUNCATED.0, TRUNCATED.1, TRUNCATED.2);
+    assert_eq!(parse(&zero, Lane::Live), cut(0, 5, Scope::AfterHook));
     // A multi-byte text whose scan window starts mid-char.
     let wide = format!("{}{t}", "é".repeat(FRAMING_SCAN_MAX));
     assert_eq!(parse(&wide, Lane::Live).extent, Extent::Unknown, "3 isn't the bytes before it");

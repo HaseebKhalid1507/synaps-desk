@@ -82,6 +82,7 @@ impl Desk {
                 }
             }
         }
+        check(self.window.as_ref().expect("window"));
         d
     }
 
@@ -123,6 +124,26 @@ impl Desk {
     }
 }
 
+/// What every window keeps true: each index's retirable count, the
+/// window's total, sorted unique receipts, capacities within their bound,
+/// and `bytes` the containers' exact size.
+fn check(w: &Window) {
+    let mut total = 0;
+    for (l, ix) in &w.indexes {
+        assert_eq!(ix.retirable(), ix.receipts.iter().filter(|r| r.retirable()).count(), "lineage {l}: retirable");
+        assert!(ix.receipts.windows(2).all(|p| p[0].call < p[1].call), "lineage {l}: sorted, unique");
+        assert!(
+            ix.receipts.capacity() <= (2 * ix.len()).max(INDEX_FLOOR) && ix.receipts.capacity() <= RECEIPTS_MAX,
+            "lineage {l}: capacity"
+        );
+        assert_eq!(ix.bytes(), ix.receipts.capacity() * 64);
+        assert_eq!(ix.is_empty(), ix.len() == 0);
+        total += ix.len();
+    }
+    assert_eq!(w.total(), total);
+    assert_eq!(w.bytes(), w.indexes.values().map(|ix| ix.receipts.capacity() * 64).sum::<usize>());
+}
+
 fn big(i: usize) -> String {
     format!("result {i}: {}", "x".repeat(40))
 }
@@ -131,6 +152,63 @@ fn big(i: usize) -> String {
 fn a_receipt_is_64_bytes() {
     assert_eq!(std::mem::size_of::<Receipt>(), 64);
     assert_eq!(std::mem::align_of::<Receipt>(), 8);
+    assert_eq!((INDEX_FLOOR_BYTES, RECEIPT_BYTES_MAX), (1 << 10, 1 << 20));
+}
+
+#[test]
+fn a_receipt_keeps_its_first_position_and_seq_and_its_states() {
+    let mut d = Desk::new();
+    assert!(d.w().index(L).is_none());
+    // Between an attempt and its answer: Attempting, and not retirable.
+    assert_eq!(d.w().observe(L, "a", pos(3), fingerprint(&big(1)), true), Decision::Attempt);
+    let ix = d.w().index(L).unwrap();
+    assert_eq!((ix.receipt("a").unwrap().state(Form::History), ix.retirable(), ix.is_empty()), (State::Attempting, 0, false));
+    d.w().settle(L, "a", Form::History, false);
+    assert_eq!(d.w().index(L).unwrap().retirable(), 1);
+    // Seen again elsewhere: its first position stays.
+    assert_eq!(d.offer(L, "a", pos(7), &big(1), 10), Decision::Skip(Why::Duplicate));
+    assert_eq!(d.w().index(L).unwrap().receipt("a").unwrap().pos(), Some(Pos { msg: 3, block: 0 }));
+    // A Live replayed under another seq: its first seq stays.
+    assert_eq!(d.offer(L, "b", At::Live { seq: Some(5) }, &big(2), 10), Decision::Attempt);
+    assert_eq!(d.offer(L, "b", At::Live { seq: Some(9) }, &big(2), 10), Decision::Skip(Why::Duplicate));
+    let r = *d.w().index(L).unwrap().receipt("b").unwrap();
+    assert_eq!((r.seq, r.conflict(), r.chosen()), (6, false, Some(Form::Live)));
+    // A refusal after a choice hands nothing back to let go.
+    assert_eq!(d.w().observe(L, "c", pos(9), fingerprint(&big(3)), true), Decision::Attempt);
+    assert_eq!(d.w().settle(L, "c", Form::History, true), None);
+    assert_eq!(d.w().observe(L, "c", At::Live { seq: Some(11) }, fingerprint(&big(4)), true), Decision::Attempt);
+    assert_eq!(d.w().settle(L, "c", Form::Live, false), None);
+    assert_eq!(d.w().index(L).unwrap().receipt("c").unwrap().chosen(), Some(Form::History));
+    assert_eq!(d.w().settle(L, "nobody", Form::Live, true), None);
+    check(d.w());
+}
+
+#[test]
+fn a_lineages_receipts_grow_by_doubling_and_shrink_as_they_retire() {
+    let mut w = Window::new(1);
+    let fp = fingerprint(&big(0));
+    let mut caps = Vec::new();
+    for i in 0..RECEIPTS_MAX {
+        assert_eq!(w.observe(L, &call(i), pos(i as u32), fp, true), Decision::Attempt);
+        w.settle(L, &call(i), Form::History, false);
+        if [1, 16, 17, 32, 33, 64, 65, 512, 513, RECEIPTS_MAX].contains(&(i + 1)) {
+            caps.push((i + 1, w.index(L).unwrap().receipts.capacity()));
+        }
+    }
+    assert_eq!(caps, [(1, 16), (16, 16), (17, 32), (32, 32), (33, 64), (64, 64), (65, 128), (512, 512), (513, 1024), (1024, 1024)]);
+    assert_eq!(w.bytes(), RECEIPTS_MAX * 64);
+    // Retiring one at a time: the capacity halves once it's past twice
+    // the count, never below the floor.
+    let ix = w.indexes.get_mut(&L).unwrap();
+    let mut seen = Vec::new();
+    while ix.retire_one() {
+        let (len, cap) = (ix.len(), ix.receipts.capacity());
+        if [513, 512, 511, 256, 255, 9, 8, 0].contains(&len) {
+            seen.push((len, cap));
+        }
+    }
+    assert_eq!(seen, [(513, 1024), (512, 1024), (511, 512), (256, 512), (255, 256), (9, 16), (8, 16), (0, 16)]);
+    assert_eq!((ix.retirable(), ix.frontier()), (0, Pos { msg: RECEIPTS_MAX as u32 - 1, block: 1 }));
 }
 
 #[test]
@@ -217,6 +295,7 @@ fn a_row_copy_is_explicit_and_an_eligible_form_replaces_it() {
     // T9.
     let mut d = Desk::new();
     assert_eq!(d.offer(L, "a", At::Row, &big(1), 30), Decision::Attempt);
+    assert_eq!(d.w().index(L).unwrap().receipt("a").unwrap().chosen(), Some(Form::Row));
     assert_eq!(d.offer(L, "a", pos(1), &big(2), 50), Decision::Attempt);
     assert_eq!(d.w().index(L).unwrap().receipt("a").unwrap().chosen(), Some(Form::History));
     assert_eq!(d.offer(L, "a", At::Row, &big(1), 30), Decision::Skip(Why::Duplicate));
@@ -224,6 +303,10 @@ fn a_row_copy_is_explicit_and_an_eligible_form_replaces_it() {
     assert_eq!(d.w().observe(L, "b", At::Row, fingerprint(&big(3)), true), Decision::Attempt);
     d.w().settle(L, "b", Form::Row, false);
     assert_eq!(d.w().observe(L, "b", At::Row, fingerprint(&big(3)), true), Decision::Attempt);
+    // A click on a call whose History is kept: nothing to copy.
+    assert_eq!(d.offer(L, "c", pos(2), &big(4), 50), Decision::Attempt);
+    assert_eq!(d.offer(L, "c", At::Row, &big(5), 30), Decision::Skip(Why::Kept));
+    assert_eq!(d.w().index(L).unwrap().receipt("c").unwrap().chosen(), Some(Form::History));
 }
 
 /// 1,500 distinct calls, one fold each, into an empty index: admissions,
@@ -352,10 +435,18 @@ fn a_replace_proves_its_prefix_or_rebases_and_admits_nothing() {
     assert_eq!(d.copies, copies, "a rebasing fold admits nothing");
     let ix = d.w().index(L).unwrap();
     assert_eq!(ix.frontier(), Pos::end(&same));
+    assert_eq!(ix.receipt(&call(3)).unwrap().state(Form::History), State::Admitted);
     assert_eq!(ix.receipt(&call(3)).unwrap().pos(), Some(Pos { msg: 3, block: 0 }));
     assert_eq!(ix.receipt(&call(2)).unwrap().pos(), Some(Pos::default()), "gone: first to retire");
     assert!(d.refold_all(L).iter().all(|x| *x != Decision::Attempt));
     assert_eq!(d.copies, copies);
+    // A Live-only receipt first seen in a rebase: its History is Rebased.
+    assert_eq!(d.offer(L, "live", At::Live { seq: Some(1) }, &big(70), 10), Decision::Attempt);
+    let mut with_live = same[1..].to_vec();
+    with_live.push(result("live", &big(71)));
+    assert_eq!(d.replace(L, with_live, |_| 10), Proof::Rebased);
+    assert_eq!(d.w().index(L).unwrap().receipt("live").unwrap().state(Form::History), State::Rebased);
+    let copies = d.copies;
     // Shorter: rebased.
     assert_eq!(d.replace(L, same[..5].to_vec(), |_| 10), Proof::Rebased);
     assert_eq!(d.copies, copies);
@@ -391,6 +482,8 @@ fn window_pressure_past_its_cap_retires_where_it_can_or_declines() {
     assert_eq!(w.observe(1, "more", pos(5_000), fp, true), Decision::Skip(Why::Declined));
     assert_eq!(w.index(1).unwrap().frontier(), Pos { msg: 5_000, block: 1 });
     assert_eq!(w.observe(1, "more", pos(5_000), fp, true), Decision::Skip(Why::BehindFrontier));
+    assert_eq!((w.index(1).unwrap().retirable(), w.index(4).unwrap().retirable()), (0, RECEIPTS_MAX));
+    check(&w);
     // Nothing retirable anywhere: declined.
     let mut w = Window::new(1);
     for l in 1..=8 {
@@ -402,6 +495,7 @@ fn window_pressure_past_its_cap_retires_where_it_can_or_declines() {
     assert_eq!(w.observe(9, "x", At::Live { seq: Some(77) }, fp, true), Decision::Skip(Why::Declined));
     assert_eq!(w.index(9).unwrap().fence(), Some(77));
     assert_eq!(w.total(), RECEIPTS_WINDOW_MAX);
+    check(&w);
 }
 
 #[test]
@@ -417,6 +511,7 @@ fn receipts_memory_stays_inside_its_bound() {
                 w.settle(l, &format!("{round}-{l}-{i}"), Form::History, false);
             }
         }
+        check(&w);
         let bound = RECEIPT_BYTES_MAX + INDEX_FLOOR_BYTES * 12;
         assert!(w.total() <= RECEIPTS_WINDOW_MAX);
         assert!(w.bytes() <= bound, "{} > {bound}", w.bytes());

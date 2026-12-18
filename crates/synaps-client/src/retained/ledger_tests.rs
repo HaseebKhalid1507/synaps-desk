@@ -88,12 +88,11 @@ fn an_output_evicts_only_outputs_oldest_first_and_never_what_is_held() {
     l.hold(t[4], Hold::Tab);
     l.set_row(t[4], false);
     let (_, ev) = admitted(l.admit(2, size, usize::MAX));
-    // The oldest evictable went: t[0] was evicted by the loop's last
-    // admission, so the next is t[4]'s orphan tab or t[5], oldest first.
-    for e in &ev {
-        assert!(![t[1], t[2], t[3]].contains(e), "held: {e}");
-    }
-    assert!(ev.windows(2).all(|w| w[0] < w[1]), "oldest first: {ev:?}");
+    // t[0] went to the loop's last admission; 1–3 are held, so the oldest
+    // evictable is t[4], its tab's row gone.
+    assert_eq!(ev, vec![t[4]]);
+    let (_, ev) = admitted(l.admit(2, size, usize::MAX));
+    assert_eq!(ev, vec![t[5]]);
     assert!(l.lands(t[1]) && l.lands(t[2]) && l.lands(t[3]));
 }
 
@@ -149,6 +148,13 @@ fn an_old_version_stays_charged_while_held_and_tokens_are_never_reused() {
     l.unhold(old, Hold::Tab);
     assert!(!l.lands(old), "the last holder let go");
     assert_eq!(l.used(), 2_000 + ENTRY_COST);
+    // Held on screen only: still charged after its entry lets it go.
+    let (shown, _) = admitted(l.admit(1, 10, usize::MAX));
+    l.hold(shown, Hold::Shown);
+    l.release(shown);
+    assert!(l.lands(shown) && !l.is_empty());
+    l.unhold(shown, Hold::Shown);
+    assert!(!l.lands(shown));
     // Released again, or unheld again: nothing.
     l.release(old);
     l.unhold(old, Hold::Tab);
