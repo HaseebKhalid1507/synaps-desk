@@ -154,3 +154,69 @@ fn replace(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
     cx.run_until_parked();
     settle(cx, w, 8);
 }
+
+/// Shady #197's follow-up: a call a lag gapped (`ToolCall::gap`: after the
+/// daemon's "event stream lagged" notice the client writes none of its
+/// output until its result) says so in its well, a quiet line under what
+/// it holds, and its result takes the line away. A call whose result came
+/// before the lag says nothing. One gapped before any output still has a
+/// well to open, with that line alone.
+#[gpui_kit::test]
+fn a_gapped_calls_well_says_its_output_may_be_missing(cx: &mut TestAppContext) {
+    let (w, view, _events) = open_at(cx, (1200., 1400.), crate::theme::Panels::default().text_size);
+    let apply = |cx: &mut TestAppContext, e: SessionEvent| {
+        view.update(cx, |v, cx| {
+            v.model.transcript.apply(&e);
+            v.sync_list();
+            v.list.scroll_to_end();
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let llm = |e: LlmEvent| SessionEvent::Stream { event: StreamEvent::Llm(e) };
+    let toggle = |cx: &mut TestAppContext, id: u64| {
+        view.update(cx, |v, cx| {
+            v.toggle(id);
+            cx.notify();
+        });
+        settle(cx, w, 8);
+    };
+    view.update(cx, |v, _| {
+        v.client = None;
+        v.model.transcript.set_busy(true);
+    });
+    apply(cx, llm(LlmEvent::ResponseStart));
+    for tool in ["g-a", "g-b", "g-c"] {
+        apply(cx, llm(LlmEvent::ToolUseStart { tool_name: "bash".into(), tool_id: tool.into() }));
+        apply(cx, llm(LlmEvent::ToolUse { tool_name: "bash".into(), tool_id: tool.into(), input: json!({"command": "make"}) }));
+    }
+    apply(cx, llm(LlmEvent::ToolResultDelta { tool_id: "g-a".into(), delta: "a\nb\n".into() }));
+    apply(cx, llm(LlmEvent::ToolResult { tool_id: "g-c".into(), result: "ok\n".into() }));
+    settle(cx, w, 8);
+    let [a, b, c] = ["g-a", "g-b", "g-c"].map(|t| call(cx, &view, t));
+    let gap = |cx: &mut TestAppContext, id: u64| drawn(cx, w, format!("well-gap {id}"));
+    assert!(drawn(cx, w, format!("well {a}")) && !gap(cx, a), "no lag: no line");
+    apply(cx, SessionEvent::SystemNotice { text: "event stream lagged; 9 dropped".into() });
+    settle(cx, w, 8);
+    assert!(gap(cx, a), "gapped: its well says so");
+    // Output after the gap isn't written: the well holds what came before.
+    apply(cx, llm(LlmEvent::ToolResultDelta { tool_id: "g-a".into(), delta: "c\n".into() }));
+    settle(cx, w, 8);
+    assert_eq!(well_of(cx, &view, a), ("a\nb".to_string(), None));
+    assert!(gap(cx, a), "still");
+    // Its result came before the lag: nothing.
+    toggle(cx, c);
+    assert!(drawn(cx, w, format!("well {c}")) && !gap(cx, c), "a result before the lag: no line");
+    // No output before the gap: its well, opened, has the line alone.
+    toggle(cx, b);
+    assert!(gap(cx, b), "no output: the line alone");
+    // Its result: the line goes (its well opened again, as it folds).
+    apply(cx, llm(LlmEvent::ToolResult { tool_id: "g-a".into(), result: "a\nb\nc\n".into() }));
+    settle(cx, w, 8);
+    if !drawn(cx, w, format!("well {a}")) {
+        toggle(cx, a);
+    }
+    assert!(drawn(cx, w, format!("well {a}")), "its well open");
+    assert!(!gap(cx, a), "its result landed: no line");
+    assert_eq!(well_of(cx, &view, a).0, "a\nb\nc");
+}

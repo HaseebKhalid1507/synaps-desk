@@ -3,7 +3,8 @@
 //! the daemon dropped for this connection (its lag notice), and round 2's
 //! lifecycle matrix of where a call's result is fenced. Shady #197
 //! R197-01: a call kept by a reply that landed before its turn's end, and
-//! the fold after that end.
+//! the fold after that end. R197-05: the running turn's rows through a
+//! fold of the same history; R197-03: a reconnect past a lag's gap.
 //!
 //! The daemon's word (SynapsCLI `dev` `013d1c47`, `agent-engine`): a
 //! history it sends holds whole rounds only, each call with its result
@@ -416,6 +417,144 @@ fn a_call_an_ended_turn_left_is_no_next_turns() {
     }
 }
 
+/// Shady #197 R197-05: a reply of the history folded already that a call
+/// a turn that ended left forces to fold (rule 1's exception) keeps every
+/// row the running turn made since the last fold as it was (its id, rev,
+/// text and stream): the prompt, thinking, text and calls, none of which
+/// that history can hold. Nothing of the turn blinks out until its
+/// checkpoint, and the live log hears it again as a clean run heard it
+/// (a response's start where it was, one nothing came in yet included).
+/// A delta after goes on in the same row; a reset takes the open
+/// response's rows, never the prompt or a round before them. A reply past
+/// that history keeps the turn's calls alone (rule 5: the history's word
+/// on the rest).
+#[test]
+fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
+    fn response(what: &str) -> SessionEvent {
+        llm(json!({"kind": "llm", "llm": what}))
+    }
+    fn prompt(t: &mut Transcript, said: Option<&str>) {
+        t.apply(&SessionEvent::TurnStarted { turn_baseline: 3, trigger: "user".into(), user_text: said.map(Into::into) });
+        t.apply(&response("response_start"));
+    }
+    fn one(t: &mut Transcript) {
+        t.apply(&llm(json!({"kind": "llm", "llm": "thinking", "text": "Hmm."})));
+        t.apply(&use_("b"));
+        t.apply(&delta("b", "out\n"));
+        t.apply(&text("On it"));
+    }
+    // A round whose checkpoint a lag dropped, and the next response.
+    fn two(t: &mut Transcript) {
+        t.apply(&text("First."));
+        t.apply(&use_("b"));
+        t.apply(&result("b", "ok\n"));
+        t.apply(&lagged());
+        t.apply(&response("response_start"));
+    }
+    // The turn's final history: its retried response's text and call `c`.
+    let done = [user("go"), called("Done.", &["c"]), results(&[("c", "ok\n")])];
+    // The next turn, streaming before the reconciliation's reply lands; its
+    // rows then, and after a reset.
+    type Next = fn(&mut Transcript);
+    let cases: [(&str, Next, &[&str], &[&str]); 4] = [
+        (
+            "a prompt, a response",
+            |t| {
+                prompt(t, Some("next"));
+                one(t);
+            },
+            &["User next", "Thinking Hmm.", "call b", "Assistant On it"],
+            &["User next"],
+        ),
+        (
+            "no prompt",
+            |t| {
+                prompt(t, None);
+                one(t);
+            },
+            &["Thinking Hmm.", "call b", "Assistant On it"],
+            &[],
+        ),
+        (
+            "a second response",
+            |t| {
+                prompt(t, Some("next"));
+                two(t);
+                t.apply(&text("Second"));
+            },
+            &["User next", "Assistant First.", "call b", "Assistant Second"],
+            &["User next", "Assistant First.", "call b"],
+        ),
+        (
+            "a second response, nothing in it yet",
+            |t| {
+                prompt(t, Some("next"));
+                two(t);
+            },
+            &["User next", "Assistant First.", "call b"],
+            &["User next", "Assistant First.", "call b"],
+        ),
+    ];
+    let history = ["User go", "Assistant Done.", "call c"];
+    for (case, next, turn_rows, reset_rows) in cases {
+        // A lag dropped the reset of a response with call `a` and the
+        // checkpoint without it: the reply mid-turn kept `a` (rule 4).
+        let mut t = Transcript::new();
+        t.apply(&turn());
+        append(&mut t, 0, &[user("go")]);
+        t.apply(&response("response_start"));
+        t.apply(&text("Let me."));
+        t.apply(&start("a"));
+        t.apply(&lagged());
+        replace(&mut t, &done);
+        t.apply(&idle());
+        next(&mut t);
+        // The same turns with nothing dropped.
+        let mut clean = Transcript::new();
+        clean.apply(&turn());
+        append(&mut clean, 0, &done);
+        clean.apply(&idle());
+        next(&mut clean);
+
+        assert_eq!(shape(&t), [&history[..], &["call a"][..], turn_rows].concat(), "{case}: before");
+        let mut was = rows(&t);
+        was.retain(|r| r.tool.as_ref().is_none_or(|c| c.tool_id != "a"));
+        replace(&mut t, &done);
+        assert!(calls(&t, "a").is_empty(), "{case}: the ended turn's call goes");
+        assert_eq!(shape(&t), [&history[..], turn_rows].concat(), "{case}: the running turn's rows stay");
+        assert_eq!(rows(&t), was, "{case}: as they were (ids, revs, text, stream)");
+        assert_eq!(t.live_log.events(), clean.live_log.events(), "{case}: the live log hears the turn again");
+        // A delta after: the same row, if one streams.
+        let last = rows(&t).last().cloned().unwrap();
+        for t in [&mut t, &mut clean] {
+            t.apply(&text(" more"));
+        }
+        if last.streaming {
+            let now = rows(&t).last().cloned().unwrap();
+            assert_eq!((now.id, now.text), (last.id, format!("{} more", last.text)), "{case}: goes on");
+        }
+        // A reset: the open response's rows, not the prompt or a round before.
+        for t in [&mut t, &mut clean] {
+            t.apply(&response("response_reset"));
+        }
+        assert_eq!(shape(&t), [&history[..], reset_rows].concat(), "{case}: reset");
+        assert_eq!(t.live_log.events(), clean.live_log.events(), "{case}: the live log, reset");
+    }
+
+    // A reply past that history: the turn keeps its calls alone.
+    let mut t = Transcript::new();
+    t.apply(&turn());
+    append(&mut t, 0, &[user("go")]);
+    t.apply(&response("response_start"));
+    t.apply(&start("a"));
+    t.apply(&lagged());
+    replace(&mut t, &done);
+    t.apply(&idle());
+    (cases[0].1)(&mut t);
+    replace(&mut t, &and(&done, user("other")));
+    assert_eq!(shape(&t), [&history[..], &["User other", "call b"][..]].concat(), "past it");
+}
+
 /// R197-01: a call that runs on through a resync's reply mid-turn (rule 4,
 /// or rule 1's history folded already) is one row once a history holds
 /// it, the same row: its checkpoint's, then the history asked for again
@@ -580,6 +719,58 @@ fn a_lag_closes_an_open_calls_delta_lane_until_its_result() {
         assert_eq!(held(&call(&t, "a")), (preview(&last), whole(&last), true, Some(ToolStatus::Done)), "fenced");
     }
     assert!(wrote.is_empty(), "a delta was put after a gap:\n{}", wrote.join("\n"));
+}
+
+/// Shady #197 R197-03: a lag's gap is this connection's. A reconnect
+/// builds the transcript again from its snapshot and replay: the call's
+/// row is the replay's, its gap gone and its output what the replay holds
+/// (output the old connection lost included, the old lag notice in it no
+/// gap: a past connection's); a delta after it goes on, and its result
+/// lands. A lag on the new connection gaps it again. What the daemon's
+/// replay ring lost (a call's start) the reconnect doesn't have either.
+#[test]
+fn a_reconnect_starts_past_an_old_connections_gap() {
+    let s = |v: Value| json!({"ev": "stream", "event": v});
+    let d = |id: &str, d: &str| s(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": id, "delta": d}));
+    let lag = json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"});
+    let mut t = Transcript::new();
+    t.apply(&turn());
+    append(&mut t, 0, &[user("go")]);
+    t.apply(&use_("a"));
+    t.apply(&delta("a", "one\n"));
+    t.apply(&lagged());
+    t.apply(&delta("a", "three\n"));
+    let a = call(&t, "a").tool.unwrap();
+    assert_eq!((a.result.as_str(), a.gap), ("one\n", true), "the old connection: gapped");
+    // The reconnect: the snapshot, then the replay (all of `a`'s output,
+    // the old connection's lag notice among it).
+    let replay = [
+        json!({"ev": "turn_started", "turn_baseline": 1, "trigger": "user"}),
+        s(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": "a", "input": {"command": "make"}})),
+        d("a", "one\n"),
+        lag.clone(),
+        d("a", "two\n"),
+        d("a", "three\n"),
+    ];
+    t.load_attached(&attached(&[user("go")], true, &replay)).unwrap();
+    let a = call(&t, "a").tool.unwrap();
+    assert_eq!((a.result.as_str(), a.gap, a.landed), ("one\ntwo\nthree\n", false, false), "the replay's, no gap");
+    assert!(!t.resyncing(), "the snapshot is past the old gap");
+    t.apply(&delta("a", "four\n"));
+    assert_eq!(held(&call(&t, "a")).0, "one\ntwo\nthree\nfour\n", "goes on");
+    t.apply(&result("a", "done\n"));
+    assert_eq!(held(&call(&t, "a")), ("done\n".into(), None, true, Some(ToolStatus::Done)), "its result");
+    // A lag on the new connection: a call open then is gapped again.
+    t.apply(&use_("b"));
+    t.apply(&delta("b", "x\n"));
+    t.apply(&lagged());
+    t.apply(&delta("b", "y\n"));
+    let b = call(&t, "b").tool.unwrap();
+    assert_eq!((b.result.as_str(), b.gap), ("x\n", true), "this connection's gap");
+    // The ring lost `c`'s start: its output has no row to go to.
+    let mut t = Transcript::new();
+    t.load_attached(&attached(&[user("go")], true, &[replay[0].clone(), d("c", "lost\n")])).unwrap();
+    assert!(calls(&t, "c").is_empty(), "no row for a call whose start the ring lost");
 }
 
 /// Shady #196 round 2's matrix: a result is fenced (a late delta writes

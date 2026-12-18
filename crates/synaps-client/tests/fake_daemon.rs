@@ -966,6 +966,86 @@ async fn a_resync_past_a_turns_end_is_not_asked_again() {
     }
 }
 
+/// Shady #197 R197-04: the ask a turn's end makes (R197-01's) is that
+/// turn's reconciliation, and arms no other. Its reply can land while the
+/// next turn runs (rapid turns): with nothing new since, that turn's end
+/// and the next ones ask nothing more (one extra fetch, then none). A
+/// fresh trigger in that turn (a lag, a digest that disagrees, the desk's
+/// own resync), while the reconciliation is in flight or after its reply,
+/// arms that turn's end again, once: its reconciliation arms no other. Any
+/// other ask's reply arms it as before (a swap's: a resume).
+#[tokio::test]
+async fn a_turns_reconciliation_arms_no_other() {
+    let fresh_cases = ["nothing", "a lag after it", "a resume after it", "a lag in flight", "a digest in flight", "a resync in flight"];
+    for fresh in fresh_cases {
+        let mut fake = Fake::start(&format!("settling-{}", fresh.replace(' ', "-"))).await;
+        let (client, events) = fake.client();
+        client.attach(SID, AttachMode::Mirror).unwrap();
+        let mut conn = attached(&mut fake, &events, 2).await;
+        let held = attached_frame(2)["conversation"]["api_messages"].clone();
+        let lag = json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"});
+        let turn = json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": null});
+        let idle = json!({"ev": "idle"});
+        // A turn: a lag, its reply while the turn runs; the turn's end asks again.
+        conn.event(20, turn.clone()).await;
+        conn.event(u64::MAX, lag.clone()).await;
+        let q = conn.recv_cmd().await;
+        assert_eq!(q["query"]["query"], "messages", "{fresh}");
+        let reply = json!({"ev": "query_result", "id": q["id"], "value": held});
+        conn.event(21, reply.clone()).await;
+        conn.event(22, idle.clone()).await;
+        assert_eq!(conn.recv_cmd().await["query"]["query"], "messages", "{fresh}: the turn's end's reconciliation");
+        // The next turn starts before that reply lands.
+        conn.event(23, turn.clone()).await;
+        match fresh {
+            "a lag in flight" => {
+                conn.event(u64::MAX, lag.clone()).await;
+                assert_eq!(conn.recv_cmd().await["query"]["query"], "messages", "{fresh}");
+            }
+            "a digest in flight" => {
+                conn.event(24, json!({"ev": "conversation", "digest": {"messages_len": 9, "messages_hash": 7}})).await;
+            }
+            "a resync in flight" => {
+                // One in flight answers it: nothing sent (the submit after
+                // it is the next command on the wire).
+                client.resync().unwrap();
+                client.submit("mid").unwrap();
+                assert_eq!(conn.recv_cmd().await["text"], "mid", "{fresh}");
+            }
+            _ => {}
+        }
+        conn.event(25, reply.clone()).await;
+        if let Some(ev) = match fresh {
+            "a lag after it" => Some((u64::MAX, lag.clone())),
+            "a resume after it" => {
+                Some((26, json!({"ev": "resumed", "id": 7, "old_id": SID, "new_id": "r", "via": null, "clamp_notice": null})))
+            }
+            _ => None,
+        } {
+            conn.event(ev.0, ev.1).await;
+            assert_eq!(conn.recv_cmd().await["query"]["query"], "messages", "{fresh}");
+            conn.event(27, reply.clone()).await;
+        }
+        conn.event(28, idle.clone()).await;
+        if fresh != "nothing" {
+            assert_eq!(conn.recv_cmd().await["query"]["query"], "messages", "{fresh}: armed again");
+            // Its reply lands in the next turn too: it arms no other.
+            conn.event(29, turn.clone()).await;
+            conn.event(30, reply.clone()).await;
+            conn.event(31, idle.clone()).await;
+        }
+        // Rapid turns, nothing new: none asks.
+        for seq in [32, 34] {
+            conn.event(seq, turn.clone()).await;
+            conn.event(seq + 1, idle.clone()).await;
+        }
+        wait(&events, "the last turn's end", |e| matches!(e, Event::Session { seq: 35, .. }).then_some(())).await;
+        client.submit("next").unwrap();
+        assert_eq!(conn.recv_cmd().await["text"], "next", "{fresh}: nothing more asked");
+        client.shutdown().unwrap();
+    }
+}
+
 /// H2: a `Refused` addressed to this client is a typed error (so the app
 /// can give the text back); one for another client is not. A daemon
 /// "refused: ..." / reload-drain `Error` frame is a refusal too.
