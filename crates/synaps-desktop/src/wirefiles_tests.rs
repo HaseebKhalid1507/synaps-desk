@@ -3195,3 +3195,45 @@ fn a_declined_live_is_fenced_through_wire() {
     final_of(&mut wire, &l, "next", &long(4), Some(s + 1));
     assert_eq!(wire.output(&l, "next").map(|o| o.form), Some(Form::Live));
 }
+
+/// T3 through Wire, its other half: a refused Live, or an evicted one,
+/// stays so: its History is seen and recorded (blocked), never admitted
+/// around it, whatever room there is then.
+#[test]
+fn a_refused_or_evicted_live_keeps_its_history_out() {
+    use synaps_client::retained::ENTRY_COST;
+    use synaps_client::retained::receipts::State;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let states = |w: &Wire, call: &str| {
+        let r = w.retained.index(1).unwrap().receipt(call).unwrap();
+        (r.state(Form::Live), r.state(Form::History))
+    };
+    // Refused: the sub-budget full of pinned finals.
+    let pins = pinned_finals(&mut wire, &l, "p", 8, MIB - ENTRY_COST, 1);
+    final_of(&mut wire, &l, "r", &long(1), Some(20));
+    assert!(wire.output(&l, "r").is_none());
+    // Room again (the tabs closed), then its History.
+    for s in pins {
+        wire.store.close(s, false);
+    }
+    let churn = wire.churn;
+    wire.history(&l, CWD, &[bash_call("r"), bash_result("r", &long(1))]);
+    assert!(wire.output(&l, "r").is_none(), "History doesn't go around a refused Live");
+    assert_eq!(states(&wire, "r"), (State::Refused, State::Blocked));
+    assert_eq!(wire.churn, churn);
+    // Evicted: retained, then eight newer finals take the sub-budget.
+    final_of(&mut wire, &l, "e", &long(2), Some(30));
+    assert!(wire.output(&l, "e").is_some());
+    let big = "x".repeat(MIB - ENTRY_COST);
+    for i in 0..8u64 {
+        final_of(&mut wire, &l, &format!("n{i}"), &big, Some(40 + i));
+    }
+    assert!(wire.output(&l, "e").is_none(), "evicted");
+    let churn = wire.churn;
+    wire.history(&l, CWD, &[bash_call("e"), bash_result("e", &long(2))]);
+    assert!(wire.output(&l, "e").is_none(), "nor around an evicted one");
+    assert_eq!(states(&wire, "e"), (State::Evicted, State::Blocked));
+    assert_eq!(wire.churn, churn);
+}
