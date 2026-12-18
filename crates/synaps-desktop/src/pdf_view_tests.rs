@@ -74,6 +74,13 @@ fn fit_is_the_width_and_a_document_opens_at_its_top() {
     assert_eq!(page_words(c.current(p, room.port), c.pages()), "Page 1 / 4");
     assert_eq!(zoom_words(&room, z), format!("Fit · {}%", (room.fit * 100.).round()));
     assert_eq!(zoom_words(&room, Zoom { scale: Some(1.25), centre: (0., 0.) }), "125%");
+    // Narrow pages in a wide pane, Fit well past 2×: still its top at the
+    // viewport's top.
+    let narrow = Column::new(&[(100., 792.); 3]);
+    let r = narrow.room((1600., 500.));
+    assert!(r.fit > 4., "{}", r.fit);
+    let p = placed(&r, opened(&r));
+    assert!(near(p.origin.1, 0.) && near(p.origin.0, PAD), "{p:?}");
     // Shorter than its pane: centred down too.
     let one = Column::new(&[(612., 792.)]);
     let r = one.room((1000., 4000.));
