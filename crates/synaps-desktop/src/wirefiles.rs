@@ -2765,8 +2765,20 @@ impl Wire {
     /// else none (its tab says why: [`Wire::output_words`]). No file's:
     /// no external open, no path.
     pub(crate) fn output_version(&self, lineage: &Lineage, key: &OutputKey) -> Option<Version> {
-        let _ = (lineage, key);
-        None
+        let o = self.output(lineage, &key.call)?;
+        Some(Version {
+            kind: Kind::Output,
+            completeness: Completeness::Complete,
+            status: Status::Latest,
+            chain: vec![key.call.clone()],
+            at: None,
+            content: Content::Kept(o.source),
+            lines: None,
+            len: o.kept,
+            confirmed: None,
+            seeds: false,
+            edit: None,
+        })
     }
 
     /// What `call`'s retained output's tab says (§6): its caption while
@@ -2788,8 +2800,12 @@ impl Wire {
     /// Refused, only another click tries again. `false`: no index of
     /// `lineage`.
     pub(crate) fn open_row(&mut self, lineage: &Lineage, call: &str, result: &str) -> bool {
-        let _ = (lineage, call, result);
-        false
+        let Some(f) = self.files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage) else { return false };
+        let ok = call.len() <= CALL_ID_MAX && !f.calls.get(call).is_some_and(Call::is_read);
+        if self.output(lineage, call).is_none() {
+            self.capture(lineage, call, At::Row, ResultText::str(result), ok);
+        }
+        true
     }
 
     /// Whether a job's result for `(lineage, call)` at version `source`
@@ -3361,16 +3377,72 @@ pub(crate) fn caption(v: &Version, clock: Clock<'_>) -> String {
 /// receipt adds (the live representation refused beside History, T4; two
 /// results, T2). Parts joined by ` · `; exact counts where a cut is said.
 pub(crate) fn output_caption(o: &Output, conflict: bool, upgrade_refused: bool) -> String {
-    let _ = (o, conflict, upgrade_refused);
-    String::new()
+    use synaps_client::transcript::framing::{Extent, Scope};
+    let g = |n: usize| grouped(n as u64);
+    let mut parts: Vec<String> = vec![
+        match o.form {
+            Form::Live => "final result as the daemon reported it",
+            Form::History => "the model's copy",
+            Form::Row => "the call's whole result, as its row holds it",
+        }
+        .into(),
+    ];
+    match &o.framing.extent {
+        Extent::NoneRecognised => parts.push(size(o.received)),
+        Extent::Unknown => parts.push(format!("{} bytes retained · original extent unknown", g(o.kept))),
+        Extent::Cut(c) => parts.push(match c.scope {
+            Scope::AfterHook => format!("first {} of {} bytes", g(c.kept), g(c.of)),
+            Scope::HistoryCutInput => format!("first {} bytes · original extent unknown", g(c.kept)),
+            Scope::Preview => {
+                format!("first {} of {} bytes the daemon previewed · the output may have been longer", g(c.kept), g(c.of))
+            }
+            Scope::Journal => format!("first {} bytes of what the journal got", g(c.kept)),
+        }),
+        Extent::HeadTail(h) => {
+            parts.push(format!(
+                "head and tail · lines {}–{} of {} partly or wholly omitted · the daemon recorded a spill file; not read by this desk",
+                g(*h.omitted.start()),
+                g(*h.omitted.end()),
+                g(h.lines)
+            ));
+            if let Some(c) = h.spill_cap {
+                parts.push(format!("it recorded keeping the first {} bytes in it", g(c)));
+            }
+        }
+    }
+    if let Some(n) = o.framing.stopped {
+        parts.push(format!("the command was stopped at its output limit ({} bytes)", g(n)));
+    }
+    if o.kept < o.received {
+        parts.push(format!("this desk kept the first {} bytes", g(o.kept)));
+    }
+    if upgrade_refused {
+        parts.push(OUTPUT_UPGRADE_REFUSED.into());
+    }
+    if conflict {
+        parts.push(OUTPUT_CONFLICT.into());
+    }
+    parts.join(" · ")
 }
 
 /// Why a call's retained output isn't kept (§6), as its receipt `r` says:
 /// a read's never is one; evicted, refused, or first seen rebased; else
 /// nothing more is known.
 fn output_state(r: Option<&receipts::Receipt>, read: bool) -> &'static str {
-    let _ = (r, read);
-    OUTPUT_NOT_KEPT
+    use receipts::State;
+    if read {
+        return OUTPUT_READ;
+    }
+    let states = r.map(|r| [Form::Live, Form::History, Form::Row].map(|f| r.state(f))).unwrap_or([State::Unseen; 3]);
+    if states.contains(&State::Evicted) {
+        OUTPUT_EVICTED
+    } else if states.contains(&State::Refused) {
+        OUTPUT_REFUSED
+    } else if states.contains(&State::Rebased) {
+        OUTPUT_REBASED
+    } else {
+        OUTPUT_NOT_KEPT
+    }
 }
 
 /// A stale version's line (§3.6), `None` when it is the latest.
