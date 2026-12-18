@@ -126,6 +126,8 @@ fuzz_target!(|data: &[u8]| {
     let a = run(&expects, stream, usize::MAX);
     let b = run(&expects, stream, 1);
     let c = run(&expects, stream, step);
+    // Compared as printed: a NaN size reads the same, and isn't equal to itself.
+    let (a, b, c) = (format!("{a:?}"), format!("{b:?}"), format!("{c:?}"));
     assert_eq!(a, b, "read whole and byte by byte");
     assert_eq!(a, c, "read in steps of {step}");
 });

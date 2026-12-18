@@ -544,7 +544,10 @@ impl Decoder {
         Ok(None)
     }
 
-    fn ids(&self, _p: &[u8], _req: u32, _doc: u32, _gen: u32) -> Result<(), Violation> {
+    fn ids(&self, p: &[u8], req: u32, doc: u32, gen_: u32) -> Result<(), Violation> {
+        if (u32_at(p, 0), u32_at(p, 4), u32_at(p, 8)) != (req, doc, gen_) {
+            return bad(format!("{:?} for ({}, {}, {})", self.kind as char, u32_at(p, 0), u32_at(p, 4), u32_at(p, 8)));
+        }
         Ok(())
     }
 
@@ -626,7 +629,8 @@ impl Decoder {
             return Ok(Reply::Pixels { w, h, flags, rgba: tail });
         }
         let flags = u32_at(&self.fixed, 16);
-        let sizes: Vec<(f32, f32)> = tail.as_chunks::<8>().0.iter().map(|c| (f32::from_bits(u32_at(c, 0)), f32::from_bits(u32_at(c, 4)))).collect();
+        let sizes: Vec<(f32, f32)> =
+            tail.as_chunks::<8>().0.iter().map(|c| (f32::from_bits(u32_at(c, 0)), f32::from_bits(u32_at(c, 4)))).collect();
         let ok = |v: f32| v.is_finite() && v > 0.0 && v <= PAGE_PT_MAX;
         let refused = sizes.iter().position(|&(w, h)| !(ok(w) && ok(h))).map(|i| i as u32);
         Ok(Reply::Doc { flags, sizes, refused })

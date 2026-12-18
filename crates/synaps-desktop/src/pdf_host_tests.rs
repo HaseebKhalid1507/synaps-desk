@@ -273,8 +273,10 @@ fn no_hello_is_a_hello_deadline() {
 
 #[test]
 fn a_helper_that_exits_after_hello_is_gone() {
+    // Gone at Hello when it exits before the parent's /proc checks, at the
+    // Open when after: a helper failure either way, never a disabled renderer.
     let (f, took, _) = fails_with("fake:exit_after_hello", 10, false);
-    assert!(matches!(f, Failure::Gone(Phase::Write | Phase::Read)), "{f:?}");
+    assert!(matches!(f, Failure::Gone(Phase::Hello | Phase::Write | Phase::Read)), "{f:?}");
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
@@ -653,4 +655,17 @@ fn the_helper_dies_with_its_spawning_thread() {
     let r = unsafe { libc::waitpid(pid as i32, &mut st, 0) };
     assert_eq!(r, pid as i32);
     assert!(libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL);
+}
+
+#[test]
+fn exited_sees_an_unreaped_child_and_leaves_it_unreaped() {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    wait_for("exit", Duration::from_secs(5), || exited(pid));
+    assert!(exited(pid), "still exited: not reaped by the check");
+    assert!(child.wait().unwrap().success());
+    let mut live = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+    assert!(!exited(live.id()));
+    live.kill().unwrap();
+    live.wait().unwrap();
 }

@@ -72,7 +72,7 @@ impl Counting {
         let mut cur = self.cur.load(Relaxed);
         loop {
             let next = match cur.checked_add(by) {
-                Some(n) => n,
+                Some(n) if cap == 0 || n <= cap => n,
                 _ => {
                     self.refuse(by);
                     return false;

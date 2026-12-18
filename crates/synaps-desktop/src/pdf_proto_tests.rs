@@ -28,7 +28,8 @@ fn decode(expect: Expect, bytes: &[u8], step: usize) -> Result<Option<Reply>, Vi
 
 fn whole(expect: Expect, bytes: &[u8]) -> Result<Option<Reply>, Violation> {
     let a = decode(expect, bytes, usize::MAX);
-    assert_eq!(a, decode(expect, bytes, 1), "byte by byte reads the same");
+    // Compared as printed: a NaN size reads the same, and isn't equal to itself.
+    assert_eq!(format!("{a:?}"), format!("{:?}", decode(expect, bytes, 1)), "byte by byte reads the same");
     a
 }
 

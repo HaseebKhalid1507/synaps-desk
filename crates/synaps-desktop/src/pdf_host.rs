@@ -312,9 +312,7 @@ impl Reaper {
 
     /// Takes `exit` with its slot and charges; the slot is Dying from now.
     pub(crate) fn adopt(self: &Arc<Self>, id: u64, exit: Box<dyn Exit>, slot: Slot, charges: Vec<Charge>) {
-        slot.set(SlotPhase::Free);
-        drop(charges);
-        let charges = Vec::new();
+        slot.set(SlotPhase::Dying);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.dying.push(Dying { id, exit, slot, _charges: charges, since: now, next: now, backoff: REAP_FIRST });
@@ -505,9 +503,6 @@ pub(crate) struct Accept {
 
 /// The acceptance matrix: `Err` names the first row that failed.
 pub(crate) fn accept_hello(h: &HelloReply, a: &Accept) -> Result<(), String> {
-    if true {
-        return Ok(());
-    }
     if h.version != proto::VERSION {
         return Err(format!("version {}", h.version));
     }
@@ -544,9 +539,6 @@ pub(crate) fn accept_hello(h: &HelloReply, a: &Accept) -> Result<(), String> {
 /// The `/proc` row of the matrix: the rlimits as set, no-new-privs and
 /// seccomp as claimed, and the fd inventory (the three pipes only).
 pub(crate) fn verify_proc(pid: u32, cfg: &Config) -> Result<(), String> {
-    if true {
-        return Ok(());
-    }
     let st = proc_status(pid).map_err(|e| format!("status: {e}"))?;
     if cfg.mandatory & proto::CAP_NO_NEW_PRIVS != 0 && st.no_new_privs != 1 {
         return Err("NoNewPrivs".into());
@@ -583,6 +575,17 @@ pub(crate) fn verify_proc(pid: u32, cfg: &Config) -> Result<(), String> {
 }
 
 const NOFILE: u64 = 16;
+
+/// Whether `pid`, a child of this process, has exited; it stays unreaped
+/// (`WNOWAIT`): the reaper owns that.
+pub(crate) fn exited(pid: u32) -> bool {
+    // SAFETY: an all-zero siginfo_t is valid; waitid writes it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: waitid on our own child, without reaping it.
+    let r = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    // SAFETY: si_pid is set when waitid found a child that changed state.
+    r == 0 && unsafe { info.si_pid() } != 0
+}
 
 // ---- one helper process -------------------------------------------------------------------
 
@@ -717,15 +720,19 @@ impl Helper {
         let Reply::Hello(h) = reply else { return Err(Failure::Violation("not a Hello".into())) };
         let accept = Accept { mandatory: cfg.mandatory, fonts: 0, filter: pdf_sandbox::program_hash(self.pid) };
         accept_hello(&h, &accept).map_err(Failure::Rejected)?;
-        verify_proc(self.pid, cfg).map_err(Failure::Rejected)?;
-        let st = proc_status(self.pid).map_err(|e| Failure::Rejected(format!("status: {e}")))?;
+        // A helper that exits after its Hello takes its /proc with it: that
+        // is a helper gone, not a control that didn't verify.
+        let pid = self.pid;
+        let unverified = |e: String| if exited(pid) { Failure::Gone(Phase::Hello) } else { Failure::Rejected(e) };
+        verify_proc(self.pid, cfg).map_err(unverified)?;
+        let st = proc_status(self.pid).map_err(|e| unverified(format!("status: {e}")))?;
         let limit = st.vm_size_kb * 1024 + cfg.helper_bytes + cfg.as_headroom;
         let r = libc::rlimit { rlim_cur: limit, rlim_max: limit };
         // SAFETY: lowering a limit of our own child.
         if unsafe { libc::prlimit(self.pid as i32, libc::RLIMIT_AS, &r, std::ptr::null_mut()) } != 0 {
-            return Err(Failure::Rejected(format!("prlimit: {}", io::Error::last_os_error())));
+            return Err(unverified(format!("prlimit: {}", io::Error::last_os_error())));
         }
-        let lim = std::fs::read_to_string(format!("/proc/{}/limits", self.pid)).map_err(|e| Failure::Rejected(e.to_string()))?;
+        let lim = std::fs::read_to_string(format!("/proc/{}/limits", self.pid)).map_err(|e| unverified(e.to_string()))?;
         if limit_of(&lim) != Some(limit) {
             return Err(Failure::Rejected("address space limit not read back".into()));
         }
@@ -1096,13 +1103,12 @@ impl Supervisor {
             PdfError::Helper { failure, .. } => *failure != Failure::Cancelled,
             _ => false,
         };
-        let _ = (keep, key);
+        if keep {
+            self.failed.insert(key, e.clone());
+        }
     }
 
     fn note_failure(&mut self) {
-        if true {
-            return;
-        }
         let now = Instant::now();
         self.failures.push_back(now);
         while self.failures.front().is_some_and(|&t| now.duration_since(t) > self.cfg.respawn_window) {

@@ -56,9 +56,6 @@ const RET_EPERM: u32 = 0x0005_0000 | 1;
 /// Policy v1 for `pid`, as BPF; empty where there is no policy for this
 /// architecture.
 pub(crate) fn program(pid: u32) -> Vec<libc::sock_filter> {
-    if pid != u32::MAX {
-        return vec![libc::sock_filter { code: RET_K, jt: 0, jf: 0, k: RET_ALLOW }];
-    }
     #[cfg(target_arch = "x86_64")]
     {
         let f = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
