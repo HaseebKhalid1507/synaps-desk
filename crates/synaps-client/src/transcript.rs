@@ -3329,6 +3329,113 @@ mod outcome_tests {
         assert_eq!(wholes, [Some(Whole { bytes: lines.len(), lines: 1500, open: false }), None, None], "exactly the bound: all of it");
     }
 
+    /// Shady #196 R196-01: a call's final result is its result. A delta
+    /// after it (the daemon forwards deltas apart from its result, unfenced)
+    /// writes nothing: not its preview, tail, whole or status, and the row
+    /// is not touched; it still says the call ran (past its gate). Results
+    /// below, exactly at and past `PREVIEW_MAX`, live and the history's; a
+    /// call the history holds without its result (not streaming) and a live
+    /// one still running take their deltas. Every case runs; those a delta
+    /// wrote to are said together.
+    #[test]
+    fn a_finished_result_takes_no_later_delta() {
+        let ev = |v: Value| crate::protocol::decode_event(&v).unwrap();
+        let llm = |v: Value| ev(json!({"ev": "stream", "event": v}));
+        let use_ = |id: &str| llm(json!({"kind": "llm", "llm": "tool_use", "tool_name": "bash", "tool_id": id, "input": {}}));
+        let delta = |id: &str, d: &str| llm(json!({"kind": "llm", "llm": "tool_result_delta", "tool_id": id, "delta": d}));
+        let result = |id: &str, r: &str| llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": r}));
+        let row = |t: &Transcript, id: &str| {
+            let i = t.items().iter().find(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == id)).expect("its row");
+            (i.rev, i.streaming, i.tool.clone().unwrap())
+        };
+        let turn = || {
+            let mut t = Transcript::new();
+            t.apply(&SessionEvent::TurnStarted { turn_baseline: 0, trigger: String::new(), user_text: None });
+            t
+        };
+        let lines: String = (0..1500).map(|n| format!("line {n}\n")).collect();
+        let finals = [
+            "done\n".to_string(),
+            "y".repeat(PREVIEW_MAX - 1),
+            "y".repeat(PREVIEW_MAX),
+            "y".repeat(PREVIEW_MAX + 1),
+            "x".repeat(2 * PREVIEW_MAX),
+            lines,
+        ];
+        let late = ["\nlate\n", "!", "", "more\nand more", "\r"];
+        let more = "x".repeat(PREVIEW_MAX);
+        // Late deltas onto `id`'s finished row in `t`: how many wrote to
+        // it, then (with `run`'s after each) whether it's still `was`.
+        let mut wrote = Vec::new();
+        let mut late_onto = |t: &mut Transcript, id: &str, what: String, run: &mut dyn FnMut(&mut Transcript, &str)| {
+            let was = row(t, id);
+            let mut n = 0;
+            for d in late.into_iter().chain([more.as_str()]) {
+                let before = row(t, id);
+                t.apply(&delta(id, d));
+                n += usize::from(row(t, id) != before);
+                run(t, d);
+            }
+            let now = row(t, id);
+            if n > 0 || now != was {
+                let it = (now.2.result.len(), now.2.whole.map(|w| (w.bytes, w.lines)));
+                wrote.push(format!("{what}: {n} of {} late deltas wrote; it holds {} B, whole {:?}", late.len() + 1, it.0, it.1));
+            }
+        };
+        // Live: streamed, then its result, then late deltas; another call
+        // still running takes its own.
+        for (k, last) in finals.iter().enumerate() {
+            let mut t = turn();
+            t.apply(&use_("a"));
+            t.apply(&use_("b"));
+            t.apply(&delta("a", "partial\n"));
+            t.apply(&result("a", last));
+            let landed = row(&t, "a").2;
+            assert_eq!((landed.result, landed.whole), (preview(last), whole(last)), "case {k}");
+            let mut b = String::new();
+            late_onto(&mut t, "a", format!("live, its result {} B", last.len()), &mut |t, d| {
+                t.apply(&delta("b", d));
+                b.push_str(d);
+                let running = row(t, "b").2;
+                assert_eq!((running.result, running.whole), (preview(&b), whole(&b)), "case {k}: the running call");
+            });
+        }
+        // The history's: a call with its result, and one without (it runs;
+        // not streaming, as the history folds it).
+        let call = |id: &str| json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {}}]});
+        let res = |id: &str, r: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": r}]});
+        for (k, last) in finals.iter().enumerate() {
+            let mut t = turn();
+            t.apply_history(&[json!({"role": "user", "content": "go"}), call("a"), res("a", last), call("b")]);
+            let folded = row(&t, "a");
+            assert_eq!((&folded.2.result, folded.2.whole), (&preview(last), whole(last)), "case {k}");
+            let running = row(&t, "b");
+            assert_eq!((running.1, running.2.status), (false, Some(ToolStatus::Running)), "case {k}");
+            let mut b = String::new();
+            late_onto(&mut t, "a", format!("the history's, its result {} B", last.len()), &mut |t, d| {
+                t.apply(&delta("b", d));
+                b.push_str(d);
+                let running = row(t, "b").2;
+                assert_eq!((running.result, running.whole), (preview(&b), whole(&b)), "case {k}: the history's running call");
+            });
+        }
+        // A live call landed, then the history refolded with it: its result.
+        let mut t = turn();
+        t.apply(&use_("a"));
+        t.apply(&result("a", &finals[2]));
+        t.apply_history(&[json!({"role": "user", "content": "go"}), call("a"), res("a", &finals[2])]);
+        assert_eq!(row(&t, "a").2.whole, None);
+        late_onto(&mut t, "a", "live, refolded, its result 4096 B".into(), &mut |_, _| {});
+        // A bare cancel's result, then its output: it ran; the result stays.
+        let mut t = turn();
+        t.apply(&use_("c"));
+        t.apply(&result("c", "Canceled by user"));
+        assert!(!t.past_gate("c"));
+        late_onto(&mut t, "c", "a bare cancel".into(), &mut |_, _| {});
+        assert!(t.past_gate("c"), "output came: it ran");
+        assert!(wrote.is_empty(), "a delta wrote to a finished result:\n{}", wrote.join("\n"));
+    }
+
     /// The engine's own result texts (agent-engine origin/dev): none of them
     /// sets `is_error`.
     #[test]
