@@ -123,6 +123,14 @@ fn a_lineage_past_its_cap_evicts_its_own_oldest() {
     assert_eq!(l.entries(1), OUTPUTS_MAX);
     let (_, ev) = admitted(l.admit(1, 10, usize::MAX));
     assert_eq!((ev, l.entries(1), l.entries(2)), (vec![0], OUTPUTS_MAX, 1));
+    // At its cap with the budget full too: its own oldest makes the room,
+    // and nothing else goes.
+    let mut l = OutputLedger::default();
+    let size = OUTPUT_BYTES / OUTPUTS_MAX - ENTRY_COST;
+    let first: Vec<_> = (0..OUTPUTS_MAX).map(|_| admitted(l.admit(1, size, usize::MAX)).0).collect();
+    assert_eq!(l.used(), OUTPUT_BYTES);
+    let (_, ev) = admitted(l.admit(1, size, usize::MAX));
+    assert_eq!((ev, l.used()), (vec![first[0]], OUTPUT_BYTES));
     // Its own all held: refused, though others could go.
     let mut l = OutputLedger::default();
     for t in 0..OUTPUTS_MAX as u64 {
