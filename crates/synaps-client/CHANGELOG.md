@@ -2,6 +2,15 @@
 
 Commit hashes are this repository's (`synaps-desk`). PR numbers other than synaps-desk#N are those of the archived `synaps-desktop` repository this history was rewritten from.
 
+## Since 0add823
+
+A history replaced while a turn runs (a resync), and the events the daemon drops for a connection, keep what a call has (Shady, synaps-desk#196 R196-02). No daemon or protocol change.
+
+- `Transcript` folds a `HistoryUpdate::Replace` by call id: while this conversation's turn runs, a replacement that is the history folded already (its length and hash: a resync's reply with nothing committed since) changes no row; a live call it doesn't hold is the round still open (the daemon's histories hold whole rounds only, each call with its result: SynapsCLI dev `013d1c4`, `agent-engine` `runtime/stream.rs` ROUND CHECKPOINT; a `Messages` reply is that history alone, `session/actor.rs`) and is kept as it was. A call it holds without its result keeps a result that landed, or output that came. A call it holds with its result is the history's. Nothing carries across a swapped conversation, or to a call the history rewrote away when no turn runs.
+- New `ToolCall::gap`: the daemon dropped events for this connection ("event stream lagged") while the call was open, before its result. No delta after it is written; its result ends it. **Breaking** for code that builds a `ToolCall { .. }` whole, as `ToolCall::landed` (synaps-desk#196) was.
+- A late `tool_queued`, `tool_started` or `tool_use` no longer takes a landed call's status back.
+- Tests: `transcript::resync_tests` (a resync mid-stream; past a dropped checkpoint; a replacement without a result; a lag's gap; no turn running; round 2's fence matrix) and `tests/fake_daemon.rs` `a_lag_mid_stream_keeps_the_open_call`.
+
 ## Since 1bace14
 
 Whose server a Unix socket connection has, asked of the connection on every Unix (Shady, synaps-desk#166 round 2, P2-2). Additive only.

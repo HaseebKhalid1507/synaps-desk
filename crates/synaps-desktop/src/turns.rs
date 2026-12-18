@@ -4329,6 +4329,7 @@ mod tests {
             tail: String::new(),
             whole: None,
             landed: true,
+            gap: false,
             status: Some(ToolStatus::Done),
             started: 0,
         };

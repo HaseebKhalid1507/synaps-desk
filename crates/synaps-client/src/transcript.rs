@@ -51,6 +51,16 @@
 //! (Shady #22 L2′), as the history has an event's message there: the TUI
 //! shows both too.
 //!
+//! A history that replaces the one folded (a resync's, a rewrite's)
+//! speaks for the calls it holds, by id. The daemon's histories hold whole
+//! rounds only, so while a turn runs the round still open keeps its rows:
+//! all of them when the history is the one folded already, else its calls;
+//! a call the history holds without its result keeps one that landed
+//! (Shady #196 R196-02; `Transcript::replace_history` has the rules).
+//! Where the daemon says it dropped events for this connection, a call
+//! still open takes no output after that gap until its result
+//! ([`ToolCall::gap`]).
+//!
 //! Change tracking is splice-shaped for a virtual list: after a batch of
 //! updates, [`Transcript::take_splice`] reports the first changed index and
 //! the old/new lengths, so the UI remeasures only the rows that changed.
@@ -547,6 +557,14 @@ pub struct ToolCall {
     /// R196-01). Not `Item::streaming`: a call the history holds without
     /// its result, still running, has that false too.
     pub landed: bool,
+    /// The daemon dropped events for this connection while it was open,
+    /// before its result came (its "event stream lagged" notice,
+    /// [`crate::protocol::stream_lagged`]): deltas may be among them, so
+    /// what it holds is what came before that gap, and no delta after it
+    /// is written (none is put after a hole). Its result, when it comes
+    /// (live, or the history's), is what it holds, and ends this (Shady
+    /// #196 R196-02).
+    pub gap: bool,
     pub status: Option<ToolStatus>,
     /// Its place among the calls this transcript heard start
     /// (`ToolStarted`, 1 for the first; 0: none heard). The rail's NOW
@@ -1858,11 +1876,14 @@ impl Transcript {
                 // The history asked for again: one that still disagrees with
                 // the digest on the hash alone is trusted by its length, as
                 // the client's mirror does.
+                let was = (self.mirror.len(), self.mirror.hash());
                 let taken = self.mirror.replaced_hashed(messages.all(), self.digest.as_ref(), hashed.as_ref());
                 self.given(hashed.filter(|_| taken));
                 self.swap_pending = false;
                 self.resyncing = false;
-                self.rebuild(|t| t.replace_history(messages));
+                // The history folded already, again (its length and hash).
+                let again = (self.mirror.len(), self.mirror.hash()) == was;
+                self.rebuild(|t| t.replace_history(messages, again));
             }
         }
         Ok(())
@@ -1879,7 +1900,7 @@ impl Transcript {
                 t.append_history(Messages::Read(&messages[start..]));
             } else {
                 t.mirror.reset(messages);
-                t.replace_history(Messages::Read(messages));
+                t.replace_history(Messages::Read(messages), false);
             }
         });
     }
@@ -1919,8 +1940,43 @@ impl Transcript {
         self.sync_card_times();
     }
 
-    /// Rebuild from a whole history (resync, rewrite, clear, compaction).
-    fn replace_history(&mut self, messages: Messages<'_>) {
+    /// Rebuild from a whole history (resync, rewrite, clear, compaction);
+    /// `again`: it is the history folded already (its length and hash).
+    ///
+    /// A call is its id, and a history speaks for the calls it holds
+    /// (Shady #196 R196-02). The daemon sends whole rounds only, each call
+    /// with its result, and never the round still open: a resync's reply
+    /// (`Messages`) is its last round checkpoint, with no replay
+    /// (SynapsCLI `dev` `013d1c47`, `agent-engine` `runtime/stream.rs`
+    /// ROUND CHECKPOINT, `session/actor.rs` `SessionQuery::Messages`). So:
+    ///
+    /// 1. While this conversation's turn runs, the history folded already,
+    ///    again, changes no row: every row after it is the open round's.
+    /// 2. A call it holds with its result is the history's: that result
+    ///    replaces what came live.
+    /// 3. A call it holds without its result (the daemon sends none; an
+    ///    older daemon's or a legacy session's history might) keeps what
+    ///    this transcript has of it: a result that landed (its text, size,
+    ///    status and fence), or output that came, provisional.
+    /// 4. A call it lacks: a live one (since the last fold) while this
+    ///    conversation's turn runs is the open round's, kept as it was
+    ///    after the history's rows (its round's checkpoint makes it the
+    ///    history's); any other (the history rewrote it away, no turn
+    ///    runs) goes.
+    /// 5. The open round's other live rows (text, thinking) are kept by 1;
+    ///    else the history's word stands (they come back with its
+    ///    checkpoint): nothing tells them from a round it holds.
+    ///
+    /// None of it carries across a swapped conversation (a clear, a
+    /// resume, a compaction): the history has the word.
+    fn replace_history(&mut self, messages: Messages<'_>, again: bool) {
+        let open = self.busy && !self.swapped;
+        if open && again {
+            return;
+        }
+        // A response started since the last fold (each fold ends one).
+        let response = self.response_start.is_some();
+        let kept = if open { self.take_open_calls(&held_calls(messages.all())) } else { Vec::new() };
         // This turn's notes (after the last fold) go at the end; after a
         // conversation swap they are the only ones that still apply.
         let live_from = self.history_end.min(self.items.len());
@@ -1940,12 +1996,78 @@ impl Transcript {
         self.fold_with_notes(messages, notes, &mut reuse);
         self.image_before = None;
         self.response_start = None;
+        if !swapped {
+            self.carry_calls();
+        }
+        self.keep_open_calls(kept, response);
         if !self.busy {
             self.settle();
         }
         self.sync_cards();
         self.keep_revs(!swapped);
         self.sync_card_times();
+    }
+
+    /// [`Transcript::replace_history`]'s rule 4: the live calls (since the
+    /// last fold) that `calls` doesn't hold, taken out whole, in order.
+    fn take_open_calls(&mut self, calls: &HashSet<String>) -> Vec<Item> {
+        let from = self.history_end.min(self.items.len());
+        self.items.extract_if(from.., |it| it.tool.as_ref().is_some_and(|t| !calls.contains(&t.tool_id))).collect()
+    }
+
+    /// [`Transcript::replace_history`]'s rule 3, after the fold: each call
+    /// the history holds without its result (not landed) takes what the
+    /// row it replaced had of the same call ([`Transcript::before`]): its
+    /// output, result, size, fence, gap and place among the calls heard
+    /// start, and its status if its result came (else the history's). One
+    /// the history holds the result of is the history's.
+    fn carry_calls(&mut self) {
+        if !self.items.iter().any(|i| i.tool.as_ref().is_some_and(|t| !t.landed)) {
+            return;
+        }
+        let had: HashMap<&str, &ToolCall> = self.before.iter().filter_map(|i| i.tool.as_ref()).map(|t| (t.tool_id.as_str(), t)).collect();
+        for it in &mut self.items {
+            let Some(t) = it.tool.as_mut().filter(|t| !t.landed) else { continue };
+            let Some(h) = had.get(t.tool_id.as_str()) else { continue };
+            t.result.clone_from(&h.result);
+            t.tail.clone_from(&h.tail);
+            (t.whole, t.landed, t.gap, t.started) = (h.whole, h.landed, h.gap, h.started);
+            if h.landed {
+                t.status = h.status;
+            }
+        }
+    }
+
+    /// Rule 4, after the fold: the open round's calls `kept`, back as they
+    /// were after the history's rows (above the events not delivered yet),
+    /// its response's (`response`) if one was open; the live log hears them
+    /// again as it heard them, a round after the history.
+    fn keep_open_calls(&mut self, kept: Vec<Item>, response: bool) {
+        if kept.is_empty() {
+            return;
+        }
+        let from = self.live_end();
+        if response {
+            self.response_start = Some(from);
+        }
+        self.live_log.response();
+        // No call's row is at `from` or after (the fold's are all before
+        // the events not delivered yet): no index moves.
+        for (at, it) in (from..).zip(kept) {
+            let (row, t) = (it.id, it.tool.clone().unwrap_or_default());
+            self.tools.insert(t.tool_id.clone(), at);
+            self.items.insert(at, it);
+            self.mark(at);
+            self.live_log.started(&self.blocks, row, &t.tool_id, &t.name);
+            if t.status != Some(ToolStatus::Streaming) {
+                let input = self.items[at].kept_input.take();
+                self.items[at].kept_input = self.live_log.call(&self.blocks, row, &t.tool_id, &t.name, input);
+            }
+            // A result past `PREVIEW_MAX` by its preview: the row keeps no more.
+            if t.landed {
+                self.live_log.result(&self.blocks, &t.tool_id, &t.result);
+            }
+        }
     }
 
     /// Fold a whole history from empty, interleaving `notes` by anchor.
@@ -2129,6 +2251,17 @@ impl Transcript {
         self.items[ix].event = Some(h.clone());
         self.items[ix].form = Some(h);
         self.items[ix].anchor = Some(self.history_len);
+    }
+
+    /// The daemon dropped events for this connection: each call without its
+    /// result may have lost output there ([`ToolCall::gap`]).
+    fn gaps(&mut self) {
+        for ix in 0..self.items.len() {
+            if let Some(t) = self.items[ix].tool.as_mut().filter(|t| !t.landed && !t.gap) {
+                t.gap = true;
+                self.touch(ix);
+            }
+        }
     }
 
     /// No turn runs: nothing streams and no tool is still pending. Tools
@@ -2522,6 +2655,7 @@ impl Transcript {
                                 tail: String::new(),
                                 whole: None,
                                 landed: false,
+                                gap: false,
                                 status: Some(ToolStatus::Running),
                                 started: 0,
                             };
@@ -2859,6 +2993,7 @@ impl Transcript {
                     self.resyncing = true;
                     self.digest = None;
                     self.slot_unknown = true;
+                    self.gaps();
                 }
                 self.notice(ItemKind::Notice, text.clone())
             }
@@ -2985,7 +3120,11 @@ impl Transcript {
                     if let Some(t) = self.items[ix].tool.as_mut() {
                         t.name = tool_name.clone();
                         t.input = preview(&compact(input));
-                        t.status = Some(ToolStatus::Running);
+                        // A result that came is its status (a late one
+                        // doesn't run it again).
+                        if !t.landed {
+                            t.status = Some(ToolStatus::Running);
+                        }
                     }
                     let card = crate::cards::is_card_tool(tool_name);
                     let kept = crate::blocks::keeps_input(tool_name).then(|| Arc::new(crate::blocks::canonical(input)));
@@ -3007,7 +3146,9 @@ impl Transcript {
                     let queued = matches!(l, LlmEvent::ToolQueued { .. });
                     if let Some(ix) = self.tool_mut(tool_id) {
                         if let Some(t) = self.items[ix].tool.as_mut() {
-                            t.status = Some(if queued { ToolStatus::Queued } else { ToolStatus::Running });
+                            if !t.landed {
+                                t.status = Some(if queued { ToolStatus::Queued } else { ToolStatus::Running });
+                            }
                             if !queued && t.started == 0 {
                                 self.started += 1;
                                 t.started = self.started;
@@ -3022,9 +3163,10 @@ impl Transcript {
                     if !delta.is_empty() && self.tool_mut(tool_id).is_some() {
                         self.note_past_gate(tool_id);
                     }
-                    // Its result, once it came, is what it holds.
+                    // Its result, once it came, is what it holds; after a
+                    // gap, what came before it until then.
                     if let Some(ix) = self.tool_mut(tool_id)
-                        && let Some(t) = self.items[ix].tool.as_mut().filter(|t| !t.landed)
+                        && let Some(t) = self.items[ix].tool.as_mut().filter(|t| !t.landed && !t.gap)
                     {
                         stream_into(t, delta);
                         self.touch(ix);
@@ -3042,6 +3184,7 @@ impl Transcript {
                             t.tail = tail(result);
                             t.whole = whole(result);
                             t.landed = true;
+                            t.gap = false;
                             t.status = Some(outcome.status());
                         }
                         self.items[ix].streaming = false;
@@ -3194,6 +3337,18 @@ fn preview(s: &str) -> String {
 /// A result's size when [`preview`] cuts it (`None`: it holds all of it).
 fn whole(s: &str) -> Option<Whole> {
     (s.len() > PREVIEW_MAX).then(|| Whole::of(s))
+}
+
+/// The calls `messages` holds, by id ([`Transcript::replace_history`]).
+fn held_calls(messages: &[Value]) -> HashSet<String> {
+    messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
 }
 
 /// A live call's `delta` onto its row's result: whole while that stays
