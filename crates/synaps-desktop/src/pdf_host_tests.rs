@@ -663,8 +663,8 @@ fn exited_sees_an_unreaped_child_and_leaves_it_unreaped() {
     let pid = child.id();
     wait_for("exit", Duration::from_secs(5), || exited(pid));
     assert!(exited(pid), "still exited: not reaped by the check");
-    assert!(child.wait().unwrap().success());
     assert!(exited_within(pid, Duration::ZERO), "already exited: no wait");
+    assert!(child.wait().unwrap().success());
     let mut live = std::process::Command::new("sleep").arg("5").spawn().unwrap();
     assert!(!exited(live.id()));
     let t = Instant::now();
