@@ -42,7 +42,7 @@ fn press(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &str) {
 fn heard(cx: &mut TestAppContext, view: &Entity<AppView>, e: serde_json::Value, at: &str) {
     view.update(cx, |v, cx| {
         let ev = synaps_client::protocol::decode_event(&json!({"ev": "stream", "event": e})).unwrap();
-        v.model.open_files.event(SID, &ev, at);
+        v.model.open_files.event(SID, &ev, at, None);
         cx.notify();
     });
 }
