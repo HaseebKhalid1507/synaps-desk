@@ -158,8 +158,9 @@ fn its_outcome_is_read_at_its_ends() {
     use crate::transcript::{ToolOutcome, tool_outcome};
     let body = "a line of its output\n".repeat(1000);
     let note = "[Canceled by user before the tool finished; the output above is partial.]";
-    let cases: [(String, bool, Outcome); 8] = [
+    let cases: [(String, bool, Outcome); 9] = [
         (format!("{body}\n{note}"), false, Outcome { of: ToolOutcome::Cancelled, alone: false }),
+        (format!("its output until then\n\n{note}"), false, Outcome { of: ToolOutcome::Cancelled, alone: false }),
         ("Canceled by user".into(), false, Outcome { of: ToolOutcome::Cancelled, alone: true }),
         (format!("Canceled by user before {body}"), false, Outcome::OK),
         (format!("Tool call denied: {body}"), false, Outcome { of: ToolOutcome::Denied, alone: false }),

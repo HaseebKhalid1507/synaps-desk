@@ -681,7 +681,7 @@ fn an_outputs_info_card_says_what_is_known(cx: &mut TestAppContext) {
     settle(cx, w, 8);
     click(cx, w, &view, format!("retained-open {row}"));
     assert!(drawn(cx, w, "file-info".into()), "its caption offers its card");
-    assert!(!drawn(cx, w, "output-card".into()), "closed until asked for");
+    assert!(!drawn(cx, w, "output-card".into()) && !drawn(cx, w, "file-info on".into()), "closed until asked for");
     let card = |cx: &mut TestAppContext| -> OutputCard {
         view.update(cx, |v, _| {
             let t = v.model.tabs.visible().cloned().expect("a tab");
@@ -691,6 +691,7 @@ fn an_outputs_info_card_says_what_is_known(cx: &mut TestAppContext) {
     };
     let (hashed, parted) = (hashed_here(), crate::filetext::parted_here());
     press(cx, w, "file-info", MouseButton::Left, Modifiers::default());
+    assert!(drawn(cx, w, "file-info on".into()), "on, as a mode is");
     for key in ["Source", "Outcome", "Extent", "Received", "Kept"] {
         assert!(drawn(cx, w, format!("output-card {key}")), "{key}");
     }
@@ -707,7 +708,7 @@ fn an_outputs_info_card_says_what_is_known(cx: &mut TestAppContext) {
     assert_eq!((c.facts.as_slice(), c.tip), (&want[..], None), "the model's copy: no tooltip");
     assert_eq!((hashed_here(), crate::filetext::parted_here()), (hashed, parted), "nothing hashed or indexed here for it");
     press(cx, w, "file-info", MouseButton::Left, Modifiers::default());
-    assert!(!drawn(cx, w, "output-card".into()), "closed again");
+    assert!(!drawn(cx, w, "output-card".into()) && !drawn(cx, w, "file-info on".into()), "closed again");
     back(cx, w, &view);
 
     // A call open when the daemon dropped events (its live final never

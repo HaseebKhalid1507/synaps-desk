@@ -1564,7 +1564,7 @@ impl AppView {
                 .flex_none()
                 .px(px(6.))
                 .cursor_pointer()
-                .when(on, |d| d.bg(p.raised))
+                .when(on, |d| d.bg(p.raised).child(div().absolute().size_0().debug_selector(|| "file-info on".into())))
                 .debug_selector(|| "file-info".into())
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
