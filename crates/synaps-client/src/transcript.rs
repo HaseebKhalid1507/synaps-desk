@@ -1963,8 +1963,9 @@ impl Transcript {
     ///    unless a call a turn that ended left is among them (no running
     ///    turn's: rule 4 has it; Shady #197 R197-01). Then it folds, and
     ///    every row the running turn made since the last fold (its prompt,
-    ///    thinking, text and calls) is kept as it was, as rule 4 keeps a
-    ///    call: that history holds none of them (Shady #197 R197-05).
+    ///    thinking, text, calls and notes) is kept as it was, where it was,
+    ///    as rule 4 keeps a call: that history holds none of them (Shady
+    ///    #197 R197-05).
     /// 2. A call it holds with its result is the history's: that result
     ///    replaces what came live.
     /// 3. A call it holds without its result (the daemon sends none; an
@@ -2028,15 +2029,17 @@ impl Transcript {
     /// [`Transcript::replace_history`]'s rule 4: the running turn's live
     /// calls (since the last fold) that `calls` doesn't hold, taken out
     /// whole, in order; with `all` (rule 1's fold of the history folded
-    /// already), every row it made since. And, a response started since
-    /// the last fold (each fold ends one), how many of them came before it.
+    /// already), every row it made since, its notes too (each stays where
+    /// it was; one not delivered yet is the last row still). And, a
+    /// response started since the last fold (each fold ends one), how many
+    /// of them came before it.
     fn take_open_rows(&mut self, calls: &HashSet<String>, all: bool) -> (Vec<Item>, Option<usize>) {
         let (from, turn_from, start) = (self.history_end.min(self.items.len()), self.turn_from, self.response_start);
         let (mut at, mut before) = (from, 0);
         let kept = self
             .items
             .extract_if(from.., |it| {
-                let take = it.id > turn_from && !it.is_note() && it.tool.as_ref().map_or(all, |t| !calls.contains(&t.tool_id));
+                let take = it.id > turn_from && it.tool.as_ref().map_or(all, |t| !calls.contains(&t.tool_id));
                 before += usize::from(take && start.is_some_and(|s| at < s));
                 at += 1;
                 take
@@ -2093,7 +2096,7 @@ impl Transcript {
         // No call's row is at `from` or after (the fold's are all before
         // the events not delivered yet): no index moves.
         for (k, it) in kept.into_iter().enumerate() {
-            let (at, row, kind, t) = (from + k, it.id, it.kind, it.tool.clone());
+            let (at, row, kind, note, t) = (from + k, it.id, it.kind, it.is_note(), it.tool.clone());
             self.items.insert(at, it);
             self.mark(at);
             // Where the open response started. The log, renewed or after a
@@ -2103,9 +2106,11 @@ impl Transcript {
                 self.live_log.response();
             }
             let Some(t) = t else {
+                // A note (a notice, an event's row) is none of the turn's
+                // messages: the log heard none.
                 if kind == ItemKind::User {
                     self.live_log.user(&self.blocks, &self.items[at].text, Some(row));
-                } else {
+                } else if !note {
                     self.live_log.content(&self.blocks);
                 }
                 continue;

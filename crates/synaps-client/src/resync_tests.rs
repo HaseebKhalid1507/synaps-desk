@@ -419,15 +419,16 @@ fn a_call_an_ended_turn_left_is_no_next_turns() {
 
 /// Shady #197 R197-05: a reply of the history folded already that a call
 /// a turn that ended left forces to fold (rule 1's exception) keeps every
-/// row the running turn made since the last fold as it was (its id, rev,
-/// text and stream): the prompt, thinking, text and calls, none of which
-/// that history can hold. Nothing of the turn blinks out until its
-/// checkpoint, and the live log hears it again as a clean run heard it
-/// (a response's start where it was, one nothing came in yet included).
-/// A delta after goes on in the same row; a reset takes the open
-/// response's rows, never the prompt or a round before them. A reply past
-/// that history keeps the turn's calls alone (rule 5: the history's word
-/// on the rest).
+/// row the running turn made since the last fold as it was, where it was
+/// (its id, rev, text and stream): the prompt, thinking, text, calls and
+/// notes, none of which that history can hold. Nothing of the turn blinks
+/// out or moves until its checkpoint, and the live log hears it again as a
+/// clean run heard it: a response's start where it was (one nothing came
+/// in yet included), a new round after an unanswered call, no note. A
+/// delta after goes on in the same row; a reset takes the open response's
+/// rows, never the prompt or a round before them. A reply past that
+/// history keeps the turn's calls alone (rule 5: the history's word on
+/// the rest).
 #[test]
 fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
     fn response(what: &str) -> SessionEvent {
@@ -435,35 +436,43 @@ fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
     }
     fn prompt(t: &mut Transcript, said: Option<&str>) {
         t.apply(&SessionEvent::TurnStarted { turn_baseline: 3, trigger: "user".into(), user_text: said.map(Into::into) });
-        t.apply(&response("response_start"));
     }
     fn one(t: &mut Transcript) {
+        t.apply(&response("response_start"));
         t.apply(&llm(json!({"kind": "llm", "llm": "thinking", "text": "Hmm."})));
         t.apply(&use_("b"));
         t.apply(&delta("b", "out\n"));
         t.apply(&text("On it"));
     }
-    // A round whose checkpoint a lag dropped, and the next response.
-    fn two(t: &mut Transcript) {
+    // A round whose checkpoint a lag dropped (and its call's result, if
+    // `answered` is false), and the next response.
+    fn two(t: &mut Transcript, answered: bool) {
+        t.apply(&response("response_start"));
         t.apply(&text("First."));
         t.apply(&use_("b"));
-        t.apply(&result("b", "ok\n"));
+        if answered {
+            t.apply(&result("b", "ok\n"));
+        } else {
+            t.apply(&delta("b", "out\n"));
+        }
         t.apply(&lagged());
         t.apply(&response("response_start"));
     }
     // The turn's final history: its retried response's text and call `c`.
     let done = [user("go"), called("Done.", &["c"]), results(&[("c", "ok\n")])];
     // The next turn, streaming before the reconciliation's reply lands; its
-    // rows then, and after a reset.
+    // rows then (notes aside), and after a reset.
     type Next = fn(&mut Transcript);
-    let cases: [(&str, Next, &[&str], &[&str]); 4] = [
+    let one_rows: &[&str] = &["User next", "Thinking Hmm.", "call b", "Assistant On it"];
+    let two_rows: &[&str] = &["User next", "Assistant First.", "call b", "Assistant Second"];
+    let cases: [(&str, Next, &[&str], &[&str]); 6] = [
         (
             "a prompt, a response",
             |t| {
                 prompt(t, Some("next"));
                 one(t);
             },
-            &["User next", "Thinking Hmm.", "call b", "Assistant On it"],
+            one_rows,
             &["User next"],
         ),
         (
@@ -472,30 +481,57 @@ fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
                 prompt(t, None);
                 one(t);
             },
-            &["Thinking Hmm.", "call b", "Assistant On it"],
+            &one_rows[1..],
             &[],
+        ),
+        (
+            "a notice before the response",
+            |t| {
+                prompt(t, Some("next"));
+                t.apply(&lagged());
+                one(t);
+            },
+            one_rows,
+            &["User next"],
         ),
         (
             "a second response",
             |t| {
                 prompt(t, Some("next"));
-                two(t);
+                two(t, true);
                 t.apply(&text("Second"));
             },
-            &["User next", "Assistant First.", "call b", "Assistant Second"],
-            &["User next", "Assistant First.", "call b"],
+            two_rows,
+            &two_rows[..3],
         ),
         (
             "a second response, nothing in it yet",
             |t| {
                 prompt(t, Some("next"));
-                two(t);
+                two(t, true);
             },
-            &["User next", "Assistant First.", "call b"],
-            &["User next", "Assistant First.", "call b"],
+            &two_rows[..3],
+            &two_rows[..3],
+        ),
+        (
+            "a second response after an unanswered call",
+            |t| {
+                prompt(t, Some("next"));
+                two(t, false);
+                t.apply(&text("Second"));
+            },
+            two_rows,
+            &two_rows[..3],
         ),
     ];
     let history = ["User go", "Assistant Done.", "call c"];
+    // Every row, the notes too.
+    let every = |t: &Transcript| -> Vec<Row> {
+        t.items()
+            .iter()
+            .map(|i| Row { id: i.id, rev: i.rev, kind: i.kind, text: i.text.clone(), streaming: i.streaming, tool: i.tool.clone() })
+            .collect()
+    };
     for (case, next, turn_rows, reset_rows) in cases {
         // A lag dropped the reset of a response with call `a` and the
         // checkpoint without it: the reply mid-turn kept `a` (rule 4).
@@ -517,12 +553,15 @@ fn a_forced_fold_of_the_same_history_keeps_the_running_turns_rows() {
         next(&mut clean);
 
         assert_eq!(shape(&t), [&history[..], &["call a"][..], turn_rows].concat(), "{case}: before");
-        let mut was = rows(&t);
+        let mut was = every(&t);
         was.retain(|r| r.tool.as_ref().is_none_or(|c| c.tool_id != "a"));
+        let turn_from = t.turn_from;
         replace(&mut t, &done);
         assert!(calls(&t, "a").is_empty(), "{case}: the ended turn's call goes");
         assert_eq!(shape(&t), [&history[..], turn_rows].concat(), "{case}: the running turn's rows stay");
-        assert_eq!(rows(&t), was, "{case}: as they were (ids, revs, text, stream)");
+        assert_eq!(shape_of(&every(&t)), shape_of(&was), "{case}: every row where it was, the notes too");
+        let turns = |rows: Vec<Row>| rows.into_iter().filter(|r| r.id > turn_from).collect::<Vec<_>>();
+        assert_eq!(turns(every(&t)), turns(was), "{case}: the running turn's as they were (ids, revs, text, stream)");
         assert_eq!(t.live_log.events(), clean.live_log.events(), "{case}: the live log hears the turn again");
         // A delta after: the same row, if one streams.
         let last = rows(&t).last().cloned().unwrap();
