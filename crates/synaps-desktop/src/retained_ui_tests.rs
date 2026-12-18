@@ -295,6 +295,12 @@ fn the_hooks_capture_each_result_once(cx: &mut TestAppContext) {
         ],
     );
     assert_eq!(since(churn(cx, &view)), (7, 0, 0), "the live final");
+    // Another attachment's live final (a stale one's) is not this one's.
+    let e = llm(json!({"kind": "llm", "llm": "tool_result", "tool_id": "toolu_stale", "result": "stale line\n".repeat(800)}));
+    let ev = synaps_client::protocol::decode_event(&e).unwrap();
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::session(seq + 1, sid.clone(), 1, ev, std::sync::Arc::new(e))], cx));
+    cx.run_until_parked();
+    assert_eq!(since(churn(cx, &view)), (7, 0, 0), "another attachment's final");
     let form = view.read_with(cx, |v, _| {
         let l = v.model.open_files.lineage(&sid).unwrap();
         v.model.open_files.wire.output(&l, id).map(|o| o.form)
