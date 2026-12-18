@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,9 @@ const MIB: u64 = 1 << 20;
 /// What the parent keeps of the helper's stderr (never shown, never logged
 /// verbatim: it could echo document text).
 pub(crate) const STDERR_KEEP: usize = 4096;
+/// Reads of a pipe per turn (R199-01): the deadline and a cancel are
+/// looked at between turns, however fast the helper writes.
+const DRAIN_READS: usize = 16;
 
 /// The helper's settings (§2), provisional until the native runs (G1).
 #[derive(Clone, Debug)]
@@ -228,11 +231,26 @@ impl Slot {
     }
 }
 
-/// A process whose exit the reaper waits for.
+/// What a look at a process's exit found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    Running,
+    /// Exited and still unreaped: its number, and its group's, are still
+    /// this parent's.
+    Exited,
+    /// Reaped already (ECHILD): its number may be anyone's now.
+    Gone,
+}
+
+/// A process whose exit the reaper waits for. Seeing the exit and reaping
+/// it are separate, so the group is killed while the leader still pins its
+/// number (R199-03).
 pub(crate) trait Exit: Send {
-    /// Non-blocking: the exit, once observed.
-    fn try_exit(&mut self) -> Option<String>;
+    /// Non-blocking, and never reaps.
+    fn look(&mut self) -> Look;
     fn kill_group(&self);
+    /// Reaps it: its exit, described.
+    fn reap(&mut self) -> String;
 }
 
 struct ChildExit {
@@ -241,17 +259,20 @@ struct ChildExit {
 }
 
 impl Exit for ChildExit {
-    fn try_exit(&mut self) -> Option<String> {
-        match self.child.try_wait() {
-            Ok(Some(s)) => Some(describe(s)),
-            Ok(None) => None,
-            // ECHILD: already reaped; nothing is left to wait for.
-            Err(_) => Some("gone".into()),
-        }
+    fn look(&mut self) -> Look {
+        look(self.child.id())
     }
 
     fn kill_group(&self) {
         kill_group(self.pgid);
+    }
+
+    fn reap(&mut self) -> String {
+        match self.child.try_wait() {
+            Ok(Some(s)) => describe(s),
+            Ok(None) => "unknown".into(),
+            Err(e) => format!("gone ({e})"),
+        }
     }
 }
 
@@ -346,9 +367,18 @@ impl Reaper {
                     i += 1;
                     continue;
                 }
-                if let Some(how) = d.exit.try_exit() {
-                    // Forked leftovers die with the group, once more.
-                    d.exit.kill_group();
+                let seen = d.exit.look();
+                if seen != Look::Running {
+                    let how = if seen == Look::Exited {
+                        // Forked leftovers die with the group, once more,
+                        // while the unreaped leader still pins its number.
+                        d.exit.kill_group();
+                        d.exit.reap()
+                    } else {
+                        // Reaped elsewhere: its number is no longer ours to
+                        // signal.
+                        "gone".into()
+                    };
                     let Dying { id, slot, charges, .. } = st.dying.swap_remove(i);
                     // The charges go back before the slot reads Free:
                     // whoever sees it free sees the budget released.
@@ -385,6 +415,9 @@ pub(crate) struct Wake {
     w: RawFd,
     cancel: AtomicBool,
     closing: AtomicBool,
+    /// The queue's boundary (R199-02): work sent in an earlier epoch fails
+    /// with the failure that ended it, unrun.
+    boundary: Mutex<(u64, Option<PdfError>)>,
 }
 
 impl Wake {
@@ -394,7 +427,13 @@ impl Wake {
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Arc::new(Wake { r: fds[0], w: fds[1], cancel: AtomicBool::new(false), closing: AtomicBool::new(false) }))
+        Ok(Arc::new(Wake {
+            r: fds[0],
+            w: fds[1],
+            cancel: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            boundary: Mutex::new((0, None)),
+        }))
     }
 
     /// Ends the operation in flight (and its helper).
@@ -410,16 +449,39 @@ impl Wake {
         self.cancel();
     }
 
+    /// The epoch work sent now belongs to.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.boundary.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// A failure: everything sent before now fails with `why`.
+    pub(crate) fn fail_queued(&self, why: PdfError) {
+        let mut b = self.boundary.lock().unwrap_or_else(|e| e.into_inner());
+        b.0 += 1;
+        b.1 = Some(why);
+    }
+
+    /// The failure work sent in `epoch` fails with, if a boundary came since.
+    pub(crate) fn stale(&self, epoch: u64) -> Option<PdfError> {
+        let b = self.boundary.lock().unwrap_or_else(|e| e.into_inner());
+        if epoch < b.0 { b.1.clone() } else { None }
+    }
+
     /// Forgets a cancel aimed at no operation.
     pub(crate) fn clear(&self) {
         self.cancel.store(false, Ordering::SeqCst);
         self.drain();
     }
 
+    /// At most [`DRAIN_READS`] reads: bounded work, whatever is written.
     fn drain(&self) {
         let mut b = [0u8; 64];
-        // SAFETY: reads into a stack buffer from our own non-blocking pipe.
-        while unsafe { libc::read(self.r, b.as_mut_ptr().cast(), b.len()) } > 0 {}
+        for _ in 0..DRAIN_READS {
+            // SAFETY: reads into a stack buffer from our own non-blocking pipe.
+            if unsafe { libc::read(self.r, b.as_mut_ptr().cast(), b.len()) } <= 0 {
+                return;
+            }
+        }
     }
 
     pub(crate) fn closing(&self) -> bool {
@@ -512,8 +574,8 @@ pub(crate) fn accept_hello(h: &HelloReply, a: &Accept) -> Result<(), String> {
     if h.engine != proto::ENGINE_HAYRO {
         return Err(format!("engine {}", h.engine));
     }
-    if h.build != proto::BUILD {
-        return Err("build".into());
+    if h.compat != proto::COMPAT {
+        return Err("compat".into());
     }
     if h.caps & !proto::CAPS_KNOWN != 0 {
         return Err(format!("unknown caps {:#x}", h.caps & !proto::CAPS_KNOWN));
@@ -582,12 +644,21 @@ const NOFILE: u64 = 16;
 /// Whether `pid`, a child of this process, has exited; it stays unreaped
 /// (`WNOWAIT`): the reaper owns that.
 pub(crate) fn exited(pid: u32) -> bool {
+    look(pid) == Look::Exited
+}
+
+/// `pid`'s exit, seen without reaping it. ECHILD only is Gone; any other
+/// error is looked at again later.
+fn look(pid: u32) -> Look {
     // SAFETY: an all-zero siginfo_t is valid; waitid writes it.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: waitid on our own child, without reaping it.
     let r = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+    if r != 0 {
+        return if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) { Look::Gone } else { Look::Running };
+    }
     // SAFETY: si_pid is set when waitid found a child that changed state.
-    r == 0 && unsafe { info.si_pid() } != 0
+    if unsafe { info.si_pid() } != 0 { Look::Exited } else { Look::Running }
 }
 
 /// How long a helper that failed verification gets to show it was exiting.
@@ -789,6 +860,14 @@ impl Helper {
             seg += 1;
         }
         let mut dec = Decoder::new(expect);
+        // Looked at every turn, every write and read, and before a reply is
+        // accepted (R199-01).
+        let stop = |writing: bool| {
+            if wake.cancelled() {
+                return Some(Failure::Cancelled);
+            }
+            (Instant::now() >= deadline).then_some(Failure::Deadline(if writing { Phase::Write } else { Phase::Read }))
+        };
         loop {
             let writing = seg < out.len();
             let now = Instant::now();
@@ -823,6 +902,9 @@ impl Helper {
             }
             if writing && fds[3].revents != 0 {
                 while seg < out.len() {
+                    if let Some(f) = stop(true) {
+                        return Err(f);
+                    }
                     let part = &out[seg][off..];
                     // SAFETY: writing an initialised slice to our pipe.
                     let n = unsafe { libc::write(self.stdin.as_raw_fd(), part.as_ptr().cast(), part.len()) };
@@ -843,6 +925,9 @@ impl Helper {
             }
             if fds[2].revents != 0 {
                 loop {
+                    if let Some(f) = stop(seg < out.len()) {
+                        return Err(f);
+                    }
                     let buf = dec.want();
                     // SAFETY: reading into the decoder's buffer, its length.
                     let n = unsafe { libc::read(self.stdout.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -860,6 +945,9 @@ impl Helper {
                     if let Some(reply) = dec.filled(n as usize)? {
                         if seg < out.len() {
                             return Err(Failure::Violation("a reply before the request was written".into()));
+                        }
+                        if let Some(f) = stop(false) {
+                            return Err(f);
                         }
                         self.check_quiet()?;
                         return Ok(reply);
@@ -883,12 +971,14 @@ impl Helper {
         Ok(())
     }
 
-    /// Keeps the first [`STDERR_KEEP`] bytes, counts the rest, never blocks.
+    /// Keeps the first [`STDERR_KEEP`] bytes, counts the rest, never blocks,
+    /// and reads at most [`DRAIN_READS`] times: what is left waits for the
+    /// next turn, after the deadline and a cancel are looked at.
     fn drain_stderr(&mut self) {
         let Some(e) = &self.stderr else { return };
         let fd = e.as_raw_fd();
         let mut b = [0u8; 8192];
-        loop {
+        for _ in 0..DRAIN_READS {
             // SAFETY: reading into a stack buffer.
             let n = unsafe { libc::read(fd, b.as_mut_ptr().cast(), b.len()) };
             if n == 0 {
@@ -934,8 +1024,11 @@ impl Helper {
         // SAFETY: five bytes to our pipe (it has room: one request in flight).
         let wrote = unsafe { libc::write(self.stdin.as_raw_fd(), q.as_ptr().cast(), q.len()) } == q.len() as isize;
         loop {
-            if wrote && let Ok(Some(_)) = self.child.try_wait() {
+            if wrote && exited(self.pid) {
+                // The group first, while the unreaped leader pins its
+                // number (R199-03); then reap.
                 kill_group(self.pid as i32);
+                let _ = self.child.try_wait();
                 drop(self.charge);
                 slot.set(SlotPhase::Free);
                 return Ok(());
@@ -1006,7 +1099,6 @@ pub(crate) struct Supervisor {
     helpers: Arc<Budget>,
     rasters: Arc<Budget>,
     helper: Option<Helper>,
-    next_id: u64,
     docs: HashMap<(u32, u32), DocInfo>,
     failed: HashMap<FailKey, PdfError>,
     failures: VecDeque<Instant>,
@@ -1027,7 +1119,6 @@ impl Supervisor {
             helpers,
             rasters,
             helper: None,
-            next_id: 0,
             docs: HashMap::new(),
             failed: HashMap::new(),
             failures: VecDeque::new(),
@@ -1190,9 +1281,10 @@ impl Supervisor {
             }
         }
         let charge = self.helpers.take(self.cfg.charge_bytes()).ok_or(PdfError::NoBudget)?;
-        self.next_id += 1;
+        // Unique across windows: the reaper's exits are app-wide (N199-01).
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         self.spawns += 1;
-        let id = (u64::from(std::process::id()) << 32) | self.next_id;
+        let id = (u64::from(std::process::id()) << 32) | ((NEXT.fetch_add(1, Ordering::Relaxed) + 1) & 0xffff_ffff);
         match Helper::start(&self.cfg, id, &self.wake, &self.reaper, &self.slot, charge) {
             Ok(h) => {
                 self.helper = Some(h);
@@ -1355,14 +1447,14 @@ impl Supervisor {
 /// the window (the helper's `PDEATHSIG` follows the thread that spawned
 /// it). The UI never waits on it: replies come back on channels.
 pub(crate) struct Service {
-    tx: Option<mpsc::Sender<Job>>,
+    tx: Option<mpsc::Sender<(u64, Job)>>,
     wake: Arc<Wake>,
 }
 
 impl Service {
     pub(crate) fn start(cfg: Config, idle: Duration, reaper: Arc<Reaper>, helpers: Arc<Budget>, rasters: Arc<Budget>) -> io::Result<Self> {
         let wake = Wake::new()?;
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<(u64, Job)>();
         let w = wake.clone();
         std::thread::Builder::new().name("pdf-supervisor".into()).spawn(move || {
             let mut sup = Supervisor::new(cfg, w, reaper, helpers, rasters);
@@ -1372,15 +1464,32 @@ impl Service {
                         sup.shutdown();
                         return;
                     }
-                    Ok(job) => {
+                    Ok((epoch, job)) => {
                         // A cancel aimed at no operation is dropped.
                         sup.wake.clear();
+                        // Work sent before a failure fails with it, unrun:
+                        // no wait for the reaper, no replacement helper.
+                        let stale = sup.wake.stale(epoch);
                         match job {
                             Job::Open(d, reply) => {
-                                let _ = reply.send(sup.open(&d));
+                                let r = match stale {
+                                    Some(e) => Err(e),
+                                    None => {
+                                        let r = sup.open(&d);
+                                        bounded(&sup.wake, r)
+                                    }
+                                };
+                                let _ = reply.send(r);
                             }
                             Job::Render { doc, page, scale, box_w, box_h, reply } => {
-                                let _ = reply.send(sup.render(&doc, page, scale, box_w, box_h));
+                                let r = match stale {
+                                    Some(e) => Err(e),
+                                    None => {
+                                        let r = sup.render(&doc, page, scale, box_w, box_h);
+                                        bounded(&sup.wake, r)
+                                    }
+                                };
+                                let _ = reply.send(r);
                             }
                             Job::Close(doc, gen_) => sup.close(doc, gen_),
                             Job::Retry(doc, gen_) => sup.retry(doc, gen_),
@@ -1404,7 +1513,7 @@ impl Service {
 
     pub(crate) fn send(&self, job: Job) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(job);
+            let _ = tx.send((self.wake.epoch(), job));
         }
     }
 
@@ -1412,8 +1521,20 @@ impl Service {
     /// is the viewer (P3b); here, the tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cancel(&self) {
+        self.wake.fail_queued(PdfError::Helper { failure: Failure::Cancelled, allocator: false });
         self.wake.cancel();
     }
+}
+
+/// A helper failure is a boundary for the work queued behind it (a cancel
+/// set its own when it was asked for).
+fn bounded<T>(wake: &Wake, r: Result<T, PdfError>) -> Result<T, PdfError> {
+    if let Err(e @ PdfError::Helper { failure, .. }) = &r
+        && *failure != Failure::Cancelled
+    {
+        wake.fail_queued(e.clone());
+    }
+    r
 }
 
 impl Drop for Service {

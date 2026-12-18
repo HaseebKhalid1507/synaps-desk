@@ -41,7 +41,7 @@ fn violation(expect: Expect, bytes: &[u8]) -> String {
 }
 
 fn hello() -> HelloReply {
-    HelloReply { version: 1, engine: 1, landlock_abi: 0, caps: CAP_SECCOMP, fonts: 0, reserved: [0; 3], build: BUILD, filter: 9 }
+    HelloReply { version: 1, engine: 1, landlock_abi: 0, caps: CAP_SECCOMP, fonts: 0, reserved: [0; 3], compat: COMPAT, filter: 9 }
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn the_hash_and_the_build_are_fixed() {
     assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
     assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
-    assert_eq!(BUILD, fnv1a64(concat!("synaps-desktop ", env!("CARGO_PKG_VERSION"), "; hayro 0.10.0; pdf protocol 1").as_bytes()));
+    assert_eq!(COMPAT, fnv1a64(concat!("synaps-desktop ", env!("CARGO_PKG_VERSION"), "; hayro 0.10.0; pdf protocol 1").as_bytes()));
 }
 
 #[test]

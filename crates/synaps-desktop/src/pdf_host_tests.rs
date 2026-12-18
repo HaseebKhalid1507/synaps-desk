@@ -50,7 +50,7 @@ fn hello_ok() -> HelloReply {
         caps: proto::CAP_SECCOMP | proto::CAP_NPROC | proto::CAP_NO_NEW_PRIVS,
         fonts: 0,
         reserved: [0; 3],
-        build: proto::BUILD,
+        compat: proto::COMPAT,
         filter: 77,
     }
 }
@@ -66,7 +66,7 @@ fn hello_is_accepted_only_by_the_whole_matrix() {
     };
     assert_eq!(row(&|h| h.version = 2, &a), Err("version 2".into()));
     assert_eq!(row(&|h| h.engine = 0, &a), Err("engine 0".into()));
-    assert_eq!(row(&|h| h.build ^= 1, &a), Err("build".into()));
+    assert_eq!(row(&|h| h.compat ^= 1, &a), Err("compat".into()));
     assert_eq!(row(&|h| h.caps |= 1 << 6, &a), Err("unknown caps 0x40".into()));
     assert_eq!(row(&|h| h.caps |= 1 << 31, &a), Err("unknown caps 0x80000000".into()));
     assert_eq!(row(&|h| h.caps &= !proto::CAP_NPROC, &a), Err("missing caps 0x20".into()));
@@ -163,11 +163,14 @@ struct Withheld {
 }
 
 impl Exit for Withheld {
-    fn try_exit(&mut self) -> Option<String> {
-        self.exit.load(Ordering::SeqCst).then(|| "exit 0".into())
+    fn look(&mut self) -> Look {
+        if self.exit.load(Ordering::SeqCst) { Look::Exited } else { Look::Running }
     }
     fn kill_group(&self) {
         self.kills.fetch_add(1, Ordering::SeqCst);
+    }
+    fn reap(&mut self) -> String {
+        "exit 0".into()
     }
 }
 
@@ -181,10 +184,13 @@ fn withheld() -> (Box<Withheld>, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicU
 struct SlowToDrop;
 
 impl Exit for SlowToDrop {
-    fn try_exit(&mut self) -> Option<String> {
-        Some("exit 0".into())
+    fn look(&mut self) -> Look {
+        Look::Exited
     }
     fn kill_group(&self) {}
+    fn reap(&mut self) -> String {
+        "exit 0".into()
+    }
 }
 
 impl Drop for SlowToDrop {
@@ -432,7 +438,7 @@ fn a_hello_wrong_in_any_row_disables_the_renderer() {
     for (case, mandatory, why) in [
         ("fake:h_version", 0, "version 2"),
         ("fake:h_engine", 0, "engine 2"),
-        ("fake:h_build", 0, "build"),
+        ("fake:h_build", 0, "compat"),
         ("fake:h_unknown_cap", 0, "unknown caps"),
         ("fake:h_landlock_abi", 0, "Landlock ABI 3"),
         ("fake:h_landlock_cap", 0, "Landlock ABI 0"),
@@ -782,8 +788,8 @@ fn a_child_s_exit_is_described_and_its_group_killed() {
     fn seen(mut e: ChildExit) -> String {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(how) = e.try_exit() {
-                return how;
+            if e.look() == Look::Exited {
+                return e.reap();
             }
             assert!(Instant::now() < until, "no exit");
             std::thread::sleep(Duration::from_millis(5));
@@ -913,7 +919,7 @@ fn a_slot_that_never_frees_is_given_up_on() {
     assert!(took >= Duration::from_millis(1100), "{took:?}");
 }
 
-/// A helper's id is this process's pid and the window's count of spawns.
+/// A helper's id is this process's pid and the app's count of spawns.
 #[test]
 fn helpers_are_numbered_per_process() {
     let mut s = sup("fake:ok");
@@ -923,7 +929,8 @@ fn helpers_are_numbered_per_process() {
     s.retire();
     s.open(&doc(1, vec![1])).unwrap();
     let b = s.helper().unwrap().id();
-    assert_eq!([a >> 32, a & 0xffff_ffff, b >> 32, b & 0xffff_ffff], [pid, 1, pid, 2]);
+    assert_eq!([a >> 32, b >> 32], [pid, pid]);
+    assert!(b & 0xffff_ffff > a & 0xffff_ffff && a & 0xffff_ffff > 0, "{a:#x} then {b:#x}");
     s.shutdown();
 }
 
@@ -1091,12 +1098,16 @@ fn queued_work_fails_with_the_failure_before_it() {
 fn the_group_is_killed_before_its_leader_is_reaped() {
     struct Recorded(Arc<Mutex<Vec<&'static str>>>);
     impl Exit for Recorded {
-        fn try_exit(&mut self) -> Option<String> {
-            self.0.lock().unwrap().push("reaped");
-            Some("exit 0".into())
+        fn look(&mut self) -> Look {
+            self.0.lock().unwrap().push("seen");
+            Look::Exited
         }
         fn kill_group(&self) {
             self.0.lock().unwrap().push("killed");
+        }
+        fn reap(&mut self) -> String {
+            self.0.lock().unwrap().push("reaped");
+            "exit 0".into()
         }
     }
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -1107,6 +1118,34 @@ fn the_group_is_killed_before_its_leader_is_reaped() {
     let log = log.lock().unwrap().clone();
     let at = |what| log.iter().position(|&e| e == what);
     assert!(at("killed").is_some() && at("killed") < at("reaped"), "{log:?}");
+    assert_eq!(log, ["seen", "killed", "reaped"]);
+
+    // Reaped elsewhere (ECHILD): its number is not signalled.
+    struct Gone(Arc<Mutex<Vec<&'static str>>>);
+    impl Exit for Gone {
+        fn look(&mut self) -> Look {
+            Look::Gone
+        }
+        fn kill_group(&self) {
+            self.0.lock().unwrap().push("killed");
+        }
+        fn reap(&mut self) -> String {
+            self.0.lock().unwrap().push("reaped");
+            String::new()
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let slot = Slot::new();
+    reaper.adopt(2, Box::new(Gone(log.clone())), slot.clone(), Vec::new());
+    wait_for("freed", Duration::from_secs(2), || slot.phase() == SlotPhase::Free);
+    assert!(log.lock().unwrap().is_empty(), "neither signalled nor reaped");
+    assert_eq!(reaper.exit_of(2).as_deref(), Some("gone"));
+
+    // The real thing: a leader seen exited stays unreaped until reaped.
+    let mut e = ChildExit { pgid: 0, child: std::process::Command::new("true").spawn().unwrap() };
+    wait_for("exited", Duration::from_secs(3), || e.look() == Look::Exited);
+    assert_eq!(e.look(), Look::Exited, "looking doesn't reap");
+    assert_eq!(e.reap(), "exit 0");
 }
 
 /// N199-01: helper ids are unique across windows, for the app-wide exits.

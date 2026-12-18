@@ -140,7 +140,7 @@ fn serve_inner(r: &mut impl Read, w: &mut impl Write) -> Result<(), i32> {
         caps,
         fonts: mapped_mask,
         reserved: [0; 3],
-        build: proto::BUILD,
+        compat: proto::COMPAT,
         filter,
     };
     send(w, &[&proto::hello_reply(&reply)])?;

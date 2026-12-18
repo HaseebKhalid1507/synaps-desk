@@ -10,11 +10,11 @@
 pub(crate) const VERSION: u16 = 1;
 /// The one engine (D2): hayro.
 pub(crate) const ENGINE_HAYRO: u8 = 1;
-/// What a helper reports as its build: the desk's version, the engine and
-/// the protocol. The helper is the same binary as the parent (on Linux
-/// `/proc/self/exe`, the running inode), so a mismatch means a different
-/// build answered.
-pub(crate) const BUILD: u64 = fnv1a64(concat!("synaps-desktop ", env!("CARGO_PKG_VERSION"), "; hayro 0.10.0; pdf protocol 1").as_bytes());
+/// The compatibility signature a helper reports (N199-02): the desk's
+/// version, the engine's and the protocol's. Not a build identity: two
+/// builds of one version share it. What pins the build on Linux is the
+/// launch itself (`/proc/self/exe`, the running inode).
+pub(crate) const COMPAT: u64 = fnv1a64(concat!("synaps-desktop ", env!("CARGO_PKG_VERSION"), "; hayro 0.10.0; pdf protocol 1").as_bytes());
 
 pub(crate) const HEADER: usize = 5;
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -355,7 +355,7 @@ pub(crate) struct HelloReply {
     pub caps: u32,
     pub fonts: u8,
     pub reserved: [u8; 3],
-    pub build: u64,
+    pub compat: u64,
     pub filter: u64,
 }
 
@@ -367,7 +367,7 @@ pub(crate) fn hello_reply(h: &HelloReply) -> Vec<u8> {
     p.extend_from_slice(&h.caps.to_le_bytes());
     p.push(h.fonts);
     p.extend_from_slice(&h.reserved);
-    p.extend_from_slice(&h.build.to_le_bytes());
+    p.extend_from_slice(&h.compat.to_le_bytes());
     p.extend_from_slice(&h.filter.to_le_bytes());
     frame(K_HELLO_R, &p)
 }
@@ -380,7 +380,7 @@ fn parse_hello_reply(p: &[u8]) -> HelloReply {
         caps: u32_at(p, 4),
         fonts: p[8],
         reserved: [p[9], p[10], p[11]],
-        build: u64_at(p, 12),
+        compat: u64_at(p, 12),
         filter: u64_at(p, 20),
     }
 }

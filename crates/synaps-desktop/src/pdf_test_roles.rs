@@ -200,11 +200,12 @@ fn fake(case: &str) -> i32 {
         sleep();
     }
     let pid = std::process::id();
-    let mut h = HelloReply { version: 1, engine: 1, landlock_abi: 0, caps: 0, fonts: 0, reserved: [0; 3], build: proto::BUILD, filter: 0 };
+    let mut h =
+        HelloReply { version: 1, engine: 1, landlock_abi: 0, caps: 0, fonts: 0, reserved: [0; 3], compat: proto::COMPAT, filter: 0 };
     match case {
         "h_version" => h.version = 2,
         "h_engine" => h.engine = 2,
-        "h_build" => h.build ^= 1,
+        "h_build" => h.compat ^= 1,
         "h_unknown_cap" => h.caps = 1 << 6,
         "h_landlock_abi" => h.landlock_abi = 3,
         "h_landlock_cap" => h.caps = proto::CAP_LANDLOCK_FS,
