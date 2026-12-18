@@ -865,16 +865,19 @@ async fn fold<R>(
 /// digest agrees with it: the transcript keeps the abandoned call (a turn
 /// runs), and no digest would ask again. The client asks for the history
 /// again once the turn ends (`Idle`, `Aborted`); that reply takes the call.
+/// A turn the attach came in the middle of (its snapshot's `streaming`) is
+/// one too.
 #[tokio::test]
 async fn a_resync_before_a_turns_end_is_asked_again_after_it() {
     use synaps_client::transcript::Transcript;
-    for end in [json!({"ev": "idle"}), json!({"ev": "aborted"})] {
-        let mut fake = Fake::start(&format!("reconcile-{}", end["ev"].as_str().unwrap())).await;
+    for (end, mid) in [(json!({"ev": "idle"}), false), (json!({"ev": "aborted"}), false), (json!({"ev": "idle"}), true)] {
+        let mut fake = Fake::start(&format!("reconcile-{}-{mid}", end["ev"].as_str().unwrap())).await;
         let (client, events) = fake.client();
         client.attach(SID, AttachMode::Mirror).unwrap();
         let mut conn = fake.next_attach().await;
         let mut frame = attached_frame(2);
         frame["replay"] = json!([]);
+        frame["streaming"] = json!(mid);
         conn.send(frame.clone()).await;
         let mut attached = wait(&events, "attached", |e| match e {
             Event::Attached { attached, .. } => Some(attached.clone()),
@@ -889,7 +892,9 @@ async fn a_resync_before_a_turns_end_is_asked_again_after_it() {
         let mut done = checkpoint.clone();
         done.push(json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]}));
         let llm = |v: Value| json!({"ev": "stream", "event": v});
-        conn.event(20, json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": "again"})).await;
+        if !mid {
+            conn.event(20, json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": "again"})).await;
+        }
         conn.event(21, llm(json!({"kind": "session", "session": "message_history", "messages": checkpoint}))).await;
         conn.event(22, llm(json!({"kind": "llm", "llm": "response_start"}))).await;
         conn.event(23, llm(json!({"kind": "llm", "llm": "tool_use_start", "tool_name": "bash", "tool_id": "a"}))).await;
@@ -901,35 +906,42 @@ async fn a_resync_before_a_turns_end_is_asked_again_after_it() {
         conn.event(31, json!({"ev": "conversation", "digest": {"messages_len": done.len(), "messages_hash": messages_hash(&done)}})).await;
         conn.event(32, end.clone()).await;
         let again = conn.recv_cmd().await;
-        assert_eq!((&again["query"]["query"], &again["id"]), (&json!("messages"), &q["id"]), "{end}: asked again");
+        assert_eq!((&again["query"]["query"], &again["id"]), (&json!("messages"), &q["id"]), "{end}, mid {mid}: asked again");
         conn.event(33, json!({"ev": "query_result", "id": again["id"], "value": done})).await;
         let a = |t: &Transcript| t.items().iter().filter(|i| i.tool.as_ref().is_some_and(|c| c.tool_id == "a")).count();
         let seen = fold(&events, &mut t, 3, a).await;
-        assert_eq!(seen, [("replace", 1), ("end", 1), ("replace", 0)], "{end}: kept while its turn ran, taken after");
-        assert!(t.history_settled(), "{end}");
+        assert_eq!(seen, [("replace", 1), ("end", 1), ("replace", 0)], "{end}, mid {mid}: kept while its turn ran, taken after");
+        assert!(t.history_settled(), "{end}, mid {mid}");
         let said: Vec<&str> = t.items().iter().filter(|i| !i.is_note()).map(|i| i.text.as_str()).collect();
-        assert_eq!(said.last(), Some(&"Done."), "{end}");
+        assert_eq!(said.last(), Some(&"Done."), "{end}, mid {mid}");
         client.shutdown().unwrap();
     }
 }
 
 /// R197-01: the client asks again only after a reply that landed while a
 /// turn ran. One that lands after the turn's end, or one still in flight
-/// at it (it lands after: one ordered stream), is that end's word already:
+/// at it (it lands after: one ordered stream), is that end's word already,
+/// and one before any turn (the snapshot's says none runs) is no turn's:
 /// nothing more is asked, then or at the next turn's end (the next command
 /// on the wire is the next one sent).
 #[tokio::test]
 async fn a_resync_past_a_turns_end_is_not_asked_again() {
-    for in_flight in [false, true] {
-        let mut fake = Fake::start(if in_flight { "reconciled-in-flight" } else { "reconciled-after" }).await;
+    for case in ["after", "in flight", "before any turn"] {
+        let mut fake = Fake::start(&format!("reconciled-{}", case.replace(' ', "-"))).await;
         let (client, events) = fake.client();
         client.attach(SID, AttachMode::Mirror).unwrap();
         let mut conn = attached(&mut fake, &events, 2).await;
         let held = attached_frame(2)["conversation"]["api_messages"].clone();
         let lag = json!({"ev": "system_notice", "text": "event stream lagged; 9 dropped"});
         let turn = json!({"ev": "turn_started", "turn_baseline": 4, "trigger": "user", "user_text": null});
-        conn.event(20, turn.clone()).await;
-        if in_flight {
+        if case == "before any turn" {
+            conn.event(u64::MAX, lag.clone()).await;
+            let q = conn.recv_cmd().await;
+            conn.event(21, json!({"ev": "query_result", "id": q["id"], "value": held})).await;
+        } else {
+            conn.event(20, turn.clone()).await;
+        }
+        if case == "in flight" {
             // A reply while the turn runs; another asked for, in flight at its end.
             conn.event(u64::MAX, lag.clone()).await;
             let q = conn.recv_cmd().await;
@@ -938,7 +950,7 @@ async fn a_resync_past_a_turns_end_is_not_asked_again() {
             assert_eq!(conn.recv_cmd().await["query"]["query"], "messages");
             conn.event(22, json!({"ev": "idle"})).await;
             conn.event(23, json!({"ev": "query_result", "id": q["id"], "value": held})).await;
-        } else {
+        } else if case == "after" {
             conn.event(21, json!({"ev": "idle"})).await;
             conn.event(u64::MAX, lag.clone()).await;
             let q = conn.recv_cmd().await;
@@ -949,7 +961,7 @@ async fn a_resync_past_a_turns_end_is_not_asked_again() {
         conn.event(31, json!({"ev": "idle"})).await;
         wait(&events, "the next turn's end", |e| matches!(e, Event::Session { seq: 31, .. }).then_some(())).await;
         client.submit("next").unwrap();
-        assert_eq!(conn.recv_cmd().await["text"], "next", "in flight {in_flight}: nothing more asked");
+        assert_eq!(conn.recv_cmd().await["text"], "next", "{case}: nothing more asked");
         client.shutdown().unwrap();
     }
 }
