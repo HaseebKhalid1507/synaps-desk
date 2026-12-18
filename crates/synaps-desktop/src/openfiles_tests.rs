@@ -1452,3 +1452,33 @@ fn a_running_document_counts_toward_the_queues_max() {
     assert_eq!(o.wire.run_doc_jobs(), DOC_JOBS_MAX);
     assert_eq!((o.wire.work.held(), o.wire.store.waiting(), o.wire.doc_jobs.queued(), o.wire.doc_jobs.running()), (0, 0, 0, 0));
 }
+
+/// R203-03: an output the ledger lets go of outside a capture (here for a
+/// payload admitted straight through it, as a projection's is) leaves its
+/// entry and receipt by the window's next frame.
+#[test]
+fn a_frame_reconciles_an_output_the_ledger_let_go() {
+    use synaps_client::retained::receipts::{Form, State};
+    use synaps_client::transcript::capture::Provenance;
+    let mut o = OpenFiles::default();
+    let id = "toolu_1";
+    let h = [
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "bash", "input": {"command": "x"}}], "_synaps_at": at(1)}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "line\n".repeat(2000)}], "_synaps_at": at(1)}),
+    ];
+    o.attached(&mut attached("s", "c1", &h, &[]));
+    let lid = o.lineage("s").expect("folded").retained_id();
+    let source = o.wire.outputs[&lid][id].source;
+    // All of the window's room, in payloads its cap allows.
+    for _ in 0..crate::wirefiles::FILE_SOURCE_BYTES / crate::wirefiles::FILE_PAYLOAD_MAX {
+        let _ = o.wire.store.admit(crate::wirefiles::FILE_PAYLOAD_MAX, Provenance::Projection);
+    }
+    o.wire.store.settle();
+    assert!(!o.wire.store.contains(source), "evicted for the payload");
+    assert!(o.wire.outputs[&lid].contains_key(id), "not yet reconciled");
+    o.frame(&[], &HashSet::new());
+    assert!(o.wire.outputs.get(&lid).is_none_or(|e| !e.contains_key(id)));
+    assert_eq!(o.wire.churn.evicted, 1);
+    let ix = o.wire.retained.index(lid).expect("its index");
+    assert_eq!(ix.receipt(id).map(|r| r.state(Form::History)), Some(State::Evicted));
+}
