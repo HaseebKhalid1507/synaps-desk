@@ -5,7 +5,9 @@
 //! never a first fold's candidate costs no copy of its payload. Only an
 //! admitted prefix is copied, once; what that and the framing's tail
 //! assemble first when they span parts is scratch, said by each call and
-//! never more than what it reads.
+//! never more than what it reads, and said before either
+//! ([`ResultText::scratch`]), so it's reserved before it's allocated
+//! (R203-05).
 
 use std::sync::Arc;
 
@@ -180,6 +182,21 @@ impl<'a> ResultText<'a> {
         }
     }
 
+    /// The most scratch [`ResultText::prefix`] of `kept` and
+    /// [`ResultText::framing`] take, read before either (nothing is
+    /// assembled): each's is gone when it returns, so the larger, never
+    /// both at once. None when one piece holds each.
+    pub fn scratch(&self, kept: usize) -> usize {
+        let across = |start: usize, end: usize| if self.within(start, end).is_some() { 0 } else { end - start };
+        across(0, kept).max(across(self.tail_from(), self.len))
+    }
+
+    /// Where its framing's tail starts: the first char boundary of its
+    /// last [`FRAMING_SCAN_MAX`] bytes.
+    fn tail_from(&self) -> usize {
+        self.ceil_char_boundary(self.len.saturating_sub(FRAMING_SCAN_MAX))
+    }
+
     /// Its first `kept` bytes (a char boundary: its desk cut), copied once
     /// into what's retained, and the scratch that took: none when one piece
     /// holds them, else `kept` bytes assembled first.
@@ -194,7 +211,7 @@ impl<'a> ResultText<'a> {
     /// bytes ([`framing::parse`], joined), and the scratch that took: none
     /// when one piece holds them, else those bytes assembled.
     pub fn framing(&self, lane: Lane) -> (Framing, usize) {
-        let from = self.ceil_char_boundary(self.len.saturating_sub(FRAMING_SCAN_MAX));
+        let from = self.tail_from();
         match self.within(from, self.len) {
             Some(tail) => (framing::parse_at(tail, from, lane), 0),
             None => {

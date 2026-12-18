@@ -23,7 +23,8 @@ fn parts(text: &str, cut: impl Fn(usize) -> bool) -> Value {
 }
 
 /// Every reading of `content` (parts) agrees with `joined`'s, and its
-/// scratch is no more than what it reads.
+/// scratch is no more than what it reads: the larger of the prefix's and
+/// the tail's, said before either is read (R203-05).
 fn agrees(content: &Value, joined: &str) {
     let t = ResultText::of(content).expect("text");
     assert_eq!(t.len(), joined.len());
@@ -31,13 +32,15 @@ fn agrees(content: &Value, joined: &str) {
     assert_eq!(t.fingerprint(), fingerprint(joined), "fingerprint");
     let kept = t.desk_cut();
     assert_eq!(kept, desk_cut(joined), "desk cut");
-    let (copy, scratch) = t.prefix(kept);
+    let said = t.scratch(kept);
+    let (copy, prefix) = t.prefix(kept);
     assert_eq!(&*copy, &joined[..kept]);
-    assert!(scratch == 0 || scratch == kept);
+    assert!(prefix == 0 || prefix == kept);
     for lane in [Lane::Live, Lane::History, Lane::Journal] {
-        let (f, scratch) = t.framing(lane);
+        let (f, tail) = t.framing(lane);
         assert_eq!(f, framing::parse(joined, lane), "{lane:?}");
-        assert!(scratch <= FRAMING_SCAN_MAX + 3, "{scratch}");
+        assert!(tail <= FRAMING_SCAN_MAX, "{tail}");
+        assert_eq!(said, prefix.max(tail), "said before: {lane:?}");
     }
 }
 
@@ -119,18 +122,28 @@ fn scratch_is_none_within_a_part_and_bounded_across() {
     assert_eq!(t.prefix(t.len()).1, t.len(), "across parts: assembled once");
     let (_, scratch) = t.framing(Lane::History);
     assert_eq!(scratch, FRAMING_SCAN_MAX, "the tail spans the parts");
+    // Said before (R203-05): the tail's alone, or the prefix's, the larger.
+    assert_eq!(t.scratch(10_000), FRAMING_SCAN_MAX);
+    assert_eq!(t.scratch(t.len()), t.len());
     let end = json!([{"type": "text", "text": "x"}, {"type": "text", "text": "y".repeat(20_000)}]);
-    assert_eq!(ResultText::of(&end).unwrap().framing(Lane::History).1, 0, "the last part holds its tail");
+    let t = ResultText::of(&end).unwrap();
+    assert_eq!(t.framing(Lane::History).1, 0, "the last part holds its tail");
+    assert_eq!((t.scratch(1), t.scratch(2), t.scratch(t.len())), (0, 2, t.len()), "the prefix's alone");
     // The tail exactly the last part, from its first byte: still its own.
     let exact = json!([{"type": "text", "text": "x".repeat(10)}, {"type": "text", "text": "y".repeat(FRAMING_SCAN_MAX)}]);
     let t = ResultText::of(&exact).unwrap();
     assert_eq!(t.framing(Lane::History).1, 0, "a part's first byte starts it");
     assert_eq!(t.prefix(10).1, 0);
+    assert_eq!((t.scratch(10), t.scratch(11)), (0, 11));
+    // A string: none, whatever it keeps.
+    let s = "z\n".repeat(FRAMING_SCAN_MAX);
+    assert_eq!(ResultText::str(&s).scratch(s.len()), 0);
     // A tail starting inside a middle part, mid-char: its first char
     // boundary there, then exactly the rest assembled.
     let mid = json!([{"type": "text", "text": "a".repeat(100)}, {"type": "text", "text": "é".repeat(5000)}, {"type": "text", "text": "c".repeat(100)}]);
     let t = ResultText::of(&mid).unwrap();
     assert_eq!(t.len(), 10_202);
     assert_eq!(t.framing(Lane::History).1, 10_202 - 2011, "from 2,010 up to the boundary at 2,011");
+    assert_eq!(t.scratch(100), 10_202 - 2011);
     agrees(&mid, &format!("{}\n{}\n{}", "a".repeat(100), "é".repeat(5000), "c".repeat(100)));
 }
