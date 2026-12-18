@@ -3707,7 +3707,7 @@ fn the_heard_table_is_bounded() {
     assert_eq!(wire.heard.len(), HEARD_CALLS_MAX);
     let bytes = wire.heard.bytes();
     eprintln!("MEASURE heard: {bytes} B for {HEARD_CALLS_MAX} calls");
-    assert!(bytes <= 12 << 10 && bytes >= HEARD_CALLS_MAX * CALL_ID_MAX, "{bytes}");
+    assert!((HEARD_CALLS_MAX * CALL_ID_MAX..=12 << 10).contains(&bytes), "{bytes}");
     // The first went: its History says nothing of its live result.
     wire.lagged(&a);
     wire.history(&a, CWD, &[bash_call("first"), bash_result("first", &long(1))]);
