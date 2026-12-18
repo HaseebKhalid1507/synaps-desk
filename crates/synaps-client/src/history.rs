@@ -19,12 +19,12 @@ use serde_json::Value;
 
 use crate::protocol::ConversationDigest;
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Feed `messages` into a running FNV-1a 64 state, as `wire::messages_hash`
 /// does: each message's canonical JSON, then `0x1f`.
-fn feed(mut h: u64, messages: &[Value]) -> u64 {
+pub(crate) fn feed(mut h: u64, messages: &[Value]) -> u64 {
     for m in messages {
         if let Ok(bytes) = serde_json::to_vec(m) {
             HASHED.with(|n| n.set(n.get() + bytes.len() as u64));

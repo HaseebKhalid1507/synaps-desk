@@ -83,6 +83,9 @@ pub mod capture;
 /// Documents (attachments, tool results' `document` blocks): chips, and a
 /// text document's text admitted before it's copied (synaps-desk P2b).
 pub mod docs;
+/// What a call's final result says about its own extent: the framing
+/// the daemon writes at its end, parsed strictly (synaps-desk retained output).
+pub mod framing;
 /// A `read`'s result as the history holds it, parsed strictly.
 pub mod reads;
 

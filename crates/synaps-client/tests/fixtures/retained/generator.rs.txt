@@ -1,0 +1,357 @@
+    // ── synaps-desk retained output, O1a: framing fixtures (throwaway) ──
+    //
+    // Not part of SynapsCLI. Drives the stream loop's own test harness
+    // (`spawn_mock`, `harness_session`, `run_stream_internal`) at 013d1c47
+    // and writes each call's live `ToolResult` and history `tool_result`
+    // byte for byte into `$O1_FIXTURE_DIR`. Run:
+    //   O1_FIXTURE_DIR=… cargo test -p agent-engine --lib o1_fixture_gen -- --nocapture --test-threads=1
+    mod o1_fixture_gen {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        struct FxTool {
+            name: &'static str,
+            origin: crate::tools::ToolOrigin,
+            text: String,
+            /// Stream the text on the delta lane, this many bytes a delta.
+            stream: Option<usize>,
+            non_idempotent: bool,
+            /// Cancel the turn once this many bytes were streamed.
+            cancel_after: Option<(CancellationToken, usize)>,
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for FxTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "o1 fixture tool"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object","properties":{}})
+            }
+            fn origin(&self) -> crate::tools::ToolOrigin {
+                self.origin.clone()
+            }
+            fn effect(&self) -> crate::tools::catalog::ToolEffect {
+                if self.non_idempotent {
+                    crate::tools::catalog::ToolEffect::NonIdempotent
+                } else {
+                    crate::tools::catalog::ToolEffect::ReadOnly
+                }
+            }
+            async fn execute(&self, _params: Value, ctx: ToolContext) -> Result<String> {
+                let limit = self.cancel_after.as_ref().map_or(self.text.len(), |(_, n)| *n);
+                if let Some(chunk) = self.stream {
+                    let delta = ctx.channels.tx_delta.as_ref().expect("streaming lane");
+                    let mut at = 0;
+                    while at < limit {
+                        let mut end = (at + chunk).min(limit);
+                        while !self.text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        delta.send(self.text[at..end].to_string());
+                        at = end;
+                    }
+                }
+                if let Some((cancel, _)) = &self.cancel_after {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    cancel.cancel();
+                    std::future::pending::<()>().await;
+                }
+                Ok(self.text.clone())
+            }
+        }
+
+        fn fx(text: String) -> FxTool {
+            FxTool {
+                name: "dump",
+                origin: mcp_origin(),
+                text,
+                stream: None,
+                non_idempotent: false,
+                cancel_after: None,
+            }
+        }
+
+        struct BigReplace(String);
+        #[async_trait::async_trait]
+        impl crate::extensions::runtime::ExtensionHandler for BigReplace {
+            fn id(&self) -> &str {
+                "o1-big-replace"
+            }
+            async fn handle(&self, _event: &HookEvent) -> HookResult {
+                HookResult::Replace { output: self.0.clone() }
+            }
+            async fn shutdown(&self) {}
+        }
+
+        async fn replace_bus(text: String) -> Arc<crate::extensions::hooks::HookBus> {
+            let bus = Arc::new(crate::extensions::hooks::HookBus::new());
+            let mut perms = PermissionSet::new();
+            perms.grant(crate::extensions::permissions::Permission::ToolsIntercept);
+            perms.grant(crate::extensions::permissions::Permission::ToolsTransformOutput);
+            bus.subscribe(HookKind::AfterToolCall, Arc::new(BigReplace(text)), None, None, perms)
+                .await
+                .unwrap();
+            bus
+        }
+
+        fn no_hooks() -> Arc<crate::extensions::hooks::HookBus> {
+            Arc::new(crate::extensions::hooks::HookBus::new())
+        }
+
+        /// `total` bytes of 100-byte numbered lines.
+        fn lines(total: usize) -> String {
+            let mut out = String::with_capacity(total + 100);
+            let mut i = 1;
+            while out.len() < total {
+                out.push_str(&format!("out {i:06} {}\n", "o".repeat(88)));
+                i += 1;
+            }
+            out.truncate(total);
+            out
+        }
+
+        struct Run {
+            live: Vec<(String, String)>,
+            journal: Vec<(String, String)>,
+            history: BTreeMap<String, Value>,
+            history_seen: bool,
+        }
+
+        async fn run(
+            tools: Vec<Arc<dyn Tool>>,
+            calls: &[(&str, &str, &str)],
+            hook_bus: Arc<crate::extensions::hooks::HookBus>,
+            configure: impl FnOnce(&mut StreamSession),
+        ) -> Run {
+            let (base_url, _mock) = spawn_mock(sse_tool_use_round_with_input(calls)).await;
+            let mut registry = ToolRegistry::new();
+            for t in tools {
+                registry.register(t);
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+            let mut session = harness_session(
+                base_url,
+                Arc::new(RwLock::new(registry)),
+                tx,
+                crate::tools::shell::SessionManager::new(crate::tools::shell::ShellConfig::default()),
+                hook_bus,
+                crate::tools::activation::SessionId::parse(&format!(
+                    "o1fx-{}-{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ))
+                .unwrap(),
+                Default::default(),
+                false,
+                "claude-sonnet-4-6",
+            );
+            configure(&mut session);
+            let initial = vec![Arc::new(json!({"role":"user","content":"go"})) as SharedMessage];
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                StreamMethods::run_stream_internal(session, initial),
+            )
+            .await
+            .expect("stream loop must finish");
+            eprintln!("o1fx: stream loop ok={}", outcome.is_ok());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (mut live, mut journal, mut history, mut history_seen) =
+                (Vec::new(), Vec::new(), Vec::new(), false);
+            while let Ok(ev) = rx.try_recv() {
+                if let Some(crate::runtime::subagent_watch::WatchEvent::ToolResult { tool_id, result }) =
+                    crate::runtime::subagent_watch::WatchEvent::from_stream(&ev)
+                {
+                    journal.push((tool_id, result));
+                }
+                match ev {
+                    StreamEvent::Session(SessionEvent::MessageHistory(m)) => {
+                        history = m;
+                        history_seen = true;
+                    }
+                    StreamEvent::Llm(LlmEvent::ToolResult { tool_id, result }) => live.push((tool_id, result)),
+                    _ => {}
+                }
+            }
+            let mut by_id = BTreeMap::new();
+            for m in &history {
+                if m["role"] != "user" {
+                    continue;
+                }
+                for b in m["content"].as_array().into_iter().flatten() {
+                    if b["type"] == "tool_result" {
+                        by_id.insert(b["tool_use_id"].as_str().unwrap().to_string(), b["content"].clone());
+                    }
+                }
+            }
+            Run { live, journal, history: by_id, history_seen }
+        }
+
+        fn out_dir() -> std::path::PathBuf {
+            std::path::PathBuf::from(std::env::var("O1_FIXTURE_DIR").expect("O1_FIXTURE_DIR"))
+        }
+
+        /// Write `case`'s lanes; returns a manifest line.
+        fn write(case: &str, settings: &str, r: &Run) -> Value {
+            let dir = out_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut lanes = serde_json::Map::new();
+            let live = r.live.iter().find(|(id, _)| id == "toolu_a").map(|(_, s)| s.clone());
+            if let Some(live) = &live {
+                std::fs::write(dir.join(format!("{case}.live.txt")), live).unwrap();
+                lanes.insert("live".into(), json!(live.len()));
+            }
+            if let Some(j) = r.journal.iter().find(|(id, _)| id == "toolu_a").map(|(_, s)| s.clone()) {
+                if Some(&j) != live.as_ref() {
+                    std::fs::write(dir.join(format!("{case}.journal.txt")), &j).unwrap();
+                    lanes.insert("journal".into(), json!(j.len()));
+                }
+            }
+            match r.history.get("toolu_a") {
+                Some(Value::String(h)) => {
+                    std::fs::write(dir.join(format!("{case}.history.txt")), h).unwrap();
+                    lanes.insert("history".into(), json!(h.len()));
+                }
+                Some(other) => {
+                    std::fs::write(dir.join(format!("{case}.history.json")), other.to_string()).unwrap();
+                    lanes.insert("history_json".into(), json!(true));
+                }
+                None => {
+                    lanes.insert("history_missing".into(), json!(r.history_seen));
+                }
+            }
+            eprintln!("o1fx: {case}: {}", Value::Object(lanes.clone()));
+            json!({"case": case, "settings": settings, "lanes": lanes})
+        }
+
+        fn calls() -> [(&'static str, &'static str, &'static str); 1] {
+            [("toolu_a", "dump", "{}")]
+        }
+
+        fn not_a_dir() -> std::path::PathBuf {
+            // A regular file: the spill's session dir can't be made under it.
+            let f = out_dir().join("o1fx-not-a-dir");
+            std::fs::write(&f, "x").unwrap();
+            f
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(synaps_base_dir)]
+        async fn o1_fixture_gen() {
+            let _base = crate::test_env::BaseDirGuard::new();
+            let mut manifest = Vec::new();
+            let text = lines(50_000);
+
+            // 1. A plain result past max_tool_output, no deltas, spill off.
+            let r = run(vec![Arc::new(fx(text.clone()))], &calls(), no_hooks(), |_| {}).await;
+            manifest.push(write("plain_cut", "max_tool_output=30000; spill off; no deltas; no hook", &r));
+
+            // 2. The same with a multi-byte char across the limit.
+            let mb = format!("a{}", "é".repeat(30_000));
+            let r = run(vec![Arc::new(fx(mb))], &calls(), no_hooks(), |_| {}).await;
+            manifest.push(write("plain_cut_multibyte", "max_tool_output=30000; spill off; 'a' + 'é'x30000", &r));
+
+            // 3. max_tool_output past 256 KiB: only the preview cuts Live.
+            let big = lines(300_000);
+            let r = run(vec![Arc::new(fx(big.clone()))], &calls(), no_hooks(), |s| s.max_tool_output = 2 << 20).await;
+            manifest.push(write("preview_only", "max_tool_output=2097152; spill off; 300000 B", &r));
+
+            // 4. The preview's cut ends inside the inner marker.
+            let r = run(vec![Arc::new(fx(big.clone()))], &calls(), no_hooks(), |s| s.max_tool_output = 262_144 - 20)
+                .await;
+            manifest.push(write("preview_cuts_inner", "max_tool_output=262124; spill off; 300000 B", &r));
+
+            // 5. A streaming tool past the limit, spill off: the delta lane.
+            let mut t = fx(text.clone());
+            t.stream = Some(4096);
+            let r = run(vec![Arc::new(t)], &calls(), no_hooks(), |_| {}).await;
+            manifest.push(write("stream_cut", "max_tool_output=30000; spill off; deltas 4096 B", &r));
+
+            // 6. A failed spill, no deltas: the legacy fallback.
+            let root = not_a_dir();
+            let r = run(vec![Arc::new(fx(text.clone()))], &calls(), no_hooks(), |s| s.tool_spill = spill_at(&root))
+                .await;
+            manifest.push(write("spill_failed_no_delta", "max_tool_output=30000; spill on, its dir unusable; no deltas", &r));
+
+            // 7. A failed spill with deltas: the delta lane's prefix.
+            let mut t = fx(text.clone());
+            t.stream = Some(4096);
+            let r = run(vec![Arc::new(t)], &calls(), no_hooks(), |s| s.tool_spill = spill_at(&root)).await;
+            manifest.push(write("spill_failed_delta", "max_tool_output=30000; spill on, its dir unusable; deltas 4096 B", &r));
+
+            // 8. A hook's small replacement.
+            let r = run(vec![Arc::new(fx(text.clone()))], &calls(), output_hook_bus(Some(true)).await, |_| {}).await;
+            manifest.push(write("hook_small", "max_tool_output=30000; spill off; hook replaces with 16 B", &r));
+
+            // 9. A hook's replacement over 1 MiB, clamped, default limit.
+            let huge = lines(1_500_000);
+            let r = run(vec![Arc::new(fx(text.clone()))], &calls(), replace_bus(huge.clone()).await, |_| {}).await;
+            manifest.push(write("hook_clamped", "max_tool_output=30000; spill off; hook replaces with 1500000 B", &r));
+
+            // 10. The same with a wider limit: the preview cuts Live.
+            let r = run(vec![Arc::new(fx(text.clone()))], &calls(), replace_bus(huge).await, |s| {
+                s.max_tool_output = 300_000
+            })
+            .await;
+            manifest.push(write("hook_clamped_wide", "max_tool_output=300000; spill off; hook replaces with 1500000 B", &r));
+
+            // 11–13. Cancellation: bare, started (non-idempotent), partial.
+            for (case, non_idempotent, stream, settings) in [
+                ("cancel_bare", false, None, "read-only tool canceled before any output"),
+                ("cancel_started", true, None, "non-idempotent tool canceled after it started"),
+                ("cancel_partial", false, Some(4096), "read-only tool canceled after streaming 10000 B"),
+            ] {
+                let cancel = CancellationToken::new();
+                let mut t = fx(text.clone());
+                t.non_idempotent = non_idempotent;
+                t.stream = stream;
+                t.cancel_after = Some((cancel.clone(), if stream.is_some() { 10_000 } else { 0 }));
+                let r = run(vec![Arc::new(t)], &calls(), no_hooks(), move |s| s.cancel = cancel).await;
+                manifest.push(write(case, settings, &r));
+            }
+
+            // 14–15. bash stopped at its own limit, spill off and on.
+            let bash_calls = [(
+                "toolu_a",
+                "bash",
+                r#"{"command":"yes 'a line of bash output, forty-four bytes long' | head -c 300000"}"#,
+            )];
+            let r = run(vec![Arc::new(crate::tools::BashTool)], &bash_calls, no_hooks(), |_| {}).await;
+            manifest.push(write("bash_limit", "real bash; max_tool_output=30000; spill off; 300000 B of output", &r));
+            let spill_root = out_dir().join("o1fx-spill");
+            let r = run(vec![Arc::new(crate::tools::BashTool)], &bash_calls, no_hooks(), |s| {
+                s.tool_spill = spill_at(&spill_root)
+            })
+            .await;
+            manifest.push(write("bash_limit_spilled", "real bash; max_tool_output=30000; spill on (default policy)", &r));
+
+            // 16–18. Virtualised: plain, with the file cap, a long line.
+            let r = run(vec![Arc::new(fx(command_output(450)))], &calls(), no_hooks(), |s| {
+                s.tool_spill = spill_at(&spill_root)
+            })
+            .await;
+            manifest.push(write("virtualised", "max_tool_output=30000; spill on (default policy); 450 lines", &r));
+            let r = run(vec![Arc::new(fx(command_output(450)))], &calls(), no_hooks(), |s| {
+                s.tool_spill = spill_at(&spill_root).with_caps(10_000, u64::MAX)
+            })
+            .await;
+            manifest.push(write("virtualised_capped", "spill on, file cap 10000 B; 450 lines", &r));
+            let long = format!("first line\n{}\nlast line\n", "L".repeat(40_000));
+            let r = run(vec![Arc::new(fx(long))], &calls(), no_hooks(), |s| s.tool_spill = spill_at(&spill_root)).await;
+            manifest.push(write("virtualised_long_line", "spill on (default policy); a 40000 B line between two short ones", &r));
+
+            std::fs::write(
+                out_dir().join("cases.json"),
+                serde_json::to_string_pretty(&json!({
+                    "daemon": "SynapsCLI 013d1c47",
+                    "harness": "agent-engine runtime/stream.rs rich_output_tests (spawn_mock, harness_session, run_stream_internal)",
+                    "cases": manifest,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }

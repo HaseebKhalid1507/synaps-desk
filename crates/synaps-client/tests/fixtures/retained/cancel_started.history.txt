@@ -1,0 +1,1 @@
+Canceled by user. It had already started and may have partially applied its effects.
