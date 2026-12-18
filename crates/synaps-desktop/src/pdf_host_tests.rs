@@ -1223,6 +1223,21 @@ fn queued_work_fails_while_the_exit_is_withheld() {
     assert_eq!(status(&svc).spawns, 2);
 }
 
+/// A helper that died before its Quit didn't quit: `Q` can't be written,
+/// and its exit is a failure (counted, and a boundary), not a graceful end.
+#[test]
+fn a_helper_dead_before_its_quit_is_a_failure() {
+    let mut s = sup("fake:exit_after_open");
+    s.open(&doc(1, vec![1])).unwrap();
+    let pid = s.helper().unwrap().pid();
+    wait_for("its exit", Duration::from_secs(3), || exited(pid));
+    let epoch = s.wake.epoch();
+    s.retire();
+    assert_eq!(s.failures.len(), 1, "counted");
+    assert!(matches!(s.wake.stale(epoch), Some(PdfError::Helper { .. })), "a boundary");
+    wait_for("the reaper", Duration::from_secs(3), || s.slot() == SlotPhase::Free);
+}
+
 /// A leader reaped elsewhere (ECHILD), for the `Exit` seam: what was done
 /// to it is logged, nothing is.
 struct Elsewhere(Arc<Mutex<Vec<&'static str>>>);

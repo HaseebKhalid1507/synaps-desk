@@ -353,6 +353,10 @@ fn fake(case: &str) -> i32 {
                     "doc_zero_pages" => wr(w, &proto::doc_reply(req, doc, gen_, 0, &[])),
                     "nan_size" => wr(w, &proto::doc_reply(req, doc, gen_, 0, &[(f32::NAN, 792.0)])),
                     "extra_doc" => wr(w, &[ok.clone(), ok].concat()),
+                    "exit_after_open" => {
+                        wr(w, &ok);
+                        return 0;
+                    }
                     _ => wr(w, &ok),
                 }
             }
