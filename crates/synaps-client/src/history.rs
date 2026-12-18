@@ -24,19 +24,36 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Feed `messages` into a running FNV-1a 64 state, as `wire::messages_hash`
 /// does: each message's canonical JSON, then `0x1f`.
-pub(crate) fn feed(mut h: u64, messages: &[Value]) -> u64 {
-    for m in messages {
-        if let Ok(bytes) = serde_json::to_vec(m) {
-            HASHED.with(|n| n.set(n.get() + bytes.len() as u64));
-            for b in bytes {
-                h ^= b as u64;
-                h = h.wrapping_mul(FNV_PRIME);
-            }
+pub(crate) fn feed(h: u64, messages: &[Value]) -> u64 {
+    messages.iter().fold(h, feed_one)
+}
+
+/// [`feed`] of one message.
+fn feed_one(mut h: u64, m: &Value) -> u64 {
+    if let Ok(bytes) = serde_json::to_vec(m) {
+        HASHED.with(|n| n.set(n.get() + bytes.len() as u64));
+        for b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
         }
-        h ^= 0x1f;
-        h = h.wrapping_mul(FNV_PRIME);
     }
-    h
+    h ^= 0x1f;
+    h.wrapping_mul(FNV_PRIME)
+}
+
+/// A whole history's hash, with the state at each message boundary as it
+/// went (`bounds[k]`: the hash of the first `k` messages; `bounds[0]` the
+/// empty history's, the last the whole's). The same pass as
+/// [`messages_hash`], no second one (`retained-output.md` §4 rule 5).
+fn bounds(messages: &[Value]) -> Arc<[u64]> {
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    out.push(FNV_OFFSET);
+    let mut h = FNV_OFFSET;
+    for m in messages {
+        h = feed_one(h, m);
+        out.push(h);
+    }
+    out.into()
 }
 
 /// `wire::messages_hash`. The daemon serialises maps in sorted key order
@@ -101,18 +118,58 @@ pub struct Hashed {
     pub first: Option<Generation>,
     /// Its messages' base64 image bodies, each read here ([`ImageBodies`]).
     pub images: ImageBodies,
+    /// A whole history's state at each message boundary, recorded as it
+    /// was hashed (`prefixes[k]`: the hash of its first `k` messages, so
+    /// `len + 1` of them); `None` for an append, whose `onto` says its
+    /// prefix's. What proves a replacement's prefix unchanged ([`PrefixProof`]).
+    pub prefixes: Option<Arc<[u64]>>,
 }
 
 impl Hashed {
     /// What the reader hashed of a whole history, `messages`.
     pub fn of(messages: &[Value]) -> Self {
+        let prefixes = bounds(messages);
         Self {
             len: messages.len(),
             onto: FNV_OFFSET,
-            hash: messages_hash(messages),
+            hash: prefixes[messages.len()],
             first: first_generation(messages),
             images: ImageBodies::of(messages, 0),
+            prefixes: None,
         }
+    }
+
+    /// Its prefix proof, cloned out before the transcript takes it: an
+    /// `Arc` and three integers.
+    pub fn proof(&self) -> PrefixProof {
+        PrefixProof { len: self.len, onto: self.onto, hash: self.hash, prefixes: self.prefixes.clone() }
+    }
+}
+
+/// What the client's reader proved of a history update, as it was sent and
+/// before anything took from it ([`Hashed::proof`]): the hash it was fed
+/// onto, its length and hash after, and, for a whole history, the hash at
+/// each message boundary. The desk's retained-output index takes it
+/// instead of hashing messages (`retained-output.md` §4 rule 5): what it
+/// was given may have lost its text to the transcript by then. Paired with
+/// its update by [`Hashed`]'s contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixProof {
+    pub len: usize,
+    pub onto: u64,
+    pub hash: u64,
+    pub prefixes: Option<Arc<[u64]>>,
+}
+
+impl PrefixProof {
+    /// The hash of the first `k` messages of the whole history it proves,
+    /// if it's one (fed onto nothing) whose boundaries are all there and
+    /// agree with its own ends, and `k` is within it. Checked before a
+    /// boundary is read: a proof of another shape proves nothing.
+    pub fn prefix(&self, k: usize) -> Option<u64> {
+        let b = self.prefixes.as_deref()?;
+        let whole = self.onto == FNV_OFFSET && b.len() == self.len + 1 && b[0] == FNV_OFFSET && b[self.len] == self.hash;
+        whole.then(|| b.get(k).copied()).flatten()
     }
 }
 
@@ -287,6 +344,14 @@ impl HistoryMirror {
         self.hash = messages_hash(messages);
     }
 
+    /// [`HistoryMirror::reset`], its boundaries kept ([`Hashed::prefixes`]).
+    fn reset_bounds(&mut self, messages: &[Value]) -> Arc<[u64]> {
+        let b = bounds(messages);
+        self.len = messages.len();
+        self.hash = b[messages.len()];
+        b
+    }
+
     /// `messages` follow the ones mirrored (an [`HistoryUpdate::Append`]).
     pub fn append(&mut self, messages: &[Value]) {
         self.len += messages.len();
@@ -335,24 +400,30 @@ impl HistoryMirror {
         }
     }
 
-    /// [`HistoryMirror::update`], with what it hashed ([`Hashed`]).
+    /// [`HistoryMirror::update`], with what it hashed ([`Hashed`]): a
+    /// replacement's boundaries recorded as it's hashed.
     pub fn update_hashed(&mut self, messages: Vec<Value>) -> (HistoryUpdate, Hashed) {
         let onto = self.hash;
-        let update = self.update(messages);
+        let (update, _) = self.classify(messages);
+        let prefixes = None;
         let (onto, first, images) = match &update {
             HistoryUpdate::Append { base_len, messages } => {
                 (onto, if *base_len == 0 { first_generation(messages) } else { None }, ImageBodies::of(messages, *base_len))
             }
             HistoryUpdate::Replace { messages } => (FNV_OFFSET, first_generation(messages), ImageBodies::of(messages, 0)),
         };
-        (update, Hashed { len: self.len, onto, hash: self.hash, first, images })
+        (update, Hashed { len: self.len, onto, hash: self.hash, first, images, prefixes })
     }
 
-    /// [`HistoryMirror::resynced`], with what it hashed ([`Hashed`]).
+    /// [`HistoryMirror::resynced`], with what it hashed ([`Hashed`]), its
+    /// boundaries recorded as it's hashed.
     pub fn resynced_hashed(&mut self, messages: Vec<Value>, digest: Option<&ConversationDigest>) -> (HistoryUpdate, Hashed) {
         let (first, images) = (first_generation(&messages), ImageBodies::of(&messages, 0));
-        let update = self.resynced(messages, digest);
-        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images })
+        let prefixes = self.reset_bounds(&messages);
+        self.distrust_if(digest);
+        let update = HistoryUpdate::Replace { messages };
+        let _ = prefixes;
+        (update, Hashed { len: self.len, onto: FNV_OFFSET, hash: self.hash, first, images, prefixes: None })
     }
 
     /// Whether `digest` describes the mirrored messages, as
@@ -365,7 +436,12 @@ impl HistoryMirror {
     /// Classify a full `MessageHistory`: an append when its first `len`
     /// messages hash to the mirror's state, else a replacement. While the
     /// hash is distrusted nothing can be told apart: always a replacement.
-    pub fn update(&mut self, mut messages: Vec<Value>) -> HistoryUpdate {
+    pub fn update(&mut self, messages: Vec<Value>) -> HistoryUpdate {
+        self.classify(messages).0
+    }
+
+    /// [`HistoryMirror::update`], with a replacement's boundaries.
+    fn classify(&mut self, mut messages: Vec<Value>) -> (HistoryUpdate, Option<Arc<[u64]>>) {
         if self.hash_ok && messages.len() >= self.len {
             let prefix = feed(FNV_OFFSET, &messages[..self.len]);
             if prefix == self.hash {
@@ -373,11 +449,11 @@ impl HistoryMirror {
                 let suffix = messages.split_off(base_len);
                 self.hash = feed(prefix, &suffix);
                 self.len = base_len + suffix.len();
-                return HistoryUpdate::Append { base_len, messages: suffix };
+                return (HistoryUpdate::Append { base_len, messages: suffix }, None);
             }
         }
-        self.reset(&messages);
-        HistoryUpdate::Replace { messages }
+        let prefixes = self.reset_bounds(&messages);
+        (HistoryUpdate::Replace { messages }, Some(prefixes))
     }
 
     /// The result of a `Messages` query for `digest`: always a replacement.
@@ -423,6 +499,57 @@ impl HistoryMirror {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Each boundary's hash, worked out one prefix at a time.
+    fn by_hand(m: &[Value]) -> Option<Arc<[u64]>> {
+        Some((0..=m.len()).map(|k| messages_hash(&m[..k])).collect())
+    }
+
+    /// The boundaries come out of the pass that hashes the history: the
+    /// same bytes fed as [`messages_hash`], not one more.
+    #[test]
+    fn the_reader_records_each_boundary_in_the_pass_it_hashes() {
+        let m = msgs(5);
+        let before = hashed_here();
+        let whole = messages_hash(&m);
+        let once = hashed_here() - before;
+        let before = hashed_here();
+        let h = Hashed::of(&m);
+        assert_eq!(hashed_here() - before, once, "one pass");
+        assert_eq!((h.hash, h.prefixes.clone()), (whole, by_hand(&m)));
+        let p = h.proof();
+        assert_eq!((p.len, p.onto, p.hash, p.prefixes), (5, FNV_OFFSET, whole, by_hand(&m)));
+        // A replacement through the mirror records its own; an append none.
+        let mut r = HistoryMirror::new(&m[..3]);
+        let (_, grown) = r.update_hashed(m.clone());
+        assert_eq!(grown.prefixes, None);
+        let mut other = m.clone();
+        other[1] = json!({"role": "user", "content": "changed"});
+        let (_, replaced) = r.update_hashed(other.clone());
+        assert_eq!(replaced.prefixes, by_hand(&other));
+    }
+
+    /// A proof is read at a boundary only when it's a whole history's,
+    /// its boundaries all there and agreeing with its own ends.
+    #[test]
+    fn a_proof_of_another_shape_proves_no_prefix() {
+        let m = msgs(4);
+        let good = Hashed::of(&m).proof();
+        assert_eq!((0..=4).map(|k| good.prefix(k)).collect::<Vec<_>>(), by_hand(&m).unwrap().iter().map(|&h| Some(h)).collect::<Vec<_>>());
+        assert_eq!(good.prefix(5), None, "past its end");
+        let bad = [
+            PrefixProof { prefixes: None, ..good.clone() },
+            PrefixProof { onto: messages_hash(&m[..1]), ..good.clone() },
+            PrefixProof { len: 3, ..good.clone() },
+            PrefixProof { len: 5, ..good.clone() },
+            PrefixProof { hash: good.hash ^ 1, ..good.clone() },
+            PrefixProof { prefixes: Some(by_hand(&m).unwrap()[1..].into()), len: 3, ..good.clone() },
+            PrefixProof { prefixes: Some(by_hand(&m).unwrap()[..4].into()), ..good.clone() },
+        ];
+        for p in bad {
+            assert_eq!((0..=5).filter_map(|k| p.prefix(k)).count(), 0, "{p:?}");
+        }
+    }
 
     fn msgs(n: usize) -> Vec<Value> {
         (0..n).map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("m{i}")})).collect()
@@ -479,7 +606,14 @@ mod tests {
         let (up, hashed) = reader.update_hashed(m.clone());
         assert_eq!(
             hashed,
-            Hashed { len: 4, onto: messages_hash(&m[..2]), hash: messages_hash(&m), first: None, images: ImageBodies::default() }
+            Hashed {
+                len: 4,
+                onto: messages_hash(&m[..2]),
+                hash: messages_hash(&m),
+                first: None,
+                images: ImageBodies::default(),
+                prefixes: None
+            }
         );
         let HistoryUpdate::Append { messages: tail, .. } = &up else { panic!("{up:?}") };
         let mut ui = HistoryMirror::new(&m[..2]);
@@ -515,7 +649,8 @@ mod tests {
                 onto: FNV_OFFSET,
                 hash: messages_hash(&three),
                 first: Some(Generation::of(&three[0])),
-                images: ImageBodies::default()
+                images: ImageBodies::default(),
+                prefixes: by_hand(&three),
             }
         );
         assert_eq!(hashed, Hashed::of(&three));
@@ -551,7 +686,8 @@ mod tests {
                 onto: FNV_OFFSET,
                 hash: messages_hash(&rewritten),
                 first: Some(Generation::of(&rewritten[0])),
-                images: ImageBodies::default()
+                images: ImageBodies::default(),
+                prefixes: by_hand(&rewritten),
             }
         );
         // Grown from nothing: an append that holds the first message.
@@ -565,10 +701,14 @@ mod tests {
                 onto: FNV_OFFSET,
                 hash: messages_hash(&m),
                 first: Some(Generation::of(&m[0])),
-                images: ImageBodies::default()
+                images: ImageBodies::default(),
+                prefixes: None,
             }
         );
-        assert_eq!(Hashed::of(&[]), Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None, images: ImageBodies::default() });
+        assert_eq!(
+            Hashed::of(&[]),
+            Hashed { len: 0, onto: FNV_OFFSET, hash: FNV_OFFSET, first: None, images: ImageBodies::default(), prefixes: by_hand(&[]) }
+        );
         let before = generations_here();
         assert_eq!(first_generation(&m[1..]), Some(Generation::of(&m[1])));
         assert_eq!(generations_here() - before, 1);

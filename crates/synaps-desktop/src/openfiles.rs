@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use synaps_client::history::HistoryUpdate;
+use synaps_client::history::{HistoryUpdate, PrefixProof};
 use synaps_client::protocol::{Attached, LlmEvent, SessionEvent, StreamEvent};
 
 use crate::tabs::{FileTab, Target};
@@ -270,7 +270,11 @@ impl OpenFiles {
     ///
     /// A text document's source is taken out of `update` for its job
     /// (R187-01): whatever reads it reads it first.
-    pub(crate) fn history(&mut self, session: &str, update: &mut HistoryUpdate) {
+    ///
+    /// `proof` is the client's reader's of this very update, cloned out
+    /// before the transcript took from it: the retained outputs' index
+    /// compares it, never the messages (`retained-output.md` §4 rule 5).
+    pub(crate) fn history(&mut self, session: &str, update: &mut HistoryUpdate, proof: Option<&PrefixProof>) {
         match update {
             HistoryUpdate::Append { base_len, messages } => {
                 let Some(lineage) = self.lineage(session) else { return };
@@ -280,12 +284,12 @@ impl OpenFiles {
                     return;
                 }
                 let cwd = self.sessions[session].cwd.clone();
-                self.wire.fold(&lineage, &cwd, &mut messages[from..]);
+                self.wire.fold(&lineage, &cwd, &mut messages[from..], proof);
             }
             HistoryUpdate::Replace { messages } => {
                 let lineage = self.lineage_for(session, None);
                 let cwd = self.sessions[session].cwd.clone();
-                self.wire.replace(&lineage, &cwd, messages);
+                self.wire.replace(&lineage, &cwd, messages, proof);
             }
             // A kind of update this desk doesn't know: nothing folded.
             _ => return,

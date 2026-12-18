@@ -428,7 +428,8 @@ async fn the_reader_hands_over_what_it_hashed() {
             onto: messages_hash(&[]),
             hash: messages_hash(&held),
             first: first_generation(&held),
-            images: ImageBodies::default()
+            images: ImageBodies::default(),
+            prefixes: Some((0..=held.len()).map(|k| messages_hash(&held[..k])).collect()),
         })
     );
     assert!(hash.unwrap().first.is_some());
@@ -448,7 +449,10 @@ async fn the_reader_hands_over_what_it_hashed() {
     let images = ImageBodies::of(&grown[held.len()..], held.len());
     let body = images.get(ImagePlace { message: held.len(), block: 0, part: None }, "aGVsbG8=").cloned();
     assert_eq!(body.map(|b| (b.data, b.hash)), Some(("aGVsbG8=".into(), synaps_client::transcript::image_hash("aGVsbG8="))));
-    assert_eq!(up.1, Some(Hashed { len: grown.len(), onto: messages_hash(&held), hash: messages_hash(&grown), first: None, images }));
+    assert_eq!(
+        up.1,
+        Some(Hashed { len: grown.len(), onto: messages_hash(&held), hash: messages_hash(&grown), first: None, images, prefixes: None })
+    );
 
     // A rewrite: a replacement, fed onto nothing.
     let other = vec![json!({"content": "another", "role": "user"})];

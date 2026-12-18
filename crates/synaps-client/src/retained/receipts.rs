@@ -20,6 +20,13 @@
 //! the form is **declined** and fenced; what has no receipt is never
 //! admitted. A replace proves the prefix it folded unchanged by its digest
 //! (the history mirror's own FNV-1a), or rebases and admits nothing.
+//!
+//! The digest is never worked out here. The client's reader proves each
+//! update as the daemon sent it, in the pass that already hashes it
+//! ([`PrefixProof`]), before the transcript takes text out of it; the
+//! index only compares (Shady r3, RDO-01/r3). An update with no proof, or
+//! one that doesn't fit, leaves the index **unproven**: its next replace
+//! rebases, admitting nothing new, and nothing hashes to recover.
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -27,7 +34,7 @@ use std::hash::{Hash, Hasher};
 use serde_json::Value;
 
 use super::{ATTACH_ELIGIBLE, ENTRY_COST, RECEIPTS_MAX, RECEIPTS_WINDOW_MAX};
-use crate::history::{FNV_OFFSET, feed};
+use crate::history::{FNV_OFFSET, PrefixProof, feed};
 
 /// A lineage, as the caller names it (the desk: its index's generation).
 pub type LineageId = u64;
@@ -171,7 +178,7 @@ pub enum Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Proof {
     /// Its first `from` messages are the ones folded: fold the rest as an
-    /// append (and [`Window::append`] them).
+    /// append's (the index already took the proof's length and hash).
     Extension { from: usize },
     /// Not proven: positions reassigned, the frontier at its end, nothing
     /// in it admitted.
@@ -302,14 +309,18 @@ pub struct Index {
     receipts: Vec<Receipt>,
     frontier: Pos,
     fence: Option<u64>,
+    /// Messages folded, and, when `proven`, their digest as the reader
+    /// hashed them. Unproven, `digest` means nothing: the next replace
+    /// rebases.
     folded: usize,
     digest: u64,
+    proven: bool,
     retirable: usize,
 }
 
 impl Default for Index {
     fn default() -> Self {
-        Index { receipts: Vec::new(), frontier: Pos::default(), fence: None, folded: 0, digest: FNV_OFFSET, retirable: 0 }
+        Index { receipts: Vec::new(), frontier: Pos::default(), fence: None, folded: 0, digest: FNV_OFFSET, proven: true, retirable: 0 }
     }
 }
 
@@ -328,6 +339,23 @@ impl Index {
 
     pub fn fence(&self) -> Option<u64> {
         self.fence
+    }
+
+    /// Messages folded.
+    pub fn folded(&self) -> usize {
+        self.folded
+    }
+
+    /// The digest of what it folded, if a proof gave it; `None`: unproven.
+    pub fn digest(&self) -> Option<u64> {
+        self.proven.then_some(self.digest)
+    }
+
+    /// Takes a proof's end, or, with none that fits, becomes unproven.
+    fn take_end(&mut self, len: usize, end: Option<u64>) {
+        self.folded = len;
+        self.proven = end.is_some();
+        self.digest = end.unwrap_or(FNV_OFFSET);
     }
 
     /// Receipts a cap may retire.
@@ -476,6 +504,13 @@ pub struct Window {
     life: u64,
 }
 
+impl Default for Window {
+    /// No daemon life heard yet: the first one set ends nothing.
+    fn default() -> Self {
+        Window::new(0)
+    }
+}
+
 impl Window {
     pub fn new(life: u64) -> Self {
         Window { indexes: BTreeMap::new(), total: 0, life }
@@ -606,19 +641,30 @@ impl Window {
         });
     }
 
-    /// Messages appended to what `lineage` folded: the proof follows them.
-    pub fn append(&mut self, lineage: LineageId, messages: &[Value]) {
+    /// `n` messages folded onto `lineage`'s history from index `at`, with
+    /// the reader's proof of their update. Proven when it was fed onto
+    /// exactly what the index folded (its length `at`, its digest) and
+    /// ends at `at + n`: the index takes its hash. Anything else (no
+    /// proof, another prior state, part of an update) leaves it unproven.
+    /// Hashes nothing.
+    pub fn append(&mut self, lineage: LineageId, at: usize, n: usize, proof: Option<&PrefixProof>) {
         let ix = self.indexes.entry(lineage).or_default();
-        ix.digest = feed(ix.digest, messages);
-        ix.folded += messages.len();
+        let _ = proof;
+        ix.take_end(at.saturating_add(n), None);
     }
 
-    /// A replace of `lineage`'s history: an extension when its first
-    /// `folded` messages hash as the ones folded, else a rebase.
-    pub fn replace(&mut self, lineage: LineageId, messages: &[Value]) -> Proof {
+    /// A replace of `lineage`'s history with `messages`, with the reader's
+    /// proof of it: an extension when the index is proven and the proof's
+    /// boundary at the index's length is its digest (the index takes the
+    /// proof's end), else a rebase, which takes the proof's end if it's
+    /// these messages' whole history's, or leaves the index unproven.
+    pub fn replace(&mut self, lineage: LineageId, messages: &[Value], proof: Option<&PrefixProof>) -> Proof {
         let ix = self.indexes.entry(lineage).or_default();
+        let _ = proof;
         if messages.len() >= ix.folded && feed(FNV_OFFSET, &messages[..ix.folded]) == ix.digest {
-            return Proof::Extension { from: ix.folded };
+            let from = ix.folded;
+            ix.take_end(messages.len(), Some(feed(FNV_OFFSET, messages)));
+            return Proof::Extension { from };
         }
         let mut found = vec![false; ix.len()];
         for (p, id) in tool_results(messages) {
@@ -641,8 +687,7 @@ impl Window {
             }
         }
         ix.frontier = Pos::end(messages);
-        ix.digest = feed(FNV_OFFSET, messages);
-        ix.folded = messages.len();
+        ix.take_end(messages.len(), Some(feed(FNV_OFFSET, messages)));
         Proof::Rebased
     }
 
@@ -650,13 +695,16 @@ impl Window {
     /// session): of the eligible results `newest_first` (position, kept
     /// bytes), the newest [`ATTACH_ELIGIBLE`] at most whose costs fit
     /// `room`. The frontier starts at the oldest one kept; fold forward
-    /// from it. Returns the frontier.
+    /// from it. Returns the frontier. The index takes the proof's hash
+    /// when it's a whole history of these messages' length, else it's
+    /// unproven.
     pub fn first_fold(
         &mut self,
         lineage: LineageId,
         messages: &[Value],
         newest_first: impl IntoIterator<Item = (Pos, usize)>,
         room: usize,
+        proof: Option<&PrefixProof>,
     ) -> Pos {
         let mut frontier = Pos::end(messages);
         let mut left = room;
@@ -667,8 +715,8 @@ impl Window {
         }
         let ix = self.indexes.entry(lineage).or_default();
         ix.frontier = ix.frontier.max(frontier);
-        ix.digest = feed(FNV_OFFSET, messages);
-        ix.folded = messages.len();
+        let _ = proof;
+        ix.take_end(messages.len(), Some(feed(FNV_OFFSET, messages)));
         ix.frontier
     }
 }

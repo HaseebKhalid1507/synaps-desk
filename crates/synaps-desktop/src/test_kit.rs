@@ -105,6 +105,8 @@ mod rail_wishes_ui_tests;
 mod rail_workers_ui_tests;
 #[path = "remember_tests.rs"]
 mod remember_tests;
+#[path = "retained_ui_tests.rs"]
+mod retained_ui_tests;
 #[path = "reveal_tests.rs"]
 mod reveal_tests;
 #[path = "send_tests.rs"]

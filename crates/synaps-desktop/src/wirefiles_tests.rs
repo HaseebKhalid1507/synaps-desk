@@ -1821,7 +1821,7 @@ fn the_ledger_holds_its_caps() {
     let l = lineage("s1", 0);
     let mut wire = Wire::default();
     let before = crate::heap::here();
-    let ((), rise) = crate::heap::rise(|| wire.fold(&l, CWD, &mut history));
+    let ((), rise) = crate::heap::rise(|| wire.fold(&l, CWD, &mut history, None));
     let held = crate::heap::here() - before;
     let used = wire.store.used();
     assert!(used <= FILE_SOURCE_BYTES && wire.store.peak() <= FILE_SOURCE_BYTES, "{used}");
@@ -2350,12 +2350,12 @@ fn texts_kept_are_capped_and_carried_through_their_lineages_replace() {
         assert!(matches!(wire.text_version(&l, k).map(|v| v.content), Some(Content::Kept(_))));
     }
     // Its history replaced, the same lineage: carried, nothing admitted.
-    wire.replace(&l, CWD, &mut []);
+    wire.replace(&l, CWD, &mut [], None);
     assert_eq!(wire.store.used(), held);
     let Some(Content::Kept(id)) = wire.text_version(&l, &keys[1]).map(|v| v.content) else { panic!("carried") };
     assert!(wire.store.contains(id));
     // Another lineage: none of them.
     let next = lineage("s1", 1);
-    wire.replace(&next, CWD, &mut []);
+    wire.replace(&next, CWD, &mut [], None);
     assert_eq!(wire.text_version(&next, &keys[1]), None);
 }

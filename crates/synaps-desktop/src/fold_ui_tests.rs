@@ -116,6 +116,7 @@ fn a_large_history_is_never_hashed_on_the_ui_thread(cx: &mut TestAppContext) {
             hash,
             first: first_generation(&messages),
             images: ImageBodies::of(&messages, 0),
+            prefixes: None,
         });
         let (bytes, took) = apply(cx, &view, vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed }]);
         println!("MEASURE apply_batch, {what} (a replacement): {took:?}");
@@ -124,7 +125,8 @@ fn a_large_history_is_never_hashed_on_the_ui_thread(cx: &mut TestAppContext) {
         assert!(settled(cx, &view), "{what}: its digest settles it");
 
         let update = HistoryUpdate::Append { base_len: n, messages: messages.clone() };
-        let hashed = Some(Hashed { len: 2 * n, onto: hash, hash: grown, first: None, images: ImageBodies::of(&messages, n) });
+        let hashed =
+            Some(Hashed { len: 2 * n, onto: hash, hash: grown, first: None, images: ImageBodies::of(&messages, n), prefixes: None });
         let (bytes, took) = apply(cx, &view, vec![Event::History { attach_seq: seq, session_id: sid.clone(), seq: 0, update, hashed }]);
         println!("MEASURE apply_batch, {what} (an append): {took:?}");
         assert_eq!(bytes, (0, 0, 0, 0), "{what}: none of what it grew by");
