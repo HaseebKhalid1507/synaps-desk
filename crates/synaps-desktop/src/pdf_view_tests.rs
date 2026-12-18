@@ -265,6 +265,12 @@ fn the_pages_drawn_together_stay_within_the_share() {
     assert_eq!((many[0].page, many[RASTERS_MAX - 1].page), (10, 10 + RASTERS_MAX - 1));
     assert_eq!(c.rasters(98..120, 1., 1., 64 << 20).len(), 2);
     assert!(c.rasters(120..130, 1., 1., 64 << 20).is_empty());
+    // Rounded up across, the first try can be over: it tries again,
+    // smaller (a sliver and a narrow page, 62 px tall at first: 2,232 B).
+    let narrow = Column::new(&[(1., 792.), (100., 792.)]);
+    let r = narrow.rasters(0..2, 1., 1., 2030);
+    assert_eq!(r.iter().map(|a| (a.box_w, a.box_h)).collect::<Vec<_>>(), vec![(1, 56), (8, 56)]);
+    assert!(r.iter().map(Ask::bytes).sum::<u64>() <= 2030);
     // A share too small for a pixel each: a pixel each, no endless loop.
     let r = c.rasters(0..4, 1., 1., 1);
     assert!(r.iter().all(|a| (a.box_w, a.box_h) == (1, 1)), "{r:?}");
