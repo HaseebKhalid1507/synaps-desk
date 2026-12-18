@@ -56,7 +56,10 @@
 //! rounds only, so while a turn runs the round still open keeps its rows:
 //! all of them when the history is the one folded already, else its calls;
 //! a call the history holds without its result keeps one that landed
-//! (Shady #196 R196-02; `Transcript::replace_history` has the rules).
+//! (Shady #196 R196-02; `Transcript::replace_history` has the rules). A
+//! call a turn left when it ended is no running turn's: the next fold
+//! takes it unless it holds it (Shady #197 R197-01; the client asks for the
+//! history again at the end of a turn a resync's reply landed in).
 //! Where the daemon says it dropped events for this connection, a call
 //! still open takes no output after that gap until its result
 //! ([`ToolCall::gap`]).
@@ -774,6 +777,11 @@ pub struct Transcript {
     response_start: Option<usize>,
     tools: HashMap<String, usize>,
     busy: bool,
+    /// The last row id made before the running turn started (its
+    /// `TurnStarted`'s): a live call at or below it is a turn's that ended
+    /// with no fold since, never the open round's
+    /// ([`Transcript::replace_history`], rules 1 and 4).
+    turn_from: u64,
     title: Option<String>,
     pending_prompts: Vec<PromptRequest>,
     /// The last prompts resolved, each with whether a turn ran as it did
@@ -1951,18 +1959,25 @@ impl Transcript {
     /// ROUND CHECKPOINT, `session/actor.rs` `SessionQuery::Messages`). So:
     ///
     /// 1. While this conversation's turn runs, the history folded already,
-    ///    again, changes no row: every row after it is the open round's.
+    ///    again, changes no row: every row after it is the open round's,
+    ///    unless a call a turn that ended left is among them (no running
+    ///    turn's: rule 4 has it; Shady #197 R197-01).
     /// 2. A call it holds with its result is the history's: that result
     ///    replaces what came live.
     /// 3. A call it holds without its result (the daemon sends none; an
     ///    older daemon's or a legacy session's history might) keeps what
     ///    this transcript has of it: a result that landed (its text, size,
     ///    status and fence), or output that came, provisional.
-    /// 4. A call it lacks: a live one (since the last fold) while this
-    ///    conversation's turn runs is the open round's, kept as it was
+    /// 4. A call it lacks: a live one (since the last fold) of this
+    ///    conversation's running turn is the open round's, kept as it was
     ///    after the history's rows (its round's checkpoint makes it the
     ///    history's); any other (the history rewrote it away, no turn
-    ///    runs) goes.
+    ///    runs, or a turn that ended left it) goes. A call kept so when
+    ///    its turn ends stays (cancelled, as any call a turn leaves) until
+    ///    the next fold: the client asks for the history again at the end
+    ///    of a turn a resync's reply landed in ([`crate::Client`]), whose
+    ///    digest may agree with the reply already (a lag dropped a retried
+    ///    response's reset and the checkpoint without its call).
     /// 5. The open round's other live rows (text, thinking) are kept by 1;
     ///    else the history's word stands (they come back with its
     ///    checkpoint): nothing tells them from a round it holds.
@@ -1971,7 +1986,7 @@ impl Transcript {
     /// resume, a compaction): the history has the word.
     fn replace_history(&mut self, messages: Messages<'_>, again: bool) {
         let open = self.busy && !self.swapped;
-        if open && again {
+        if open && again && !self.ended_calls() {
             return;
         }
         // A response started since the last fold (each fold ends one).
@@ -2008,11 +2023,19 @@ impl Transcript {
         self.sync_card_times();
     }
 
-    /// [`Transcript::replace_history`]'s rule 4: the live calls (since the
-    /// last fold) that `calls` doesn't hold, taken out whole, in order.
+    /// [`Transcript::replace_history`]'s rule 4: the running turn's live
+    /// calls (since the last fold) that `calls` doesn't hold, taken out
+    /// whole, in order.
     fn take_open_calls(&mut self, calls: &HashSet<String>) -> Vec<Item> {
+        let (from, turn_from) = (self.history_end.min(self.items.len()), self.turn_from);
+        self.items.extract_if(from.., |it| it.id > turn_from && it.tool.as_ref().is_some_and(|t| !calls.contains(&t.tool_id))).collect()
+    }
+
+    /// A live call (since the last fold) a turn that ended left: made
+    /// before the running turn started ([`Transcript::turn_from`]).
+    fn ended_calls(&self) -> bool {
         let from = self.history_end.min(self.items.len());
-        self.items.extract_if(from.., |it| it.tool.as_ref().is_some_and(|t| !calls.contains(&t.tool_id))).collect()
+        self.items[from..].iter().any(|it| it.tool.is_some() && it.id <= self.turn_from)
     }
 
     /// [`Transcript::replace_history`]'s rule 3, after the fold: each call
@@ -2931,6 +2954,7 @@ impl Transcript {
         match ev {
             SessionEvent::TurnStarted { user_text, .. } => {
                 self.busy = true;
+                self.turn_from = self.next_id;
                 self.deliver_all();
                 if let Some(t) = user_text {
                     let ix = self.push_new(ItemKind::User, t.clone(), None, false);
