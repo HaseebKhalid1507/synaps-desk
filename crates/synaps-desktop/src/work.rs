@@ -5,6 +5,11 @@
 //!
 //! - **Jobs:** an edit's projection (its one build copy, Shady #175 P3) and
 //!   a version's highlight preparation ([`crate::filetext::prepare`]).
+//! - **Not a job:** a retained output's capture
+//!   ([`crate::wirefiles::Wire`]): what it assembles across text parts, its
+//!   prefix or its framing's tail (at most 1 MiB), held as a [`Guard`] for
+//!   that moment on the UI thread, before the ledger evicts anything for
+//!   it (R203-05); refused, the capture is.
 //! - **One at a time** off the UI thread ([`Work::next`]): a job waits its
 //!   turn in order; one queued for a version no longer wanted is dropped
 //!   before it starts ([`Work::cancel`]).

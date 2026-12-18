@@ -2624,7 +2624,10 @@ impl Wire {
     /// the output sub-budget and the whole ledger before one bounded copy
     /// is made (§2), else refused, evicting nothing. Nothing of `text` is
     /// copied before that (R203-01): its kept prefix after, its framing's
-    /// tail only when it spans parts.
+    /// tail only when it spans parts. What those assemble across parts is
+    /// scratch, reserved in the window's work budget first, before any
+    /// eviction, and given back once it's gone (R203-05): refused there,
+    /// the attempt is refused, nothing copied or evicted.
     fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: ResultText<'_>, eligible: bool) {
         let id = lineage.retained_id();
         // What the ledger evicted since (a file's, a text's admission, a
@@ -2640,6 +2643,13 @@ impl Wire {
         };
         let kept = text.desk_cut();
         let need = kept + ENTRY_COST;
+        // Its scratch (none when one part holds each read: a string's),
+        // the larger of the two: the prefix's is gone before the tail's
+        // is assembled. Reserved beside the background jobs' before the
+        // ledger evicts anything; the work budget evicts nothing.
+        let Some(reserved) = self.work.guard(text.scratch(kept)) else {
+            return self.refuse(id, call, form);
+        };
         // An upgrade (T4): the form it replaces stays held and charged
         // through the admission, never a victim that pays for it (R203-02).
         let old = self.outputs.get(&id).and_then(|e| e.get(call)).map(|o| o.source);
@@ -2648,14 +2658,14 @@ impl Wire {
             Err(()) => false,
         };
         if !admitted {
-            self.churn.refused += 1;
-            self.retained.settle(id, call, form, false);
-            self.sweep_outputs();
-            return;
+            drop(reserved);
+            return self.refuse(id, call, form);
         }
         self.churn.admitted += 1;
         let (copy, scratch) = text.prefix(kept);
         let (framing, tail) = text.framing(lane);
+        // Both assembled and gone: given back.
+        drop(reserved);
         self.capture_work.copied += kept as u64;
         self.capture_work.scratch(scratch);
         self.capture_work.scratch(tail);
@@ -2667,6 +2677,14 @@ impl Wire {
         if let Some(old) = self.outputs.entry(id).or_default().insert(call.into(), entry) {
             self.store.drop_row(old.source);
         }
+        self.sweep_outputs();
+    }
+
+    /// An attempt at `call`'s `form` refused (for the ledger's room, or
+    /// its scratch's): settled so, never retried, nothing evicted.
+    fn refuse(&mut self, id: LineageId, call: &str, form: Form) {
+        self.churn.refused += 1;
+        self.retained.settle(id, call, form, false);
         self.sweep_outputs();
     }
 
