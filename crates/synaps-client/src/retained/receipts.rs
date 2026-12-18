@@ -276,23 +276,33 @@ fn call_key(call: &str) -> [u64; 2] {
     [half(0), half(1)]
 }
 
+/// How much of each end of a form's text its fingerprint reads.
+pub const FINGERPRINT_EDGE: usize = 4 << 10;
+
 /// A form's fingerprint: its length and its first and last 4 KiB, never 0.
 /// Bounded work per call per fold; a collision reads as a duplicate.
 pub fn fingerprint(text: &str) -> u64 {
-    const EDGE: usize = 4 << 10;
     let b = text.as_bytes();
+    fingerprint_edges(b.len(), &b[..b.len().min(FINGERPRINT_EDGE)], &b[b.len().saturating_sub(FINGERPRINT_EDGE)..])
+}
+
+/// [`fingerprint`] of a text of `len` bytes from its ends: `head` its
+/// first and `tail` its last `len.min(FINGERPRINT_EDGE)` bytes (a text
+/// read in parts, [`super::text::ResultText`], never joined).
+pub fn fingerprint_edges(len: usize, head: &[u8], tail: &[u8]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    b.len().hash(&mut h);
-    b[..b.len().min(EDGE)].hash(&mut h);
-    b[b.len().saturating_sub(EDGE)..].hash(&mut h);
+    len.hash(&mut h);
+    head.hash(&mut h);
+    tail.hash(&mut h);
     h.finish().max(2)
 }
 
 /// Every `tool_result` in `messages`, with its position and its id. A
-/// position past `u32`/`u16` isn't one.
-pub fn tool_results(messages: &[Value]) -> impl Iterator<Item = (Pos, &str)> {
+/// position past `u32`/`u16` isn't one. Either end first: a first fold
+/// reads it from the end (§4 rule 2).
+pub fn tool_results(messages: &[Value]) -> impl DoubleEndedIterator<Item = (Pos, &str)> {
     messages.iter().enumerate().filter(|(_, m)| m["role"] == "user").flat_map(|(mi, m)| {
-        m["content"].as_array().into_iter().flatten().enumerate().filter_map(move |(bi, b)| {
+        m["content"].as_array().map_or(&[][..], Vec::as_slice).iter().enumerate().filter_map(move |(bi, b)| {
             if b["type"] != "tool_result" {
                 return None;
             }

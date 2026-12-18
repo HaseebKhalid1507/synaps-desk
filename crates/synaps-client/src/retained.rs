@@ -9,6 +9,7 @@
 
 pub mod ledger;
 pub mod receipts;
+pub mod text;
 
 /// Every retained output's bytes and entry costs in a window, inside the
 /// window ledger's `FILE_SOURCE_BYTES`: pinned, orphaned and borrowed

@@ -836,3 +836,23 @@ fn the_window_says_its_daemon_life() {
     assert_eq!(w.life(), 7);
     assert_eq!(Window::default().life(), 0);
 }
+
+/// A first fold reads `tool_results` from the end (R203-04): the same
+/// results, in reverse, whatever else the messages hold.
+#[test]
+fn tool_results_read_from_either_end() {
+    let msgs = vec![
+        json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "x"},
+            {"type": "text", "text": "t"},
+            {"type": "tool_result", "tool_use_id": "b", "content": "y"}]}),
+        json!({"role": "assistant", "content": [{"type": "tool_result", "tool_use_id": "no", "content": "z"}]}),
+        json!({"role": "user", "content": "plain"}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "w"}]}),
+    ];
+    let forward: Vec<(Pos, &str)> = tool_results(&msgs).collect();
+    let mut back: Vec<(Pos, &str)> = tool_results(&msgs).rev().collect();
+    back.reverse();
+    assert_eq!(back, forward);
+    assert_eq!(forward, [(Pos { msg: 0, block: 0 }, "a"), (Pos { msg: 0, block: 2 }, "b"), (Pos { msg: 3, block: 0 }, "c")]);
+}
