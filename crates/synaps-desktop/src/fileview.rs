@@ -102,7 +102,9 @@ pub(crate) fn card_facts(d: &Doc) -> (String, String, &'static str) {
 /// wrapping. Its source's tooltip (Live's) on its source.
 fn output_card(card: wirefiles::OutputCard, p: &Palette, m: &Metrics) -> AnyElement {
     let tip = card.tip;
+    // Its own id: its facts' (each its key's) never the caption's modes'.
     v_flex()
+        .id("output-card")
         .flex_none()
         .w_full()
         .px(px(16.))
