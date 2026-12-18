@@ -41,7 +41,7 @@ use crate::openfiles::{Look, Now};
 use crate::tabs::{FileMode, FileTab, Kind, Target};
 use crate::theme::{Metrics, Palette};
 use crate::viewcache::{self, FileJob, Hl, Tones, ViewKey};
-use crate::wirefiles::{self, Attempt, Content, Doc, FileView, Held, PathKey};
+use crate::wirefiles::{self, Attempt, Content, Doc, FileView, Held, OutputKey, PathKey};
 use synaps_client::transcript::docs::{DocChip, DocKind, Unread};
 
 /// What a tab whose lineage was replaced says (§3.6), with its time.
@@ -567,6 +567,42 @@ impl AppView {
         true
     }
 
+    /// Row `id`'s call's retained output in the file tab
+    /// (`retained-output.md` §8, §9): by its call, never a path; a small
+    /// final's (its row holds all of it) copied first, on this click (T9).
+    /// A worker view's are O2's. `false`: no such row, or no index of its
+    /// session.
+    pub(crate) fn open_output(&mut self, id: u64, own: bool, cx: &mut Context<Self>) -> bool {
+        let live = &self.model.lives[self.panes.cur.live];
+        if live.watch.focus_key().is_some() {
+            return false;
+        }
+        let Some(session) = live.active.as_ref().map(|a| a.session_id.clone()) else { return false };
+        let Some(lineage) = self.model.open_files.lineage(&session) else { return false };
+        let Some((call, raw, small)) = self.panes.cur.rows.iter().find(|r| r.id_is(id)).and_then(|r| r.retained.clone()) else {
+            return false;
+        };
+        if small {
+            let items = self.model.lives[self.panes.cur.live].shown().items();
+            let Some(result) = items.iter().find(|i| i.id == id).and_then(|i| Some(i.tool.as_ref()?.result.clone())) else {
+                return false;
+            };
+            if !self.model.open_files.wire.open_row(&lineage, &call, &result) {
+                return false;
+            }
+            self.model.open_files.wire_gen += 1;
+        }
+        let label = shown(&raw);
+        let target = Target::Output(OutputKey { call });
+        let tab = FileTab { lineage, target, raw, mode: FileMode::Source, own, anchor: None, col: None, sel: None };
+        if self.model.tabs.open_file(tab, &label) {
+            self.model.rail_gen += 1;
+            self.reconcile(None);
+        }
+        cx.notify();
+        true
+    }
+
     /// A row's documents as chips (P2b, §5): name, size and kind, under
     /// its words as its images sit. A click opens one in the file tab,
     /// Ctrl/Cmd or a middle click in a tab of its own.
@@ -880,9 +916,9 @@ impl AppView {
         let of = &mut self.model.open_files;
         let text = of.wire.store.get(id)?.first()?.clone();
         let key = ViewKey { source: id, raw };
-        // A message's text: its long lines in parts (all of it readable,
-        // R192-01). A file's: as §7.1 draws them.
-        let parted = matches!(f.target, Target::Text(_));
+        // A message's text, a retained output: their long lines in parts
+        // (all of it readable, R192-01). A file's: as §7.1 draws them.
+        let parted = matches!(f.target, Target::Text(_) | Target::Output(_));
         let estimate = if parted { Layout::estimate_parted(text.len()) } else { Layout::estimate(text.len()) };
         let layout = of.views.layout(key, estimate, || match lines {
             Some(l) => Layout::read(&text, l),
@@ -1114,7 +1150,19 @@ impl AppView {
             return self.changes_words(&look);
         }
         let shows = self.md_shows(tab, f, look.version.as_ref());
-        let says = look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default();
+        // A retained output's: its own caption, or why it isn't kept
+        // (`retained-output.md` §6), from its entry and its receipt.
+        let (output, not_kept) = match &f.target {
+            Target::Output(k) if look.now == Now::Current => {
+                let (says, why) = self.model.open_files.wire.output_words(&f.lineage, &k.call);
+                (Some(says), why)
+            }
+            _ => (None, None),
+        };
+        let says = match output {
+            Some(says) => says,
+            None => look.version.as_ref().map(|v| wirefiles::caption(v, &clock)).unwrap_or_default(),
+        };
         // Its honest lines (§3.6): one banner each.
         let mut lines: Vec<String> = Vec::new();
         match (look.now, &look.version, &look.attempt) {
@@ -1133,6 +1181,7 @@ impl AppView {
                 }
             }
             (Now::Current, None, Some((_, a))) => lines.extend(wirefiles::attempt_line(a, &f.raw)),
+            (Now::Current, None, None) if not_kept.is_some() => lines.extend(not_kept.map(String::from)),
             // A document or a message's text no longer held: never "not on
             // the wire" (R192-04).
             (Now::Current, None, None) if f.path().is_none() => lines.push(wirefiles::EVICTED.into()),

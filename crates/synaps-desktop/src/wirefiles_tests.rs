@@ -3423,3 +3423,215 @@ fn a_live_refused_for_its_scratch_keeps_the_history() {
     }
     wire.work.done(&key, job);
 }
+
+// ── a retained output's tab (O1b-3a: §6, §8, §9, T9) ────────────────────
+
+/// §6: a retained output's caption says only what's known, part by part:
+/// its source, its extent as its framing says it (exact counts where a
+/// cut is said), the command's own stop, this desk's cut, and what its
+/// receipt adds (T4's refused upgrade, T2's conflict). Never "complete".
+#[test]
+fn an_outputs_caption_says_only_what_is_known() {
+    use synaps_client::transcript::framing::{Cut, Extent, HeadTail, Scope};
+    let o =
+        |form, extent, stopped, received, kept| Output { source: SourceId(1), form, framing: Framing { extent, stopped }, received, kept };
+    let cut = |kept, of, scope| Extent::Cut(Cut { kept, of, scope });
+    let head_tail = |spill_cap| Extent::HeadTail(HeadTail { of: 1_204_113, lines: 2412, omitted: 81..=2300, spill_cap });
+    let spill = "the model's copy · head and tail · lines 81–2,300 of 2,412 partly or wholly omitted · the daemon recorded a spill file; not read by this desk";
+    let cases = [
+        (
+            o(Form::Live, cut(30_000, 1_204_113, Scope::AfterHook), None, 30_058, 30_058),
+            (false, false),
+            "final result as the daemon reported it · first 30,000 of 1,204,113 bytes".to_string(),
+        ),
+        (o(Form::History, head_tail(None), None, 40_000, 40_000), (false, false), spill.to_string()),
+        (
+            o(Form::History, head_tail(Some(16_777_216)), None, 40_000, 40_000),
+            (false, false),
+            format!("{spill} · it recorded keeping the first 16,777,216 bytes in it"),
+        ),
+        (
+            o(Form::History, cut(30_000, 30_058, Scope::HistoryCutInput), None, 30_100, 30_100),
+            (false, false),
+            "the model's copy · first 30,000 bytes · original extent unknown".to_string(),
+        ),
+        (
+            o(Form::History, Extent::Unknown, None, 30_000, 30_000),
+            (false, false),
+            "the model's copy · 30,000 bytes retained · original extent unknown".to_string(),
+        ),
+        (
+            o(Form::Live, cut(262_144, 1_048_636, Scope::Preview), None, 262_199, 262_199),
+            (false, false),
+            "final result as the daemon reported it · first 262,144 of 1,048,636 bytes the daemon previewed · the output may have been longer"
+                .to_string(),
+        ),
+        (
+            o(Form::History, cut(65_536, 70_000, Scope::Journal), None, 65_600, 65_600),
+            (false, false),
+            "the model's copy · first 65,536 bytes of what the journal got".to_string(),
+        ),
+        (
+            o(Form::Live, Extent::NoneRecognised, Some(30_000), 49_152, 49_152),
+            (false, false),
+            "final result as the daemon reported it · 48 KiB · the command was stopped at its output limit (30,000 bytes)".to_string(),
+        ),
+        (
+            o(Form::History, Extent::Unknown, None, 2_000_000, 1_048_402),
+            (false, false),
+            "the model's copy · 1,048,402 bytes retained · original extent unknown · this desk kept the first 1,048,402 bytes".to_string(),
+        ),
+        (
+            o(Form::Row, Extent::NoneRecognised, None, 3_000, 3_000),
+            (false, false),
+            "the call's whole result, as its row holds it · 2 KiB".to_string(),
+        ),
+        (
+            o(Form::History, Extent::Unknown, None, 9_000, 9_000),
+            (true, false),
+            format!("the model's copy · 9,000 bytes retained · original extent unknown · {OUTPUT_CONFLICT}"),
+        ),
+        (
+            o(Form::History, Extent::Unknown, None, 9_000, 9_000),
+            (true, true),
+            format!("the model's copy · 9,000 bytes retained · original extent unknown · {OUTPUT_UPGRADE_REFUSED} · {OUTPUT_CONFLICT}"),
+        ),
+    ];
+    for (out, (conflict, upgrade), says) in cases {
+        assert_eq!(output_caption(&out, conflict, upgrade), says);
+        assert!(!says.contains("complete") && !says.contains("full output"));
+    }
+}
+
+/// §6: why a call's retained output isn't kept, as its receipt says: a
+/// read's never is one; evicted, refused, first seen rebased (T11); else
+/// nothing more is claimed.
+#[test]
+fn an_outputs_state_is_its_receipts() {
+    let mut w = receipts::Window::default();
+    let live = At::Live { seq: Some(5) };
+    // Refused; evicted; a Live attempting when a rebase first saw its History.
+    for (call, admitted) in [("r", false), ("e", true), ("b", false)] {
+        assert_eq!(w.observe(1, call, live, 7, true), Decision::Attempt);
+        if call != "b" {
+            w.settle(1, call, Form::Live, admitted);
+        }
+    }
+    w.evicted(1, "e");
+    let _ = w.replace(1, &[bash_call("b"), bash_result("b", "x")], None);
+    let r = |c: &str| w.index(1).and_then(|ix| ix.receipt(c));
+    assert_eq!(output_state(r("r"), false), OUTPUT_REFUSED);
+    assert_eq!(output_state(r("e"), false), OUTPUT_EVICTED);
+    assert_eq!(output_state(r("b"), false), OUTPUT_REBASED);
+    assert_eq!(output_state(None, false), OUTPUT_NOT_KEPT);
+    assert_eq!(output_state(r("r"), true), OUTPUT_READ, "a read's: never one");
+    assert_eq!(output_state(None, true), OUTPUT_READ);
+}
+
+/// §6, §9 through `Wire`: kept, a retained output's tab's version is its
+/// copy (no file's: no external open) and its caption; History kept beside
+/// a refused Live says so (T4), and a second result (T2). Not kept, why:
+/// refused, evicted, a read's, or nothing known.
+#[test]
+fn an_outputs_tab_says_what_it_is_or_why_it_isnt_kept() {
+    use synaps_client::retained::ENTRY_COST;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let key = |c: &str| OutputKey { call: c.into() };
+    wire.history(&l, CWD, &[bash_call("k"), bash_result("k", &long(1))]);
+    let o = wire.output(&l, "k").expect("kept").clone();
+    let v = wire.output_version(&l, &key("k")).expect("its version");
+    assert_eq!((v.kind, v.content, v.len, v.completeness), (Kind::Output, Content::Kept(o.source), o.kept, Completeness::Complete));
+    assert_eq!((v.status.clone(), v.chain.clone()), (Status::Latest, vec![Arc::<str>::from("k")]));
+    assert_eq!(crate::opener::wire(&v), Err(crate::opener::Refused::NotTheFile), "no file: no external open");
+    let says = format!("the model's copy · {} bytes retained · original extent unknown", grouped(long(1).len() as u64));
+    assert_eq!(wire.output_words(&l, "k"), (says.clone(), None));
+
+    // Refused: the sub-budget's rest pinned.
+    assert!(wire.store.open(o.source, false));
+    let pins = pinned_finals(&mut wire, &l, "p", 7, MIB - ENTRY_COST, 1);
+    wire.history(&l, CWD, &[bash_call("r"), bash_result("r", &"r".repeat(MIB - ENTRY_COST))]);
+    assert!(wire.output_version(&l, &key("r")).is_none());
+    assert_eq!(wire.output_words(&l, "r"), (String::new(), Some(OUTPUT_REFUSED)));
+    // Its Live refused beside its History (T4), then another History (T2).
+    final_of(&mut wire, &l, "k", &"l".repeat(MIB - ENTRY_COST), Some(50));
+    assert_eq!(wire.output(&l, "k").map(|o| o.form), Some(Form::History));
+    assert_eq!(wire.output_words(&l, "k"), (format!("{says} · {OUTPUT_UPGRADE_REFUSED}"), None));
+    wire.history(&l, CWD, &[bash_result("k", &long(2))]);
+    assert_eq!(wire.output_words(&l, "k"), (format!("{says} · {OUTPUT_UPGRADE_REFUSED} · {OUTPUT_CONFLICT}"), None));
+
+    // Evicted: the tabs closed, newer finals take the sub-budget.
+    for s in pins {
+        wire.store.close(s, false);
+    }
+    wire.store.close(o.source, false);
+    wire.history(&l, CWD, &[bash_call("e"), bash_result("e", &long(3))]);
+    assert!(wire.output(&l, "e").is_some());
+    let big = "x".repeat(MIB - ENTRY_COST);
+    for i in 0..8u64 {
+        final_of(&mut wire, &l, &format!("n{i}"), &big, Some(60 + i));
+    }
+    assert!(wire.output_version(&l, &key("e")).is_none());
+    assert_eq!(wire.output_words(&l, "e"), (String::new(), Some(OUTPUT_EVICTED)));
+
+    // A read's: its Open is the file's. A call never seen: nothing known.
+    wire.history(&l, CWD, &[calls(1, json!([call("r1", "read", read("/w/b"))])), results(2, json!([ok("r1", &long(4))]))]);
+    assert_eq!(wire.output_words(&l, "r1"), (String::new(), Some(OUTPUT_READ)));
+    assert_eq!(wire.output_words(&l, "never"), (String::new(), Some(OUTPUT_NOT_KEPT)));
+    assert!(wire.output_version(&lineage("s2", 2), &key("k")).is_none(), "another lineage: none");
+}
+
+/// T9 (§8): a small final (its row holds all of it) is copied on a click,
+/// once, as a `Row` form charged under output accounting; clicked again,
+/// nothing more. Refused, only another click tries again. A call with a
+/// retained form copies nothing (its tab shows that); a read's is never
+/// one; no index, nothing.
+#[test]
+fn a_small_final_is_copied_on_a_click() {
+    use synaps_client::retained::ENTRY_COST;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    assert!(!wire.open_row(&l, "s", "small"), "no index");
+    attach_proven(&mut wire, &l, &[], &[]);
+    let small = "a short line\n".repeat(20);
+    wire.history(&l, CWD, &[bash_call("s"), bash_result("s", &small)]);
+    assert!(wire.output(&l, "s").is_none(), "short: never captured by itself");
+    let (churn, outputs) = (wire.churn, wire.store.outputs());
+    assert!(wire.open_row(&l, "s", &small));
+    let o = wire.output(&l, "s").expect("copied").clone();
+    assert_eq!((o.form, o.received, o.kept), (Form::Row, small.len(), small.len()));
+    assert_eq!(&*wire.store.get(o.source).unwrap()[0], small.as_str());
+    assert_eq!(wire.churn, Churn { admitted: churn.admitted + 1, ..churn });
+    assert_eq!(wire.store.outputs(), outputs + small.len() + ENTRY_COST, "charged as an output");
+    assert_eq!(wire.output_words(&l, "s"), (format!("the call's whole result, as its row holds it · {}", size(small.len())), None));
+    // Again: nothing.
+    let (churn, work) = (wire.churn, wire.capture_work);
+    assert!(wire.open_row(&l, "s", &small));
+    assert_eq!((wire.churn, wire.capture_work, wire.output(&l, "s").map(|o| o.source)), (churn, work, Some(o.source)));
+    // A call with a retained form: that one, nothing copied.
+    wire.history(&l, CWD, &[bash_call("k"), bash_result("k", &long(1))]);
+    let kept = wire.output(&l, "k").map(|o| (o.form, o.source));
+    let churn = wire.churn;
+    assert!(wire.open_row(&l, "k", "its row's preview"));
+    assert_eq!((wire.output(&l, "k").map(|o| (o.form, o.source)), wire.churn), (kept, churn));
+    // A read's: never one.
+    wire.history(&l, CWD, &[calls(1, json!([call("r1", "read", read("/w/b"))])), results(2, json!([ok("r1", "short")]))]);
+    assert!(wire.open_row(&l, "r1", "short"));
+    assert!(wire.output(&l, "r1").is_none());
+    assert_eq!(wire.churn, churn);
+
+    // Refused (the sub-budget pinned full), then tried by the next click.
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let pins = pinned_finals(&mut wire, &l, "p", 8, MIB - ENTRY_COST, 1);
+    wire.history(&l, CWD, &[bash_call("t"), bash_result("t", &small)]);
+    let churn = wire.churn;
+    assert!(wire.open_row(&l, "t", &small));
+    assert!(wire.output(&l, "t").is_none());
+    assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn });
+    assert_eq!(wire.output_words(&l, "t"), (String::new(), Some(OUTPUT_REFUSED)));
+    wire.store.close(pins[0], false);
+    assert!(wire.open_row(&l, "t", &small));
+    assert_eq!(wire.output(&l, "t").map(|o| o.form), Some(Form::Row), "another click: tried again");
+}

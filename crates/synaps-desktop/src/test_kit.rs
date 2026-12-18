@@ -93,6 +93,8 @@ mod measure_tests;
 mod motion_owner_tests;
 #[path = "narrow_tests.rs"]
 mod narrow_tests;
+#[path = "output_ui_tests.rs"]
+mod output_ui_tests;
 #[path = "pane_cache_tests.rs"]
 mod pane_cache_tests;
 #[path = "plain_ui_tests.rs"]
