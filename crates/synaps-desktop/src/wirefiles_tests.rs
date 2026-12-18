@@ -3689,6 +3689,37 @@ fn an_outputs_card_says_what_is_known() {
     assert!(wire.output_card(&l, "never").is_none(), "not kept: its tab says why");
 }
 
+/// `ToolOutcome::Ok` is the bounded text classifier's default when it
+/// recognizes no marker (no failure, denial, cancel or output-limit stop),
+/// not a verified success (#207's review): the card says just that, in
+/// these words, and neither it nor the caption reads as success, in any
+/// form.
+#[test]
+fn an_unrecognized_outcome_never_reads_as_success() {
+    use synaps_client::transcript::framing::Extent;
+    let o = Output {
+        source: SourceId(1),
+        form: Form::Live,
+        framing: Framing { extent: Extent::NoneRecognised, stopped: None },
+        received: 49_152,
+        kept: 49_152,
+        outcome: Ended::OK,
+        heard: Heard::Unknown,
+    };
+    let success = ["ok", "okay", "success", "successful", "succeeded", "complete", "completed", "exit", "exited"];
+    for form in [Form::Live, Form::History, Form::Row] {
+        let o = Output { form, ..o.clone() };
+        let facts = output_card(&o, None).facts;
+        let said = facts.iter().find(|(k, _)| *k == "Outcome").map(|(_, f)| f.as_str());
+        assert_eq!(said, Some("no failure, denial, cancel or output-limit stop recognized"), "{form:?}");
+        let caption = output_caption(&o, false, false);
+        for text in facts.iter().map(|(_, f)| f.as_str()).chain([caption.as_str()]) {
+            let mut words = text.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase);
+            assert!(words.all(|w| !success.contains(&w.as_str())), "{form:?} reads as success: {text:?}");
+        }
+    }
+}
+
 /// The heard table (§5, §6) tracks at most `HEARD_CALLS_MAX` calls,
 /// window-wide, the oldest let go first, never an id too long to retain;
 /// its memory measured against its bound. A closed lineage's go with it.
