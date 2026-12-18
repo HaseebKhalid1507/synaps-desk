@@ -2726,3 +2726,126 @@ fn entry_cost_covers_the_real_entry() {
     eprintln!("MEASURE entry: {layout} B of {ENTRY_COST} (entry {entry}, record {record})");
     assert!(layout <= ENTRY_COST, "{layout}");
 }
+
+/// An output's admission evicts as many outputs as both bounds need, and
+/// no more: past `OUTPUT_BYTES` (sixteen half-MiB outputs, one 1 MiB
+/// more: two go), and past the whole ledger (two outputs beside a file
+/// near the whole: both go).
+#[test]
+fn an_output_evicts_as_many_as_both_bounds_need() {
+    use synaps_client::retained::OUTPUT_BYTES;
+    const MIB: usize = 1 << 20;
+    let owner = lineage("s1", 1);
+    let mut store = SourceStore::default();
+    let half: Arc<str> = "h".repeat(MIB / 2).into();
+    let mut outs = Vec::new();
+    for _ in 0..16 {
+        let used = store.used();
+        assert!(store.admit_output(MIB / 2));
+        assert_eq!(store.used(), used + MIB / 2, "reserved until it's held");
+        outs.push(store.hold_output(half.clone(), MIB / 2, &owner));
+    }
+    assert_eq!(store.outputs(), OUTPUT_BYTES);
+    assert!(store.admit_output(MIB));
+    store.hold_output("o".repeat(MIB).into(), MIB, &owner);
+    assert_eq!(outs.iter().filter(|&&id| !store.contains(id)).count(), 2, "the two oldest");
+    assert!(!store.contains(outs[0]) && !store.contains(outs[1]) && store.contains(outs[2]));
+    assert_eq!(store.outputs(), OUTPUT_BYTES);
+    // The whole ledger: a 4 MiB file and two outputs in 4.5 MiB.
+    let mut small = SourceStore::with_caps(4 * MIB + MIB / 2, 4 * MIB, 8 * MIB);
+    assert!(small.admit_shared(4 * MIB));
+    let f = small.hold(vec!["f".repeat(4 * MIB).into()], &owner);
+    let two: Vec<SourceId> = (0..2)
+        .map(|_| {
+            assert!(small.admit_output(MIB / 5));
+            small.hold_output("t".repeat(MIB / 5).into(), MIB / 5, &owner)
+        })
+        .collect();
+    assert!(small.admit_output(2 * MIB / 5));
+    small.hold_output("u".repeat(2 * MIB / 5).into(), 2 * MIB / 5, &owner);
+    assert!(two.iter().all(|&id| !small.contains(id)), "both went");
+    assert!(small.contains(f));
+    assert!(small.used() <= 4 * MIB + MIB / 2);
+}
+
+/// A live final of `n` bytes for call `id`, its envelope's `seq`.
+fn live_final(wire: &mut Wire, l: &Lineage, id: &str, text: &str, seq: u64) {
+    wire.event(l, CWD, &ev(json!({"kind": "llm", "llm": "tool_result", "tool_id": id, "result": text})), &at(1), Some(seq));
+}
+
+/// Eligible means longer than a row keeps: `PREVIEW_MAX` bytes exactly is
+/// its row's whole. A result of text parts is text; one with an image
+/// isn't.
+#[test]
+fn eligible_is_longer_than_a_row_and_text() {
+    use synaps_client::transcript::PREVIEW_MAX;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    live_final(&mut wire, &l, "edge", &"e".repeat(PREVIEW_MAX), 1);
+    live_final(&mut wire, &l, "past", &"p".repeat(PREVIEW_MAX + 1), 2);
+    assert!(wire.output(&l, "edge").is_none());
+    assert!(wire.output(&l, "past").is_some());
+    let parts = json!([{"type": "text", "text": long(1)}, {"type": "text", "text": long(2)}]);
+    let image = json!([{"type": "text", "text": long(3)}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}}]);
+    let h = [
+        bash_call("parts"),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "parts", "content": parts}]}),
+        bash_call("image"),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "image", "content": image}]}),
+    ];
+    wire.history(&l, CWD, &h);
+    let o = wire.output(&l, "parts").expect("text parts are text").clone();
+    assert_eq!(o.received, long(1).len() + 1 + long(2).len());
+    assert!(wire.output(&l, "image").is_none(), "rich blocks aren't");
+}
+
+/// Past `OUTPUTS_MAX` in a lineage, its oldest evictable entry goes (a
+/// pinned oldest stays); with none evictable, the next is refused and
+/// evicts nothing.
+#[test]
+fn a_lineage_past_its_cap_lets_its_oldest_evictable_entry_go() {
+    use synaps_client::retained::OUTPUTS_MAX;
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    attach_proven(&mut wire, &l, &[], &[]);
+    let text = long(0);
+    for i in 0..OUTPUTS_MAX {
+        live_final(&mut wire, &l, &format!("c{i}"), &text, i as u64 + 1);
+    }
+    let first = wire.output(&l, "c0").unwrap().source;
+    wire.store.open(first, true);
+    let churn = wire.churn;
+    live_final(&mut wire, &l, "more", &text, 1_000);
+    assert!(wire.output(&l, "more").is_some());
+    assert!(wire.output(&l, "c0").is_some(), "the pinned oldest stays");
+    assert!(wire.output(&l, "c1").is_none(), "the oldest evictable went");
+    assert_eq!(wire.outputs[&l.retained_id()].len(), OUTPUTS_MAX);
+    assert_eq!(wire.churn, Churn { admitted: churn.admitted + 1, refused: 0, evicted: churn.evicted + 1 });
+    // Every entry pinned: refused, nothing evicted.
+    let all: Vec<SourceId> = wire.outputs[&l.retained_id()].values().map(|o| o.source).collect();
+    for id in all {
+        wire.store.open(id, true);
+    }
+    let (used, churn) = (wire.store.used(), wire.churn);
+    live_final(&mut wire, &l, "refused", &text, 1_001);
+    assert!(wire.output(&l, "refused").is_none());
+    assert_eq!(wire.churn, Churn { refused: churn.refused + 1, ..churn });
+    assert_eq!(wire.store.used(), used);
+}
+
+/// A first fold's room is what the output sub-budget can make: a file
+/// held on screen takes none of it.
+#[test]
+fn a_first_folds_room_is_the_output_sub_budget() {
+    let l = lineage("s1", 1);
+    let mut wire = Wire::default();
+    assert!(wire.store.admit_shared(4 << 20));
+    let file = wire.store.hold(vec!["f".repeat(4 << 20).into()], &lineage("other", 9));
+    wire.store.open(file, true);
+    let ceiling = "z".repeat(262_144);
+    let h: Vec<Value> =
+        (0..40).flat_map(|i| [bash_call(&format!("c{i}")), bash_result(&format!("c{i}"), &format!("{i}{ceiling}"))]).collect();
+    attach_proven(&mut wire, &l, &h, &[]);
+    assert_eq!(wire.churn.admitted, 31, "the newest 31, as with no file");
+}

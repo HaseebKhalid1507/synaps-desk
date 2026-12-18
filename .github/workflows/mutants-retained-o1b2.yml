@@ -3,7 +3,7 @@
 # (`--in-diff`, the diff from 7d524159: wirefiles.rs, openfiles.rs,
 # model.rs), each mutant's build then the desktop's retained-output and
 # open-files tests; and the measurements printed (§7).
-name: Mutants (retained output O1b-2)
+name: Mutants (retained output O1b-2, re-run with the missed mutants' tests)
 on:
   push:
     branches: ["mutants/retained-o1b2"]
@@ -58,7 +58,8 @@ jobs:
           cargo mutants --in-place -p synaps-desktop $FILES \
             --shard ${{ matrix.shard }}/8 --timeout 600 --build-timeout 2400 \
             -- --bin synaps-desktop -- retained openfiles outputs_go_first an_output_evicts a_consumed_history \
-               live_and_history a_rebase_admits a_cancelled_calls four_sessions entry_cost_covers || true
+               live_and_history a_rebase_admits a_cancelled_calls four_sessions entry_cost_covers \
+               eligible_is a_lineage_past a_first_folds || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
