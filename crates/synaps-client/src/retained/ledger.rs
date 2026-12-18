@@ -6,7 +6,6 @@
 //! still holds stays charged after its entry lets it go (T4's upgrade, a
 //! clear), until the last holder does. Tokens are never reused, so a late
 //! job's result lands on nothing (T7).
-#![allow(dead_code, unused)]
 
 use std::collections::BTreeMap;
 
@@ -145,8 +144,25 @@ impl OutputLedger {
 
     /// What [`Self::admit`] would evict, or `None`: refused.
     fn plan(&self, lineage: LineageId, kept: usize, whole_free: usize) -> Option<Vec<Token>> {
-        let _ = (lineage, kept, whole_free);
-        Some(Vec::new())
+        if kept > OUTPUT_PAYLOAD_MAX {
+            return None;
+        }
+        let need = kept + ENTRY_COST;
+        let mut plan = Vec::new();
+        let mut freed = 0;
+        // Past its lineage's cap, its own oldest evictable entry goes.
+        if self.entries(lineage) >= OUTPUTS_MAX {
+            let (&t, v) = self.versions.iter().find(|(_, v)| v.lineage == lineage && v.current && v.evictable())?;
+            plan.push(t);
+            freed += v.charged;
+        }
+        let mut candidates = self.versions.iter().filter(|(t, v)| v.evictable() && !plan.contains(*t)).collect::<Vec<_>>().into_iter();
+        while self.used - freed + need > OUTPUT_BYTES || whole_free.saturating_add(freed) < need {
+            let (&t, v) = candidates.next()?;
+            plan.push(t);
+            freed += v.charged;
+        }
+        Some(plan)
     }
 
     fn drop_version(&mut self, token: Token) {
@@ -219,8 +235,14 @@ fn count(v: &mut Version, hold: Hold) -> &mut u32 {
 /// within it. Never empty when `text` isn't. Applied after the framing is
 /// parsed, so it never removes framing unread.
 pub fn desk_cut(text: &str) -> usize {
-    text.len()
+    if text.len() <= OUTPUT_PAYLOAD_MAX {
+        return text.len();
     }
+    match text.as_bytes()[..OUTPUT_PAYLOAD_MAX].iter().rposition(|&b| b == b'\n') {
+        Some(nl) => nl + 1,
+        None => (0..=OUTPUT_PAYLOAD_MAX).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0),
+    }
+}
 
 #[cfg(test)]
 #[path = "ledger_tests.rs"]

@@ -14,7 +14,6 @@
 //! the form is **declined** and fenced; what has no receipt is never
 //! admitted. A replace proves the prefix it folded unchanged by its digest
 //! (the history mirror's own FNV-1a), or rebases and admits nothing.
-#![allow(dead_code, unused)]
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -479,8 +478,34 @@ impl Window {
     /// A form of `call` seen in `lineage` (`fp` its [`fingerprint`];
     /// `eligible`: longer than its row keeps, text, not a read snapshot).
     pub fn observe(&mut self, lineage: LineageId, call: &str, at: At, fp: u64, eligible: bool) -> Decision {
-        let _ = (lineage, call, at, fp);
-        if eligible { Decision::Attempt } else { Decision::Skip(Why::NotEligible) }
+        let key = call_key(call);
+        let fp = fp.max(2);
+        let ix = self.indexes.entry(lineage).or_default();
+        if let Some(i) = ix.find(key) {
+            return ix.again(i, at, fp, eligible);
+        }
+        match at {
+            At::History(p) if p < ix.frontier => return Decision::Skip(Why::BehindFrontier),
+            At::Live { seq: None } => return Decision::Skip(Why::NoSeq),
+            At::Live { seq: Some(s) } if ix.fence.is_some_and(|f| s <= f) => return Decision::Skip(Why::BehindFence),
+            _ => {}
+        }
+        if !eligible {
+            return Decision::Skip(Why::NotEligible);
+        }
+        if !self.make_room(lineage) {
+            let ix = self.indexes.get_mut(&lineage).expect("made");
+            match at {
+                At::History(p) => ix.frontier = ix.frontier.max(p.next()),
+                At::Live { seq: Some(s) } => ix.fence_at(s),
+                _ => {}
+            }
+            return Decision::Skip(Why::Declined);
+        }
+        let ix = self.indexes.get_mut(&lineage).expect("made");
+        let i = ix.insert(Receipt::new(key));
+        self.total += 1;
+        ix.again(i, at, fp, eligible)
     }
 
     /// Room for one more receipt in `lineage`: retire within it at its cap,
@@ -548,8 +573,33 @@ impl Window {
     /// `folded` messages hash as the ones folded, else a rebase.
     pub fn replace(&mut self, lineage: LineageId, messages: &[Value]) -> Proof {
         let ix = self.indexes.entry(lineage).or_default();
-        let _ = messages;
-        Proof::Extension { from: ix.folded }
+        if messages.len() >= ix.folded && feed(FNV_OFFSET, &messages[..ix.folded]) == ix.digest {
+            return Proof::Extension { from: ix.folded };
+        }
+        let mut found = vec![false; ix.len()];
+        for (p, id) in tool_results(messages) {
+            if let Some(i) = ix.find(call_key(id)) {
+                found[i] = true;
+                ix.update(i, |r| {
+                    r.set_pos(p);
+                    if r.state(Form::History) == State::Unseen {
+                        r.seen[Form::History.ix()] = REBASED_FP;
+                        r.set_state(Form::History, State::Rebased);
+                    }
+                });
+            }
+        }
+        // A positioned receipt whose call is gone goes first; one that never
+        // had a position keeps none (its call is still in flight).
+        for (i, kept) in found.into_iter().enumerate() {
+            if !kept && ix.receipts[i].pos().is_some() {
+                ix.update(i, |r| r.set_pos(Pos::default()));
+            }
+        }
+        ix.frontier = Pos::end(messages);
+        ix.digest = feed(FNV_OFFSET, messages);
+        ix.folded = messages.len();
+        Proof::Rebased
     }
 
     /// A first fold of `lineage` (a first attach, a new lineage, a reopened
@@ -564,8 +614,18 @@ impl Window {
         newest_first: impl IntoIterator<Item = (Pos, usize)>,
         room: usize,
     ) -> Pos {
-        let _ = (lineage, newest_first, room);
-        Pos::end(messages)
+        let mut frontier = Pos::end(messages);
+        let mut left = room;
+        for (p, kept) in newest_first.into_iter().take(ATTACH_ELIGIBLE) {
+            let Some(rest) = left.checked_sub(kept.saturating_add(ENTRY_COST)) else { break };
+            left = rest;
+            frontier = p;
+        }
+        let ix = self.indexes.entry(lineage).or_default();
+        ix.frontier = ix.frontier.max(frontier);
+        ix.digest = feed(FNV_OFFSET, messages);
+        ix.folded = messages.len();
+        ix.frontier
     }
 }
 
