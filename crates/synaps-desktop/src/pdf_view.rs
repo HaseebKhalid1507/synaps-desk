@@ -204,10 +204,11 @@ pub(crate) fn placed(room: &Room, z: Zoom) -> Placed {
     room.place(resolved(room, z))
 }
 
-/// A document opened: at Fit, its top at the viewport's top.
+/// A document opened: at Fit, its top at the viewport's top (across, Fit
+/// centres it: it is narrower than the pane).
 pub(crate) fn opened(room: &Room) -> Zoom {
     let s = room.fit.max(f32::MIN_POSITIVE);
-    Zoom { scale: None, centre: room.clamp(s, (room.img.0 / 2., room.port.1 / (2. * s))) }
+    Zoom { scale: None, centre: room.clamp(s, (0., room.port.1 / (2. * s))) }
 }
 
 /// `z` moved `d` (logical px: a wheel, a drag), held in bounds; Fit stays

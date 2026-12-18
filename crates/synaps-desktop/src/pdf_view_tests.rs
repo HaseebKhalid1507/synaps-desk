@@ -227,6 +227,9 @@ fn the_pages_drawn_together_stay_within_the_share() {
     // Three Letter pages at 100%, 1×: 1280 long, well under 64 MiB.
     let three = c.rasters(0..3, 1., 1., 64 << 20);
     assert_eq!(three, (0..3).map(|i| c.ask(i, 1., 1.)).collect::<Vec<_>>(), "under the share: as asked");
+    let exact = three.iter().map(Ask::bytes).sum::<u64>();
+    assert_eq!(c.rasters(0..3, 1., 1., exact), three, "exactly the share: as asked");
+    assert_ne!(c.rasters(0..3, 1., 1., exact - 1), three, "a byte over: smaller");
     // At 4×, 2×: each at BOX_MAX's height (4096 × 3165, 51.9 MB); two over
     // 64 MiB: both smaller, by one factor.
     let want = c.ask(0, 4., 2.);
@@ -238,6 +241,9 @@ fn the_pages_drawn_together_stay_within_the_share() {
         assert!(total <= share, "{n} in {share}: {total}");
         assert!(r.windows(2).all(|w| (w[0].box_w, w[0].box_h) == (w[1].box_w, w[1].box_h)), "{n}: {r:?}");
         assert!(r[0].box_h < BOX_MAX && r[0].box_h > 0);
+        // The largest step that fits, from the one factor.
+        let step = [3072, 1792, 256, 102][[2, 3, 12, 32].iter().position(|&m| m == n).unwrap()];
+        assert_eq!(r[0].box_h, step, "{n} in {share}");
         // Not much smaller than it must be: within a step and a tenth.
         let fair = ((share as f64 / n as f64) / (4. * 612. / 792.)).sqrt() as f32;
         assert!(f32::from(r[0].box_h) > fair * 0.9 - BOX_STEP as f32, "{n} in {share}: {} vs {fair}", r[0].box_h);
