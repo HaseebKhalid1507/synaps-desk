@@ -495,6 +495,9 @@ impl OpenFiles {
             }
             self.shown_sessions = sessions.clone();
         }
+        // An output a closed tab let go of leaves its entry and receipt
+        // (R203-03).
+        self.wire.sweep_outputs();
         // Views no tab holds go (a closed tab's, a version no longer
         // shown: §9.1's after-close), and those of sources let go of.
         let store = &self.wire.store;

@@ -29,8 +29,8 @@ use chrono::DateTime;
 use serde_json::Value;
 use synaps_client::history::PrefixProof;
 use synaps_client::protocol::{Attached, DaemonLife, LlmEvent, SessionEvent, StreamEvent};
-use synaps_client::retained::ledger::desk_cut;
-use synaps_client::retained::receipts::{self, At, Decision, Form, LineageId, Pos, fingerprint, tool_results};
+use synaps_client::retained::receipts::{self, At, Decision, Form, LineageId, Pos, tool_results};
+use synaps_client::retained::text::ResultText;
 use synaps_client::retained::{CALL_ID_MAX, ENTRY_COST, OUTPUT_BYTES, OUTPUTS_MAX};
 use synaps_client::transcript::PREVIEW_MAX;
 use synaps_client::transcript::ToolOutcome;
@@ -38,7 +38,7 @@ use synaps_client::transcript::capture::{
     self, Admission, Admit, DocCapture, FileEvent, FileFold, FileOp, Input, Payload, Provenance as Prov, Refused,
 };
 use synaps_client::transcript::docs::{self, DocChip, DocKey, DocKind, Read};
-use synaps_client::transcript::framing::{self, Framing, Lane};
+use synaps_client::transcript::framing::{Framing, Lane};
 use synaps_client::transcript::reads::{ReadLines, ReadView};
 
 use crate::diff::{self, Hunk};
@@ -321,6 +321,10 @@ pub(crate) struct SourceStore {
     /// Bytes held by retained outputs (inside `held`): pinned, orphaned
     /// and borrowed ones included.
     outputs: usize,
+    /// An output was evicted since `Wire` last reconciled its entries
+    /// (R203-03): whatever evicted it (an output's admission, a file's, a
+    /// text's, a tab closed).
+    output_evicted: bool,
     budget: usize,
     keep: usize,
     payload_max: usize,
@@ -344,6 +348,7 @@ impl SourceStore {
             shown_sessions: HashSet::new(),
             peak: 0,
             outputs: 0,
+            output_evicted: false,
             budget,
             keep,
             payload_max,
@@ -492,6 +497,7 @@ impl SourceStore {
             self.held -= s.bytes;
             if s.output {
                 self.outputs -= s.bytes;
+                self.output_evicted = true;
             }
         }
     }
@@ -523,17 +529,19 @@ impl SourceStore {
     /// through `admit_output_after`, its lineage's cap counted.)
     #[cfg(test)]
     pub(crate) fn admit_output(&mut self, need: usize) -> bool {
-        self.admit_output_after(need, None)
+        self.admit_output_after(need, None, None)
     }
 
     /// [`SourceStore::admit_output`], `first` (an evictable output: its
     /// lineage's oldest entry, past `OUTPUTS_MAX`) evicted before any
-    /// other; refused, not even it.
-    fn admit_output_after(&mut self, need: usize, first: Option<SourceId>) -> bool {
+    /// other; refused, not even it. `keep` (an upgrade's form it replaces,
+    /// T4) is never a victim: it stays held and charged beside the new
+    /// one (R203-02).
+    fn admit_output_after(&mut self, need: usize, first: Option<SourceId>, keep: Option<SourceId>) -> bool {
         let mut evictable: Vec<(u64, SourceId, usize)> = self
             .sources
             .iter()
-            .filter(|(_, s)| s.output && s.class(&self.shown_sessions).is_some())
+            .filter(|(id, s)| s.output && Some(**id) != keep && s.class(&self.shown_sessions).is_some())
             .map(|(id, s)| (if Some(*id) == first { 0 } else { s.age }, *id, s.bytes))
             .collect();
         evictable.sort_unstable();
@@ -2462,15 +2470,17 @@ pub(crate) struct Output {
     pub(crate) kept: usize,
 }
 
-/// A `tool_result`'s text, if it's text: a string, or text parts only.
-fn result_text(block: &Value) -> Option<std::borrow::Cow<'_, str>> {
-    match &block["content"] {
-        Value::String(s) => Some(s.as_str().into()),
-        Value::Array(parts) if parts.iter().all(|p| p["type"] == "text") => {
-            Some(parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n").into())
-        }
-        _ => None,
-    }
+/// Whether a result of `len` bytes of call `call` (in the session `files`
+/// index) may be retained automatically (§2): longer than its row keeps,
+/// its id not too long, and not a read (its Open is the file's tab).
+fn eligible(files: Option<&Files>, call: &str, len: usize) -> bool {
+    let read = files.and_then(|f| f.calls.get(call)).is_some_and(|c| c.is_read());
+    len > PREVIEW_MAX && call.len() <= CALL_ID_MAX && !read
+}
+
+/// A `tool_result` block's text, read where it lies (R203-01).
+fn result_text(block: &Value) -> Option<ResultText<'_>> {
+    ResultText::of(&block["content"])
 }
 
 impl Lineage {
@@ -2576,33 +2586,26 @@ impl Wire {
                 self.capture_history(lineage, from, &messages[from..]);
             }
         } else {
-            // A first fold: the newest eligible that fit, the frontier at
-            // the oldest of them, then forward from it (§4 rule 2).
-            let mut eligible: Vec<(Pos, usize)> = Vec::new();
-            for (p, call) in tool_results(messages) {
-                let block = &messages[p.msg as usize]["content"][p.block as usize];
-                let text = result_text(block);
-                if let Some(std::borrow::Cow::Owned(s)) = &text {
-                    self.capture_work.scratch(s.len());
-                }
-                if let Some(t) = text.filter(|t| self.eligible(lineage, call, t)) {
-                    self.capture_work.candidates += 1;
-                    eligible.push((p, desk_cut(&t)));
-                }
-            }
+            // A first fold (§4 rule 2): one scan from the history's end,
+            // copying nothing, read only as far as the receipts' first
+            // fold takes candidates (the newest `ATTACH_ELIGIBLE` eligible
+            // at most, fewer once their kept sizes outgrow the room). The
+            // frontier at the oldest kept, then forward from it.
             let room = self.store.output_room();
-            let frontier = self.retained.first_fold(id, messages, eligible.into_iter().rev(), room, proof);
+            let files = self.files.get(&lineage.session_key());
+            let mut read = 0;
+            let newest = tool_results(messages)
+                .rev()
+                .filter_map(|(p, call)| {
+                    let t = result_text(&messages[p.msg as usize]["content"][p.block as usize])?;
+                    eligible(files, call, t.len()).then(|| (p, t.desk_cut()))
+                })
+                .inspect(|_| read += 1);
+            let frontier = self.retained.first_fold(id, messages, newest, room, proof);
+            self.capture_work.candidates += read;
             let from = (frontier.msg as usize).min(messages.len());
             self.capture_history(lineage, from, &messages[from..]);
         }
-    }
-
-    /// Whether `text`, call `call`'s result in `lineage`, may be retained
-    /// automatically (§2): longer than its row keeps, its id not too long,
-    /// and not a read (its Open is the file's tab).
-    fn eligible(&self, lineage: &Lineage, call: &str, text: &str) -> bool {
-        let read = self.files.get(&lineage.session_key()).and_then(|f| f.calls.get(call)).is_some_and(|c| c.is_read());
-        text.len() > PREVIEW_MAX && call.len() <= CALL_ID_MAX && !read
     }
 
     /// Each `tool_result` of `messages` (the history's from index `base`
@@ -2610,23 +2613,24 @@ impl Wire {
     fn capture_history(&mut self, lineage: &Lineage, base: usize, messages: &[Value]) {
         for (p, call) in tool_results(messages) {
             let Some(msg) = u32::try_from(base).ok().and_then(|b| b.checked_add(p.msg)) else { continue };
-            let block = &messages[p.msg as usize]["content"][p.block as usize];
-            let text = result_text(block);
-            if let Some(std::borrow::Cow::Owned(s)) = &text {
-                self.capture_work.scratch(s.len());
-            }
-            let eligible = text.as_deref().is_some_and(|t| self.eligible(lineage, call, t));
-            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.as_deref().unwrap_or(""), eligible);
+            let text = result_text(&messages[p.msg as usize]["content"][p.block as usize]);
+            let ok = text.is_some_and(|t| eligible(self.files.get(&lineage.session_key()), call, t.len()));
+            self.capture(lineage, call, At::History(Pos { msg, block: p.block }), text.unwrap_or_default(), ok);
         }
     }
 
     /// A form of `call`'s result seen in `lineage`: its receipt decides
-    /// (§4, §5); an attempt is admitted against the output sub-budget and
-    /// the whole ledger before one bounded copy is made (§2), else
-    /// refused, evicting nothing.
-    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: &str, eligible: bool) {
+    /// (§4, §5) on its bounded fingerprint; an attempt is admitted against
+    /// the output sub-budget and the whole ledger before one bounded copy
+    /// is made (§2), else refused, evicting nothing. Nothing of `text` is
+    /// copied before that (R203-01): its kept prefix after, its framing's
+    /// tail only when it spans parts.
+    fn capture(&mut self, lineage: &Lineage, call: &str, at: At, text: ResultText<'_>, eligible: bool) {
         let id = lineage.retained_id();
-        if self.retained.observe(id, call, at, fingerprint(text), eligible) != Decision::Attempt {
+        // What the ledger evicted since (a file's, a text's admission, a
+        // tab closed) leaves its entry and receipt first (R203-03).
+        self.sweep_outputs();
+        if self.retained.observe(id, call, at, text.fingerprint(), eligible) != Decision::Attempt {
             return;
         }
         let (form, lane) = match at {
@@ -2634,11 +2638,13 @@ impl Wire {
             At::History(_) => (Form::History, Lane::History),
             At::Row => (Form::Row, Lane::Live),
         };
-        let framing = framing::parse(text, lane);
-        let kept = desk_cut(text);
+        let kept = text.desk_cut();
         let need = kept + ENTRY_COST;
+        // An upgrade (T4): the form it replaces stays held and charged
+        // through the admission, never a victim that pays for it (R203-02).
+        let old = self.outputs.get(&id).and_then(|e| e.get(call)).map(|o| o.source);
         let admitted = match self.cap_victim(id, call) {
-            Ok(first) => self.store.admit_output_after(need, first),
+            Ok(first) => self.store.admit_output_after(need, first, old),
             Err(()) => false,
         };
         if !admitted {
@@ -2648,12 +2654,16 @@ impl Wire {
             return;
         }
         self.churn.admitted += 1;
+        let (copy, scratch) = text.prefix(kept);
+        let (framing, tail) = text.framing(lane);
         self.capture_work.copied += kept as u64;
-        let source = self.store.hold_output(text[..kept].into(), need, lineage);
+        self.capture_work.scratch(scratch);
+        self.capture_work.scratch(tail);
+        let source = self.store.hold_output(copy, need, lineage);
         self.retained.settle(id, call, form, true);
         let entry = Output { source, form, framing, received: text.len(), kept };
-        // An upgrade (T4): the form it replaces is let go once nothing
-        // holds it, charged till then; the new was admitted beside it.
+        // The form it replaces is let go once nothing holds it (a tab or
+        // a job keeps it, charged); the new was admitted beside it.
         if let Some(old) = self.outputs.entry(id).or_default().insert(call.into(), entry) {
             self.store.drop_row(old.source);
         }
@@ -2672,7 +2682,12 @@ impl Wire {
     }
 
     /// Entries whose copies the ledger let go: evicted, never retried (T5).
-    fn sweep_outputs(&mut self) {
+    /// Only when one went since the last sweep: each capture first, each
+    /// fold, event and text kept, and each frame's tabs after.
+    pub(crate) fn sweep_outputs(&mut self) {
+        if !std::mem::take(&mut self.store.output_evicted) {
+            return;
+        }
         for (&id, entries) in &mut self.outputs {
             let store = &self.store;
             let gone: Vec<Arc<str>> = entries.iter().filter(|(_, o)| !store.contains(o.source)).map(|(c, _)| c.clone()).collect();
@@ -2911,8 +2926,8 @@ impl Wire {
 
     /// A live final `result` of `call`, with its envelope's `seq`.
     fn live(&mut self, lineage: &Lineage, call: &str, result: &str, seq: Option<u64>) {
-        let eligible = self.eligible(lineage, call, result);
-        self.capture(lineage, call, At::Live { seq }, result, eligible);
+        let ok = eligible(self.files.get(&lineage.session_key()), call, result.len());
+        self.capture(lineage, call, At::Live { seq }, ResultText::str(result), ok);
     }
 
     /// An attach: its snapshot is the whole history, so a re-attach (a
@@ -2995,6 +3010,9 @@ impl Wire {
                 store.drop_row(id);
             }
         }
+        // An output its room evicted leaves its entry and receipt now
+        // (R203-03).
+        self.sweep_outputs();
         true
     }
 
