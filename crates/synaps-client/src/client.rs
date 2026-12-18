@@ -2173,6 +2173,13 @@ async fn session_loop(
         // agreeing. So the history is asked for again once the turn ends;
         // landing with no turn running, it has the word.
         let mut reconcile = false;
+        // The `Messages` query in flight is a turn's end's own (the ask
+        // again above), nothing fresh since (Shady #197 R197-04): its reply
+        // can land while the next turn runs (rapid turns), and arms no other
+        // ask, or every turn after would fetch the whole history once more.
+        // A lag, a digest that disagrees or the desk's own resync is fresh,
+        // in flight or not: the reply after it arms that turn's end again.
+        let mut settling = false;
         // Watch queries in flight on this connection: `(query id, handle id, since)`.
         let mut watches: VecDeque<(u64, String, u64)> = VecDeque::new();
         // Engine commands in flight: `(query id, what)`, oldest first.
@@ -2227,6 +2234,11 @@ async fn session_loop(
                         Command::Resync if mirror.is_some() && resync.is_none() => {
                             resync = Some(None);
                             SessionCommand::Query { id: query_id, query: SessionQuery::Messages }
+                        }
+                        // The one in flight answers it, a fresh ask all the same.
+                        Command::Resync if mirror.is_some() => {
+                            settling = false;
+                            continue;
                         }
                         Command::SubagentWatch { handle_id, since } => {
                             let id = loop {
@@ -2403,9 +2415,10 @@ async fn session_loop(
                                 && let Some(m) = mirror.as_mut()
                                 && let Some(trigger) = resync.take()
                             {
+                                let fresh = !std::mem::take(&mut settling);
                                 match v.get_mut("value").map(Value::take) {
                                     Some(Value::Array(messages)) => {
-                                        reconcile = reconcile || turn;
+                                        reconcile = reconcile || (turn && fresh);
                                         let (update, hashed) = m.resynced_hashed(messages, trigger.as_ref());
                                         emit(&events, Event::History { attach_seq, session_id: esid, seq, update, hashed: Some(hashed) });
                                     }
@@ -2455,6 +2468,7 @@ async fn session_loop(
                                     } else {
                                         send_query = resync.is_none();
                                         resync = Some(Some(digest.clone()));
+                                        settling = false;
                                     }
                                 }
                             }
@@ -2468,6 +2482,7 @@ async fn session_loop(
                             SessionEvent::SystemNotice { text } if mirror.is_some() && crate::protocol::stream_lagged(text) => {
                                 send_query = true;
                                 resync = Some(None);
+                                settling = false;
                             }
                             // The conversation was swapped: re-fetch even if a
                             // length-only comparison would not notice.
@@ -2484,6 +2499,7 @@ async fn session_loop(
                                 if std::mem::take(&mut reconcile) && resync.is_none() {
                                     send_query = true;
                                     resync = Some(None);
+                                    settling = true;
                                 }
                             }
                             _ => {}
