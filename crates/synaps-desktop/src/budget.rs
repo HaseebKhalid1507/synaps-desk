@@ -92,7 +92,7 @@ impl Charge {
 
     /// Made `to`, if that's less: what it pays for came out smaller.
     pub(crate) fn shrink(&mut self, to: u64) {
-        if to < self.bytes {
+        if to <= self.bytes {
             self.budget.release(self.bytes - to);
             self.bytes = to;
         }

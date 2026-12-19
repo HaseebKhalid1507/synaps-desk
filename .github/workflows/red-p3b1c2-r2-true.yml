@@ -1,0 +1,34 @@
+# Throwaway (branch check/p3b1c2-r2-true only, never merged): round 2's two
+# mutants applied (budget.rs:95 < to <=; refused_while_letting_go -> true),
+# only their two tests run. Both must fail.
+name: Red (P3b-1c-2, round 2 mutants)
+on:
+  push:
+    branches: ["check/p3b1c2-r2-true"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  pdf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pdf
+          save-if: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: The two tests, against the two mutants
+        run: |
+          set -o pipefail
+          cargo test -p synaps-desktop --locked --features pdf -- --exact --no-fail-fast \
+            budget::tests::a_shrink_to_its_size_lets_nothing_go \
+            images::tests::a_frame_asks_for_the_next_only_while_a_refusal_waits_on_what_it_let_go_of 2>&1 | tail -60

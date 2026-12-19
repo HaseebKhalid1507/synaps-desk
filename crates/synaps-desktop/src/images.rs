@@ -1137,6 +1137,8 @@ impl Store {
     /// hold some of it: they leave the atlas (and the budget) only as the
     /// next frame begins ([`AppView::drop_gone`]).
     fn refused_while_letting_go(&self) -> bool {
+        return true;
+        #[allow(unreachable_code)]
         let Some(b) = &self.viewers else { return false };
         if !b.waits() {
             return false;
