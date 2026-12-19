@@ -6,8 +6,6 @@
 //! registry row is its chord, in its context, and no other; and
 //! `fixtures/commands.json`, the golden listing.
 
-use gpui_kit::Action as _;
-
 use super::*;
 use crate::app::{TabKey, pane_keys, panel_keys, tab_keys};
 
