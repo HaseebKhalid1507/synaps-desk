@@ -342,9 +342,6 @@ pub(crate) const PAUSED: &str = "PDF rendering paused after repeated failures";
 /// A PDF's card's line, and whether a Retry can change it (a password
 /// can't: no password entry in P3, `p3-pdf-spike.md` §7).
 pub(crate) fn card_words(c: &Card) -> (String, bool) {
-    if cfg!(test) {
-        return (String::new(), false); // RED
-    }
     let failed = |why: &str| (format!("This PDF couldn't be opened: {why}"), true);
     match c {
         Card::Opening => ("opening".into(), false),
@@ -377,9 +374,6 @@ pub(crate) fn card_words(c: &Card) -> (String, bool) {
 /// show (§4.4), a line each: its own notes first, then its pages', in
 /// their bits' order.
 pub(crate) fn note_words(doc: u32, pages: u32) -> Vec<&'static str> {
-    if cfg!(test) {
-        return Vec::new(); // RED
-    }
     let docs: [(u32, &str); 2] = [
         (proto::D_XFA, "This is an XFA form: the desk shows the PDF's own pages, which may be a placeholder"),
         (proto::D_NEED_APPEARANCES, "This form asks viewers to draw its values: the desk draws only the ones it saved"),
