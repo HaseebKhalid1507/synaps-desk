@@ -84,6 +84,7 @@ mod commands;
 mod contents;
 mod control;
 mod control_lane;
+mod control_route;
 mod control_state;
 mod control_ui;
 mod cut;

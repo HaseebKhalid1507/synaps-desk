@@ -19,8 +19,8 @@
 //!   thread to `control-audit.jsonl` beside the settings file, 1 MiB, two
 //!   generations.
 //!
-//! Verbs wait for D2b: until its `AppView::agent` lands, [`Reads::run`]'s
-//! default refuses each one `unsupported: phase` after reservation.
+//! Verbs (D2a-3): [`Reads::run`] hands each one the table lets run to
+//! [`AppView::control_run`] (`crate::control_route`), in the same turn.
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use std::path::PathBuf;
@@ -28,11 +28,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use cards_spec::control::frame::{DaemonLife, Failure, Summary};
+use cards_spec::control::frame::{DaemonLife, DeskCall, Failure, Summary};
 use cards_spec::control::{DeskId, GrantId, HOST_MAX, WindowId};
 use gpui_kit::*;
 use serde_json::{Map, Value};
-use synaps_client::control::{Desk, Fences, Known, Reads, Reply, ToDesk};
+use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
 use crate::app::AppView;
 use crate::commands::{Effects, Kind, SPECS, Spec, listing};
@@ -294,15 +294,15 @@ fn random8() -> [u8; 8] {
     h.finish().to_le_bytes()
 }
 
-/// The window, as the desk side reads it in a turn.
-struct Here<'a> {
-    v: &'a AppView,
+/// The window, as the desk side reads and drives it in a turn.
+struct Here<'a, 'b> {
+    v: &'a mut AppView,
     grant: Option<GrantId>,
-    window: &'a Window,
-    cx: &'a App,
+    window: &'a mut Window,
+    cx: &'a mut Context<'b, AppView>,
 }
 
-impl Reads for Here<'_> {
+impl Reads for Here<'_, '_> {
     fn known(&self, cmd: &str) -> Known {
         known(cmd)
     }
@@ -313,6 +313,13 @@ impl Reads for Here<'_> {
 
     fn state(&self, _: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
         self.v.control_state(&self.v.ctl_names, self.grant, args, self.window, self.cx)
+    }
+
+    fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
+        match self.v.control_run(call, self.window, self.cx) {
+            Ok(r) => Ran::Committed(r),
+            Err(f) => Ran::Refused(f),
+        }
     }
 
     fn commands(&self, _: WindowId, all: bool) -> Value {
@@ -559,11 +566,9 @@ impl AppView {
             ToDesk::Call { call, .. } => Some(call.cmd.is_read()),
             _ => None,
         };
-        let mut names = std::mem::take(&mut self.ctl_names);
-        names.settle(self);
-        self.ctl_names = names;
+        self.control_names();
         let grant = c.desk.grant(w1());
-        let reply = c.desk.turn(now, msg, &mut Here { v: self, grant, window, cx });
+        let reply = c.desk.turn(now, msg, &mut Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx });
         match read {
             Some(true) => c.read = Some(now),
             Some(false) => c.lit = Some(now),

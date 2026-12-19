@@ -1,0 +1,330 @@
+//! App control's verbs from the lane (D2a-3, DESIGN v4.1 §2.2, §2.3,
+//! §3.3, §3.5, §3.6): each routed verb runs in the window's turn and
+//! answers its receipt, with the view's `rev`; `--if-rev` is a
+//! compare-and-set; a refusal says what the wire says; a replay answers
+//! the first receipt and runs nothing; and, over a relay on a real
+//! socket, Any, a verb, its replay and STOP.
+
+use cards_spec::control::frame::{Cmd, DeskCall, EntryState, Failure};
+use cards_spec::control::target::Target;
+use cards_spec::control::{BootTag, Clock, Code, Fault, GrantId, PaneId as Pid, RelayBoot, RequestId, Why};
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size};
+use serde_json::{Value, json};
+use synaps_client::control::{Reply, ToDesk};
+
+use super::control_lane_ui_tests::{any, call, stop_key, turn};
+use super::{motion_level, settle};
+use crate::app::AppView;
+use crate::control_lane::w1;
+use crate::motion::Level;
+use crate::palette::AppAct;
+
+/// A window as the kit opens one, 1440 × 900 and Motion off, with nothing
+/// in it: no demo, so nothing needs the user and no pane is frozen (the
+/// demo's chats ask, which freezes their pane and holds the rail).
+fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let (w, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        crate::fonts::register(cx);
+        let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+        let text = crate::theme::Panels::default().text_size;
+        crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
+        crate::app::bind_keys(cx);
+        let bounds = Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        crate::beat::open_window(options, cx, true, |window, cx| {
+            cx.new(|cx| {
+                let v = AppView::new(None, Some(Vec::new()), window, cx);
+                v.fx.pin_clock();
+                v
+            })
+        })
+        .expect("a test window")
+    });
+    cx.run_until_parked();
+    motion_level(cx, &view, Level::Off);
+    settle(cx, w, 8);
+    (w, view)
+}
+
+/// `call`, aimed at `pane` (`--pane`) and at `rev` (`--if-rev`).
+fn aimed(cmd: &str, args: Value, pane: Option<&str>, if_rev: Option<u64>, grant: GrantId, n: u8) -> ToDesk {
+    let mut m = call(cmd, args, grant, n);
+    let ToDesk::Call { call: c, .. } = &mut m else { unreachable!("a call") };
+    c.target = pane.map(|p| Target { pane: Some(Pid::parse(p).expect("a pane")), ..Target::default() });
+    c.if_rev = if_rev;
+    m
+}
+
+fn ok(r: Option<Reply>) -> Value {
+    r.expect("answered").outcome.unwrap_or_else(|f| panic!("refused: {f:?}"))
+}
+
+fn err(r: Option<Reply>) -> Failure {
+    r.expect("answered").outcome.expect_err("refused")
+}
+
+/// Split panes on in this window's settings (the split-on lane's default).
+fn split_on(cx: &mut TestAppContext, view: &Entity<AppView>, on: bool) {
+    view.update(cx, |v, cx| {
+        v.app_settings.split = on;
+        cx.notify();
+    });
+}
+
+fn panes(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+    view.read_with(cx, |v, _| v.panes.iter().count())
+}
+
+fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+    view.read_with(cx, |v, _| v.rev())
+}
+
+fn toggle_rail(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
+    settle(cx, w, 8);
+}
+
+/// §3.3: the four verbs from the lane. A split answers its new pane and
+/// the pane it split, focus kept; a scroll of a named pane runs, of the
+/// default (focused) one is refused; a side closes; a named pane closes,
+/// then is `not_found`; the last, focused pane never closes. Each commit
+/// answers the view's `rev` right after it.
+#[gpui_kit::test]
+fn each_verb_runs_from_the_lane(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let focus = view.read_with(cx, |v, _| v.panes.focused);
+    let r = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!((&r["result"], &r["target"]["pane"], r.get("replayed")), (&json!({ "pane": "p2" }), &json!("p1"), None), "{r}");
+    assert_eq!(r["rev"], json!(rev(cx, &view)), "the view's rev, right after the commit");
+    assert_eq!(panes(cx, &view), 2);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), focus, "the focus stays");
+    let r = ok(turn(cx, w, &view, aimed("scroll.to", json!({ "_": ["bottom"] }), Some("p2"), None, g, 2)));
+    assert_eq!((&r["result"], &r["target"]["pane"]), (&json!({}), &json!("p2")), "{r}");
+    let f = err(turn(cx, w, &view, call("scroll.to", json!({ "_": ["bottom"] }), g, 3)));
+    assert_eq!(f.fault, Fault::with(Code::NotAllowed, Why::FocusedPane), "no --pane: the focused pane, the user's");
+    assert!(f.message.starts_with("p1 is the focused pane"), "{}", f.message);
+    assert!(!view.read_with(cx, |v, _| v.panels.rail_collapsed), "the rail open");
+    let r = ok(turn(cx, w, &view, call("panel.set", json!({ "rail": "closed" }), g, 4)));
+    assert_eq!((&r["result"], r["target"].get("pane")), (&json!({}), None), "the window's: {r}");
+    assert!(view.read_with(cx, |v, _| v.panels.rail_collapsed), "closed");
+    assert_eq!(r["rev"], json!(rev(cx, &view)));
+    let r = ok(turn(cx, w, &view, call("pane.close", json!({ "_": ["p2"] }), g, 5)));
+    assert_eq!((&r["result"], &r["target"]["pane"]), (&json!({}), &json!("p2")), "named as it was: {r}");
+    assert_eq!(panes(cx, &view), 1);
+    assert_eq!(r["rev"], json!(rev(cx, &view)));
+    let f = err(turn(cx, w, &view, call("pane.close", json!({ "_": ["p2"] }), g, 6)));
+    assert_eq!((f.fault, f.message.as_str()), (Fault::plain(Code::NotFound), "p2 isn't open in this window: read state"));
+    let f = err(turn(cx, w, &view, call("pane.close", json!({ "pane": "p1" }), g, 7)));
+    assert_eq!(f.fault, Fault::with(Code::NotAllowed, Why::FocusedPane));
+    assert_eq!(panes(cx, &view), 1);
+}
+
+/// §2.2: `--if-rev` is a compare-and-set on the window's `rev`, computed
+/// in the turn: another rev is `stale`, with the one it's at, and nothing
+/// runs; the same one runs.
+#[gpui_kit::test]
+fn if_rev_is_a_compare_and_set(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let r0 = rev(cx, &view);
+    let f = err(turn(cx, w, &view, aimed("pane.split", json!({}), None, Some(r0 + 1), g, 1)));
+    assert_eq!(f.fault, Fault::plain(Code::Stale));
+    assert_eq!(f.to_json()["rev"], json!(r0), "on the wire");
+    assert_eq!((f.message, f.extra.get("rev")), (format!("w1 is at rev {r0}"), Some(&json!(r0))));
+    assert_eq!(panes(cx, &view), 1, "nothing ran");
+    // The user moves the layout: the rev the agent read is stale too.
+    toggle_rail(cx, w, &view);
+    let f = err(turn(cx, w, &view, aimed("pane.split", json!({}), None, Some(r0), g, 2)));
+    assert_eq!((f.fault, f.extra.get("rev")), (Fault::plain(Code::Stale), Some(&json!(r0 + 1))));
+    let r = ok(turn(cx, w, &view, aimed("pane.split", json!({}), None, Some(r0 + 1), g, 3)));
+    assert_eq!((&r["result"], &r["rev"]), (&json!({ "pane": "p2" }), &json!(r0 + 2)));
+    assert_eq!(panes(cx, &view), 2);
+}
+
+/// §3.5: what the desk refuses, the wire says: split panes off is
+/// `unsupported: split_off`; args the Spec doesn't take are
+/// `bad_params`; a verb not routed yet is `unsupported: phase`. Each is
+/// a refused entry: its retry is judged afresh.
+#[gpui_kit::test]
+fn a_refusal_says_what_the_wire_says(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, false);
+    let g = any(cx, w, &view);
+    let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!(f.fault, Fault::with(Code::Unsupported, Why::SplitOff));
+    assert_eq!(f.to_json()["why"], "split_off");
+    let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "left" }), g, 2)));
+    assert_eq!((f.fault, f.message.as_str()), (Fault::plain(Code::BadParams), "side: right or down"));
+    let f = err(turn(cx, w, &view, call("session.open", json!({ "_": ["20261101-000000-ab12"] }), g, 3)));
+    assert_eq!(f.fault, Fault::with(Code::Unsupported, Why::Phase));
+    let held = |cx: &mut TestAppContext, n: u8| {
+        let ToDesk::Call { call: c, .. } = call("pane.split", json!({}), g, n) else { unreachable!() };
+        view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.table().held(&c.request_id).map(|h| h.is))
+    };
+    assert_eq!((held(cx, 1), held(cx, 2), held(cx, 3)), (Some(EntryState::Refused), Some(EntryState::Refused), Some(EntryState::Refused)));
+    // Split panes switched on, the same id is judged afresh, and runs.
+    split_on(cx, &view, true);
+    let r = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!((&r["result"], r.get("replayed")), (&json!({ "pane": "p2" }), None), "run, not replayed: {r}");
+    assert_eq!(held(cx, 1), Some(EntryState::Committed));
+    assert_eq!(panes(cx, &view), 2);
+}
+
+/// §3.6: the same id again answers the first receipt whole, `replayed`,
+/// and runs nothing, even after the user has moved the layout on.
+#[gpui_kit::test]
+fn a_replay_answers_the_first_receipt_and_runs_nothing(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let strip = |mut v: Value| {
+        assert_eq!(v.as_object_mut().unwrap().remove("replayed"), Some(json!(true)), "replayed");
+        v
+    };
+    let first = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!(first.get("replayed"), None, "the first answer: run, not replayed");
+    let again = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    let want = first.clone();
+    assert_eq!(strip(again), want, "the first receipt, whole");
+    assert_eq!(panes(cx, &view), 2, "nothing ran again");
+    toggle_rail(cx, w, &view);
+    assert!(rev(cx, &view) > first["rev"].as_u64().unwrap(), "the user moved the layout");
+    let third = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!(strip(third), want, "the receipt as it was kept");
+    assert_eq!(panes(cx, &view), 2);
+    let log = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.audit().log(w1(), 10, None));
+    let replayed: Vec<bool> = log["entries"].as_array().unwrap().iter().map(|l| l["replayed"].as_bool().unwrap_or(false)).collect();
+    assert_eq!(replayed, [false, true, true], "{log}");
+}
+
+/// A relay on a real socket (the desk dials it): frames written, and the
+/// desk's lines read, each whole.
+struct Relay {
+    r: std::io::BufReader<std::os::unix::net::UnixStream>,
+    w: std::os::unix::net::UnixStream,
+    line: String,
+}
+
+impl Relay {
+    fn send(&mut self, v: Value) {
+        use std::io::Write as _;
+        self.w.write_all(format!("{v}\n").as_bytes()).unwrap();
+    }
+
+    /// The desk's next line within `ms`: `Err(true)` if the desk closed
+    /// the lane, `Err(false)` if nothing came.
+    fn next(&mut self, ms: u64) -> Result<Value, bool> {
+        use std::io::BufRead as _;
+        self.r.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(ms))).unwrap();
+        match self.r.read_line(&mut self.line) {
+            Ok(0) => Err(true),
+            Ok(_) if self.line.ends_with('\n') => {
+                let v = serde_json::from_str(&self.line).unwrap();
+                self.line.clear();
+                Ok(v)
+            }
+            Ok(_) | Err(_) => Err(false),
+        }
+    }
+
+    /// The reply to frame `id`, the window taking its turns meanwhile
+    /// (summaries passed over); 5 s at most.
+    fn reply(&mut self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: u64) -> Value {
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();
+            settle(cx, w, 8);
+            match self.next(50) {
+                Ok(v) if v["id"] == json!(id) => return v,
+                Ok(v) => assert_eq!(v["method"], "desk.summary", "{v}"),
+                Err(closed) => assert!(!closed && std::time::Instant::now() < by, "no reply to {id} (closed: {closed})"),
+            }
+        }
+    }
+}
+
+/// End to end, over a relay on a real socket: Any; a verb call; its
+/// committed receipt with the view's `rev`; the same id again, the
+/// identical receipt and no second run; STOP, which closes the lane and
+/// keeps what committed.
+#[gpui_kit::test]
+fn a_verb_over_the_lane_commits_once_and_stop_ends_it(cx: &mut TestAppContext) {
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    let (w, view) = window(cx);
+    let dir = std::env::temp_dir().join(format!("synaps-control-route-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let l = UnixListener::bind(&path).unwrap();
+    l.set_nonblocking(true).unwrap();
+    view.update(cx, |v, _| v.dash.launch.control_flag = Some(path.display().to_string()));
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    cx.run_until_parked();
+    let by = Instant::now() + Duration::from_secs(5);
+    let s = loop {
+        match l.accept() {
+            Ok((s, _)) => break s,
+            Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("never dialed: {e}"),
+        }
+    };
+    s.set_nonblocking(false).unwrap();
+    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new() };
+    assert_eq!(relay.next(5_000).unwrap()["method"], "hello");
+    let daemon = crate::control_lane::test_daemon::life("b-test");
+    relay.send(json!({ "id": 0, "result": {
+        "relay_boot": RelayBoot::mint([5; 16]), "features": [],
+        "daemon": { "pid": daemon.pid, "generation": daemon.generation, "boot_id": daemon.boot_id, "profile": null },
+    } }));
+    assert_eq!(relay.next(5_000).unwrap()["method"], "desk.hello");
+    relay.send(json!({ "id": 1, "result": {} }));
+    let split = DeskCall {
+        request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 41 }, [9; 16]),
+        target: None,
+        cmd: Cmd::parse("pane.split").unwrap(),
+        args: json!({ "side": "right" }).as_object().unwrap().clone(),
+        if_rev: None,
+        wait_ms: 0,
+        deadline_ms: 10_000,
+        window: w1(),
+        grant: g,
+        peer_pid: None,
+    };
+    relay.send(json!({ "id": 7, "method": "desk.call", "params": split }));
+    let first = relay.reply(cx, w, &view, 7);
+    let got = &first["result"];
+    assert_eq!((&got["result"], &got["target"]["pane"], got.get("replayed")), (&json!({ "pane": "p2" }), &json!("p1"), None), "{first}");
+    assert_eq!(got["rev"], json!(rev(cx, &view)), "committed, with the view's rev");
+    assert_eq!(got["request_id"], json!(split.request_id), "{first}");
+    assert_eq!(panes(cx, &view), 2);
+    relay.send(json!({ "id": 8, "method": "desk.call", "params": split }));
+    let again = relay.reply(cx, w, &view, 8);
+    let mut want = got.clone();
+    want["replayed"] = json!(true);
+    assert_eq!(again["result"], want, "the identical receipt, replayed");
+    assert_eq!(panes(cx, &view), 2, "no second run");
+    stop_key(cx, w);
+    let by = Instant::now() + Duration::from_secs(5);
+    loop {
+        match relay.next(100) {
+            Err(true) => break,
+            Ok(v) => assert_eq!(v["method"], "desk.summary", "after STOP, only summaries: {v}"),
+            Err(false) => assert!(Instant::now() < by, "STOP never closed the lane"),
+        }
+    }
+    view.read_with(cx, |v, _| {
+        assert!(!v.control_on(), "STOP ended the grant");
+        let c = v.ctl.as_ref().expect("the committed entry keeps it until it expires");
+        assert_eq!(c.desk.table().held(&split.request_id).map(|h| h.is), Some(EntryState::Committed), "committed stays committed");
+        assert_eq!(v.panes.iter().count(), 2, "what committed is the user's layout");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

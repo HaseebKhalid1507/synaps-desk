@@ -36,6 +36,9 @@ pub(crate) mod clock_ui_tests;
 #[cfg(unix)]
 #[path = "control_lane_ui_tests.rs"]
 mod control_lane_ui_tests;
+#[cfg(unix)]
+#[path = "control_route_ui_tests.rs"]
+mod control_route_ui_tests;
 #[path = "drafts_edge_ui_tests.rs"]
 mod drafts_edge_ui_tests;
 #[path = "drafts_ui_tests.rs"]
