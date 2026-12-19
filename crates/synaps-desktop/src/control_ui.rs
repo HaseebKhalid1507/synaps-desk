@@ -136,9 +136,7 @@ impl AppView {
         if short {
             return Some(div().flex_none().child(chip.child(stop)));
         }
-        // Lit: toward the ink, settling back over the motion system's
-        // decay once [`LIT`] has passed (Reduced: at once; Off: never lit).
-        let ink = lit_ink(p, self.fx.decay(c.lit, LIT, crate::motion::GLOW));
+        let ink = self.chip_ink(p);
         let tip: SharedString = format!("Any caller on {host} can control this window. Click for agent control; STOP ends it.").into();
         let any = h_flex()
             .id("control-any")
@@ -161,6 +159,14 @@ impl AppView {
                 this.open_control_door(window, cx);
             }));
         Some(div().flex_none().child(chip.child(any).child(stop)))
+    }
+
+    /// ANY CALLER's colour now: toward the ink while a call is lit, settling
+    /// back over the motion system's decay once [`LIT`] has passed (Full:
+    /// eased over [`crate::motion::GLOW`]; Reduced: at once; Off: never
+    /// brightened, the diamond alone says it).
+    pub(crate) fn chip_ink(&self, p: &Palette) -> Hsla {
+        lit_ink(p, self.fx.decay(self.ctl.as_ref().and_then(|c| c.lit), LIT, crate::motion::GLOW))
     }
 
     /// The chip's or a key's way to the row: Ctrl+K, Agent control….

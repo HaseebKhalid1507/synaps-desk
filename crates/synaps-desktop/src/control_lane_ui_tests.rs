@@ -309,6 +309,49 @@ fn a_verb_is_refused_for_now_and_lights_the_chip(cx: &mut TestAppContext) {
     assert!(!drawn(cx, w, "control-lit"), "drawn out, on the light's own timer");
 }
 
+/// The chip's light keeps to the motion setting. Full: the label at its
+/// lit peak for 20 s, then eased back over the glow. Reduced: the peak,
+/// then at rest at once. Off: never brightened. In each, the diamond is
+/// filled for the 20 s. (The light is timed on the executor's clock; the
+/// motion clock is set to it before each look.)
+#[gpui_kit::test]
+fn the_chips_light_keeps_to_the_motion_setting(cx: &mut TestAppContext) {
+    use crate::motion::GLOW;
+    for level in [Level::Full, Level::Reduced, Level::Off] {
+        let (w, view) = window(cx);
+        motion_level(cx, &view, level);
+        let g = any(cx, w, &view);
+        let look = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, cx| {
+                v.fx.set_clock(cx.background_executor().now());
+                let p = crate::theme::palette(cx);
+                (v.chip_ink(&p), crate::control_ui::lit_ink(&p, 1.), p.warn_ch)
+            })
+        };
+        let (ink, peak, rest) = look(cx);
+        assert_eq!(ink, rest, "{level:?}: at rest before a call");
+        turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1));
+        assert!(drawn(cx, w, "control-lit"), "{level:?}: the diamond, filled");
+        let lit = if level == Level::Off { rest } else { peak };
+        assert_eq!(look(cx).0, lit, "{level:?}: just lit");
+        wait(cx, w, &view, LIT.as_millis() as u64 - 1);
+        assert_eq!(look(cx).0, lit, "{level:?}: still lit at 20 s less 1 ms");
+        assert!(drawn(cx, w, "control-lit"), "{level:?}: the diamond, still filled");
+        wait(cx, w, &view, 1 + GLOW.as_millis() as u64 / 2);
+        let (mid, _, _) = look(cx);
+        if level == Level::Full {
+            assert!(mid != peak && mid != rest, "Full: half-way through the glow, between");
+        } else {
+            assert_eq!(mid, rest, "{level:?}: at rest at once");
+        }
+        wait(cx, w, &view, GLOW.as_millis() as u64);
+        assert_eq!(look(cx).0, rest, "{level:?}: at rest after the glow");
+        assert!(!drawn(cx, w, "control-lit"), "{level:?}: the diamond, out");
+        view.update(cx, |v, cx| v.control_off(cx));
+        settle(cx, w, 8);
+    }
+}
+
 /// §1.3, §1.7: the lane is dialed only while Any is on, at
 /// `--control-socket`'s path, with `hello` first; Off closes it and
 /// nothing dials again.
