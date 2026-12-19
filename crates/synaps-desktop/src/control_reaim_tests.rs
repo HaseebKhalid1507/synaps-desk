@@ -123,6 +123,37 @@ fn a_press_where_an_agent_moved_things_waits_for_a_move_after_its_frame_and_600_
     assert_eq!(view.read_with(cx, |v, _| v.panes.focused), P1, "P1 keeps the focus");
 }
 
+/// A refused press reaches no target, nor does its release (§4.4), and
+/// only its own release is refused: the next reaches its target. A press
+/// that acts reaches its target, its release too. Watched by a target
+/// over the whole window (`AppView::targets_seen`), with the listeners any
+/// element has.
+#[gpui_kit::test]
+fn a_refused_press_and_its_release_reach_no_target(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, "d2b3-reaim-release", attached(B, None), (1600., 900.));
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    view.update(cx, |v, cx| {
+        v.targets_seen = Some(seen.clone());
+        cx.notify();
+    });
+    frame(cx, w);
+    agent_splits_p1(cx, w, &view);
+    let at = drawn_at(cx, &view, Region::Pane(P1));
+    refused(cx, w, &view, at, "a parked pointer's press");
+    assert_eq!(*seen.borrow(), [""; 0], "neither the refused press nor its release reached the target");
+    VisualTestContext::from_window(w, cx).simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    assert_eq!(*seen.borrow(), ["up"], "the next release isn't the refused press's: it reaches the target");
+    seen.borrow_mut().clear();
+    // Re-aimed, 600 ms after its frame: the press and its release reach it.
+    hover(cx, w, at);
+    let aimed = view.read_with(cx, |v, _| v.aims.aim(Region::Pane(P1)).and_then(|a| a.aimed)).expect("re-aimed");
+    let now = cx.executor().now();
+    cx.executor().advance_clock(aimed + JUST_MOVED - now);
+    acts(cx, w, &view, at, "600 ms after its frame");
+    assert_eq!(*seen.borrow(), ["down", "up"], "the press and its release reached the target");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), P1, "and P1 under it: the target stops nothing");
+}
+
 #[gpui_kit::test]
 fn a_move_before_the_changes_frame_re_aims_nothing_and_keys_are_never_refused(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, "d2b3-reaim-early", attached(B, None), (1600., 900.));

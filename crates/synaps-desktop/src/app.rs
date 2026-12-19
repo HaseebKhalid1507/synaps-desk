@@ -2411,6 +2411,11 @@ pub struct AppView {
     /// its own; #60 L1).
     #[cfg(test)]
     pub(crate) on_draw: Option<OnDraw>,
+    /// Tests: when set, a target over the whole window logs each left
+    /// press and release that reaches it, by the listeners any element
+    /// has ([`AppView::target_probe`]): what re-aim lets through.
+    #[cfg(test)]
+    pub(crate) targets_seen: Option<Rc<RefCell<Vec<&'static str>>>>,
     /// Tests: the dividers' handles were drawn this frame.
     #[cfg(test)]
     pub(crate) handles_drawn: Cell<bool>,
@@ -3401,6 +3406,8 @@ impl AppView {
             chrome_log: Default::default(),
             #[cfg(test)]
             on_draw: None,
+            #[cfg(test)]
+            targets_seen: None,
             #[cfg(test)]
             handles_drawn: Cell::new(false),
             #[cfg(test)]
@@ -6788,6 +6795,29 @@ impl AppView {
         #[cfg(not(test))]
         {
             let _ = cx;
+            None
+        }
+    }
+
+    /// Tests: [`Self::targets_seen`]'s target, over the whole window (the
+    /// root's child, over the panes and the sides). Its listeners are any
+    /// element's: the bubble phase, while the pointer is over it; it
+    /// stops nothing, so whatever is under it acts as without it.
+    fn target_probe(&self) -> Option<AnyElement> {
+        #[cfg(test)]
+        {
+            let (down, up) = (self.targets_seen.clone()?, self.targets_seen.clone()?);
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| down.borrow_mut().push("down"))
+                    .on_mouse_up(MouseButton::Left, move |_, _, _| up.borrow_mut().push("up"))
+                    .into_any_element(),
+            )
+        }
+        #[cfg(not(test))]
+        {
             None
         }
     }
@@ -12131,6 +12161,7 @@ impl Render for AppView {
                 .absolute()
                 .size_0()
             })
+            .children(self.target_probe())
             .children(self.draw_probe(cx));
         // A rail this frame did not draw keeps nothing (D6a).
         self.rail_unseen();

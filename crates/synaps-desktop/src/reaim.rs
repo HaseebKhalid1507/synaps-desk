@@ -807,6 +807,21 @@ mod tests {
         assert_eq!(a.recorder().borrow().iter().map(|d| d.region).collect::<Vec<_>>(), vec![q], "the rail's draw stays");
     }
 
+    /// A refused press's release is refused with it, once (§4.4 "nor its
+    /// release"); a press that acts lets its release through.
+    #[test]
+    fn a_refused_press_refuses_its_release_once() {
+        let t0 = Instant::now();
+        let mut a = Aims::default();
+        a.unpoint(P, vec![R]);
+        assert!(!a.refuses_up(), "no press refused: a release acts");
+        assert!(a.refuses(IN, t0), "parked: refused");
+        assert!(a.refuses_up(), "its release: refused");
+        assert!(!a.refuses_up(), "once: the next release acts");
+        assert!(!a.refuses((10., 10.), t0), "outside it: acts");
+        assert!(!a.refuses_up(), "its release acts");
+    }
+
     /// Nothing unpointed, nothing said, no check waiting: nothing to do.
     #[test]
     fn empty_is_nothing_unpointed_said_or_waiting() {
