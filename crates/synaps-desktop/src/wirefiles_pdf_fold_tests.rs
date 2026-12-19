@@ -590,3 +590,25 @@ fn a_waiting_read_replaced_at_the_cap_keeps_its_slot() {
     w.run_doc_jobs();
     assert!(w.doc(&lt, &kt).unwrap().text.id().is_some());
 }
+
+/// Another PDF let go of while a check runs: said, and the running one
+/// still lands where it was going (its lend pins its own source).
+#[test]
+fn a_death_elsewhere_while_a_check_runs_leaves_it_landing() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1), &pdf(3000, 2)])];
+    let ks = keys(&h[0], 0);
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let (a, b) = (pending(&w, &l, &ks[0]), pending(&w, &l, &ks[1]));
+    let lend = w.pdf_lend(a).expect("lent: running");
+    w.store.drop_row(b);
+    assert!(!w.store.contains(b));
+    w.settle_pdfs();
+    assert_eq!(state(&w, &l, &ks[1]), Some(PdfState::Evicted));
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Running(a)));
+    w.pdf_checked(a, check_pdf(lend));
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Valid(a)));
+    assert_eq!(w.doc_jobs.pdf_running, 0);
+    settled(&w);
+}
