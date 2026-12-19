@@ -468,9 +468,14 @@ fn landed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, s
 fn landed_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, set: Set, broker: Broker, step: u64) {
     // The sessions at rest first, and drawn so: Live now heads the page, and
     // a Live band that shrank on a later draw would move the band under the
-    // pointer.
+    // pointer. A new rail generation with them, as a real change has: else
+    // the rail keeps their rows till the wall clock's next minute builds it
+    // again, and at Full that splice flips the rows (the app's frames for
+    // 260 ms) whenever the minute turns, in a frame the test meant to be at
+    // rest (`usage_fx_tests`' `page`, Shady #153 R2 P3-02).
     view.update(cx, |v, cx| {
         v.model.sessions.clear();
+        v.model.rail_gen += 1;
         v.model.view_dirty = true;
         v.views_changed(cx);
     });
@@ -554,9 +559,27 @@ fn the_band_reads_inside_the_pane_at_every_width(cx: &mut TestAppContext) {
     }
 }
 
+/// The wall clock `secs` ahead ([`crate::chrome::WALL_AHEAD`]: the rail's
+/// ages, a new minute on demand) until dropped, as it was then.
+struct WallAhead(i64);
+
+impl WallAhead {
+    fn by(secs: i64) -> WallAhead {
+        WallAhead(crate::chrome::WALL_AHEAD.with(|w| w.replace(w.get() + secs)))
+    }
+}
+
+impl Drop for WallAhead {
+    fn drop(&mut self) {
+        crate::chrome::WALL_AHEAD.with(|w| w.set(self.0));
+    }
+}
+
 /// Countdowns ask for no frames: at rest Usage asks none, and the
 /// minute's report is one draw of the pane (the strip's labels placed
-/// again once, for the new table); nothing between.
+/// again once, for the new table); nothing between. The wall clock's
+/// minute turns as the page settles (the rail writes its ages again, in
+/// the setup's last frames): it leaves nothing for the rest to draw.
 #[gpui_kit::test]
 fn a_minute_is_one_pane_draw_and_rest_asks_nothing(cx: &mut TestAppContext) {
     for level in [crate::motion::Level::Full, crate::motion::Level::Reduced, crate::motion::Level::Off] {
@@ -565,6 +588,9 @@ fn a_minute_is_one_pane_draw_and_rest_asks_nothing(cx: &mut TestAppContext) {
         open_usage(cx, w, &view);
         pane_at(cx, w, &view, 1640.);
         landed(cx, w, &view, Set::Every, Broker::Up);
+        // Where CI met it by chance (runs 50453914808 and 50465332835):
+        // the minute turning in the frames of the setup's last step.
+        let _minute = WallAhead::by(60);
         wait(cx, w, &view, 3_000);
         let meters = |cx: &mut TestAppContext| {
             view.read_with(cx, |v, _| {
