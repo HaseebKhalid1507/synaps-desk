@@ -11661,22 +11661,6 @@ impl Render for AppView {
                 cx.propagate();
             }))
             .map(|d| crate::palette::capture_keys(d, cx))
-            // app-control's G5: where the pointer is, and whether a button
-            // is held (nothing drawn changes: no notify).
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.lane.pointer_at(ev.position, ev.pressed_button.is_some())))
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.lane.pointer_at(ev.position, true)))
-            .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, _| this.lane.pointer_at(ev.position, false)))
-            // app-control's re-aim (§4.4, I7): a move re-aims a region a
-            // frame showed still; a press in one not re-aimed reaches no
-            // target, nor does its release. Keys are never refused (a key
-            // clears the note: `intercept_keys`).
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.aim_moved(ev.position, cx)))
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| this.aim_press(ev.position, window, cx)))
-            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                if this.aims.refuses_up() {
-                    cx.stop_propagation();
-                }
-            }))
             // A click opened a worker's tab: the rest of its double-click
             // is not the tab's (it would fold a row there, say).
             // A release that isn't on its press's target, in the window or
@@ -12073,6 +12057,8 @@ impl Render for AppView {
             .text_color(p.ink)
             .font_family(fonts::SANS)
             .text_px(13.)
+            // G5's pointer and re-aim's, by the window itself: first.
+            .child(Self::pointer_watch(cx))
             .child(
                 v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
                     self.probe(h_flex().flex_1().min_h_0(), "body")

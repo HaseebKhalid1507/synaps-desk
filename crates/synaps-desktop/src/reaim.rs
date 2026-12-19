@@ -37,7 +37,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::{AnyElement, App, Bounds, Context, InteractiveElement as _, ParentElement as _, Pixels, Styled, Window, canvas, div, px};
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, DispatchPhase, InteractiveElement as _, IntoElement as _, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Styled, Window, canvas, div, px,
+};
 
 use crate::app::AppView;
 use crate::fonts::TextPx as _;
@@ -348,6 +351,54 @@ impl AppView {
                 .child(MOVED_JUST_NOW)
         });
         Some(crate::views::over_panes(div().absolute().inset_0().child(canvas(|_, _, _| {}, paint).absolute().inset_0()).children(note)))
+    }
+
+    /// The window's pointer, as app-control watches it, wherever it is:
+    /// an element that blocks the mouse to what is under it (a divider's
+    /// handle, a find bar, a sticky band, a menu) hides it from the
+    /// root's own listeners, which run only while the root's hitbox is
+    /// hovered (gpui-pre 0.3.15 `elements/div.rs:152`). So the window's,
+    /// registered by the root's first child as it paints: their capture
+    /// phase runs right after the root's own listeners, ahead of every
+    /// other element's. G5 (§4.4): where the pointer is and whether a
+    /// button is held (nothing drawn changes: no notify). Re-aim (I7): a
+    /// move re-aims a region a frame showed still; a press in one not
+    /// re-aimed reaches no target, nor does its release. Keys are never
+    /// refused (a key clears the note: `intercept_keys`).
+    pub(crate) fn pointer_watch(cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.weak_entity();
+        let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+            let at = me.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = at.update(cx, |v, cx| {
+                        v.lane.pointer_at(ev.position, ev.pressed_button.is_some());
+                        v.aim_moved(ev.position, cx);
+                    });
+                }
+            });
+            let down = me.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = down.update(cx, |v, cx| {
+                        v.lane.pointer_at(ev.position, true);
+                        v.aim_press(ev.position, window, cx);
+                    });
+                }
+            });
+            let up = me.clone();
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = up.update(cx, |v, cx| {
+                        v.lane.pointer_at(ev.position, false);
+                        if v.aims.refuses_up() {
+                            cx.stop_propagation();
+                        }
+                    });
+                }
+            });
+        };
+        canvas(|_, _, _| {}, paint).absolute().size_0().into_any_element()
     }
 
     /// The pointer moved: the region under it re-aims if a frame showed
