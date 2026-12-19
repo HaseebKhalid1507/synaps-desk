@@ -28,10 +28,10 @@
 //!   one computed. The user's changes are found the same way: nothing is
 //!   tracked on them.
 //!
-//! This slice has the four verbs that change no pane's shown tab:
-//! `pane.split`, `pane.close`, `panel.set`, `scroll.to`. The navigation
-//! path's (`session.open`, `tab.show`, `tab.close`, `view.open`) and the
-//! change mark with re-aim are D2b-2 and D2b-3.
+//! D2b-1 has the four verbs that change no pane's shown tab:
+//! `pane.split`, `pane.close`, `panel.set`, `scroll.to`. D2b-2 adds the
+//! navigation path's (`session.open`, `tab.show`, `tab.close`,
+//! `view.open`) and the change mark; re-aim is D2b-3.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane routes its calls into AppView::agent"))]
 
@@ -64,8 +64,18 @@ pub(crate) enum To {
 
 /// One agent call, its target resolved (D2a resolves `p3`, `--next` and
 /// the defaults in the same turn, §2.3, §2.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Verb {
+    /// `session.open <chat> --pane P`: a new tab in P, by the navigation
+    /// path.
+    SessionOpen { session: String, pane: PaneId },
+    /// `tab.show <tab> --pane P` (D2a resolves `--nth`, `--next`, `--prev`
+    /// and `--last` to the tab).
+    TabShow { pane: PaneId, tab: u64 },
+    /// `tab.close <tab>`, in the pane that has it.
+    TabClose { pane: PaneId, tab: u64 },
+    /// `view.open settings|usage --pane P`.
+    ViewOpen { kind: crate::tabs::Kind, pane: PaneId },
     /// `pane.split --pane P --side right|down` (none: as Ctrl+\ would).
     PaneSplit { pane: PaneId, side: Option<crate::split::Side> },
     /// `pane.close <pane>`.
@@ -84,6 +94,10 @@ impl Verb {
     /// Its Spec's id ([`crate::commands::SPECS`]).
     pub(crate) fn id(&self) -> &'static str {
         match self {
+            Verb::SessionOpen { .. } => "session.open",
+            Verb::TabShow { .. } => "tab.show",
+            Verb::TabClose { .. } => "tab.close",
+            Verb::ViewOpen { .. } => "view.open",
             Verb::PaneSplit { .. } => "pane.split",
             Verb::PaneClose { .. } => "pane.close",
             Verb::PanelSet { .. } => "panel.set",
@@ -100,8 +114,15 @@ pub(crate) struct Receipt {
     pub cmd: &'static str,
     /// Its plan's: within its Spec's agent variant.
     pub effects: Effects,
-    /// The pane a split made.
+    /// The pane a split made; the pane that has the view `view.open`
+    /// asked for.
     pub pane: Option<PaneId>,
+    /// The tab `session.open` opened, or the chat's tab that was open
+    /// already.
+    pub tab: Option<u64>,
+    /// `session.open` and `view.open`: it was open already, and nothing
+    /// changed.
+    pub already_open: bool,
     /// The window's `rev` right after the commit (§2.2).
     pub rev: u64,
 }
@@ -117,6 +138,11 @@ pub(crate) const FULL_ATTACHMENTS: Refusal = Refusal::new(Code::Full, Why::Attac
 pub(crate) const NO_ROOM: Refusal = Refusal::new(Code::Busy, Why::NoRoom);
 pub(crate) const NOT_FOUND: Refusal = Refusal::new(Code::NotFound, Why::Pane);
 pub(crate) const NO_ITEM: Refusal = Refusal::new(Code::NotFound, Why::Item);
+pub(crate) const NO_TAB: Refusal = Refusal::new(Code::NotFound, Why::Tab);
+/// G6: a SHOW of a chat that isn't live in the latest list, nor attached
+/// in another pane; a tab's close whose reveal would show one.
+pub(crate) const NOT_LIVE: Refusal = Refusal::new(Code::Unsupported, Why::NotLive);
+pub(crate) const REVEALS_NOT_LIVE: Refusal = Refusal::new(Code::Unsupported, Why::RevealsNotLive);
 /// Split panes are off in this window's settings: its own variant, the
 /// wire's `unsupported: split_off` (Shady #217; cards' `Why::SplitOff`),
 /// not a `busy` that a wait clears.
@@ -242,8 +268,9 @@ impl AppView {
         #[cfg(test)]
         if let Verb::Misbehave { input, resume } = verb {
             self.misbehave(input, resume);
-            return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None, rev: self.rev() });
+            return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None, tab: None, already_open: false, rev: self.rev() });
         }
+        let cmd = verb.id();
         let scale = window.scale_factor();
         let plan = self.plan(&verb, scale)?;
         policy::admit(&self.world(window, cx), &plan)?;
@@ -258,7 +285,7 @@ impl AppView {
         #[cfg(test)]
         self.oracle(&plan, &was, scale);
         cx.notify();
-        Ok(Receipt { cmd: verb.id(), effects: plan.effects, pane, rev: self.rev() })
+        Ok(Receipt { cmd, effects: plan.effects, pane, tab: None, already_open: false, rev: self.rev() })
     }
 
     /// Tests: the commit did what its plan says (§6's oracle): the
@@ -534,6 +561,10 @@ impl AppView {
                 }
                 Ok(Plan { scroll: vec![pane], ..Plan::over(Effects::SCROLL, before) })
             }
+            // D2b-2's red: admitted, and nothing changes.
+            Verb::SessionOpen { .. } | Verb::TabShow { .. } | Verb::TabClose { .. } | Verb::ViewOpen { .. } => {
+                Ok(Plan::over(Effects::NONE, before))
+            }
             #[cfg(test)]
             Verb::Misbehave { .. } => Ok(Plan::over(Effects::SCROLL, before)),
         }
@@ -619,6 +650,7 @@ impl AppView {
                 self.cut(Cut { scroll: vec![pane], ..Cut::default() });
                 None
             }
+            Verb::SessionOpen { .. } | Verb::TabShow { .. } | Verb::TabClose { .. } | Verb::ViewOpen { .. } => None,
             #[cfg(test)]
             Verb::Misbehave { .. } => None,
         }
@@ -628,3 +660,7 @@ impl AppView {
 #[cfg(all(test, unix))]
 #[path = "control_ui_tests.rs"]
 mod ui_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_nav_tests.rs"]
+mod nav_tests;

@@ -16,7 +16,10 @@
 //!   menu, the palette, a naming row, a layout or panel flight; a restore
 //!   not settled. The lane waits it out (`--wait`) and answers `busy`.
 //! - **G5, the lease:** the pointer over a region the plan changes.
-//! - **G6, live only** is the navigation path's (D2b-2).
+//! - **G6, live only:** a SHOW reveals only a chat live in the latest
+//!   list, or attached in another pane (the navigation path's plans,
+//!   [`crate::app::AppView::plan`]: `unsupported: not_live`, or
+//!   `reveals_not_live` for a tab's close).
 //! - **G7, the fold:** a plan that folds or unfolds the split, or changes
 //!   which panes are drawn.
 //!
@@ -93,6 +96,13 @@ pub(crate) enum Why {
     Pane,
     /// `not_found`: the transcript item.
     Item,
+    /// `not_found`: the tab.
+    Tab,
+    /// `unsupported` (G6): the chat isn't live in the latest list, nor
+    /// attached in another pane.
+    NotLive,
+    /// `unsupported` (G6): a tab's close would reveal such a chat.
+    RevealsNotLive,
     /// `unsupported`: split panes are off in this window.
     SplitOff,
     /// `bad_params`: `panel.set` named neither side.
@@ -117,6 +127,9 @@ impl Why {
             Why::Attachments => "attachments",
             Why::Pane => "pane",
             Why::Item => "item",
+            Why::Tab => "tab",
+            Why::NotLive => "not_live",
+            Why::RevealsNotLive => "reveals_not_live",
             Why::SplitOff => "split_off",
             Why::RailOrRight => "rail_or_right",
             Why::Tripwire => "tripwire",
