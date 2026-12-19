@@ -689,6 +689,7 @@ fn an_unproven_replace_checks_its_copy_and_the_same_bytes_keep_the_source() {
     assert_eq!(h[0]["content"][0]["source"]["data"], "", "its copy taken");
     let (job, old) = checking(&w, &l, &k);
     assert_eq!(old, Some(id));
+    assert_eq!(w.doc(&l, &k).unwrap().pdf, Some(PdfState::Checking { job, old }), "read as it is");
     assert!(w.store.contains(id), "the old source kept while it's checked");
     assert_eq!(w.work.held(), at, "the copy charged by its capacity");
     assert_eq!(w.doc_jobs.copies[&job].charge.bytes(), at);
@@ -794,6 +795,7 @@ fn a_copy_landing_after_its_old_source_went_is_decided_by_its_verdict() {
         let (i, r) = check_pdf_copy(w.pdf_copy(job).expect("its copy"));
         w.store.drop_row(id);
         assert!(!w.store.contains(id));
+        assert_eq!(w.doc(&l, &k).unwrap().pdf, Some(PdfState::Checking { job, old: None }), "{want}: read before it's said");
         w.settle_pdfs();
         assert_eq!(checking(&w, &l, &k), (job, None), "{want}: still being checked, its old source gone");
         w.pdf_replaced(i, r);
@@ -919,4 +921,29 @@ fn a_copy_dropped_unlanded_gives_its_charge_back() {
     drop(w);
     std::thread::spawn(move || drop(check_pdf_copy(i))).join().unwrap();
     assert_eq!(witness.held(), 0, "given back with the copy");
+}
+
+/// §4 step 3, §7: [`DOC_JOBS_MAX`] counts copies being checked, waiting
+/// and running, with the rest.
+#[test]
+fn the_jobs_max_counts_copies_waiting_and_running() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1), &pdf(3000, 2)])];
+    w.replace(&l, CWD, &mut h.clone(), Some(&proof(&h)));
+    w.run_doc_jobs();
+    w.replace(&l, CWD, &mut h.clone(), None);
+    let ks = keys(&h[0], 0);
+    let (j, _) = checking(&w, &l, &ks[0]);
+    let running = w.pdf_copy(j).expect("its copy");
+    assert_eq!((w.doc_jobs.copies.len(), w.doc_jobs.copies_running), (1, 1));
+    let data: Vec<String> = (0..DOC_JOBS_MAX as u32).map(|i| pdf(12, 500 + i)).collect();
+    let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+    let b = lineage("s2", 0);
+    let m = msg(&refs);
+    let kb = keys(&m, 0);
+    w.fold(&b, CWD, &mut [m], None);
+    let pending = kb.iter().filter(|k| matches!(state(&w, &b, k), Some(PdfState::Pending(_)))).count();
+    assert_eq!(pending, DOC_JOBS_MAX - 2);
+    drop(running);
 }
