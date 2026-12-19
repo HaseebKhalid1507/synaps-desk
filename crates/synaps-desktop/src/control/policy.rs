@@ -57,7 +57,7 @@ impl Code {
             Code::Full => "full",
             Code::NotFound => "not_found",
             Code::Unsupported => "unsupported",
-            Code::BadParams => "bad_args",
+            Code::BadParams => "bad_params",
             Code::Internal => "internal",
         }
     }
@@ -110,7 +110,7 @@ impl Why {
             Why::UnsentText => "unsent_text",
             Why::Gesture => "gesture",
             Why::Restoring => "restoring",
-            Why::Pointer => "lease",
+            Why::Pointer => "pointer",
             Why::Fold => "fold",
             Why::NoRoom => "no_room",
             Why::Panes => "panes",

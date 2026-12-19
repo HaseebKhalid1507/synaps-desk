@@ -178,7 +178,9 @@ pub(crate) struct Rev {
 impl Rev {
     /// The `rev` for signature `sig`, computed now.
     pub(crate) fn at(&self, sig: u64) -> u64 {
-        let _ = (sig, &self.last);
+        if self.last.replace(Some(sig)).is_some_and(|last| last != sig) {
+            self.rev.set(self.rev.get() + 1);
+        }
         self.rev.get()
     }
 }
@@ -442,7 +444,7 @@ impl AppView {
     /// The gates' inputs, now (§4.4), in `window` as it is: an IME's
     /// composition is read from its fields.
     pub(crate) fn world(&self, window: &mut Window, cx: &mut App) -> World {
-        let composing = false && self.composing_now(window, cx);
+        let composing = self.composing_now(window, cx);
         // The right panel's NOW names a prompt or a card: its own reading
         // ([`AppView::rail_now`]).
         let right = matches!(self.rail_now(), crate::agent_rail::Now::Prompt(_) | crate::agent_rail::Now::Card);
@@ -562,15 +564,13 @@ impl AppView {
             p.right_collapsed = !open;
         }
         let after = crate::layout::effective(&crate::layout::LayoutIn { panels: p, ..*now });
-        let _ = before;
-        let (was, sided) =
-            (crate::app::sides(self.width, self.panels, crate::chrome::MARK), crate::app::sides(self.width, p, crate::chrome::MARK));
-        let open = |s: Side| matches!(s, Side::Open(_));
-        let kept = |asked: Option<bool>, was: Side, now: Side| match asked {
-            Some(asked) => !asked || open(now),
-            None => !open(was) || open(now),
+        let open = |l: &crate::layout::Layout, side: usize| matches!(policy::shown(l, side), Some(Side::Open(_)));
+        // Asked open: open after. Not named: open after if it was before.
+        let kept = |asked: Option<bool>, side: usize| match asked {
+            Some(asked) => !asked || open(&after, side),
+            None => !open(before, side) || open(&after, side),
         };
-        if kept(rail, was.0, sided.0) && kept(right, was.1, sided.1) { Ok((p, after)) } else { Err(NO_ROOM) }
+        if kept(rail, policy::RAIL) && kept(right, policy::RIGHT) { Ok((p, after)) } else { Err(NO_ROOM) }
     }
 
     // ── Commits ────────────────────────────────────────────────────────
