@@ -1328,6 +1328,17 @@ impl AppView {
             .collect()
     }
 
+    /// The viewers on screen, which share [`VIEWER_BYTES`]: image tabs',
+    /// and PDF tabs' (P3b-1c-2: their rasters).
+    pub(crate) fn viewers_on_screen(&self) -> usize {
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        // RED: PDFs not counted.
+        let pdfs = 0;
+        #[cfg(not(all(feature = "pdf", target_os = "linux")))]
+        let pdfs = 0;
+        self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count() + pdfs
+    }
+
     /// The images let go of leave every window's atlas (`window`: the one
     /// being updated, if one is).
     pub(crate) fn drop_gone(&self, mut window: Option<&mut Window>, cx: &mut App) {
@@ -1421,7 +1432,7 @@ impl AppView {
         // size), held while a new scale settles, if its share still has
         // room for it (a viewer come on screen since: its share at once,
         // Shady #174 P2-04).
-        let viewers = self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count();
+        let viewers = self.viewers_on_screen();
         let cap = self.images.borrow().viewer_cap();
         let shown = match v.room.filter(|_| !v.zoom.is_fit()) {
             Some(r) => (r.img.0 * r.scale(v.zoom), r.img.1 * r.scale(v.zoom)),

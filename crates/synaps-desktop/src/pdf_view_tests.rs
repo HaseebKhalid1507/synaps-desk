@@ -518,3 +518,98 @@ fn a_plan_never_passes_its_share() {
         }
     }
 }
+
+/// The column point under viewport point `q` as `f` draws it.
+fn under(f: Frame, q: (f32, f32)) -> (f64, f64) {
+    (f.corner.0 + f64::from(q.0) / f.per_pt, f.corner.1 + f64::from(q.1) / f.per_pt)
+}
+
+fn near2(a: (f64, f64), b: (f64, f64)) -> bool {
+    near64(a.0, b.0) && near64(a.1, b.1)
+}
+
+/// P3b-1c-2, Shady #204's boundary: a zoom about a point keeps the column
+/// point under it, in f64: to a scale, a step (stopping at Fit and 100%),
+/// a scale times `k`, Fit ↔ 100%; and where the bounds don't let it, it's
+/// held in them.
+#[test]
+fn a_zoom_keeps_the_point_under_the_cursor() {
+    let c = mixed();
+    let port = (800., 600.);
+    let at = c.opened(port);
+    let room = c.room(port);
+    let q = (300., 250.);
+    let p = under(c.frame(port, at), q);
+    let two = c.zoom_to(port, at, Some(2.), q);
+    assert_eq!(two.scale, Some(2.));
+    assert!(near2(under(c.frame(port, two), q), p), "kept at 200%");
+    assert_eq!(c.scale(port, two), 2.);
+    // Held in range: past the most, the most.
+    assert_eq!(c.zoom_to(port, at, Some(100.), q).scale, Some(zoom::MAX));
+    assert_eq!(c.zoom_to(port, at, Some(0.), q).scale, Some(room.floor()));
+    // A step from Fit, and back: Fit stops it.
+    let s = c.step(port, at, 1., q);
+    assert_eq!(s.scale, room.stepped(room.fit, 1.));
+    assert!(s.scale.is_some_and(|x| x > room.fit) && near2(under(c.frame(port, s), q), p));
+    assert_eq!(c.step(port, s, -2., q).scale, None, "out past Fit: Fit");
+    assert_eq!(c.step(port, Spot { scale: Some(0.9), ..s }, 1., q).scale, Some(1.), "100% on the way");
+    // A pad's scale: no stop.
+    let k = c.scaled(port, two, 1.1, q);
+    assert_eq!(k.scale, Some(2. * 1.1));
+    assert!(near2(under(c.frame(port, k), q), p));
+    // Fit ↔ 100%, about the point.
+    let hundred = c.toggle(port, at, q);
+    assert_eq!(hundred.scale, Some(1.));
+    assert!(near2(under(c.frame(port, hundred), q), p));
+    let fit = c.toggle(port, two, q);
+    assert_eq!(fit.scale, None);
+    assert!(near64(under(c.frame(port, fit), q).1, p.1), "down, kept (Fit scrolls)");
+    // At the top, out about a point low in the viewport: held in bounds,
+    // the column's top at the viewport's top.
+    let out = c.zoom_to(port, two, Some(1.), (400., 590.));
+    assert!(near64(c.frame(port, out).corner.1, 0.), "held at the top");
+}
+
+/// The boundary at its extreme: the longest column the parent takes, at
+/// 16× near its end, zoomed about a point keeps it to f64's, never f32's
+/// (an f32 there is 8 points off).
+#[test]
+fn a_zoom_at_the_end_of_the_longest_column_keeps_its_point() {
+    let c = col(&vec![(PAGE_PT_MAX, PAGE_PT_MAX); PAGES_MAX as usize]);
+    let port = (1000., 800.);
+    let end = c.size().1 - 2000.;
+    let at = Spot { scale: Some(zoom::MAX), centre: (c.size().0 / 2., end) };
+    let q = (123., 456.);
+    let p = under(c.frame(port, at), q);
+    assert!(f64::from(p.1 as f32) != p.1, "a point f32 can't carry");
+    for to in [Some(8.), Some(15.75), Some(zoom::MAX)] {
+        let z = c.zoom_to(port, at, to, q);
+        assert!(near2(under(c.frame(port, z), q), p), "{to:?}");
+    }
+}
+
+/// P3b-1c-2: a frame draws the pages in view, at most [`DRAWN_MAX`] one by
+/// one; the rest of those in view are one strip.
+#[test]
+fn a_frame_draws_at_most_drawn_max_pages_one_by_one() {
+    let slivers = col(&vec![(612., 1.); 400]);
+    let port = (800., 2400.);
+    let f = slivers.frame(port, slivers.opened(port));
+    let v = slivers.visible(f, port);
+    assert!(v.len() > DRAWN_MAX);
+    assert_eq!(slivers.drawn(f, port), (0..DRAWN_MAX, Some(DRAWN_MAX..v.end)));
+    // Down the column: from the first in view.
+    let down = slivers.pan(port, slivers.opened(port), (0., -3000.));
+    let f = slivers.frame(port, down);
+    let v = slivers.visible(f, port);
+    assert!(v.start > 0);
+    assert_eq!(slivers.drawn(f, port), (v.start..v.start + DRAWN_MAX, Some(v.start + DRAWN_MAX..v.end)));
+    // Fewer in view: all, no strip; exactly DRAWN_MAX: no strip either.
+    let c = mixed();
+    let f = c.frame((800., 600.), c.opened((800., 600.)));
+    assert_eq!(c.drawn(f, (800., 600.)), (c.visible(f, (800., 600.)), None));
+    let exact = col(&vec![(612., 1.); DRAWN_MAX]);
+    let f = exact.frame(port, exact.opened(port));
+    assert_eq!(exact.visible(f, port), 0..DRAWN_MAX);
+    assert_eq!(exact.drawn(f, port), (0..DRAWN_MAX, None));
+}

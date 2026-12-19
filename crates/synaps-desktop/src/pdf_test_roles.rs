@@ -196,8 +196,20 @@ fn sleep() -> ! {
     std::process::exit(0)
 }
 
+/// A fake's Doc reply's pages: `pages_N`, N of 612 × 792; `slivers_N`, N
+/// of 612 × 1 (a viewport holds hundreds); else one 612 × 792.
+fn fake_pages(case: &str) -> Vec<(f32, f32)> {
+    let n = |p: &str| case.strip_prefix(p).and_then(|n| n.parse::<usize>().ok());
+    match (n("pages_"), n("slivers_")) {
+        (Some(n), _) => vec![(612., 792.); n],
+        (_, Some(n)) => vec![(612., 1.); n],
+        _ => vec![(612., 792.)],
+    }
+}
+
 /// A scripted helper: a Hello (wrong in the `h_` cases), then the case's
-/// behaviour. Doc replies are one 612 × 792 page; Pixels 2 × 2.
+/// behaviour. Doc replies are one 612 × 792 page unless the case says
+/// ([`fake_pages`]); Pixels 2 × 2.
 fn fake(case: &str) -> i32 {
     // SAFETY: the parent's pipes, for the life of the process.
     let mut r = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
@@ -336,7 +348,7 @@ fn fake(case: &str) -> i32 {
                     }
                     std::process::abort();
                 }
-                let ok = proto::doc_reply(req, doc, gen_, 0, &[(612.0, 792.0)]);
+                let ok = proto::doc_reply(req, doc, gen_, 0, &fake_pages(case));
                 if case == "stderr_forever" || case == "reply_then_stderr_forever" {
                     if case == "reply_then_stderr_forever" {
                         wr(w, &ok);
