@@ -16,16 +16,16 @@ use super::*;
 use crate::split_motion_tests::{A, B, Conn, after, attached, frame, level, moves, on_a_listing, open_wide, rest};
 use crate::test_waits;
 
-const P0: PaneId = PaneId::FIRST;
-const P1: PaneId = PaneId::nth(1);
+pub(super) const P0: PaneId = PaneId::FIRST;
+pub(super) const P1: PaneId = PaneId::nth(1);
 
 /// One agent call, in its own turn.
-fn agent(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: Verb) -> Result<Receipt, Refusal> {
-    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.agent(verb, window, cx))).expect("the window")
+pub(super) fn agent(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: &Verb) -> Result<Receipt, Refusal> {
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.agent(verb.clone(), window, cx))).expect("the window")
 }
 
 /// The gates' inputs, read now in the window.
-fn world(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> policy::World {
+pub(super) fn world(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> policy::World {
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.world(window, cx))).expect("the window")
 }
 
@@ -35,7 +35,7 @@ fn in_window<R>(cx: &mut TestAppContext, w: AnyWindowHandle, f: impl FnOnce(&mut
 }
 
 /// `f` on the view, in the window, outside any agent turn (the user's).
-fn user<R>(
+pub(super) fn user<R>(
     cx: &mut TestAppContext,
     w: AnyWindowHandle,
     view: &Entity<AppView>,
@@ -46,13 +46,13 @@ fn user<R>(
 
 /// The daemon's list, as a poll brings it: `(id, messages, awaiting)`,
 /// none busy.
-fn poll(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, usize, u32)]) {
+pub(super) fn poll(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, usize, u32)]) {
     let busy: Vec<(&str, usize, u32, bool)> = sessions.iter().map(|&(id, m, a)| (id, m, a, false)).collect();
     poll_busy(cx, view, &busy);
 }
 
 /// [`poll`], each `(id, messages, awaiting, busy)`.
-fn poll_busy(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, usize, u32, bool)]) {
+pub(super) fn poll_busy(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, usize, u32, bool)]) {
     let list: Vec<SessionMeta> = sessions
         .iter()
         .map(|(id, messages, awaiting, busy)| {
@@ -68,15 +68,25 @@ fn poll_busy(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str,
 /// a poll's from before it was shown: 1 message. The fake daemon never
 /// answers `sessions` (each attach asks), so the test's polls are the only
 /// lists, whenever they would land.
-fn a_and_b(cx: &mut TestAppContext, name: &str, prompt: Option<u64>) -> Harness {
+pub(super) fn a_and_b(cx: &mut TestAppContext, name: &str, prompt: Option<u64>) -> Harness {
     a_and_b_at(cx, name, attached(B, prompt), (1600., 900.))
 }
 
 /// [`a_and_b`] in a window `size`, B attached as `b_attached` says.
 fn a_and_b_at(cx: &mut TestAppContext, name: &str, b_attached: Value, size: (f32, f32)) -> Harness {
+    a_and_b_with(cx, name, b_attached, size).0
+}
+
+/// [`a_and_b_at`], and the daemon's later attaches.
+pub(super) fn a_and_b_with(
+    cx: &mut TestAppContext,
+    name: &str,
+    b_attached: Value,
+    size: (f32, f32),
+) -> (Harness, std::sync::mpsc::Receiver<Conn>) {
     let (w, view, client, a, attaches, events) = on_a_listing(cx, name, size, false);
     poll(cx, &view, &[(A, 4, 0), (B, 1, 0)]);
-    assert_eq!(agent(cx, w, &view, Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) }).map(|r| r.pane), Ok(Some(P1)));
+    assert_eq!(agent(cx, w, &view, &Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) }).map(|r| r.pane), Ok(Some(P1)));
     frame(cx, w);
     view.update(cx, |v, cx| {
         v.in_pane(P1, |v| {
@@ -93,11 +103,11 @@ fn a_and_b_at(cx: &mut TestAppContext, name: &str, b_attached: Value, size: (f32
         assert_eq!((v.panes.focused, v.panes.cur.id), (P0, P0), "P0 is the user's");
         assert_eq!(v.model.read.seen_of(B), Some((1, false)), "B's baseline, the poll's");
     });
-    (w, view, client, a, b, events)
+    ((w, view, client, a, b, events), attaches)
 }
 
 /// The window, its view, the client, A's and B's daemon ends, the events.
-type Harness = (AnyWindowHandle, Entity<AppView>, Client, Conn, Conn, async_channel::Receiver<Event>);
+pub(super) type Harness = (AnyWindowHandle, Entity<AppView>, Client, Conn, Conn, async_channel::Receiver<Event>);
 
 /// The agent's split: an empty pane, the focus where it was, no attach,
 /// and the layout drawn landed in its first frame at Full. The user's
@@ -106,7 +116,7 @@ type Harness = (AnyWindowHandle, Entity<AppView>, Client, Conn, Conn, async_chan
 fn the_agents_split_is_an_empty_pane_and_the_focus_stays(cx: &mut TestAppContext) {
     let (w, view, _client, _a, attaches, _events) = on_a_listing(cx, "d2b-split", (1600., 900.), false);
     level(cx, crate::motion::Level::Full);
-    let r = agent(cx, w, &view, Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) }).expect("admitted");
+    let r = agent(cx, w, &view, &Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) }).expect("admitted");
     assert_eq!((r.cmd, r.effects, r.pane), ("pane.split", Effects::LAYOUT.and(Effects::ADD).and(Effects::PERSIST), Some(P1)));
     view.read_with(cx, |v, _| {
         assert_eq!((v.panes.focused, v.panes.cur.id, v.panes.len()), (P0, P0, 2), "the focus stays");
@@ -188,9 +198,9 @@ fn the_agents_close_leaves_the_read_state_and_the_next_poll_marks_it(cx: &mut Te
     let (w, view, _client, _a, _b, _events) = a_and_b(cx, "d2b-close", None);
     let n = view.read_with(cx, |v, _| v.model.lives[v.panes.get(P1).unwrap().live].transcript.history_len());
     assert!(n > 1, "B is ahead of its baseline: {n}");
-    assert_eq!(agent(cx, w, &view, Verb::PaneClose { pane: P0 }), Err(policy::FOCUSED_PANE), "never the focused pane");
+    assert_eq!(agent(cx, w, &view, &Verb::PaneClose { pane: P0 }), Err(policy::FOCUSED_PANE), "never the focused pane");
     let seq = view.read_with(cx, |v, _| v.model.lives[v.panes.get(P1).unwrap().live].held).expect("B's attachment");
-    let r = agent(cx, w, &view, Verb::PaneClose { pane: P1 }).expect("admitted");
+    let r = agent(cx, w, &view, &Verb::PaneClose { pane: P1 }).expect("admitted");
     assert!(r.effects.has(Effects::REMOVE.and(Effects::LAYOUT).and(Effects::DETACH)), "{:?}", r.effects.names());
     frame(cx, w);
     view.read_with(cx, |v, _| {
@@ -209,7 +219,7 @@ fn the_agents_close_leaves_the_read_state_and_the_next_poll_marks_it(cx: &mut Te
     });
     poll(cx, &view, &[(A, 4, 0), (B, n, 0)]);
     view.read_with(cx, |v, _| assert!(v.model.read.is_unread(B), "the next poll marks B unread"));
-    assert_eq!(agent(cx, w, &view, Verb::PaneClose { pane: P1 }), Err(NOT_FOUND), "a pane gone");
+    assert_eq!(agent(cx, w, &view, &Verb::PaneClose { pane: P1 }), Err(NOT_FOUND), "a pane gone");
 }
 
 /// The contrast: the user's own close of the same pane takes B's baseline
@@ -274,9 +284,9 @@ fn the_agents_panel_set_never_folds_the_other_side(cx: &mut TestAppContext) {
         assert!(!s[0].panels[0].1 && !moves(&s[0]) && s[1..].iter().all(|x| *x == s[0]), "the agent's rail, {what}: drawn landed: {s:?}");
         view.read_with(cx, |v, _| assert!(v.panels.rail_collapsed != open && !v.panels.right_collapsed, "the rail alone"));
     }
-    let r = agent(cx, w, &view, Verb::PanelSet { rail: Some(false), right: Some(true) }).expect("as it is");
+    let r = agent(cx, w, &view, &Verb::PanelSet { rail: Some(false), right: Some(true) }).expect("as it is");
     assert_eq!(r.effects, Effects::NONE, "nothing changes");
-    assert_eq!(agent(cx, w, &view, Verb::PanelSet { rail: None, right: None }), Err(NO_SIDE));
+    assert_eq!(agent(cx, w, &view, &Verb::PanelSet { rail: None, right: None }), Err(NO_SIDE));
     // A width where the two don't fit side by side, the right panel open.
     let p = view.read_with(cx, |v, _| crate::theme::Panels { rail_collapsed: false, right_collapsed: false, ..v.panels });
     let width = (500..1600)
@@ -293,7 +303,7 @@ fn the_agents_panel_set_never_folds_the_other_side(cx: &mut TestAppContext) {
     let panels = view.read_with(cx, |v, _| v.panels);
     let user = crate::app::toggled(width, panels, true).expect("the user's toggle opens it");
     assert!(user.right_collapsed, "by folding the right panel");
-    assert_eq!(agent(cx, w, &view, Verb::PanelSet { rail: Some(true), right: None }), Err(NO_ROOM), "the agent's: no_room");
+    assert_eq!(agent(cx, w, &view, &Verb::PanelSet { rail: Some(true), right: None }), Err(NO_ROOM), "the agent's: no_room");
     view.read_with(cx, |v, _| assert_eq!(v.panels, panels, "nothing changed"));
 }
 
@@ -332,16 +342,16 @@ fn b_long() -> Value {
 #[gpui_kit::test]
 fn the_agents_scroll_moves_an_unfocused_pane_only(cx: &mut TestAppContext) {
     let (w, view, _client, _a, _b, _events) = a_and_b_at(cx, "d2b-scroll", b_long(), (1600., 400.));
-    assert_eq!(agent(cx, w, &view, Verb::ScrollTo { pane: P0, to: To::Top }), Err(policy::FOCUSED_PANE));
-    assert_eq!(agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Item(u64::MAX >> 2) }), Err(NO_ITEM));
+    assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P0, to: To::Top }), Err(policy::FOCUSED_PANE));
+    assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Item(u64::MAX >> 2) }), Err(NO_ITEM));
     let top = |cx: &mut TestAppContext| {
         frame(cx, w);
         view.read_with(cx, |v, _| v.panes.get(P1).unwrap().list.logical_scroll_top().item_ix)
     };
-    let r = agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Bottom }).expect("admitted");
+    let r = agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Bottom }).expect("admitted");
     assert_eq!(r.effects, Effects::SCROLL);
     let furthest = top(cx);
-    agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
+    agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
     assert_eq!(top(cx), 0, "at the top");
     view.read_with(cx, |v, _| assert!(!v.panes.get(P1).unwrap().scroller.active(), "no glide"));
     // Rows of their own: none shows the same item (a prompt's row follows
@@ -370,9 +380,9 @@ fn the_agents_scroll_moves_an_unfocused_pane_only(cx: &mut TestAppContext) {
     for ((id, row), what) in
         [(first, "its row, at the top"), (*own.last().unwrap(), "its row, as far as the list scrolls"), (folded, "its run's summary")]
     {
-        agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Item(id) }).expect("admitted");
+        agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Item(id) }).expect("admitted");
         assert_eq!(top(cx), row.min(furthest), "{what}");
-        agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
+        agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
     }
     view.read_with(cx, |v, _| {
         let p = v.panes.get(P1).unwrap();
@@ -426,7 +436,7 @@ fn a_prompt_freezes_its_pane_and_holds_the_rail(cx: &mut TestAppContext) {
         Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) },
         Verb::PanelSet { rail: Some(false), right: None },
     ] {
-        assert_eq!(agent(cx, w, &view, verb), Err(policy::NEEDS_YOU), "{verb:?}");
+        assert_eq!(agent(cx, w, &view, &verb), Err(policy::NEEDS_YOU), "{verb:?}");
     }
 }
 
@@ -443,7 +453,7 @@ fn the_gates_read_the_window_as_it_is(cx: &mut TestAppContext) {
     const C: &str = "20261121-020000-cccc";
     poll(cx, &view, &[(A, 4, 0), (B, 1, 0), (C, 0, 1)]);
     assert!(calm(cx).attention[policy::RAIL], "C needs you");
-    assert_eq!(agent(cx, w, &view, Verb::PanelSet { rail: Some(false), right: None }), Err(policy::NEEDS_YOU));
+    assert_eq!(agent(cx, w, &view, &Verb::PanelSet { rail: Some(false), right: None }), Err(policy::NEEDS_YOU));
     poll(cx, &view, &[(A, 4, 0), (B, 1, 0), (C, 0, 0)]);
     assert!(!calm(cx).attention[policy::RAIL], "answered");
     // G3: a draft kept for B's tab in P1.
@@ -452,26 +462,26 @@ fn the_gates_read_the_window_as_it_is(cx: &mut TestAppContext) {
         p.parked.drafts.put(B, crate::tabs::Draft { text: "half a thought".into(), cursor: 4, note: None });
     });
     assert_eq!(calm(cx).unsent, [P1]);
-    assert_eq!(agent(cx, w, &view, Verb::PaneClose { pane: P1 }), Err(policy::UNSENT_TEXT));
+    assert_eq!(agent(cx, w, &view, &Verb::PaneClose { pane: P1 }), Err(policy::UNSENT_TEXT));
     view.update(cx, |v, _| {
         v.panes.get_mut(P1).unwrap().parked.drafts.take(B);
     });
     // G4: the naming row.
     view.update(cx, |v, _| v.model.named.naming = true);
-    assert_eq!(agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }), Err(Refusal::new(Code::Busy, policy::GESTURE)));
+    assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }), Err(Refusal::new(Code::Busy, policy::GESTURE)));
     view.update(cx, |v, _| v.model.named.naming = false);
     // G5: over P1, just moved; then long parked; a press held anywhere.
     let r1 = view.read_with(cx, |v, _| v.effective_now(1.).panes.iter().find(|p| p.id == P1).unwrap().rect);
     let at = (r1.x + 20., r1.y + 20.);
     view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at, moved: Instant::now(), pressed: false }));
-    assert_eq!(agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }), Err(policy::LEASE));
+    assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }), Err(policy::LEASE));
     let parked = Instant::now().checked_sub(crate::lease::LEASE + Duration::from_millis(1)).unwrap();
     view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at, moved: parked, pressed: false }));
-    assert!(agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }).is_ok(), "parked: no lease");
+    assert!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).is_ok(), "parked: no lease");
     view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at: (1., 1.), moved: parked, pressed: true }));
-    assert_eq!(agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }), Err(Refusal::new(Code::Busy, policy::GESTURE)), "a press");
+    assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }), Err(Refusal::new(Code::Busy, policy::GESTURE)), "a press");
     view.update(cx, |v, _| v.lane.pointer = None);
-    assert!(agent(cx, w, &view, Verb::PaneClose { pane: P1 }).is_ok(), "nothing in the way");
+    assert!(agent(cx, w, &view, &Verb::PaneClose { pane: P1 }).is_ok(), "nothing in the way");
 }
 
 /// The tripwire (§4.4 step 4): an agent-origin turn that sends input or
@@ -482,7 +492,7 @@ fn the_tripwire_drops_input_and_a_resume_and_answers_internal(cx: &mut TestAppCo
     let (w, view, client, mut a, _attaches, _events) = on_a_listing(cx, "d2b-trip", (1600., 900.), false);
     let tabs = view.read_with(cx, |v, _| v.model.tabs.iter().count());
     view.update(cx, |v, _| v.lane.trips_expected = true);
-    assert_eq!(agent(cx, w, &view, Verb::Misbehave { input: true, resume: true }), Err(INTERNAL));
+    assert_eq!(agent(cx, w, &view, &Verb::Misbehave { input: true, resume: true }), Err(INTERNAL));
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.tabs.iter().count(), tabs, "no tab opened");
         assert_eq!(v.lane.tripped, 0, "counted, and taken");
@@ -513,7 +523,7 @@ fn an_ime_composition_is_under_way(cx: &mut TestAppContext) {
     let (w, view, _client, _a, _b, _events) = a_and_b(cx, "d2b-ime", None);
     let scroll = Verb::ScrollTo { pane: P1, to: To::Top };
     let (composer, find) = view.read_with(cx, |v, _| (v.panes.cur.composer.clone(), v.find_input.clone()));
-    assert!(agent(cx, w, &view, scroll).is_ok(), "calm: admitted");
+    assert!(agent(cx, w, &view, &scroll).is_ok(), "calm: admitted");
     frame(cx, w);
     // The composer, the keys in it.
     in_window(cx, w, |window, cx| {
@@ -522,10 +532,10 @@ fn an_ime_composition_is_under_way(cx: &mut TestAppContext) {
         composer.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "ni", None, window, cx));
     });
     assert_eq!(world(cx, w, &view).under_way, Some(policy::GESTURE), "composing in the composer");
-    assert_eq!(agent(cx, w, &view, scroll), Err(Refusal::new(Code::Busy, policy::GESTURE)), "the composer's");
+    assert_eq!(agent(cx, w, &view, &scroll), Err(Refusal::new(Code::Busy, policy::GESTURE)), "the composer's");
     view.read_with(cx, |v, _| assert_eq!(*v.cuts.armed(), crate::cut::Cut::default(), "nothing committed"));
     in_window(cx, w, |window, cx| composer.update(cx, |s, cx| s.unmark_text(window, cx)));
-    assert!(agent(cx, w, &view, scroll).is_ok(), "the composition over: admitted");
+    assert!(agent(cx, w, &view, &scroll).is_ok(), "the composition over: admitted");
     frame(cx, w);
     // The find field, the keys in it.
     in_window(cx, w, |window, cx| {
@@ -533,9 +543,9 @@ fn an_ime_composition_is_under_way(cx: &mut TestAppContext) {
         window.focus(&focus, cx);
         find.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "ka", None, window, cx));
     });
-    assert_eq!(agent(cx, w, &view, scroll), Err(Refusal::new(Code::Busy, policy::GESTURE)), "the find field's");
+    assert_eq!(agent(cx, w, &view, &scroll), Err(Refusal::new(Code::Busy, policy::GESTURE)), "the find field's");
     in_window(cx, w, |window, cx| find.update(cx, |s, cx| s.unmark_text(window, cx)));
-    assert!(agent(cx, w, &view, scroll).is_ok(), "over: admitted");
+    assert!(agent(cx, w, &view, &scroll).is_ok(), "over: admitted");
 }
 
 /// `panel.set` (Shady #217 B2) keeps its promise on the layout as drawn,
@@ -579,12 +589,12 @@ fn the_agents_panel_set_is_judged_on_the_effective_layout(cx: &mut TestAppContex
         (x2, both_shut, Verb::PanelSet { rail: None, right: Some(true) }, "the right panel, yielded at once"),
     ] {
         view.update(cx, |v, _| (v.width, v.panels) = (x, panels));
-        assert_eq!(agent(cx, w, &view, verb), Err(NO_ROOM), "{what} at {x}");
+        assert_eq!(agent(cx, w, &view, &verb), Err(NO_ROOM), "{what} at {x}");
         view.read_with(cx, |v, _| assert_eq!(v.panels, panels, "{what}: nothing saved"));
     }
     // Where the split leaves both open: admitted, both open as drawn.
     view.update(cx, |v, _| (v.width, v.panels) = (2600., rail_shut));
-    assert!(agent(cx, w, &view, Verb::PanelSet { rail: Some(true), right: None }).is_ok(), "room for both");
+    assert!(agent(cx, w, &view, &Verb::PanelSet { rail: Some(true), right: None }).is_ok(), "room for both");
     view.read_with(cx, |v, _| {
         let l = v.effective_now(1.);
         assert!(open(l.rail) && open(l.right), "both open: {l:?}");
@@ -726,16 +736,16 @@ fn g4_reads_each_source_on_its_own(cx: &mut TestAppContext) {
     for (what, why, set, unset) in sources {
         user(cx, w, &view, |v, window, cx| set(v, window, cx));
         assert_eq!(world(cx, w, &view).under_way, Some(why), "{what} alone");
-        assert_eq!(agent(cx, w, &view, scroll), Err(Refusal::new(Code::Busy, why)), "{what} alone");
+        assert_eq!(agent(cx, w, &view, &scroll), Err(Refusal::new(Code::Busy, why)), "{what} alone");
         view.update(cx, |v, _| unset(v));
-        assert!(agent(cx, w, &view, scroll).is_ok(), "{what} gone: admitted");
+        assert!(agent(cx, w, &view, &scroll).is_ok(), "{what} gone: admitted");
     }
     // A pane's tabs restored, their session not listed yet.
     let saved = crate::tabs::Saved { sessions: vec!["20261121-030000-dddd".into()], ..Default::default() };
     let kept = view.update(cx, |v, _| std::mem::replace(&mut v.panes.get_mut(P1).unwrap().parked.tabs, crate::tabs::Tabs::restore(&saved)));
-    assert_eq!(agent(cx, w, &view, scroll), Err(Refusal::new(Code::Busy, policy::RESTORING)), "a pane's tabs restoring");
+    assert_eq!(agent(cx, w, &view, &scroll), Err(Refusal::new(Code::Busy, policy::RESTORING)), "a pane's tabs restoring");
     view.update(cx, |v, _| v.panes.get_mut(P1).unwrap().parked.tabs = kept);
-    assert!(agent(cx, w, &view, scroll).is_ok(), "settled: admitted");
+    assert!(agent(cx, w, &view, &scroll).is_ok(), "settled: admitted");
 }
 
 /// G2 and G3, each input on its own (Shady #217 B3). Frozen: a store's
@@ -750,7 +760,7 @@ fn g2_and_g3_read_each_input_on_its_own(cx: &mut TestAppContext) {
     view.update(cx, |v, _| v.model.sessions.retain(|s| s.id != B));
     let got = world(cx, w, &view);
     assert_eq!((got.frozen, got.attention), (vec![P1], [false, false]), "the prompt freezes P1; no row, not the focused pane's NOW");
-    assert_eq!(agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }), Err(policy::NEEDS_YOU));
+    assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }), Err(policy::NEEDS_YOU));
     // The right panel's NOW names it once P1 is the focused pane: the
     // right panel may not close.
     user(cx, w, &view, |v, _, cx| v.focus_pane(P1, crate::pane::KeysTo::Pane, cx));
@@ -780,10 +790,10 @@ fn g2_and_g3_read_each_input_on_its_own(cx: &mut TestAppContext) {
         (p.composer.clone(), p.secret_input.clone())
     });
     in_window(cx, w, |window, cx| composer.update(cx, |s, cx| s.set_value("half a thought", window, cx)));
-    assert_eq!((world(cx, w, &view).unsent, agent(cx, w, &view, close)), (vec![P1], Err(policy::UNSENT_TEXT)), "the composer's");
+    assert_eq!((world(cx, w, &view).unsent, agent(cx, w, &view, &close)), (vec![P1], Err(policy::UNSENT_TEXT)), "the composer's");
     in_window(cx, w, |window, cx| composer.update(cx, |s, cx| s.set_value("", window, cx)));
     in_window(cx, w, |window, cx| secret.update(cx, |s, cx| s.set_value("hunter2", window, cx)));
-    assert_eq!((world(cx, w, &view).unsent, agent(cx, w, &view, close)), (vec![P1], Err(policy::UNSENT_TEXT)), "the secret field's");
+    assert_eq!((world(cx, w, &view).unsent, agent(cx, w, &view, &close)), (vec![P1], Err(policy::UNSENT_TEXT)), "the secret field's");
     in_window(cx, w, |window, cx| secret.update(cx, |s, cx| s.set_value("", window, cx)));
     view.update(cx, |v, _| {
         let live = v.panes.get(P1).unwrap().live;
@@ -791,7 +801,7 @@ fn g2_and_g3_read_each_input_on_its_own(cx: &mut TestAppContext) {
         watch.steer_sent("sa_1", "and the relay too");
         assert!(watch.steer_refused("sa_1: gone"), "refused");
     });
-    assert_eq!((world(cx, w, &view).unsent, agent(cx, w, &view, close)), (vec![P1], Err(policy::UNSENT_TEXT)), "a refused steer's");
+    assert_eq!((world(cx, w, &view).unsent, agent(cx, w, &view, &close)), (vec![P1], Err(policy::UNSENT_TEXT)), "a refused steer's");
     view.update(cx, |v, _| {
         let live = v.panes.get(P1).unwrap().live;
         let _ = v.model.lives[live].watch.take_unsent();
@@ -811,7 +821,7 @@ fn the_tripwire_counts_each_drop_and_lets_the_user_through(cx: &mut TestAppConte
     view.update(cx, |v, _| v.lane.trips_expected = true);
     for (input, resume, n) in [(true, false, 1), (false, true, 1), (true, true, 2)] {
         let before = view.read_with(cx, |v, _| v.lane.trips_seen);
-        assert_eq!(agent(cx, w, &view, Verb::Misbehave { input, resume }), Err(INTERNAL), "input {input}, resume {resume}");
+        assert_eq!(agent(cx, w, &view, &Verb::Misbehave { input, resume }), Err(INTERNAL), "input {input}, resume {resume}");
         view.read_with(cx, |v, _| assert_eq!(v.lane.trips_seen - before, n, "input {input}, resume {resume}"));
     }
     // A remembered seq's events.
@@ -848,11 +858,11 @@ fn the_tripwire_counts_each_drop_and_lets_the_user_through(cx: &mut TestAppConte
     let b = view.read_with(cx, |v, _| v.model.lives[v.panes.get(P1).unwrap().live].held).expect("B's seq");
     view.update(cx, |v, _| v.lane.seqs = (0..SEQS_MAX as u64).map(|s| s + 1000).collect());
     assert_eq!(SEQS_MAX, 10, "two per attachment");
-    assert_eq!(agent(cx, w, &view, Verb::PaneClose { pane: P1 }), Err(FULL_ATTACHMENTS), "at the cap");
+    assert_eq!(agent(cx, w, &view, &Verb::PaneClose { pane: P1 }), Err(FULL_ATTACHMENTS), "at the cap");
     view.update(cx, |v, _| {
         v.lane.seqs.pop();
     });
-    assert!(agent(cx, w, &view, Verb::PaneClose { pane: P1 }).is_ok(), "one short of it");
+    assert!(agent(cx, w, &view, &Verb::PaneClose { pane: P1 }).is_ok(), "one short of it");
     view.read_with(cx, |v, _| assert_eq!((v.lane.seqs.len(), v.lane.seqs.last()), (SEQS_MAX, Some(&b)), "B's remembered"));
 }
 
@@ -956,15 +966,15 @@ fn rev_follows_the_layouts_structure(cx: &mut TestAppContext) {
     step(cx, "back", true, &|v, _, _| v.width = x0);
     // The agent's: a scroll changes no structure; a split does, once.
     let last = last.get();
-    let r = agent(cx, w, &view, Verb::ScrollTo { pane: P1, to: To::Top }).expect("a scroll");
+    let r = agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).expect("a scroll");
     assert_eq!((r.rev, rev(cx)), (last, last), "a scroll");
-    assert_eq!(agent(cx, w, &view, Verb::PaneClose { pane: P0 }), Err(policy::FOCUSED_PANE));
+    assert_eq!(agent(cx, w, &view, &Verb::PaneClose { pane: P0 }), Err(policy::FOCUSED_PANE));
     assert_eq!(rev(cx), last, "a refusal");
-    let r = agent(cx, w, &view, Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) }).expect("a split");
+    let r = agent(cx, w, &view, &Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) }).expect("a split");
     assert_eq!((r.rev, rev(cx)), (last + 1, last + 1), "a split: one more");
     // The user's change before an agent's call is its own step.
     view.update(cx, |v, _| share(v, 0.6));
-    let r = agent(cx, w, &view, Verb::PaneClose { pane: r.pane.unwrap() }).expect("a close");
+    let r = agent(cx, w, &view, &Verb::PaneClose { pane: r.pane.unwrap() }).expect("a close");
     assert_eq!(r.rev, last + 3, "the user's divider, then the agent's close");
 }
 

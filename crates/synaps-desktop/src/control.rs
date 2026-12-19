@@ -28,10 +28,10 @@
 //!   one computed. The user's changes are found the same way: nothing is
 //!   tracked on them.
 //!
-//! This slice has the four verbs that change no pane's shown tab:
-//! `pane.split`, `pane.close`, `panel.set`, `scroll.to`. The navigation
-//! path's (`session.open`, `tab.show`, `tab.close`, `view.open`) and the
-//! change mark with re-aim are D2b-2 and D2b-3.
+//! D2b-1 has the four verbs that change no pane's shown tab:
+//! `pane.split`, `pane.close`, `panel.set`, `scroll.to`. D2b-2 adds the
+//! navigation path's (`session.open`, `tab.show`, `tab.close`,
+//! `view.open`) and the change mark; re-aim is D2b-3.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane routes its calls into AppView::agent"))]
 
@@ -47,6 +47,7 @@ use synaps_client::Event;
 use crate::app::{AppView, Side};
 use crate::commands::Effects;
 use crate::cut::Cut;
+use crate::mark::Region;
 use crate::pane::{Pane, PaneId};
 use crate::rail::State;
 use policy::{Code, FOCUSED_PANE, Plan, Refusal, Why, World};
@@ -64,8 +65,18 @@ pub(crate) enum To {
 
 /// One agent call, its target resolved (D2a resolves `p3`, `--next` and
 /// the defaults in the same turn, §2.3, §2.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Verb {
+    /// `session.open <chat> --pane P`: a new tab in P, by the navigation
+    /// path.
+    SessionOpen { session: String, pane: PaneId },
+    /// `tab.show <tab> --pane P` (D2a resolves `--nth`, `--next`, `--prev`
+    /// and `--last` to the tab).
+    TabShow { pane: PaneId, tab: u64 },
+    /// `tab.close <tab>`, in the pane that has it.
+    TabClose { pane: PaneId, tab: u64 },
+    /// `view.open settings|usage --pane P`.
+    ViewOpen { kind: crate::tabs::Kind, pane: PaneId },
     /// `pane.split --pane P --side right|down` (none: as Ctrl+\ would).
     PaneSplit { pane: PaneId, side: Option<crate::split::Side> },
     /// `pane.close <pane>`.
@@ -84,6 +95,10 @@ impl Verb {
     /// Its Spec's id ([`crate::commands::SPECS`]).
     pub(crate) fn id(&self) -> &'static str {
         match self {
+            Verb::SessionOpen { .. } => "session.open",
+            Verb::TabShow { .. } => "tab.show",
+            Verb::TabClose { .. } => "tab.close",
+            Verb::ViewOpen { .. } => "view.open",
             Verb::PaneSplit { .. } => "pane.split",
             Verb::PaneClose { .. } => "pane.close",
             Verb::PanelSet { .. } => "panel.set",
@@ -100,14 +115,30 @@ pub(crate) struct Receipt {
     pub cmd: &'static str,
     /// Its plan's: within its Spec's agent variant.
     pub effects: Effects,
-    /// The pane a split made.
+    /// The pane a split made; the pane that has the view `view.open`
+    /// asked for.
     pub pane: Option<PaneId>,
+    /// The tab `session.open` opened, or the chat's tab that was open
+    /// already.
+    pub tab: Option<u64>,
+    /// `session.open` and `view.open`: it was open already, and nothing
+    /// changed.
+    pub already_open: bool,
     /// The window's `rev` right after the commit (§2.2).
     pub rev: u64,
 }
 
 /// The cap on remembered seqs (§4.4 step 3(b)): two per attachment.
 pub(crate) const SEQS_MAX: usize = 2 * synaps_client::ATTACH_MAX;
+
+/// Tests: a pane's strip for the oracle: its id, its tabs' ids, the one it
+/// shows.
+#[cfg(test)]
+type Strip = (PaneId, Vec<u64>, Option<u64>);
+
+/// The landings remembered for D2a's receipt (§5.5): the latest, at most
+/// one per remembered seq.
+pub(crate) const LANDED_MAX: usize = SEQS_MAX;
 
 /// A cap the plan meets: nine panes, the seqs held.
 pub(crate) const FULL_PANES: Refusal = Refusal::new(Code::Full, Why::Panes);
@@ -117,6 +148,11 @@ pub(crate) const FULL_ATTACHMENTS: Refusal = Refusal::new(Code::Full, Why::Attac
 pub(crate) const NO_ROOM: Refusal = Refusal::new(Code::Busy, Why::NoRoom);
 pub(crate) const NOT_FOUND: Refusal = Refusal::new(Code::NotFound, Why::Pane);
 pub(crate) const NO_ITEM: Refusal = Refusal::new(Code::NotFound, Why::Item);
+pub(crate) const NO_TAB: Refusal = Refusal::new(Code::NotFound, Why::Tab);
+/// G6: a SHOW of a chat that isn't live in the latest list, nor attached
+/// in another pane; a tab's close whose reveal would show one.
+pub(crate) const NOT_LIVE: Refusal = Refusal::new(Code::Unsupported, Why::NotLive);
+pub(crate) const REVEALS_NOT_LIVE: Refusal = Refusal::new(Code::Unsupported, Why::RevealsNotLive);
 /// Split panes are off in this window's settings: its own variant, the
 /// wire's `unsupported: split_off` (Shady #217; cards' `Why::SplitOff`),
 /// not a `busy` that a wait clears.
@@ -124,6 +160,24 @@ pub(crate) const SPLIT_OFF: Refusal = Refusal::new(Code::Unsupported, Why::Split
 pub(crate) const NO_SIDE: Refusal = Refusal::new(Code::BadParams, Why::RailOrRight);
 /// The tripwire went off: the desk broke its own rule.
 pub(crate) const INTERNAL: Refusal = Refusal::new(Code::Internal, Why::Tripwire);
+
+/// An agent-origin attach's landing (§5.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Landing {
+    /// It filled the tab it was for.
+    Landed,
+    /// Its record no longer held (the pane gone, another tab current, the
+    /// store wanting another seq): ignored, its attachment released.
+    Superseded,
+    /// `failed: <why>`: the attachment ended before it landed (the
+    /// daemon's reason), or the daemon handed back another chat
+    /// ([`MOVED`]). The tab stays; nothing resumes.
+    Failed(String),
+}
+
+/// A failed landing's why when the daemon handed back another chat (a new
+/// id) than the tab's (§5.5): `failed: moved`.
+pub(crate) const MOVED: &str = "moved";
 
 /// Where the pointer is, as the root saw it last (G5).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,6 +203,19 @@ pub(crate) struct Lane {
     pub(crate) seqs: Vec<u64>,
     /// What the tripwire dropped in the turn or the events under way.
     pub(crate) tripped: u64,
+    /// The navigation path is committing (§4.4 R3-2): the reconcile it
+    /// reuses attaches by [`AppView::attach_agent`], never `attach_tab`'s
+    /// gate, fallback or open by name.
+    pub(crate) navigating: bool,
+    /// Each agent-origin attach: its seq, and the pane and tab it is for.
+    pub(crate) sent: Vec<(u64, PaneId, Option<u64>)>,
+    /// What became of each agent-origin attach that landed (§5.5), for
+    /// D2a's receipt.
+    pub(crate) landed: Vec<(u64, Landing)>,
+    /// Panes a superseded landing left showing a store that waits on
+    /// nothing (Shady #225 B1): the batch brings their tab in by the
+    /// user's path once its events are handled ([`AppView::recover_tab`]).
+    pub(crate) recover: Vec<PaneId>,
     pub(crate) pointer: Option<Pointer>,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
@@ -194,6 +261,37 @@ impl Lane {
     /// The root saw the pointer at `at`, a button held or not.
     pub(crate) fn pointer_at(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>, pressed: bool) {
         self.pointer = Some(Pointer { at: (f32::from(at.x), f32::from(at.y)), moved: Instant::now(), pressed });
+    }
+
+    /// `seq` was sent by the navigation path, for pane `pane`'s tab `tab`:
+    /// agent-origin, remembered with what it is for.
+    pub(crate) fn sent(&mut self, seq: u64, pane: PaneId, tab: Option<u64>) {
+        if !self.seqs.contains(&seq) {
+            self.seqs.push(seq);
+        }
+        self.sent.push((seq, pane, tab));
+    }
+
+    /// What became of agent-origin attach `seq`, once it landed.
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane's receipt"))]
+    pub(crate) fn landing_of(&self, seq: u64) -> Option<Landing> {
+        self.landed.iter().rev().find(|l| l.0 == seq).map(|l| l.1.clone())
+    }
+
+    /// Agent-origin attach `seq`'s record, taken: its landing is decided
+    /// now, once.
+    pub(crate) fn take_sent(&mut self, seq: u64) -> Option<(u64, PaneId, Option<u64>)> {
+        let i = self.sent.iter().position(|r| r.0 == seq)?;
+        Some(self.sent.remove(i))
+    }
+
+    /// `seq` landed as `how`: remembered, the oldest going past
+    /// [`LANDED_MAX`].
+    pub(crate) fn land(&mut self, seq: u64, how: Landing) {
+        if self.landed.len() == LANDED_MAX {
+            self.landed.remove(0);
+        }
+        self.landed.push((seq, how));
     }
 
     /// `seq` was released: in an agent-origin turn or event, remembered.
@@ -242,41 +340,79 @@ impl AppView {
         #[cfg(test)]
         if let Verb::Misbehave { input, resume } = verb {
             self.misbehave(input, resume);
-            return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None, rev: self.rev() });
+            return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None, tab: None, already_open: false, rev: self.rev() });
+        }
+        let cmd = verb.id();
+        // Open already (§3.3): its pane and tab answer, and nothing changes.
+        if let Some((pane, tab)) = self.open_already(&verb) {
+            return Ok(Receipt { cmd, effects: Effects::NONE, pane, tab, already_open: true, rev: self.rev() });
         }
         let scale = window.scale_factor();
         let plan = self.plan(&verb, scale)?;
         policy::admit(&self.world(window, cx), &plan)?;
         #[cfg(test)]
-        let was: Vec<PaneId> = {
+        let was: Vec<Strip> = {
             let spec = crate::commands::SPECS.iter().find(|s| s.id == verb.id()).expect("a Spec");
             let bound = spec.agent.expect("an agent variant").effects;
             assert!(plan.effects.within(bound), "{}: {:?} past its Spec's {:?}", spec.id, plan.effects.names(), bound.names());
-            self.panes.iter().map(|p| p.id).collect()
+            self.panes.iter().map(|p| self.oracle_strip(p)).collect()
         };
-        let pane = self.commit(verb, &plan, window, cx);
+        let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
         self.oracle(&plan, &was, scale);
+        // Each region it changed carries the change mark (D-C).
+        let (panes, sides) = policy::changed(&plan, &policy::delta(&plan.before, &plan.after));
+        for p in panes {
+            self.marks.mark(Region::Pane(p));
+        }
+        for (side, region) in [(policy::RAIL, Region::Rail), (policy::RIGHT, Region::Right)] {
+            if sides[side] {
+                self.marks.mark(region);
+            }
+        }
         cx.notify();
-        Ok(Receipt { cmd: verb.id(), effects: plan.effects, pane, rev: self.rev() })
+        Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
+    }
+
+    /// Tests: pane `p`'s strip: its id, its tabs' ids and the one it shows.
+    #[cfg(test)]
+    fn oracle_strip(&self, p: &Pane) -> Strip {
+        let t = self.tabs_of(p);
+        (p.id, t.iter().map(|t| t.id).collect(), t.visible().map(|t| t.id))
     }
 
     /// Tests: the commit did what its plan says (§6's oracle): the
-    /// effective layout after it is the plan's `after`, every pane it
+    /// effective layout after it is the plan's `after`; every pane it
     /// opened is one the plan adds to, and every pane it closed one the
-    /// plan removes from.
+    /// plan removes from; of the others, every pane now showing another
+    /// tab is one the plan shows in, every pane that lost a tab one it
+    /// removes from, and every pane that gained a tab it doesn't show one
+    /// it adds to.
     #[cfg(test)]
-    fn oracle(&self, plan: &Plan, was: &[PaneId], scale: f32) {
+    fn oracle(&self, plan: &Plan, was: &[Strip], scale: f32) {
         assert_eq!(crate::layout::effective(&self.layout_in(scale)), plan.after, "app-control oracle: the layout after the commit");
         let now: Vec<PaneId> = self.panes.iter().map(|p| p.id).collect();
-        let opened: Vec<PaneId> = now.iter().filter(|p| !was.contains(p)).copied().collect();
-        let closed: Vec<PaneId> = was.iter().filter(|p| !now.contains(p)).copied().collect();
+        let ids: Vec<PaneId> = was.iter().map(|w| w.0).collect();
+        let opened: Vec<PaneId> = now.iter().filter(|p| !ids.contains(p)).copied().collect();
+        let closed: Vec<PaneId> = ids.iter().filter(|p| !now.contains(p)).copied().collect();
         assert!(opened.iter().all(|p| plan.add.contains(p)), "app-control oracle: opened {opened:?}, the plan adds to {:?}", plan.add);
         assert!(
             closed.iter().all(|p| plan.remove.contains(p)),
             "app-control oracle: closed {closed:?}, the plan removes {:?}",
             plan.remove
         );
+        for (id, tabs, shown) in was {
+            let Some((_, now, showing)) = self.panes.get(*id).map(|p| self.oracle_strip(p)) else { continue };
+            if showing != *shown {
+                assert!(plan.show.contains(id), "app-control oracle: {id:?} shows another tab, the plan shows in {:?}", plan.show);
+            }
+            if tabs.iter().any(|t| !now.contains(t)) {
+                assert!(plan.remove.contains(id), "app-control oracle: {id:?} lost a tab, the plan removes from {:?}", plan.remove);
+            }
+            if now.iter().any(|t| !tabs.contains(t) && Some(*t) != showing) {
+                assert!(plan.add.contains(id), "app-control oracle: {id:?} gained a tab it doesn't show, the plan adds to {:?}", plan.add);
+            }
+        }
     }
 
     /// The window's `rev` (§2.2), computed now: D2a-2's `--if-rev` and
@@ -364,11 +500,114 @@ impl AppView {
     }
 
     /// Detach attachment `seq`, remembering it if an agent released it.
+    /// An agent's attach released before it landed is superseded (§5.5):
+    /// whoever released it, nothing waits on it now.
     pub(crate) fn detach_seq(&mut self, seq: u64) {
         if let Some(c) = &self.client {
             let _ = c.on(seq).detach();
         }
         self.lane.released(seq);
+        if self.lane.take_sent(seq).is_some() {
+            self.lane.land(seq, Landing::Superseded);
+        }
+    }
+
+    /// An agent-origin attach's answer (§5.5). Its `Attached` counts only
+    /// while its record holds: its pane exists, the tab it was for is
+    /// still that pane's current tab, and the pane's store still wants the
+    /// seq. Then, with the tab's own chat, it lands: the pane and the rail
+    /// are marked, and the chat is `agent_shown` unless a human selected
+    /// its pane meanwhile (the seq is the user's then:
+    /// [`AppView::human_selects`]). With another chat (a new id) it fails
+    /// [`MOVED`]: handled now as an attach that failed (the store says
+    /// why), and released; no tab is renamed, merged or removed. A record
+    /// that no longer holds is superseded: ignored, no store waits on it
+    /// any more, and it is released. Neither of those is handled further
+    /// (false). Its `Detached` first fails it with the daemon's reason,
+    /// handled as ever: the tab stays, nothing resumes. Every other event,
+    /// and an answer with no record, is handled as ever (true).
+    pub(crate) fn agent_landing(&mut self, ev: &Event) -> bool {
+        let (attach_seq, attached) = match ev {
+            Event::Attached { attach_seq, attached, .. } => (*attach_seq, attached),
+            Event::Detached { attach_seq, reason, .. } => {
+                if self.lane.take_sent(*attach_seq).is_some() {
+                    self.lane.land(*attach_seq, Landing::Failed(reason.clone()));
+                }
+                return true;
+            }
+            _ => return true,
+        };
+        let Some((seq, pane, tab)) = self.lane.take_sent(attach_seq) else { return true };
+        let chat = attached.meta.id.as_str();
+        let own = self
+            .panes
+            .get(pane)
+            .filter(|p| self.model.lives[p.live].wanted == Some(seq))
+            .and_then(|p| self.tabs_of(p).current())
+            .filter(|t| Some(t.id) == tab)
+            .map(|t| t.session.as_deref() == Some(chat));
+        match own {
+            Some(true) => {
+                if self.lane.seqs.contains(&seq) {
+                    self.model.read.agent_show(chat);
+                }
+                self.marks.mark(Region::Pane(pane));
+                self.marks.mark(Region::Rail);
+                self.lane.land(seq, Landing::Landed);
+                return true;
+            }
+            Some(false) => {
+                let reason = format!("{MOVED} (the daemon handed back {chat})");
+                self.apply_event_now(Event::Detached { attach_seq: seq, session_id: Some(chat.to_string()), reason });
+                self.lane.land(seq, Landing::Failed(MOVED.into()));
+            }
+            None => self.lane.land(seq, Landing::Superseded),
+        }
+        let mut unwanted = Vec::new();
+        for id in self.model.lives.ids() {
+            let l = &mut self.model.lives[id];
+            if l.wanted == Some(seq) {
+                (l.wanted, l.wanted_session, l.wanted_fact) = (None, None, None);
+                unwanted.push(id);
+            }
+            if l.held == Some(seq) {
+                l.held = None;
+            }
+        }
+        if !unwanted.is_empty() {
+            self.model.rail_gen += 1;
+        }
+        // Superseded on a store a pane shows: that pane's tab is another
+        // than the one it was for (the user's reconcile took the agent's
+        // attach as its own), and nothing brings it in now. Never after a
+        // moved or failed one: those keep their tab, and nothing resumes.
+        if own.is_none() {
+            self.lane.recover.extend(self.panes.iter().filter(|p| unwanted.contains(&p.live)).map(|p| p.id));
+        }
+        self.detach_seq(seq);
+        false
+    }
+
+    /// The pane acted on's visible tab, left by a superseded agent landing
+    /// with nothing on its way (Shady #225 B1): brought in as the user's
+    /// opening it again would, by the user's path: its gate, its
+    /// fallback, outside any agent hold. Never an agent attach.
+    pub(crate) fn recover_tab(&mut self) {
+        let hint = self.model.tabs.current().and_then(|t| t.session.as_deref()).map(|s| (self.model.tab_fallback(s), false));
+        self.reconcile(hint);
+    }
+
+    /// A human selected pane `id` (§4.4 step 3): the chat it shows is
+    /// theirs. It is no longer `agent_shown`, and its store's seqs are no
+    /// longer agent-origin: their events are the user's.
+    pub(crate) fn human_selects(&mut self, id: PaneId) {
+        let Some(p) = self.panes.get(id) else { return };
+        let l = &self.model.lives[p.live];
+        let mine = [l.wanted, l.held, l.active.as_ref().map(|a| a.attach_seq)];
+        if let Some(s) = l.active.as_ref().map(|a| a.session_id.clone()) {
+            self.model.read.human_selected(&s);
+        }
+        self.lane.seqs.retain(|s| !mine.contains(&Some(*s)));
     }
 
     /// Tests: what the tripwire stops: input sent to the pane's store,
@@ -534,6 +773,40 @@ impl AppView {
                 }
                 Ok(Plan { scroll: vec![pane], ..Plan::over(Effects::SCROLL, before) })
             }
+            Verb::SessionOpen { ref session, pane } => {
+                let p = self.open_pane(pane)?;
+                let effects = self.show_effects(p, Some(session))?;
+                Ok(Plan { show: vec![pane], ..Plan::over(effects, before) })
+            }
+            Verb::TabShow { pane, tab } => {
+                let p = self.open_pane(pane)?;
+                let t = self.tabs_of(p).iter().find(|t| t.id == tab).ok_or(NO_TAB)?;
+                let effects = self.show_effects(p, t.session.as_deref())?;
+                Ok(Plan { show: vec![pane], ..Plan::over(effects, before) })
+            }
+            Verb::TabClose { pane, tab } => {
+                let p = self.open_pane(pane)?;
+                let tabs = self.tabs_of(p);
+                let ix = tabs.iter().position(|t| t.id == tab).ok_or(NO_TAB)?;
+                if tabs.len() == 1 {
+                    // The last tab: `pane.close`'s plan.
+                    return self.plan(&Verb::PaneClose { pane }, scale);
+                }
+                let shown = tabs.active() == Some(ix);
+                if !shown {
+                    return Ok(Plan { remove: vec![pane], ..Plan::over(Effects::REMOVE.and(Effects::PERSIST), before) });
+                }
+                // What `Tabs::close` reveals: the right neighbour, else the left.
+                let reveal = tabs.iter().nth(ix + 1).or_else(|| ix.checked_sub(1).and_then(|l| tabs.iter().nth(l)));
+                let fx = self
+                    .show_effects(p, reveal.and_then(|t| t.session.as_deref()))
+                    .map_err(|r| if r == NOT_LIVE { REVEALS_NOT_LIVE } else { r })?;
+                Ok(Plan { remove: vec![pane], show: vec![pane], ..Plan::over(Effects::REMOVE.and(fx), before) })
+            }
+            Verb::ViewOpen { pane, .. } => {
+                self.open_pane(pane)?;
+                Ok(Plan { show: vec![pane], ..Plan::over(Effects::SHOW, before) })
+            }
             #[cfg(test)]
             Verb::Misbehave { .. } => Ok(Plan::over(Effects::SCROLL, before)),
         }
@@ -576,15 +849,16 @@ impl AppView {
     // ── Commits ────────────────────────────────────────────────────────
 
     /// `verb`'s agent variant, as `plan` planned it, and the cut over the
-    /// regions it changes. The pane a split made.
-    fn commit(&mut self, verb: Verb, plan: &Plan, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
+    /// regions it changes. The pane a split made; the tab `session.open`
+    /// opened.
+    fn commit(&mut self, verb: Verb, plan: &Plan, window: &mut Window, cx: &mut Context<Self>) -> (Option<PaneId>, Option<u64>) {
         let d = policy::delta(&plan.before, &plan.after);
         let panels = d.changes;
-        match verb {
+        let pane = match verb {
             Verb::PaneSplit { pane, side } => {
                 // An empty pane, nothing focused (Shady #216: never the
                 // user's handler unchanged).
-                let new = self.split_into(pane, side, None, window, cx).ok()?;
+                let Ok(new) = self.split_into(pane, side, None, window, cx) else { return (None, None) };
                 // Its tabs and column too: an empty pane's are drawn as
                 // they'll be (Shady #216).
                 self.cut(Cut { layout: true, panels, tabs: vec![new], ..Cut::default() });
@@ -619,8 +893,125 @@ impl AppView {
                 self.cut(Cut { scroll: vec![pane], ..Cut::default() });
                 None
             }
+            Verb::SessionOpen { session, pane } => {
+                let label = self.model.sessions.iter().find(|s| s.id == session).map_or_else(|| session.clone(), |s| s.label());
+                let tab = self
+                    .in_pane(pane, |v| {
+                        v.model.tabs.open(&session, &label, crate::tabs::Place::New);
+                        v.agent_tabs_changed();
+                        v.model.tabs.current().map(|t| t.id)
+                    })
+                    .flatten();
+                self.cut(Cut { tabs: vec![pane], ..Cut::default() });
+                return (None, tab);
+            }
+            Verb::TabShow { pane, tab } => {
+                self.in_pane(pane, |v| {
+                    let ix = v.model.tabs.iter().position(|t| t.id == tab);
+                    if let Some(ix) = ix {
+                        v.model.tabs.focus(ix);
+                        v.agent_tabs_changed();
+                    }
+                });
+                self.cut(Cut { tabs: vec![pane], ..Cut::default() });
+                None
+            }
+            Verb::TabClose { pane, tab } => {
+                let last = self.panes.get(pane).is_some_and(|p| self.tabs_of(p).len() == 1);
+                self.in_pane(pane, |v| {
+                    let ix = v.model.tabs.iter().position(|t| t.id == tab);
+                    if let Some(ix) = ix {
+                        v.model.tabs.close(ix);
+                        v.agent_tabs_changed();
+                    }
+                });
+                self.cut(Cut { layout: last, panels, tabs: if last { vec![] } else { vec![pane] }, ..Cut::default() });
+                None
+            }
+            Verb::ViewOpen { kind, pane } => {
+                self.in_pane(pane, |v| {
+                    if v.model.tabs.open_view(kind) {
+                        v.agent_tabs_changed();
+                    }
+                });
+                self.cut(Cut { tabs: vec![pane], ..Cut::default() });
+                None
+            }
             #[cfg(test)]
             Verb::Misbehave { .. } => None,
+        };
+        (pane, None)
+    }
+
+    // ── The navigation path (§4.4 R3-2) ────────────────────────────────
+
+    /// The pane acted on's tabs changed by an agent verb: the rail is built
+    /// again (its rows mark the chats in a tab, `tabs.holds`), and the
+    /// pane comes to its visible tab by the navigation path.
+    fn agent_tabs_changed(&mut self) {
+        self.model.rail_gen += 1;
+        self.reconcile_agent();
+    }
+
+    /// The pane acted on brought to its visible tab as `reconcile` does
+    /// (the session shown goes to the cache, the visible one's comes in),
+    /// its attach by [`AppView::attach_agent`]: never `reconcile(None)`'s
+    /// gate, fallback or open by name (F24).
+    pub(crate) fn reconcile_agent(&mut self) {
+        let was = std::mem::replace(&mut self.lane.navigating, true);
+        self.reconcile(None);
+        self.lane.navigating = was;
+    }
+
+    /// G6: chat `s` is live in the latest list.
+    fn live(&self, s: &str) -> bool {
+        self.model.sessions.iter().any(|m| m.id == s && m.lifecycle == "live")
+    }
+
+    /// What a SHOW of `target` (a session tab's chat; `None`: a view, an
+    /// empty tab) in pane `p` brings with it (§3.2): nothing more if `p`'s
+    /// store has it; else its attach, unless another pane's store has it
+    /// (shown from there). The chat `p` leaves is released when no other
+    /// pane shows its store. G6 refuses a chat that is neither live nor on
+    /// a store.
+    fn show_effects(&self, p: &Pane, target: Option<&str>) -> Result<Effects, Refusal> {
+        let store = &self.model.lives[p.live];
+        let fx = Effects::SHOW.and(Effects::PERSIST);
+        if target.is_some_and(|s| store.is_active(s) || store.is_wanted(s)) {
+            return Ok(fx);
+        }
+        let mut fx = fx;
+        if let Some(s) = target
+            && self.model.lives.of_session(s, p.live).is_none()
+        {
+            if !self.live(s) {
+                return Err(NOT_LIVE);
+            }
+            fx = fx.and(Effects::ATTACH);
+        }
+        // What a release detaches is what the store holds (`Live::release`,
+        // `detach_held`): an attach it waits on is held too.
+        if self.panes.showing_open(p.live) == 1 && store.held.is_some() {
+            fx = fx.and(Effects::DETACH);
+        }
+        if (fx.has(Effects::ATTACH) || fx.has(Effects::DETACH)) && self.lane.seqs.len() >= SEQS_MAX {
+            return Err(FULL_ATTACHMENTS);
+        }
+        Ok(fx)
+    }
+
+    /// `session.open` of a chat with a session tab in any pane, `view.open`
+    /// of a view open in any pane: that pane and tab (§3.3).
+    fn open_already(&self, verb: &Verb) -> Option<(Option<PaneId>, Option<u64>)> {
+        let find = |f: &dyn Fn(&crate::tabs::Tab) -> bool| {
+            self.panes.iter().find_map(|p| self.tabs_of(p).iter().find(|t| f(t)).map(|t| (Some(p.id), Some(t.id))))
+        };
+        match verb {
+            Verb::SessionOpen { session, .. } => {
+                find(&|t| t.kind == crate::tabs::Kind::Session && t.session.as_deref() == Some(session.as_str()))
+            }
+            Verb::ViewOpen { kind, .. } => find(&|t| t.kind == *kind),
+            _ => None,
         }
     }
 }
@@ -628,3 +1019,7 @@ impl AppView {
 #[cfg(all(test, unix))]
 #[path = "control_ui_tests.rs"]
 mod ui_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_nav_tests.rs"]
+mod nav_tests;
