@@ -770,7 +770,7 @@ fn an_invalid_copy_is_not_read_and_the_old_source_goes() {
     assert_eq!(w.run_doc_jobs(), 1);
     assert_eq!(state(&w, &l, &k), Some(PdfState::Invalid));
     assert_eq!(w.doc(&l, &k).unwrap().sum, None);
-    assert!(held(&w).is_empty(), "the old one let go of, nothing admitted");
+    assert!(!w.store.contains(id) && held(&w).is_empty(), "the old one let go of, nothing admitted");
     assert_eq!(w.work.held(), 0);
     settled(&w);
 }
@@ -948,12 +948,13 @@ fn the_jobs_max_counts_copies_waiting_and_running() {
     drop(running);
 }
 
-/// §7 with §4 step 1: a replace's copy is held to a PDF's max as a new
-/// one is. Its print's ends the same, its middle grown past 10 MiB: refused
-/// at its chip, never taken or charged; the old source's row hold goes; the
-/// document takes the replace's chip (its length).
+/// §7 with §4 step 1: a key's print has its source's length, so a copy
+/// can't change size and keep its key. One grown past 10 MiB in its
+/// middle, its ends the same, is a new document: refused at its chip
+/// (`OverMax`), never taken or charged; the old one, no longer in the
+/// history, goes.
 #[test]
-fn a_copy_over_its_max_is_refused_at_its_chip_and_never_taken() {
+fn a_copy_grown_past_its_max_is_a_new_document_and_refused() {
     let mut w = Wire::default();
     let l = lineage("s1", 0);
     let data = pdf(30_000, 1);
@@ -963,36 +964,14 @@ fn a_copy_over_its_max_is_refused_at_its_chip_and_never_taken() {
     big.extend(std::iter::repeat_n('A', 4 * 3_500_000));
     big.push_str(&data[20_000..]);
     let mut h = one(&big);
-    assert_eq!(keys(&h[0], 0)[0], k, "the same key");
-    let len = docs::chips(h[0]["content"].as_array().unwrap(), 0)[0].len;
-    assert!(len > PDF_WIRE_MAX);
+    let chip = docs::chips(h[0]["content"].as_array().unwrap(), 0)[0].clone();
+    assert!(chip.len > PDF_WIRE_MAX);
+    assert_ne!(chip.key, k, "its length is in its print");
     w.replace(&l, CWD, &mut h, None);
-    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::OverMax)));
+    assert_eq!(state(&w, &l, &chip.key), Some(PdfState::Refused(PdfRefused::OverMax)));
+    assert!(state(&w, &l, &k).is_none(), "the old one no longer in its history");
     assert_eq!(h[0]["content"][0]["source"]["data"].as_str().map(str::len), Some(big.len()), "never taken");
     assert_eq!((w.work.held(), w.work.queued()), (0, 0), "nothing charged or queued");
-    assert!(!w.store.contains(id), "the old one let go of");
-    assert_eq!(w.doc(&l, &k).unwrap().chip.len, len, "the replace's chip");
-    settled(&w);
-}
-
-/// §7: a replace's copy that's checked takes the replace's chip; one that
-/// lands the same keeps its source and that same chip.
-#[test]
-fn a_copy_checked_takes_the_replaces_chip() {
-    let mut w = Wire::default();
-    let l = lineage("s1", 0);
-    let data = pdf(30_000, 1);
-    let (k, _) = folded(&mut w, &l, &data);
-    let mut grown = data[..20_000].to_owned();
-    grown.push_str("AAAA");
-    grown.push_str(&data[20_000..]);
-    let mut h = one(&grown);
-    let len = docs::chips(h[0]["content"].as_array().unwrap(), 0)[0].len;
-    assert_eq!(len, 30_003);
-    w.replace(&l, CWD, &mut h, None);
-    assert_eq!(w.doc(&l, &k).unwrap().chip.len, len, "the replace's chip, while checked");
-    w.run_doc_jobs();
-    valid(&w, &l, &k);
-    assert_eq!(w.doc(&l, &k).unwrap().chip.len, len);
+    assert!(!w.store.contains(id) && held(&w).is_empty());
     settled(&w);
 }

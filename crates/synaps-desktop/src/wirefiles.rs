@@ -1887,22 +1887,13 @@ impl Files {
         if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
             old.seen = true;
             // Proven (§7): the same document, nothing taken. One evicted,
-            // refused or invalid stays so (ruling 2). Else its copy, the
-            // replace's chip, is checked against what it holds, held to a
-            // PDF's max as a new one is (§4 step 1).
+            // refused or invalid stays so (ruling 2). Else its copy is
+            // checked against what it holds. (Its length is the one held:
+            // the print has it, so its max held too.)
             let held = old.pdf.and_then(PdfState::source).is_some() || matches!(old.pdf, Some(PdfState::Checking { .. }));
-            if key.message < self.proven || !held {
-                return;
-            }
-            if d.chip.len > PDF_WIRE_MAX {
-                if let Some(id) = old.pdf.and_then(PdfState::source) {
-                    store.drop_row(id);
-                }
-                (old.pdf, old.sum) = (Some(PdfState::Refused(PdfRefused::OverMax)), None);
-            } else {
+            if key.message >= self.proven && held {
                 self.want_check.push(key);
             }
-            old.chip = d.chip;
             return;
         }
         if self.pdf_floor.is_some_and(|f| (key.message, key.block) <= f) && !self.docs.contains_key(&key) {
