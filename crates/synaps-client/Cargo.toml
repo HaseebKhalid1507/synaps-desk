@@ -64,3 +64,11 @@ harness = false
 [[test]]
 name = "control_family1"
 harness = false
+
+[[test]]
+name = "control_family3"
+harness = false
+
+[[test]]
+name = "control_family4"
+harness = false

@@ -229,7 +229,8 @@ jobs:
 
   # D2's trace families (app-control DESIGN §6) that need the real relay
   # and CLI: `cards-ext` and `synaps-desk`, built from the commit the
-  # `cards-spec` pin names (one cache per pin), then family 1 against them.
+  # `cards-spec` pin names (one cache per pin), then families 1, 3 and 4
+  # against them.
   # The test lanes list it skipped (no binaries there); here it must run.
   control-traces:
     name: control traces (ubuntu, the pinned relay)
@@ -289,6 +290,18 @@ jobs:
             "$bin" family1 2>&1 | tee family1-expiry.log
           grep -E '^control_family1: 1 passed, 0 skipped, 0 failed' family1-expiry.log
           grep -E '^    older than H: checked' family1-expiry.log
+      - name: Family 3, lifecycle
+        shell: bash
+        run: |
+          set -o pipefail
+          DESK_PINNED_CARDS_BIN=~/cards-pinned/bin cargo test -p synaps-client --locked --test control_family3 -- family3 2>&1 | tee family3.log
+          grep -E '^control_family3: 1 passed, 0 skipped, 0 failed' family3.log
+      - name: Family 4, transport
+        shell: bash
+        run: |
+          set -o pipefail
+          DESK_PINNED_CARDS_BIN=~/cards-pinned/bin cargo test -p synaps-client --locked --test control_family4 -- family4 2>&1 | tee family4.log
+          grep -E '^control_family4: 1 passed, 0 skipped, 0 failed' family4.log
 
   release:
     name: release build (${{ matrix.os }})
