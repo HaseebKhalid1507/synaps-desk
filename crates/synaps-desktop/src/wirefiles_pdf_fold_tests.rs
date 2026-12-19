@@ -1,0 +1,614 @@
+//! A wire PDF's fold and its first check (`p3b-source.md` §4, §7's floor;
+//! P3b-1b slice 2): taken from its message as that allocation and admitted
+//! before anything else of it, nothing decoded on the UI thread; checked
+//! once off it, landing only as its document's current check on the
+//! source it was queued for; forgotten at or below its lineage's floor,
+//! whatever its print; let go of on any path, said, and nothing listed
+//! past the next look.
+
+use std::collections::HashSet;
+
+use serde_json::{Value, json};
+use synaps_client::transcript::capture::Refused;
+use synaps_client::transcript::docs::{self, DocKey};
+
+use super::*;
+
+const CWD: &str = "/w";
+
+fn lineage(session: &str, history_gen: u64) -> Lineage {
+    Lineage { endpoint: "unix:/run/synaps/daemon.sock".into(), session: session.into(), history_gen }
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            out.push(if k <= c.len() { A[((v >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A PDF's base64: `n` bytes (at least its magic), `seed` its filler.
+fn pdf(n: usize, seed: u32) -> String {
+    let mut b = b"%PDF-1.7\n".to_vec();
+    let mut x = seed.wrapping_mul(0x9e37_79b9) | 1;
+    while b.len() < n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        b.push(x as u8);
+    }
+    // Held by its capacity: no more than its length.
+    let mut s = b64(&b);
+    s.shrink_to_fit();
+    s
+}
+
+/// A user message with one PDF per `data`.
+fn msg(data: &[&str]) -> Value {
+    let content: Vec<Value> = data
+        .iter()
+        .enumerate()
+        .map(|(i, d)| json!({"type": "document", "title": format!("d{i}.pdf"), "source": {"type": "base64", "media_type": "application/pdf", "data": d}}))
+        .collect();
+    json!({"role": "user", "content": content})
+}
+
+/// Message `m`'s documents' keys, at its place `at`.
+fn keys(m: &Value, at: u64) -> Vec<DocKey> {
+    docs::chips(m["content"].as_array().expect("blocks"), at).into_iter().map(|c| c.key).collect()
+}
+
+/// Its document's state as recorded (not as [`Wire::doc`] reads it).
+fn state(w: &Wire, l: &Lineage, k: &DocKey) -> Option<PdfState> {
+    w.files.get(&l.session_key()).filter(|f| f.lineage == *l)?.docs.get(k)?.pdf
+}
+
+fn pending(w: &Wire, l: &Lineage, k: &DocKey) -> SourceId {
+    match state(w, l, k) {
+        Some(PdfState::Pending(id)) => id,
+        other => panic!("not pending: {other:?}"),
+    }
+}
+
+fn floor(w: &Wire, l: &Lineage) -> Option<(u64, u32)> {
+    w.files[&l.session_key()].pdf_floor
+}
+
+/// The PDFs the ledger holds.
+fn held(w: &Wire) -> HashSet<SourceId> {
+    w.store.sources.iter().filter(|(_, s)| s.is_pdf()).map(|(id, _)| *id).collect()
+}
+
+/// After a fold or a check: nothing the ledger let go of waits to be said,
+/// and no check is queued for a source it doesn't hold.
+fn settled(w: &Wire) {
+    assert!(w.store.dead_pdfs.is_empty(), "{} PDFs let go of, unsaid", w.store.dead_pdfs.len());
+    assert!(w.doc_jobs.pdfs.keys().chain(w.doc_jobs.pdf_runs.keys()).all(|&id| w.store.contains(id)), "a check for a source let go of");
+    assert!(w.doc_jobs.busy() <= DOC_JOBS_MAX);
+    assert!(w.work.queued() <= w.doc_jobs.pdfs.len() + w.doc_jobs.inputs.len());
+}
+
+/// §4 step 2: the `String` is moved out of its message and held as that
+/// allocation, charged by its capacity; the UI thread decodes no more than
+/// its chip's first bytes. Its check reads it whole, once, off it.
+#[test]
+fn a_pdf_is_taken_from_its_message_as_that_allocation_and_read_only_by_its_check() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let mut h = vec![msg(&[&pdf(30_000, 1)])];
+    let at = h[0]["content"][0]["source"]["data"].as_str().unwrap().as_ptr();
+    let k = keys(&h[0], 0)[0];
+    let before = docs::decoded_here();
+    w.fold(&l, CWD, &mut h, None);
+    let here = docs::decoded_here() - before;
+    assert!(here <= 64, "the UI thread decoded {here} bytes: its chip's first bytes only, never its 30,000");
+    assert_eq!(h[0]["content"][0]["source"]["data"], "", "taken from its message");
+    let id = pending(&w, &l, &k);
+    let Body::Pdf(src) = &w.store.sources[&id].body else { panic!("a PDF") };
+    assert_eq!(src.as_ptr(), at, "that allocation: nothing copied");
+    assert_eq!(w.store.pdfs(), src.capacity() + PDF_ENTRY_COST);
+    assert!(!w.store.sources[&id].pinned(), "pending: nothing pins it");
+    assert_eq!(w.work.queued(), 1);
+    settled(&w);
+    assert_eq!(w.run_doc_jobs(), 1);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Valid(id)));
+    let d = w.doc(&l, &k).unwrap();
+    assert_eq!(d.pdf, Some(PdfState::Valid(id)), "read as held");
+    assert!(d.sum.is_some());
+    assert!(w.store.contains(id) && w.doc_jobs.pdfs.is_empty());
+    assert!(w.doc_jobs.pdf_runs.is_empty() && w.doc_jobs.pdf_running == 0, "its slot back as its worker ended");
+    settled(&w);
+}
+
+/// §3, §4 step 3: pending checks pin nothing, so with more PDF bytes than
+/// fit, folded one message at a time with no check run between, the newest
+/// survive; every one let go of ends `Evicted`, never `Pending`, its check
+/// dropped unrun; what was let go of is said by each fold.
+#[test]
+fn more_pdf_bytes_than_fit_folded_with_no_check_between_keep_the_newest() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h: Vec<Value> = (0..6).map(|i| msg(&[&pdf(3000, i)])).collect();
+    let len = h[0]["content"][0]["source"]["data"].as_str().unwrap().len();
+    w.store.set_pdf_max(3 * (len + PDF_ENTRY_COST) + len / 2);
+    let ks: Vec<DocKey> = h.iter().enumerate().map(|(i, m)| keys(m, i as u64)[0]).collect();
+    for m in &h {
+        w.fold(&l, CWD, &mut [m.clone()], None);
+        settled(&w);
+        assert!(w.doc_jobs.pdfs.len() <= 3 && w.work.queued() <= 3);
+    }
+    let states: Vec<Option<PdfState>> = ks.iter().map(|k| state(&w, &l, k)).collect();
+    assert!(states[..3].iter().all(|s| *s == Some(PdfState::Evicted)), "{states:?}");
+    let ids: Vec<SourceId> = ks[3..].iter().map(|k| pending(&w, &l, k)).collect();
+    assert_eq!(held(&w), ids.iter().copied().collect());
+    assert_eq!(w.run_doc_jobs(), 3, "the evicted ones' checks never run");
+    for (k, id) in ks[3..].iter().zip(&ids) {
+        assert_eq!(state(&w, &l, k), Some(PdfState::Valid(*id)));
+    }
+    assert!(ks[..3].iter().all(|k| state(&w, &l, k) == Some(PdfState::Evicted)));
+    settled(&w);
+}
+
+/// §4 step 5: invalid base64 past the chip's first bytes is found by the
+/// check, and its source let go of; over [`PDF_WIRE_MAX`] it's refused at
+/// its chip, never admitted; a check the work budget refuses lets its
+/// source go and says so.
+#[test]
+fn a_pdf_checked_is_valid_or_invalid_and_one_over_its_max_is_never_admitted() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let mut bad = pdf(3000, 2).into_bytes();
+    bad[1000] = b'!';
+    let bad = String::from_utf8(bad).unwrap();
+    // Decoded, one byte over its max: the magic, then zeros.
+    let quads = PDF_WIRE_MAX / 3 + 1;
+    let mut over = String::from("JVBERi0x");
+    over.extend(std::iter::repeat_n('A', 4 * quads - over.len()));
+    let mut h = vec![msg(&[&pdf(3000, 1), &bad, &over, &pdf(3000, 3)])];
+    let ks = keys(&h[0], 0);
+    assert_eq!(docs::chips(h[0]["content"].as_array().unwrap(), 0)[2].len, 3 * quads);
+    w.fold(&l, CWD, &mut h, None);
+    assert_eq!(state(&w, &l, &ks[2]), Some(PdfState::Refused(PdfRefused::OverMax)));
+    // Moved out of its message with the others (no copy), then dropped:
+    // never admitted.
+    assert!(w.store.pdfs() < 4 * (4100 + PDF_ENTRY_COST), "{} PDF bytes held", w.store.pdfs());
+    let (good, invalid, refused) = (pending(&w, &l, &ks[0]), pending(&w, &l, &ks[1]), pending(&w, &l, &ks[3]));
+    w.pdf_refused(refused);
+    assert_eq!(state(&w, &l, &ks[3]), Some(PdfState::Refused(PdfRefused::NoRoom)));
+    assert!(!w.store.contains(refused), "its source let go of");
+    assert_eq!(w.run_doc_jobs(), 2);
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Valid(good)));
+    assert_eq!(state(&w, &l, &ks[1]), Some(PdfState::Invalid));
+    assert!(!w.store.contains(invalid), "its source let go of");
+    assert_eq!(held(&w), HashSet::from([good]));
+    settled(&w);
+    // A refusal for a check no longer pending changes nothing.
+    w.pdf_refused(good);
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Valid(good)));
+    assert!(w.store.contains(good));
+}
+
+/// §4 step 1: [`PDF_WIRE_MAX`] is the most kept: a PDF of exactly that
+/// many bytes is taken and admitted, one byte more is refused at its chip.
+#[test]
+fn a_pdf_at_its_max_is_kept_and_one_byte_more_is_not() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    // The magic, then zeros: `quads` groups, the last `AA==` (one byte).
+    let b64_of = |bytes: usize| {
+        let quads = bytes.div_ceil(3);
+        let mut s = String::from("JVBERi0x");
+        s.extend(std::iter::repeat_n('A', 4 * quads - s.len()));
+        s.truncate(4 * quads - (3 * quads - bytes));
+        s.extend(std::iter::repeat_n('=', 3 * quads - bytes));
+        s
+    };
+    let (at, over) = (b64_of(PDF_WIRE_MAX), b64_of(PDF_WIRE_MAX + 1));
+    let mut h = vec![msg(&[&at]), msg(&[&over])];
+    let chips: Vec<usize> = h.iter().enumerate().map(|(i, m)| docs::chips(m["content"].as_array().unwrap(), i as u64)[0].len).collect();
+    assert_eq!(chips, [PDF_WIRE_MAX, PDF_WIRE_MAX + 1]);
+    let ks = [keys(&h[0], 0)[0], keys(&h[1], 1)[0]];
+    w.fold(&l, CWD, &mut h, None);
+    let id = pending(&w, &l, &ks[0]);
+    assert_eq!(held(&w), HashSet::from([id]));
+    assert_eq!(state(&w, &l, &ks[1]), Some(PdfState::Refused(PdfRefused::OverMax)));
+    assert_eq!(h[1]["content"][0]["source"]["data"].as_str().map(str::len), Some(over.len()), "never taken");
+}
+
+/// §4 step 3: past [`DOC_JOBS_MAX`] documents being read, a PDF is
+/// refused before its source is admitted.
+#[test]
+fn past_the_jobs_max_a_pdf_is_refused_before_it_is_admitted() {
+    let mut w = Wire::default();
+    let data: Vec<String> = (0..600).map(|i| pdf(12, i)).collect();
+    let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+    let (a, b) = (lineage("s1", 0), lineage("s2", 0));
+    w.fold(&a, CWD, &mut [msg(&refs)], None);
+    let before = held(&w);
+    w.fold(&b, CWD, &mut [msg(&refs)], None);
+    let ks = keys(&msg(&refs), 0);
+    let states: Vec<Option<PdfState>> = ks.iter().map(|k| state(&w, &b, k)).collect();
+    let first = DOC_JOBS_MAX - 600;
+    assert!(states[..first].iter().all(|s| matches!(s, Some(PdfState::Pending(_)))));
+    assert!(states[first..].iter().all(|s| *s == Some(PdfState::Refused(PdfRefused::TooMany))), "{:?}", &states[first..first + 2]);
+    assert_eq!(held(&w).len(), before.len() + first, "the refused ones never admitted");
+    assert_eq!(w.run_doc_jobs(), DOC_JOBS_MAX);
+    settled(&w);
+}
+
+/// §4 step 5: the worker lets go of its lend before it answers, so its
+/// source may be evicted before the answer lands: then its document is
+/// `Evicted`, never `Valid`, and nothing comes of the answer.
+#[test]
+fn a_check_whose_source_went_before_it_landed_is_evicted_never_valid() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let mut h = vec![msg(&[&pdf(3000, 1)])];
+    let len = h[0]["content"][0]["source"]["data"].as_str().unwrap().len();
+    let k = keys(&h[0], 0)[0];
+    w.store.set_pdf_max(len + PDF_ENTRY_COST + len / 2);
+    w.fold(&l, CWD, &mut h, None);
+    let id = pending(&w, &l, &k);
+    let Some(Ok((job, budget))) = w.work.next() else { panic!("its check") };
+    assert_eq!(job, FileJob::Pdf(id));
+    let lend = w.pdf_lend(id).expect("lent");
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Running(id)));
+    // Lent: pinned, so another PDF finds no room.
+    assert!(w.store.admit_pdf(pdf(3000, 9), &l).is_err());
+    let read = check_pdf(lend);
+    assert!(read.unread.is_none(), "it read as valid");
+    // Released: another PDF's admission evicts it before the answer lands.
+    let other = w.store.admit_pdf(pdf(3000, 9), &l).expect("room once it's let go of");
+    assert!(!w.store.contains(id));
+    // Read before it lands: what's let go of is gone, whatever's recorded.
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Running(id)));
+    assert_eq!(w.doc(&l, &k).unwrap().pdf, Some(PdfState::Evicted));
+    w.pdf_checked(id, read);
+    w.work.done(&job, budget);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Evicted));
+    assert_eq!(w.doc(&l, &k).unwrap().sum, None, "nothing kept of its answer");
+    assert_eq!(held(&w), HashSet::from([other]));
+    assert!(w.doc_jobs.pdfs.is_empty());
+}
+
+/// §4 steps 4–5: a check that starts on a source already let go of never
+/// runs (its document `Evicted`); an answer that isn't its document's
+/// current check (its lineage replaced) is discarded, changing nothing.
+#[test]
+fn a_check_starts_and_lands_only_as_its_documents_current_one() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1), &pdf(3000, 2)])];
+    let ks = keys(&h[0], 0);
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let (a, b) = (pending(&w, &l, &ks[0]), pending(&w, &l, &ks[1]));
+    // Let go of before its check starts: no lend, never run.
+    w.store.drop_row(a);
+    assert!(w.pdf_lend(a).is_none());
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Evicted));
+    assert!(!w.doc_jobs.pdfs.contains_key(&a));
+    // Running, then its lineage replaced: the answer lands on nothing.
+    let lend = w.pdf_lend(b).expect("lent");
+    let read = check_pdf(lend);
+    let m = lineage("s1", 1);
+    w.fold(&m, CWD, &mut h.clone(), None);
+    let fresh = pending(&w, &m, &ks[1]);
+    assert_ne!(fresh, b);
+    w.pdf_checked(b, read);
+    assert_eq!(state(&w, &m, &ks[1]), Some(PdfState::Pending(fresh)), "the new lineage's own check");
+    assert!(!w.store.contains(b), "the old row's source let go of");
+    // A lend asked again for a check no longer pending: none.
+    assert!(w.pdf_lend(b).is_none());
+    w.run_doc_jobs();
+    assert_eq!(state(&w, &m, &ks[1]), Some(PdfState::Valid(fresh)));
+    settled(&w);
+}
+
+/// A changed PDF at `at` whose key's print is above (`true`) or below the
+/// one there now.
+fn changed(k: DocKey, at: u64, above: bool) -> Value {
+    (100..)
+        .map(|seed| msg(&[&pdf(12, seed)]))
+        .find(|m| {
+            let h = keys(m, at)[0].hash;
+            if above { h > k.hash } else { h < k.hash }
+        })
+        .expect("a print")
+}
+
+/// §7: past [`DOCS_MAX`], a lineage's floor is the greatest place its map
+/// let go of; a PDF not in the map at or below it is forgotten, whatever
+/// its print (above or below the one let go of), nothing taken or kept;
+/// an unchanged replay admits, copies and evicts nothing; past the floor a
+/// suffix is admitted; a new lineage has no floor.
+#[test]
+fn the_floor_forgets_by_place_whatever_the_print() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h: Vec<Value> = (0..DOCS_MAX + 3).map(|i| msg(&[&pdf(12, i as u32)])).collect();
+    for chunk in h.chunks(512) {
+        w.fold(&l, CWD, &mut chunk.to_vec(), None);
+        w.run_doc_jobs();
+        settled(&w);
+    }
+    assert_eq!(floor(&w, &l), Some((2, 0)), "messages 0–2 let go of");
+    let k0 = keys(&h[0], 0)[0];
+    assert!(state(&w, &l, &k0).is_none());
+    let was = held(&w);
+    assert_eq!(was.len(), DOCS_MAX);
+    // Unchanged: nothing admitted, copied or evicted; states kept.
+    let k3 = keys(&h[3], 3)[0];
+    let s3 = state(&w, &l, &k3);
+    let used = w.store.used();
+    w.replace(&l, CWD, &mut h.clone(), None);
+    settled(&w);
+    assert_eq!((held(&w), w.store.used(), w.work.queued()), (was.clone(), used, 0));
+    assert_eq!(state(&w, &l, &k3), s3);
+    assert!(state(&w, &l, &k0).is_none(), "the forgotten one stays forgotten");
+    // Changed at and below the floor, with prints above and below: forgotten.
+    for (at, above) in [(2, true), (2, false), (1, true), (0, false)] {
+        let mut r = h.clone();
+        r[at] = changed(keys(&h[at], at as u64)[0], at as u64, above);
+        let k = keys(&r[at], at as u64)[0];
+        let data = r[at]["content"][0]["source"]["data"].clone();
+        w.replace(&l, CWD, &mut r, None);
+        settled(&w);
+        assert!(state(&w, &l, &k).is_none(), "message {at}, print above: {above}");
+        assert_eq!(r[at]["content"][0]["source"]["data"], data, "never taken");
+        assert_eq!((held(&w), w.store.used()), (was.clone(), used));
+        assert_eq!(floor(&w, &l), Some((2, 0)));
+    }
+    // Past the floor: a genuine suffix, admitted (the oldest kept goes).
+    let mut r = h.clone();
+    r.push(msg(&[&pdf(12, 7777)]));
+    let k = keys(&r[DOCS_MAX + 3], (DOCS_MAX + 3) as u64)[0];
+    w.replace(&l, CWD, &mut r, None);
+    let id = pending(&w, &l, &k);
+    assert!(!was.contains(&id));
+    assert_eq!(floor(&w, &l), Some((3, 0)), "raised, monotone");
+    settled(&w);
+    // A new lineage: no floor; message 0 is admitted again.
+    let m = lineage("s1", 1);
+    w.fold(&m, CWD, &mut h[..1].to_vec(), None);
+    assert_eq!(floor(&w, &m), None);
+    pending(&w, &m, &k0);
+    settled(&w);
+}
+
+/// §5, Shady #206 ruling 3: a lend let go of after its source's row went
+/// wakes the window, whose sweep lets it go; its document says so; and
+/// what the ledger lists of what it let go of is emptied by that look.
+#[test]
+fn a_release_after_its_row_went_is_swept_and_said() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let mut h = vec![msg(&[&pdf(3000, 1)])];
+    let k = keys(&h[0], 0)[0];
+    w.fold(&l, CWD, &mut h, None);
+    w.run_doc_jobs();
+    let Some(PdfState::Valid(id)) = state(&w, &l, &k) else { panic!("valid") };
+    let woken = w.store.woken();
+    // Its check's own release, already looked at.
+    while woken.try_recv().is_ok() {}
+    let lend = w.store.lend_pdf(id).expect("lent");
+    w.store.drop_row(id);
+    assert!(w.store.contains(id), "lent: never let go of");
+    w.released();
+    assert!(w.store.contains(id), "a sweep while it's lent lets nothing go");
+    assert!(woken.try_recv().is_err());
+    drop(lend);
+    assert!(woken.try_recv().is_ok(), "its release woke the window");
+    w.released();
+    assert!(!w.store.contains(id));
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Evicted), "said");
+    settled(&w);
+    // Every path lists what it let go of for one look, no more.
+    for i in 0..50u32 {
+        let id = w.store.admit_pdf(pdf(300, i), &l).expect("room");
+        w.store.drop_row(id);
+        if i % 10 == 9 {
+            w.settle_pdfs();
+            assert!(w.store.dead_pdfs.is_empty());
+        }
+        assert!(w.store.dead_pdfs.len() <= 10);
+    }
+}
+
+/// A user message with one text document per `text`.
+fn texts(text: &[&str]) -> Value {
+    let content: Vec<Value> = text
+        .iter()
+        .enumerate()
+        .map(|(i, t)| json!({"type": "document", "title": format!("t{i}.txt"), "source": {"type": "text", "media_type": "text/plain", "data": t}}))
+        .collect();
+    json!({"role": "user", "content": content})
+}
+
+/// §4 step 3: [`DOC_JOBS_MAX`] counts every document being read, text
+/// ones waiting and running too.
+#[test]
+fn the_jobs_max_counts_text_reads_waiting_and_running() {
+    let mut w = Wire::default();
+    w.fold(&lineage("s1", 0), CWD, &mut [texts(&["a"; 10])], None);
+    let Some(Ok((job, budget))) = w.work.next() else { panic!("a read") };
+    let FileJob::Doc(id) = job else { panic!("a text read") };
+    let running = w.doc_input(id).expect("its input");
+    assert_eq!((w.doc_jobs.inputs.len(), w.doc_jobs.running), (9, 1));
+    let data: Vec<String> = (0..1020).map(|i| pdf(12, i)).collect();
+    let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+    let b = lineage("s2", 0);
+    let m = msg(&refs);
+    let ks = keys(&m, 0);
+    w.fold(&b, CWD, &mut [m], None);
+    let pending = ks.iter().filter(|k| matches!(state(&w, &b, k), Some(PdfState::Pending(_)))).count();
+    assert_eq!(pending, DOC_JOBS_MAX - 9 - 1);
+    drop(running);
+    w.work.done(&job, budget);
+}
+
+/// A replace whose history no longer carries a PDF lets its record and its
+/// source go.
+#[test]
+fn a_pdf_no_longer_in_a_replaced_history_goes() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1)]), msg(&[&pdf(3000, 2)])];
+    let ks = [keys(&h[0], 0)[0], keys(&h[1], 1)[0]];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    w.run_doc_jobs();
+    let Some(PdfState::Valid(gone)) = state(&w, &l, &ks[1]) else { panic!("valid") };
+    w.replace(&l, CWD, &mut h[..1].to_vec(), None);
+    assert!(state(&w, &l, &ks[1]).is_none(), "its record gone");
+    assert!(!w.store.contains(gone), "its source let go of");
+    assert!(matches!(state(&w, &l, &ks[0]), Some(PdfState::Valid(_))), "the other carried");
+    settled(&w);
+}
+
+/// A lineage replaced while its reads wait: their jobs leave the queue,
+/// a check's too when its source outlives its record (held by a stray
+/// lend here), so nothing queued is for a document no longer there.
+#[test]
+fn a_lineage_replaced_takes_its_waiting_reads_and_checks_off_the_queue() {
+    let mut w = Wire::default();
+    let mut m = texts(&["one\n"]);
+    m["content"].as_array_mut().unwrap().push(msg(&[&pdf(3000, 1)])["content"][0].clone());
+    let ks = keys(&m, 0);
+    let l = lineage("s1", 0);
+    w.fold(&l, CWD, &mut [m], None);
+    let id = pending(&w, &l, &ks[1]);
+    assert_eq!(w.work.queued(), 2, "its text's read and its PDF's check");
+    let stray = w.store.lend_pdf(id).expect("held");
+    w.fold(&lineage("s1", 1), CWD, &mut [], None);
+    assert!(w.store.contains(id), "pinned by the stray lend");
+    assert!(w.doc_jobs.pdfs.is_empty() && w.doc_jobs.inputs.is_empty());
+    assert_eq!(w.work.queued(), 0, "neither waits any more");
+    drop(stray);
+    w.released();
+    assert!(!w.store.contains(id));
+    settled(&w);
+}
+
+// ── one cap, both admissions, a check's actual lifetime (Shady R209-01) ─
+
+/// `n` PDFs of `session`, folded as one message, none checked.
+fn many(w: &mut Wire, session: &str, n: usize, seed: u32) -> (Lineage, Vec<DocKey>) {
+    let data: Vec<String> = (0..n as u32).map(|i| pdf(12, seed + i)).collect();
+    let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+    let l = lineage(session, 0);
+    let m = msg(&refs);
+    let ks = keys(&m, 0);
+    w.fold(&l, CWD, &mut [m], None);
+    (l, ks)
+}
+
+fn count(w: &Wire, l: &Lineage, ks: &[DocKey], want: fn(Option<PdfState>) -> bool) -> usize {
+    ks.iter().filter(|k| want(state(w, l, k))).count()
+}
+
+fn is_pending(s: Option<PdfState>) -> bool {
+    matches!(s, Some(PdfState::Pending(_)))
+}
+
+/// PDFs first, text after: a text document's read counts the PDFs' checks
+/// waiting. Past [`DOC_JOBS_MAX`] it's refused, says so, and holds
+/// nothing (its reservation given back); every waiting job is one counted.
+#[test]
+fn pdf_checks_waiting_count_against_a_text_documents_read() {
+    let mut w = Wire::default();
+    let (_, ks) = many(&mut w, "s1", DOC_JOBS_MAX, 0);
+    let t = texts(&["one\n"]);
+    let kt = keys(&t, 0)[0];
+    let lt = lineage("s2", 0);
+    w.fold(&lt, CWD, &mut [t], None);
+    let d = w.doc(&lt, &kt).expect("its record");
+    assert_eq!(d.text, Held::Refused(Refused::NoRoom, 4), "past the cap: refused, and said so");
+    assert_eq!((w.doc_jobs.queued(), w.store.waiting()), (0, 0), "nothing held for it");
+    assert_eq!(w.work.queued(), DOC_JOBS_MAX, "every job waiting is one counted");
+    assert_eq!(w.run_doc_jobs(), DOC_JOBS_MAX);
+    let _ = ks;
+    // Their checks done, a read is admitted again.
+    let t = texts(&["two\n"]);
+    let kt = keys(&t, 0)[0];
+    let lt = lineage("s3", 0);
+    w.fold(&lt, CWD, &mut [t], None);
+    assert_eq!(w.doc_jobs.queued(), 1);
+    w.run_doc_jobs();
+    assert!(w.doc(&lt, &kt).unwrap().text.id().is_some());
+}
+
+/// A running check whose document went (its lineage replaced) is no
+/// longer its document's, but its worker still runs: it holds its slot
+/// till it ends, then gives it back; its source goes once its lend does.
+#[test]
+fn a_running_check_counts_until_its_worker_ends_whatever_became_of_its_row() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1)])];
+    let k = keys(&h[0], 0)[0];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let id = pending(&w, &l, &k);
+    let lend = w.pdf_lend(id).expect("lent: running");
+    w.fold(&lineage("s1", 1), CWD, &mut [], None);
+    assert!(state(&w, &l, &k).is_none(), "its row gone");
+    // One slot is the stale check's.
+    let (b, kb) = many(&mut w, "s2", DOC_JOBS_MAX, 100);
+    assert_eq!(count(&w, &b, &kb, is_pending), DOC_JOBS_MAX - 1);
+    assert_eq!(state(&w, &b, &kb[DOC_JOBS_MAX - 1]), Some(PdfState::Refused(PdfRefused::TooMany)));
+    let t = texts(&["one\n"]);
+    let kt = keys(&t, 0)[0];
+    w.fold(&lineage("s3", 0), CWD, &mut [t], None);
+    assert_eq!(w.doc(&lineage("s3", 0), &kt).unwrap().text, Held::Refused(Refused::NoRoom, 4), "nor a read");
+    // Its worker ends: nothing lands, its slot and its source go.
+    w.pdf_checked(id, check_pdf(lend));
+    assert!(state(&w, &l, &k).is_none());
+    w.released();
+    assert!(!w.store.contains(id), "its source let go of once its lend went");
+    let (c, kc) = many(&mut w, "s4", 1, 9000);
+    assert_eq!(count(&w, &c, &kc, is_pending), 1, "its slot back");
+    settled(&w);
+}
+
+/// A text read replaced while it waits, at the cap: the old one's slot is
+/// the new one's, never refused for it.
+#[test]
+fn a_waiting_read_replaced_at_the_cap_keeps_its_slot() {
+    let mut w = Wire::default();
+    many(&mut w, "s1", DOC_JOBS_MAX - 1, 0);
+    let t = vec![texts(&["one\n"])];
+    let kt = keys(&t[0], 0)[0];
+    let lt = lineage("s2", 0);
+    w.fold(&lt, CWD, &mut t.clone(), None);
+    assert_eq!(w.doc_jobs.queued(), 1, "the last slot");
+    w.replace(&lt, CWD, &mut t.clone(), None);
+    assert_eq!(w.doc_jobs.queued(), 1, "replaced in its slot");
+    assert!(!matches!(w.doc(&lt, &kt).unwrap().text, Held::Refused(..)));
+    w.run_doc_jobs();
+    assert!(w.doc(&lt, &kt).unwrap().text.id().is_some());
+}
+
+/// Another PDF let go of while a check runs: said, and the running one
+/// still lands where it was going (its lend pins its own source).
+#[test]
+fn a_death_elsewhere_while_a_check_runs_leaves_it_landing() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1), &pdf(3000, 2)])];
+    let ks = keys(&h[0], 0);
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let (a, b) = (pending(&w, &l, &ks[0]), pending(&w, &l, &ks[1]));
+    let lend = w.pdf_lend(a).expect("lent: running");
+    w.store.drop_row(b);
+    assert!(!w.store.contains(b));
+    w.settle_pdfs();
+    assert_eq!(state(&w, &l, &ks[1]), Some(PdfState::Evicted));
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Running(a)));
+    w.pdf_checked(a, check_pdf(lend));
+    assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Valid(a)));
+    assert_eq!(w.doc_jobs.pdf_running, 0);
+    settled(&w);
+}

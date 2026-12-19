@@ -191,6 +191,37 @@ fn a_pdf_gets_the_info_card_never_a_text_view(cx: &mut TestAppContext) {
     assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("spec.pdf"));
 }
 
+/// P3b-1b (`p3b-source.md` §4, §5): a wire PDF folded with its history is
+/// held and checked off the UI thread with no other action; a lend let go
+/// of after its row went wakes the window, whose sweep lets it go and
+/// whose document says so, with no other action either.
+#[gpui_kit::test]
+fn a_pdf_is_checked_off_the_ui_thread_and_its_last_release_swept(cx: &mut TestAppContext) {
+    use crate::wirefiles::PdfState;
+    let (_w, view, _e) = docs(cx);
+    let h = history();
+    let key = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0)[1].key;
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let of = &v.model.open_files;
+            of.wire.doc(&of.lineage(IMAGES).expect("folded"), &key).and_then(|d| d.pdf)
+        })
+    };
+    let Some(PdfState::Valid(id)) = state(cx) else { panic!("checked: {:?}", state(cx)) };
+    let lend = view.update(cx, |v, _| {
+        let store = &mut v.model.open_files.wire.store;
+        let lend = store.lend_pdf(id).expect("held");
+        store.drop_row(id);
+        lend
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.model.open_files.wire.store.contains(id)), "lent: kept");
+    drop(lend);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.model.open_files.wire.store.contains(id)), "swept on its release");
+    assert_eq!(state(cx), Some(PdfState::Evicted));
+}
+
 /// The card's and a chip's words, from what each document is.
 #[test]
 fn a_cards_and_a_chips_words() {
@@ -207,7 +238,7 @@ fn a_cards_and_a_chips_words() {
         call: None,
         checked: true,
     };
-    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None, job: None, sum: None, seen: true };
+    let doc = |c: DocChip| Doc { chip: c, text: Held::None, at: None, job: None, sum: None, seen: true, pdf: None };
     assert_eq!(
         card_facts(&doc(chip(DocKind::Pdf, "application/pdf", 3 << 20, None))),
         ("PDF (its bytes start %PDF-)".to_string(), "3 MiB".to_string(), NO_PDF_PREVIEW)

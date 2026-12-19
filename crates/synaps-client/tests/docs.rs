@@ -138,6 +138,22 @@ fn rng(mut seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
+/// The existing decoder's acceptance policy (Shady #206, ruling 1): a
+/// tail whose unused pad bits aren't zero is accepted by both readers, as
+/// these bytes, never refused; their canonical spellings read the same.
+#[test]
+fn a_tail_with_nonzero_pad_bits_reads_as_its_canonical_spelling() {
+    for (data, canonical, want) in
+        [("QR==", "QQ==", &b"A"[..]), ("QUJ=", "QUI=", b"AB"), ("QUJDRB==", "QUJDRA==", b"ABCD"), ("QUJDRP==", "QUJDRA==", b"ABCD")]
+    {
+        assert_eq!(decoded(data, usize::MAX), (Ok(want.len()), want.to_vec()), "{data}");
+        assert_eq!(decoded(canonical, usize::MAX), (Ok(want.len()), want.to_vec()), "{canonical}");
+        for pull in 1..=8 {
+            assert_eq!(pulled(data, pull), (Ok(want.to_vec()), true), "{data}, {pull} at a time");
+        }
+    }
+}
+
 #[test]
 fn a_decoder_reads_as_decode_does_at_every_pull_size() {
     let mut next = rng(0x5eed_1b1b);
