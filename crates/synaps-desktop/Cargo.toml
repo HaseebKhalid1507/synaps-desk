@@ -40,6 +40,12 @@ measure = []
 # `--pdf-survival`. Off by default: no hayro in the shipped desk until every
 # applicable gate (G1–G7) passes. Linux only for now (`pdf_*`, cfg'd).
 pdf = ["dep:hayro"]
+# App control's platform smoke (src/control_smoke.rs, scripts/control-smoke.py):
+# `SYNAPS_DESK_CONTROL_SMOKE=any` switches Any on for the first window, its
+# verbs live, so CI drives the real binary over the real relay. A debug build
+# only (a release build with it fails to compile), never in a shipped one:
+# `cargo build -p synaps-desktop --features control-smoke`.
+control-smoke = []
 
 [dependencies]
 synaps-client.workspace = true

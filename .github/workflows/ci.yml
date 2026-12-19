@@ -227,6 +227,82 @@ jobs:
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' real-text.log
 
+  # App control's platform smoke (scripts/control-smoke.py), the gate D2b-3's
+  # `verbs_live` flip cites: the real desk, a debug build with `--features
+  # control-smoke` (its first window's Any preset, src/control_smoke.rs), on
+  # Xvfb with Mesa's software Vulkan (lavapipe) and its own platform pump,
+  # driven over the real relay by the real CLI (`cards-ext` and `synaps-desk`
+  # built from the commit the `cards-spec` pin names): a split's committed
+  # receipt and `rev`, `state`'s two panes, STOP pressed through the X
+  # server, and the next verb refused.
+  control-smoke:
+    name: control smoke (ubuntu, Xvfb, lavapipe, the pinned relay)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      # The test lanes' cache, read only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages, X and software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
+            xvfb xauth xdotool mesa-vulkan-drivers libgl1-mesa-dri
+      - name: The pin
+        id: pin
+        shell: bash
+        run: |
+          rev=$(sed -n 's/^cards-spec = .*synaps-cards", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)
+          test -n "$rev" || { echo "::error::no cards-spec pin in Cargo.toml"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: cards
+        with:
+          path: ~/cards-pinned
+          key: cards-pinned-${{ runner.os }}-${{ steps.pin.outputs.rev }}
+      - name: The pinned relay and CLI
+        if: steps.cards.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --git https://github.com/HaseebKhalid1507/synaps-cards \
+            --rev ${{ steps.pin.outputs.rev }} cards-ext --root ~/cards-pinned
+      - name: Clippy (the smoke's preset)
+        run: cargo clippy -p synaps-desktop --bin synaps-desktop --locked --features control-smoke -- -D warnings
+      - name: Build the desk with the smoke's preset (debug)
+        run: cargo build -p synaps-desktop --locked --features control-smoke
+      # The release job's check, shown to see the preset where it is built.
+      - name: The preset's variable is in this build
+        run: grep -aq SYNAPS_DESK_CONTROL_SMOKE target/debug/synaps-desktop
+      # Its own watchdog, apart from the build's budget; the driver bounds
+      # every step within it (scripts/control-smoke.py, SMOKE_S).
+      - name: The smoke
+        timeout-minutes: 6
+        run: |
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin
+      # Its own control (Shady #235 B1): the relay killed just before STOP,
+      # the refusals after it are the relay's absence, not STOP's, and the
+      # smoke must fail on them, saying so.
+      - name: The smoke fails when the relay is gone at STOP
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set +e
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin \
+            --self-test relay-gone > relay-gone.log 2>&1
+          rc=$?
+          cat relay-gone.log
+          if [ $rc -eq 0 ]; then echo "::error::the smoke passed with its relay gone at STOP"; exit 1; fi
+          grep -q 'not no_desk (exit 3)' relay-gone.log || { echo "::error::the smoke failed, but not on the relay's refusal"; exit 1; }
+
   release:
     name: release build (${{ matrix.os }})
     strategy:
@@ -256,6 +332,21 @@ jobs:
         run: cargo build --release --locked -p synaps-desktop -p synaps-client
         env:
           SYNAPS_DESK_COMMIT: ${{ github.sha }}
+      # The platform smoke's preset (src/control_smoke.rs: Any on at launch)
+      # is never in a release build: its variable's name isn't in the binary.
+      - name: No control-smoke preset in the release build
+        shell: bash
+        run: |
+          bin=target/release/synaps-desktop
+          [ -f "$bin" ] || bin="$bin.exe"
+          # 1 is "not there"; 0 (found) and 2 (unread) both fail.
+          set +e
+          grep -aq SYNAPS_DESK_CONTROL_SMOKE "$bin"
+          rc=$?
+          set -e
+          if [ $rc -ne 1 ]; then
+            echo "::error::$bin holds the control smoke's preset, or couldn't be read (grep exit $rc)"; exit 1
+          fi
       # The B5 eval's desk seam end to end (scripts/b5-desk-e2e.py): synaps-cards'
       # own harness code (B5a's eval/b5/desk.py, pinned) driving this build's
       # `--b5-desk` over its pipes. No daemon, no provider.
@@ -325,7 +416,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, pdf, real-text, release, macos]
+    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, pdf, real-text, control-smoke, release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
