@@ -111,6 +111,30 @@ struct T {
     l: UnixListener,
     path: PathBuf,
     woke: Arc<AtomicUsize>,
+    /// A wake held at its call (its count, from 1) until let go.
+    hold: Arc<Hold>,
+}
+
+/// The UI's wake with this number (from 1), held in the lane's thread,
+/// after its message was sent, until let go.
+#[derive(Default)]
+struct Hold {
+    at: std::sync::Mutex<Option<usize>>,
+    go: std::sync::Condvar,
+}
+
+impl Hold {
+    fn pass(&self, n: usize) {
+        let mut at = self.at.lock().unwrap();
+        while *at == Some(n) {
+            at = self.go.wait(at).unwrap();
+        }
+    }
+
+    fn set(&self, at: Option<usize>) {
+        *self.at.lock().unwrap() = at;
+        self.go.notify_all();
+    }
 }
 
 fn start_with(uid: u32, queue: usize) -> T {
@@ -122,11 +146,14 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let l = UnixListener::bind(&path).unwrap();
     let woke = Arc::new(AtomicUsize::new(0));
     let w2 = woke.clone();
+    let hold = Arc::new(Hold::default());
+    let h2 = hold.clone();
     let mut cfg = Config::new(
         path.clone(),
         uid,
         me(),
         Arc::new(move || {
+            h2.pass(w2.load(Ordering::SeqCst) + 1);
             w2.fetch_add(1, Ordering::SeqCst);
         }),
     );
@@ -135,7 +162,7 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let fences = Arc::new(Fences::new());
     let (tx, rx) = sync_channel(queue);
     let lane = Lane::start(cfg, fences.clone(), summary(true), tx).unwrap();
-    T { lane, rx, fences, l, path, woke }
+    T { lane, rx, fences, l, path, woke, hold }
 }
 
 fn start() -> T {
@@ -223,10 +250,15 @@ fn refusals_redial_on_a_doubling_backoff() {
     assert!(start.elapsed() < Duration::from_millis(300), "reset to 100 ms: {:?}", start.elapsed());
 }
 
+/// The interleaving behind this test's flake (CI 50483916809), forced: the
+/// fourth message has reached the UI's channel, and its wake (made just
+/// after, in the lane's thread) is held.
 #[test]
 fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     let t = start();
     let mut p = t.connected();
+    let base = t.woke.load(Ordering::SeqCst);
+    t.hold.set(Some(base + 4));
     p.line(&call(5, "state"));
     p.line(&call(6, "pane.split"));
     p.line(&json!({ "id": 7, "method": "desk.seen", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef" } }));
