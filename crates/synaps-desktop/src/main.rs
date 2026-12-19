@@ -564,7 +564,7 @@ fn main() {
             options.low_power_frame_interval = None;
             options.thermal_frame_interval = None;
         }
-        let (_, view) = beat::open_window(options, cx, beat::layered_by_env(), |window, cx| {
+        let (_window, view) = beat::open_window(options, cx, beat::layered_by_env(), |window, cx| {
             cx.new(|cx| {
                 let mut v = app::AppView::new(client, synthetic, window, cx);
                 // Its PDFs through the real helper; every other window's
@@ -615,6 +615,9 @@ fn main() {
         })
         .expect("failed to open the window");
         diag::mark("window_opened");
+        // The platform smoke's preset (a debug build with the feature only).
+        #[cfg(feature = "control-smoke")]
+        control_smoke::preset(_window, &view, cx);
         if bench {
             let opts = bench::BenchOptions {
                 t_main,
