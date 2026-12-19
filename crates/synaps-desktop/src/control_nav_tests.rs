@@ -478,6 +478,38 @@ fn an_agents_attach_that_fails_keeps_its_tab_and_nothing_resumes(cx: &mut TestAp
     assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach after it");
 }
 
+/// An answer whose record no longer holds releases what waited on it
+/// (§5.5), and the rail is built again: its rows show what each store
+/// waits on. The client's `Attached`, handled alone (no batch's other
+/// work after it).
+#[gpui_kit::test]
+fn a_superseded_answer_builds_the_rail_again(cx: &mut TestAppContext) {
+    use synaps_client::protocol::{DaemonFrame, decode_frame};
+    let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_and_more(cx, "d2b2-superseded-rail");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    // B's tab current again, by hand: the store still waits on C.
+    view.update(cx, |v, _| {
+        v.in_pane(P1, |v| {
+            let ix = v.model.tabs.find(B).expect("B's tab");
+            v.model.tabs.focus(ix);
+        });
+    });
+    assert_eq!(wanted(cx, &view, P1), Some(c_seq));
+    let Ok(DaemonFrame::Attached(c)) = decode_frame(&attached(C, None).to_string()) else { panic!("C's Attached") };
+    let ev = Event::Attached { attach_seq: c_seq, attached: c, mode: synaps_client::AttachMode::Mirror, reconnect: false };
+    let (handled, before, after) = view.update(cx, |v, _| {
+        let before = v.model.rail_gen;
+        let handled = v.in_pane(P1, |v| v.agent_landing(&ev));
+        (handled, before, v.model.rail_gen)
+    });
+    assert_eq!(handled, Some(false), "ignored");
+    assert!(after > before, "the rail built again ({before} -> {after})");
+    view.read_with(cx, |v, _| assert_eq!(v.lane.landing_of(c_seq), Some(Landing::Superseded)));
+    assert_eq!(wanted(cx, &view, P1), None, "nothing waits on it");
+}
+
 /// `agent_shown` (§4.4 step 3): a chat the agent brings on screen is
 /// judged as if off screen (its new messages are UNREAD at the next poll)
 /// until a human selects its pane. Then it is the user's again: its seq
