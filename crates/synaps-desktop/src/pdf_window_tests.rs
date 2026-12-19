@@ -573,6 +573,8 @@ fn a_new_scale_keeps_old_rasters_till_its_own_land_and_supersedes_what_it_sent()
     w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(4.), (400., 0.)));
     let three = w.draw(1, PORT, SHARE);
     assert_eq!((w.p.view(1).unwrap().1, w.p.spent(1).1), (seq, 1), "the old render superseded alone, its view not bumped");
+    w.land();
+    assert_eq!(w.p.spent(1).1, 1, "not answered yet: still counted");
     // Its share holds the old render's bytes till it's answered (R228-01):
     // the new one waits, the old raster drawn.
     assert_eq!((w.p.sent(1), w.p.outstanding()), (0, 1), "the old one's slot and bytes held till it ends");

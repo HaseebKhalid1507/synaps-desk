@@ -114,6 +114,22 @@ fn a_hidden_views_queued_render_is_superseded_and_showing_it_renders() {
     assert_eq!(jobs.outstanding(), 0);
 }
 
+/// R228-01: a render pays for its box with the charge it brings; one
+/// short of it is refused (`NoBudget`) before it's sent, and remembered
+/// as nothing: paid in full, the same page renders.
+#[test]
+fn a_render_paid_short_of_its_box_is_refused() {
+    let svc = service("fake:ok");
+    let mut jobs = Jobs::default();
+    let mut reach = svc.reach((1, 1));
+    let v = jobs.view();
+    ready(jobs.open(&svc, &v, &mut reach, bytes(1)).unwrap().wait()).unwrap();
+    let short = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10, paid(10, 9)).unwrap();
+    assert_eq!(ready(short.wait()).err(), Some(PdfError::NoBudget));
+    let full = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10, paid(10, 10)).unwrap();
+    assert!(ready(full.wait()).is_ok());
+}
+
 /// §6: two views of one source, one closed: the other's demand stands.
 #[test]
 fn two_views_of_one_source_one_closed() {

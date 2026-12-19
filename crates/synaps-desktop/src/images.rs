@@ -1137,7 +1137,11 @@ impl Store {
     /// hold some of it: they leave the atlas (and the budget) only as the
     /// next frame begins ([`AppView::drop_gone`]).
     fn refused_while_letting_go(&self) -> bool {
-        !self.gone.is_empty() && self.viewers.as_ref().is_some_and(|b| b.waits())
+        let Some(b) = &self.viewers else { return false };
+        if !b.waits() {
+            return false;
+        }
+        self.gone.iter().any(|g| g.1.is_some())
     }
 
     /// The viewers' budget ([`Store::viewer_cap`]): its image viewers'
@@ -2457,6 +2461,58 @@ mod tests {
         s.landed_full(8, a, true, Ok(fake(8, 8)), None);
         assert!(s.fulls().is_empty());
         assert_eq!(s.take_gone().len(), 1);
+    }
+
+    /// R228-01: a viewer's decode is paid from the viewers' budget from its
+    /// start, its charge shrunk to its pixels as it lands and held while
+    /// it's kept, let go of only with its tile. While one of its image is
+    /// under way none starts, and nothing is let go of. One that doesn't
+    /// fit lets go of its own image's other boxes, never another image's;
+    /// their tiles still hold their bytes, so it starts the frame after.
+    #[test]
+    fn a_viewers_decode_is_paid_from_the_viewers_budget_till_its_tile_goes() {
+        use crate::budget::Budget;
+        let px = |(w, h): (u32, u32)| 4 * u64::from(w) * u64::from(h);
+        let (a, b) = ((64, 64), (48, 48));
+        let budget = Budget::new(3 * px(b));
+        let mut s = Store::default();
+        s.frame();
+        for h in [7, 9] {
+            assert!(s.full(h, b).1);
+            let paid = s.start_full(h, b, &budget).expect("room");
+            assert_eq!(paid.bytes(), px(b));
+            s.landed_full(h, b, true, Ok(fake(48, 40)), Some(paid));
+        }
+        assert_eq!(budget.used(), 2 * px((48, 40)), "each its pixels'");
+        let kept = |s: &Store| {
+            let mut k: Vec<(u64, (u32, u32))> = s.fulls().iter().map(|f| (f.0, f.1)).collect();
+            k.sort_unstable();
+            k
+        };
+        // One of image 9's under way: none starts, nothing let go of.
+        assert!(s.start(9, true));
+        assert!(s.start_full(9, a, &budget).is_none());
+        assert_eq!((kept(&s), budget.waits()), (vec![(7, b), (9, b)], false));
+        s.flight.remove(&(9, true));
+        // Image 9 at a (its pane grew): no room till its own b's tile goes.
+        s.frame();
+        assert!(s.full(7, b).0.is_some());
+        assert!(s.full(9, a).1);
+        assert!(s.start_full(9, a, &budget).is_none(), "its own b let go of, its tile not gone yet");
+        assert_eq!(kept(&s), [(7, b)], "never another image's");
+        assert!(budget.waits());
+        assert_eq!(budget.used(), 2 * px((48, 40)));
+        assert_eq!(s.take_gone().len(), 1);
+        assert_eq!(budget.used(), px((48, 40)));
+        let paid = s.start_full(9, a, &budget).expect("room, the frame after");
+        assert_eq!(budget.used(), px((48, 40)) + px(a));
+        drop(paid);
+        // Kept no more: its tile's bytes till the tile goes.
+        s.frame();
+        s.retain_full();
+        assert_eq!(budget.used(), px((48, 40)));
+        s.take_gone();
+        assert_eq!(budget.used(), 0);
     }
 
     /// Shady #155 P1-01: a WebP whose frame says more than its canvas is
