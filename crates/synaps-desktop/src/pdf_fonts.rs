@@ -135,8 +135,6 @@ impl Fonts {
     /// missing; the helper would refuse its mapping, and its Hello be
     /// refused for that.
     pub(crate) fn for_spawn(&self) -> (Vec<RawFd>, Vec<FontEntry>) {
-        #[cfg(test)]
-        return (Vec::new(), Vec::new()); // RED
         let fds: Vec<RawFd> =
             self.files.iter().filter(|h| h.file.metadata().is_ok_and(|m| m.len() == h.bytes)).map(|h| h.file.as_raw_fd()).collect();
         let entries = self.entries.iter().filter(|e| fds.contains(&(e.handle as RawFd))).copied().collect();
@@ -167,8 +165,6 @@ impl Fonts {
 /// passes [`check`]; else the first of [`CANDIDATES`] of what covers its
 /// language that does; else none.
 pub(crate) fn choose(look: &dyn Lookup) -> Fonts {
-    #[cfg(test)]
-    return Fonts::default(); // RED
     let mut fonts = Fonts::default();
     for (c, coll) in COLLS.iter().enumerate() {
         let named = coll.families.iter().filter_map(|f| look.named(f));
@@ -189,8 +185,6 @@ pub(crate) fn choose(look: &dyn Lookup) -> Fonts {
 /// The file, open, and what it is, if so. Opened without blocking (a FIFO
 /// waits for no writer) and refused unless it's a regular file.
 pub(crate) fn check(face: &Face, probe: &str) -> Option<(File, Metadata)> {
-    #[cfg(test)]
-    return None; // RED
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&face.path).ok()?;
     let m = file.metadata().ok()?;
     if !(m.is_file() && m.len() <= FILE_MAX) {
@@ -202,8 +196,6 @@ pub(crate) fn check(face: &Face, probe: &str) -> Option<(File, Metadata)> {
 /// Whether face `index` of `data` maps every character of `probe` to a
 /// glyph (§6.1's coverage check; the helper repeats it on what it maps).
 pub(crate) fn covers(data: &[u8], index: u32, probe: &str) -> bool {
-    #[cfg(test)]
-    return true; // RED
     let Ok(cmap) = read_fonts::FontRef::from_index(data, index).and_then(|f| f.cmap()) else { return false };
     probe.chars().all(|ch| cmap.map_codepoint(ch).is_some_and(|g| g.to_u32() != 0))
 }
@@ -211,8 +203,6 @@ pub(crate) fn covers(data: &[u8], index: u32, probe: &str) -> bool {
 /// This process's faces, chosen once with the system's fontconfig: by the
 /// first caller (a supervisor, before its first spawn), on its thread.
 pub(crate) fn system() -> Arc<Fonts> {
-    #[cfg(test)]
-    return Arc::new(Fonts::default()); // RED
     static FONTS: OnceLock<Arc<Fonts>> = OnceLock::new();
     FONTS.get_or_init(|| Arc::new(Fc::system(|fc| choose(fc)).unwrap_or_default())).clone()
 }
@@ -267,8 +257,6 @@ impl Fc {
     /// What `f` makes of configuration `c`, a new one fontconfig made
     /// (none if null), destroyed after.
     fn with<T>(c: *mut FcConfig, f: impl FnOnce(&Fc) -> T) -> Option<T> {
-        #[cfg(test)]
-        return None; // RED
         let fc = Fc(NonNull::new(c)?);
         let out = f(&fc);
         // SAFETY: the configuration made for this, destroyed once.

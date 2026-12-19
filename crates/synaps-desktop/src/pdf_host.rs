@@ -81,8 +81,6 @@ pub(crate) enum Faces {
 
 impl Faces {
     fn get(&self) -> Option<Arc<Fonts>> {
-        #[cfg(test)]
-        return None; // RED
         match self {
             Faces::None => None,
             Faces::System => Some(pdf_fonts::system()),
@@ -114,10 +112,7 @@ impl Config {
             respawn_window: Duration::from_secs(60),
             ask: proto::ASK_SECCOMP | proto::ASK_NPROC,
             mandatory: proto::CAP_NO_NEW_PRIVS | proto::CAP_SECCOMP | proto::CAP_NPROC,
-            #[cfg(not(test))] // RED
             faces: Faces::System,
-            #[cfg(test)] // RED
-            faces: Faces::None, // RED
         }
     }
 
