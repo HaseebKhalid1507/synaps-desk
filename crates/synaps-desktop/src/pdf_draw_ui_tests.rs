@@ -482,7 +482,9 @@ fn a_landing_draws_the_window_again_by_its_own_wake(cx: &mut TestAppContext) {
     let tab = t.tab;
     let held = |cx: &mut TestAppContext| t.view.read_with(cx, |v, _| v.file_views.pdfs.held(tab));
     let before = held(cx);
-    let seen: Rc<RefCell<Vec<(Vec<Ask>, usize)>>> = Rc::default();
+    // What each notify saw: its rasters held, and those still landing.
+    type Seen = Rc<RefCell<Vec<(Vec<Ask>, usize)>>>;
+    let seen: Seen = Rc::default();
     let s = seen.clone();
     cx.update(|cx| {
         cx.observe(&t.view, move |v, cx| {
