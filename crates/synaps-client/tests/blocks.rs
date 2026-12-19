@@ -1400,17 +1400,18 @@ fn the_disposer_admits_a_bounded_backlog_and_drops_the_rest_in_place() {
 }
 
 /// A detached disposer's thread drained its bin of `items` and the
-/// `inputs` they held: waited for (`wait` between looks, 10 s at most),
-/// then checked.
+/// `inputs` they held. Its count says it's done (`dropped`, the last thing
+/// it updates), not the inputs going: they go first, the charge after
+/// (#226). Waited for (`wait` between looks, 10 s at most), then checked
+/// on a fresh look.
 fn drained(
     bin: &synaps_client::blocks::dispose::Bin,
     items: usize,
     inputs: &[(std::sync::Weak<Value>, usize)],
     mut wait: impl FnMut(),
 ) -> Result<(), String> {
-    let _ = items;
     let t0 = std::time::Instant::now();
-    while alive_bytes(inputs) > 0 && t0.elapsed() < std::time::Duration::from_secs(10) {
+    while bin.backlog().dropped < items && t0.elapsed() < std::time::Duration::from_secs(10) {
         wait();
     }
     let b = bin.backlog();
