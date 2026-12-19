@@ -21,11 +21,14 @@
 //! - **Cost.** At most 11 (9 panes, 2 sides); nothing when no agent has
 //!   changed anything.
 
-#![cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red: the commit after it draws the marks"))]
-
 use std::time::{Duration, Instant};
 
+use gpui_kit::*;
+
+use crate::app::AppView;
+use crate::control::policy::{self, RAIL, RIGHT};
 use crate::pane::PaneId;
+use crate::split::Rect;
 
 /// How long a mark is drawn, from its first frame.
 pub(crate) const MARK_FOR: Duration = Duration::from_secs(1);
@@ -46,12 +49,14 @@ pub(crate) enum Region {
 }
 
 /// A window's change marks.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Marks {
     /// Marked, not drawn yet: each starts at the first frame drawing it.
     armed: Vec<Region>,
     /// Drawn, each until its end.
     live: Vec<(Region, Instant)>,
+    /// The window's one timer, for the earliest end: a frame then.
+    timer: Option<(Instant, Task<()>)>,
 }
 
 impl Marks {
@@ -93,6 +98,55 @@ impl Marks {
     /// No mark, drawn or armed.
     pub(crate) fn is_empty(&self) -> bool {
         self.armed.is_empty() && self.live.is_empty()
+    }
+}
+
+impl AppView {
+    /// This frame's change marks: those ended go, those armed whose
+    /// region this frame draws start, the timer follows the earliest end,
+    /// and what is left is drawn over the panes (`crate::beat::z::OVER`:
+    /// under the menus, the popups, the palette and the chip) as paint-only
+    /// quads. None, and nothing computed, when no mark exists.
+    pub(crate) fn marks_frame(&mut self, scale: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.marks.is_empty() {
+            return None;
+        }
+        let l = crate::layout::effective(&self.layout_in(scale));
+        let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
+        // A region's rectangle and whether this frame draws it (none: gone).
+        let at = |r: Region| -> Option<(Rect, bool)> {
+            match r {
+                Region::Pane(id) => l.panes.iter().find(|q| q.id == id).map(|q| (q.rect, q.drawn)),
+                Region::Rail => policy::side_rect(&l, RAIL, window).map(|r| (r, true)),
+                Region::Right => policy::side_rect(&l, RIGHT, window).map(|r| (r, true)),
+            }
+        };
+        let now = cx.background_executor().now();
+        self.marks.frame(now, |r| at(r).map(|a| a.1));
+        let due = self.marks.due();
+        if self.marks.timer.as_ref().map(|t| t.0) != due {
+            self.marks.timer = due.map(|end| {
+                let wait = end.saturating_duration_since(now);
+                (
+                    end,
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }),
+                )
+            });
+        }
+        let quads: Vec<_> = self.marks.shown().filter_map(at).flat_map(|(r, _)| brackets(r.x, r.y, r.w, r.h)).collect();
+        if quads.is_empty() {
+            return None;
+        }
+        let ink = crate::theme::palette(cx).agent_mark;
+        let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+            for &(x, y, w, h) in &quads {
+                window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), ink));
+            }
+        };
+        Some(crate::views::over_panes(canvas(|_, _, _| {}, paint).absolute().inset_0()))
     }
 }
 
