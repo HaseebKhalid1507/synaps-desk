@@ -167,13 +167,11 @@ pub(crate) enum Landing {
     /// `failed: <why>`: the attachment ended before it landed (the
     /// daemon's reason), or the daemon handed back another chat
     /// ([`MOVED`]). The tab stays; nothing resumes.
-    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red: failed landings"))]
     Failed(String),
 }
 
 /// A failed landing's why when the daemon handed back another chat (a new
 /// id) than the tab's (§5.5): `failed: moved`.
-#[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red: failed landings"))]
 pub(crate) const MOVED: &str = "moved";
 
 /// Where the pointer is, as the root saw it last (G5).
@@ -482,30 +480,56 @@ impl AppView {
         }
     }
 
-    /// An agent-origin attach's answer (§5.5): it fills the tab only while
-    /// its record holds: its pane exists, the tab it was for is still that
-    /// pane's current tab, and the pane's store still wants the seq.
-    /// Landed, the pane and the rail are marked, and the chat is
-    /// `agent_shown` unless a human selected its pane meanwhile (the seq
-    /// is the user's then: [`AppView::human_selects`]). Otherwise it is
-    /// superseded: ignored (false), no store waits on it any more, and its
-    /// attachment is released. Every other event, and an answer with no
-    /// record, is handled as ever (true).
+    /// An agent-origin attach's answer (§5.5). Its `Attached` counts only
+    /// while its record holds: its pane exists, the tab it was for is
+    /// still that pane's current tab, and the pane's store still wants the
+    /// seq. Then, with the tab's own chat, it lands: the pane and the rail
+    /// are marked, and the chat is `agent_shown` unless a human selected
+    /// its pane meanwhile (the seq is the user's then:
+    /// [`AppView::human_selects`]). With another chat (a new id) it fails
+    /// [`MOVED`]: handled now as an attach that failed (the store says
+    /// why), and released; no tab is renamed, merged or removed. A record
+    /// that no longer holds is superseded: ignored, no store waits on it
+    /// any more, and it is released. Neither of those is handled further
+    /// (false). Its `Detached` first fails it with the daemon's reason,
+    /// handled as ever: the tab stays, nothing resumes. Every other event,
+    /// and an answer with no record, is handled as ever (true).
     pub(crate) fn agent_landing(&mut self, ev: &Event) -> bool {
-        let Event::Attached { attach_seq, attached, .. } = ev else { return true };
-        let Some((seq, pane, tab)) = self.lane.take_sent(*attach_seq) else { return true };
-        let holds = self
+        let (attach_seq, attached) = match ev {
+            Event::Attached { attach_seq, attached, .. } => (*attach_seq, attached),
+            Event::Detached { attach_seq, reason, .. } => {
+                if self.lane.take_sent(*attach_seq).is_some() {
+                    self.lane.land(*attach_seq, Landing::Failed(reason.clone()));
+                }
+                return true;
+            }
+            _ => return true,
+        };
+        let Some((seq, pane, tab)) = self.lane.take_sent(attach_seq) else { return true };
+        let chat = attached.meta.id.as_str();
+        let own = self
             .panes
             .get(pane)
-            .is_some_and(|p| self.model.lives[p.live].wanted == Some(seq) && self.tabs_of(p).current().map(|t| t.id) == tab);
-        if holds {
-            if self.lane.seqs.contains(&seq) {
-                self.model.read.agent_show(&attached.meta.id);
+            .filter(|p| self.model.lives[p.live].wanted == Some(seq))
+            .and_then(|p| self.tabs_of(p).current())
+            .filter(|t| Some(t.id) == tab)
+            .map(|t| t.session.as_deref() == Some(chat));
+        match own {
+            Some(true) => {
+                if self.lane.seqs.contains(&seq) {
+                    self.model.read.agent_show(chat);
+                }
+                self.marks.mark(Region::Pane(pane));
+                self.marks.mark(Region::Rail);
+                self.lane.land(seq, Landing::Landed);
+                return true;
             }
-            self.marks.mark(Region::Pane(pane));
-            self.marks.mark(Region::Rail);
-            self.lane.land(seq, Landing::Landed);
-            return true;
+            Some(false) => {
+                let reason = format!("{MOVED} (the daemon handed back {chat})");
+                self.apply_event_now(Event::Detached { attach_seq: seq, session_id: Some(chat.to_string()), reason });
+                self.lane.land(seq, Landing::Failed(MOVED.into()));
+            }
+            None => self.lane.land(seq, Landing::Superseded),
         }
         let mut unwanted = false;
         for id in self.model.lives.ids() {
@@ -522,7 +546,6 @@ impl AppView {
             self.model.rail_gen += 1;
         }
         self.detach_seq(seq);
-        self.lane.land(seq, Landing::Superseded);
         false
     }
 

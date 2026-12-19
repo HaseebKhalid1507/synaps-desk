@@ -3719,7 +3719,7 @@ impl AppView {
         }
     }
 
-    fn apply_event_now(&mut self, ev: Event) {
+    pub(crate) fn apply_event_now(&mut self, ev: Event) {
         {
             // A worker's menu, the workers menu, or a cancel armed
             // from the tray, means nothing across a reconnect (a
