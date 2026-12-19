@@ -1,0 +1,3 @@
+# Strict targeted mutants for desk #234 (app-control D2b-3, re-aim): the
+# survivors of run 50535056431 that no test can tell apart, each with why.
+crates/synaps-desktop/src/reaim.rs: replace && with || in record  # `drawn` holds at most one entry per region (record's own `None` arm drops the region's others before it pushes, and `unpoint` drops them as it takes the next generation), and every aim's generation is the window's next, so no two regions' entries share one. An entry then matches the region or the generation exactly when it matches both: `||` finds the entry `&&` finds.

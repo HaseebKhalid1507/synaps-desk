@@ -358,6 +358,10 @@ impl AppView {
                     v.fx.active(v.fx.clock());
                     v.ask_presses.intercept(&ev.keystroke, now);
                     v.esc_ime = ev.keystroke.key == "escape" && v.composing_now(window, cx);
+                    // A key is input: re-aim's note goes ([`crate::reaim`]),
+                    // whatever takes the key after (an action consumes
+                    // one before any element's key listener).
+                    v.aim_key(cx);
                 });
             }
         })

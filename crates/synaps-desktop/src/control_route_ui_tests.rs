@@ -31,7 +31,7 @@ pub(super) fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
 /// the kit opens it, 1440 × 900 and Motion off, with nothing in it: no
 /// demo, so nothing needs the user and no pane is frozen (the demo's chats
 /// ask, which freezes their pane and holds the rail).
-fn built(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+pub(super) fn built(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view) = cx.update(|cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);

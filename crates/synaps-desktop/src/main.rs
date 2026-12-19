@@ -160,6 +160,7 @@ mod pace;
 mod palette;
 mod palettes;
 mod pane;
+mod reaim;
 // The PDF helper and its parent (file-viewer p3-pdf-spike.md, P3a): built
 // only with the `pdf` feature, Linux only, until every applicable gate
 // (G1–G7) passes.

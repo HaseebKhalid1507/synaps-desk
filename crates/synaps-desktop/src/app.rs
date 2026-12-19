@@ -2411,6 +2411,11 @@ pub struct AppView {
     /// its own; #60 L1).
     #[cfg(test)]
     pub(crate) on_draw: Option<OnDraw>,
+    /// Tests: when set, a target over the whole window logs each left
+    /// press and release that reaches it, by the listeners any element
+    /// has ([`AppView::target_probe`]): what re-aim lets through.
+    #[cfg(test)]
+    pub(crate) targets_seen: Option<Rc<RefCell<Vec<&'static str>>>>,
     /// Tests: the dividers' handles were drawn this frame.
     #[cfg(test)]
     pub(crate) handles_drawn: Cell<bool>,
@@ -2730,6 +2735,8 @@ pub struct AppView {
     pub(crate) lane: crate::control::Lane,
     /// app-control's change marks ([`crate::mark`]).
     pub(crate) marks: crate::mark::Marks,
+    /// app-control's re-aim ([`crate::reaim`]).
+    pub(crate) aims: crate::reaim::Aims,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
     /// The answer this window sent to the card, until its prompt resolves.
@@ -3400,6 +3407,8 @@ impl AppView {
             #[cfg(test)]
             on_draw: None,
             #[cfg(test)]
+            targets_seen: None,
+            #[cfg(test)]
             handles_drawn: Cell::new(false),
             #[cfg(test)]
             rects_drawn: Default::default(),
@@ -3542,6 +3551,7 @@ impl AppView {
             cuts: Default::default(),
             lane: Default::default(),
             marks: Default::default(),
+            aims: Default::default(),
             receipts: HashMap::new(),
             sent: None,
             halted: None,
@@ -6785,6 +6795,29 @@ impl AppView {
         #[cfg(not(test))]
         {
             let _ = cx;
+            None
+        }
+    }
+
+    /// Tests: [`Self::targets_seen`]'s target, over the whole window (the
+    /// root's child, over the panes and the sides). Its listeners are any
+    /// element's: the bubble phase, while the pointer is over it; it
+    /// stops nothing, so whatever is under it acts as without it.
+    fn target_probe(&self) -> Option<AnyElement> {
+        #[cfg(test)]
+        {
+            let (down, up) = (self.targets_seen.clone()?, self.targets_seen.clone()?);
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| down.borrow_mut().push("down"))
+                    .on_mouse_up(MouseButton::Left, move |_, _, _| up.borrow_mut().push("up"))
+                    .into_any_element(),
+            )
+        }
+        #[cfg(not(test))]
+        {
             None
         }
     }
@@ -11352,6 +11385,8 @@ impl Render for AppView {
         // Its change marks ([`crate::mark`]), on this layout: none, nothing
         // done.
         let marks = self.marks_frame(&layout, cx);
+        // And its re-aim ([`crate::reaim`]): none unpointed, nothing done.
+        let aims = self.aims_frame(&layout, cx);
         let (rail, right) = self.apply_layout(layout);
         // Settings or Usage came on screen or went (a focus, a tab or pane
         // closed, a fold or an unfold: this frame's layout, its fold just
@@ -11656,11 +11691,6 @@ impl Render for AppView {
                 cx.propagate();
             }))
             .map(|d| crate::palette::capture_keys(d, cx))
-            // app-control's G5: where the pointer is, and whether a button
-            // is held (nothing drawn changes: no notify).
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.lane.pointer_at(ev.position, ev.pressed_button.is_some())))
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.lane.pointer_at(ev.position, true)))
-            .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, _| this.lane.pointer_at(ev.position, false)))
             // A click opened a worker's tab: the rest of its double-click
             // is not the tab's (it would fold a row there, say).
             // A release that isn't on its press's target, in the window or
@@ -12057,6 +12087,8 @@ impl Render for AppView {
             .text_color(p.ink)
             .font_family(fonts::SANS)
             .text_px(13.)
+            // G5's pointer and re-aim's, by the window itself: first.
+            .child(Self::pointer_watch(cx))
             .child(
                 v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
                     self.probe(h_flex().flex_1().min_h_0(), "body")
@@ -12080,6 +12112,7 @@ impl Render for AppView {
             // The change marks, over the panes and the sides, under the
             // menus, the popups and the palette.
             .children(marks)
+            .children(aims)
             .children(retired)
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
                 d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))
@@ -12128,6 +12161,7 @@ impl Render for AppView {
                 .absolute()
                 .size_0()
             })
+            .children(self.target_probe())
             .children(self.draw_probe(cx));
         // A rail this frame did not draw keeps nothing (D6a).
         self.rail_unseen();

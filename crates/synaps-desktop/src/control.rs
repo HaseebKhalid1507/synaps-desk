@@ -360,16 +360,21 @@ impl AppView {
         let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
         self.oracle(&plan, &was, scale);
-        // Each region it changed carries the change mark (D-C).
+        // Each region it changed carries the change mark (D-C) and is
+        // unpointed (§4.4 re-aim).
         let (panes, sides) = policy::changed(&plan, &policy::delta(&plan.before, &plan.after));
         for p in panes {
-            self.marks.mark(Region::Pane(p));
+            self.agent_changed(Region::Pane(p), &plan.before, &plan.after);
         }
         for (side, region) in [(policy::RAIL, Region::Rail), (policy::RIGHT, Region::Right)] {
             if sides[side] {
-                self.marks.mark(region);
+                self.agent_changed(region, &plan.before, &plan.after);
             }
         }
+        // And by observation: the next frame compares every region with
+        // the last frame's (§4.4).
+        let before = self.fences(&plan.before);
+        self.aims.expect(before);
         cx.notify();
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
     }
@@ -551,8 +556,11 @@ impl AppView {
                 if self.lane.seqs.contains(&seq) {
                     self.model.read.agent_show(chat);
                 }
-                self.marks.mark(Region::Pane(pane));
-                self.marks.mark(Region::Rail);
+                let l = crate::layout::effective(&self.layout_in(self.fx.scale()));
+                self.agent_changed(Region::Pane(pane), &l, &l);
+                self.agent_changed(Region::Rail, &l, &l);
+                let before = self.fences(&l);
+                self.aims.expect(before);
                 self.lane.land(seq, Landing::Landed);
                 return true;
             }
@@ -1023,3 +1031,7 @@ mod ui_tests;
 #[cfg(all(test, unix))]
 #[path = "control_nav_tests.rs"]
 mod nav_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_reaim_tests.rs"]
+mod reaim_tests;

@@ -2597,6 +2597,11 @@ impl Motion {
         self.scale.set(scale.max(0.5));
     }
 
+    /// The window's scale factor, as the last frame set it.
+    pub(crate) fn scale(&self) -> f32 {
+        self.scale.get()
+    }
+
     /// `v` logical px on the nearest device pixel (a moving 2 px quad stays
     /// solid: no anti-aliased edge, which is alpha).
     pub(crate) fn snap(&self, v: f32) -> f32 {
@@ -4424,6 +4429,19 @@ mod tests {
         assert_eq!(m.turn(1, true), 1.);
         m.tick_at(t0 + ms(1000));
         assert_eq!(m.demand(), (false, None));
+    }
+
+    /// The scale a frame set is what `scale` reads (re-aim lays a landing
+    /// out on it); never under 0.5.
+    #[test]
+    fn the_scale_is_the_last_frames() {
+        let m = Motion::default();
+        m.set_scale(2.);
+        assert_eq!(m.scale(), 2.);
+        m.set_scale(1.25);
+        assert_eq!(m.scale(), 1.25);
+        m.set_scale(0.1);
+        assert_eq!(m.scale(), 0.5);
     }
 
     /// Reduced: spatial motion ends at once, colour runs ≤ quick, no ambient.
