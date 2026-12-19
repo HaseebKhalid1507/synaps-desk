@@ -412,6 +412,22 @@ fn a_service_that_cannot_start_asks_for_nothing() {
     assert!(w.o.wire.store.reach(a).is_none(), "nothing sent: no Reach");
 }
 
+/// A window given no helper (any but the app's, unless a test gives its
+/// own): nothing started, nothing sent.
+#[test]
+fn a_window_given_no_helper_starts_none() {
+    let mut w = W::new(Pdfs::default());
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    let a = w.source("s", ks[0]);
+    w.open(1, "s", ks[0], true);
+    w.frame();
+    w.frame();
+    assert!(w.p.service().is_none());
+    assert_eq!((w.p.outstanding(), w.p.views()), (0, 1));
+    assert!(w.p.doc(1).is_none());
+    assert!(w.o.wire.store.reach(a).is_none(), "nothing sent: no Reach");
+}
+
 /// §6's bound across the ledger's real lifecycle (Shady #215, P3b-1c):
 /// every PDF the ledger can hold at once (L = 16,384 at most) is opened
 /// by a tab and reached; their tabs close (a Close each) and the

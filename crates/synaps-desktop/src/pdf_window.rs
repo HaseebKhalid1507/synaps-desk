@@ -32,7 +32,9 @@ use crate::work::{Reserve, Work};
 /// A helper idle this long is retired, even with a PDF on screen.
 pub(crate) const PDF_IDLE: Duration = Duration::from_secs(20);
 
-/// How a window starts its service (tests: their own helpers).
+/// How a window starts its service: the app's window the real helper
+/// ([`own_service`], given by `main`), a test's its own; every other
+/// window none ([`no_helper`]).
 type Start = Box<dyn Fn(Reserve) -> io::Result<Service>>;
 
 /// A tab's viewer: its view of one source, and its document's answer.
@@ -45,7 +47,6 @@ struct Viewer {
 }
 
 /// A window's viewers, its table and its service.
-#[derive(Default)]
 pub(crate) struct Pdfs {
     svc: Option<Service>,
     /// Its service couldn't start: nothing is asked for in this window.
@@ -56,14 +57,30 @@ pub(crate) struct Pdfs {
     views: HashMap<SourceId, usize>,
     /// The service's answers' wake, until the window listens.
     answered: Option<async_channel::Receiver<()>>,
-    start: Option<Start>,
+    start: Start,
+}
+
+/// A window that starts no helper: one `main` didn't give the real one
+/// (the stills', the tests' unless they give their own).
+impl Default for Pdfs {
+    fn default() -> Self {
+        Pdfs::with_start(no_helper)
+    }
 }
 
 impl Pdfs {
-    /// A window's, its service started by `start` (tests).
-    #[cfg(test)]
+    /// A window's, its service started by `start` with its first view's
+    /// first Open.
     pub(crate) fn with_start(start: impl Fn(Reserve) -> io::Result<Service> + 'static) -> Self {
-        Pdfs { start: Some(Box::new(start)), ..Pdfs::default() }
+        Pdfs {
+            svc: None,
+            failed: None,
+            jobs: Jobs::default(),
+            viewers: HashMap::new(),
+            views: HashMap::new(),
+            answered: None,
+            start: Box::new(start),
+        }
     }
 
     /// The window's file tabs holding a valid PDF
@@ -123,14 +140,7 @@ impl Pdfs {
             return;
         }
         if svc.is_none() {
-            let reserve = work.handle();
-            let s = match start {
-                Some(start) => start(reserve),
-                // Tests start their own helpers, or none.
-                None if cfg!(test) => Err(io::Error::other("a test's window starts no helper of its own")),
-                None => own_service(reserve),
-            };
-            match s {
+            match start(work.handle()) {
                 Ok(s) => {
                     *answered = Some(s.answered());
                     *svc = Some(s);
@@ -224,9 +234,14 @@ impl Pdfs {
     }
 }
 
+/// A window's service, given no helper: none (its PDFs read as failed).
+fn no_helper(_: Reserve) -> io::Result<Service> {
+    Err(io::Error::other("this window starts no PDF helper"))
+}
+
 /// A window's own service: the desk re-executed as its helper, under the
-/// app's budgets.
-fn own_service(reserve: Reserve) -> io::Result<Service> {
+/// app's budgets. The app's window's (`main`).
+pub(crate) fn own_service(reserve: Reserve) -> io::Result<Service> {
     let (helpers, rasters) = pdf_host::budgets();
     Service::start_with(pdf_host::Config::linux(), PDF_IDLE, Reaper::global(), helpers, rasters, reserve)
 }

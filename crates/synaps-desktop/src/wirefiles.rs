@@ -643,11 +643,15 @@ impl SourceStore {
         if evictable < over {
             return false;
         }
-        while self.used() + need > self.budget {
+        // A turn a source at most, and one to see: each lets one go.
+        for _ in 0..=self.sources.len() {
+            if self.used() + need <= self.budget {
+                return true;
+            }
             let Some(id) = self.victim(|_| true) else { return false };
             self.evict(id);
         }
-        true
+        false
     }
 
     /// The next source to let go of among those `among` allows: orphans
@@ -941,7 +945,11 @@ impl SourceStore {
 
     /// Orphans within [`FILE_KEEP_BYTES`]: the evictable ones go, in order.
     fn trim_orphans(&mut self) {
-        while self.orphans() > self.keep {
+        // A turn a source at most: each lets one go.
+        for _ in 0..self.sources.len() {
+            if self.orphans() <= self.keep {
+                return;
+            }
             let Some(id) = self.victim(|s| !s.rows) else { return };
             self.evict(id);
         }
