@@ -371,6 +371,10 @@ impl AppView {
                 self.agent_changed(region, &plan.before, &plan.after);
             }
         }
+        // And by observation: the next frame compares every region with
+        // the last frame's (§4.4).
+        let before = self.fences(&plan.before);
+        self.aims.expect(before);
         cx.notify();
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
     }
@@ -555,6 +559,8 @@ impl AppView {
                 let l = crate::layout::effective(&self.layout_in(self.fx.scale()));
                 self.agent_changed(Region::Pane(pane), &l, &l);
                 self.agent_changed(Region::Rail, &l, &l);
+                let before = self.fences(&l);
+                self.aims.expect(before);
                 self.lane.land(seq, Landing::Landed);
                 return true;
             }

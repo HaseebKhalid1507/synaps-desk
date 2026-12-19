@@ -52,6 +52,9 @@ const RECTS_MAX: usize = 4;
 /// What a frame draws of the unpointed regions: at most one per region.
 pub(crate) type Shown = [Option<(Region, u64, Rect, bool)>; MOST];
 
+/// Every region a layout draws, where re-aim fences it ([`fence`]).
+pub(crate) type Fences = [Option<(Region, Rect)>; MOST];
+
 fn inside(r: &Rect, p: (f32, f32)) -> bool {
     p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
 }
@@ -130,6 +133,13 @@ pub(crate) struct Aims {
     pub(crate) note: Option<(f32, f32)>,
     /// A press refused: its release is refused with it.
     up: bool,
+    /// The regions as the last frame before an agent commit drew them,
+    /// until the first frame after it compares ([`Aims::observe`]).
+    check: Option<Fences>,
+    /// Regions that frame found moved that no plan had listed: unpointed
+    /// all the same (§4.4 "checked by observation"); the oracle's.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the oracle's: the tests read it"))]
+    pub(crate) unplanned: Vec<Region>,
 }
 
 impl Aims {
@@ -166,7 +176,21 @@ impl Aims {
 
     /// Nothing to record, check or say.
     pub(crate) fn is_empty(&self) -> bool {
-        self.unpointed.is_empty() && self.note.is_none()
+        self.unpointed.is_empty() && self.note.is_none() && self.check.is_none()
+    }
+
+    /// An agent commit, the regions as the last frame drew them
+    /// (`before`): the next frame compares (two commits before a frame:
+    /// the first's, the last frame's).
+    pub(crate) fn expect(&mut self, before: Fences) {
+        let _ = before;
+    }
+
+    /// The first frame after an agent commit, every region as it draws it
+    /// (`now`): one whose bounds moved and that no change unpointed is
+    /// unpointed now, where it was and is, and is `unplanned`.
+    pub(crate) fn observe(&mut self, now: &Fences) {
+        let _ = now;
     }
 
     /// A frame at `now`, each unpointed region as it is about to draw it
@@ -262,6 +286,18 @@ impl AppView {
         self.aims.unpoint(r, rects);
     }
 
+    /// Every region layout `l` draws, as re-aim fences it.
+    pub(crate) fn fences(&self, l: &crate::layout::Layout) -> Fences {
+        let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
+        let mut out: Fences = [None; MOST];
+        let regions = l.panes.iter().filter(|q| q.drawn).map(|q| Region::Pane(q.id)).chain([Region::Rail, Region::Right]);
+        let drawn = regions.filter_map(|r| fence(l, window, r).filter(|f| f.1).map(|f| (r, f.0)));
+        for (slot, x) in out.iter_mut().zip(drawn) {
+            *slot = Some(x);
+        }
+        out
+    }
+
     /// This frame's re-aim, on its layout `l` (§4.4): each unpointed region
     /// as it draws it, recorded in paint; and the note where a press was
     /// refused. None, and nothing computed, when no region is unpointed.
@@ -274,6 +310,9 @@ impl AppView {
         }
         let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
         let now = cx.background_executor().now();
+        // The first frame after an agent commit: what moved unlisted.
+        let all = self.fences(l);
+        self.aims.observe(&all);
         let shown = self.aims.frame(now, |r| match fence(l, window, r) {
             Some((rect, true)) => Seen::Drawn(rect, false),
             Some((_, false)) => Seen::Hidden,
@@ -514,6 +553,38 @@ mod tests {
         assert_eq!(reach(left, &[]), left, "no pane drawn: as it is");
         let off = reach(Rect { x: 1200., y: 900., w: 100., h: 100. }, &panes);
         assert_eq!((off.w, off.h), (0., 0.), "outside the centre: nothing");
+    }
+
+    /// §4.4, checked by observation: a region whose bounds differ between
+    /// the last frame before an agent commit and the first after is
+    /// unpointed even if no change listed it, and said (`unplanned`).
+    #[test]
+    fn a_region_moved_by_a_commit_that_listed_it_not_is_unpointed_all_the_same() {
+        let rail = Rect { x: 0., y: 40., w: 240., h: 800. };
+        let narrower = Rect { w: 200., ..rail };
+        let mut before: Fences = [None; MOST];
+        before[0] = Some((P, R));
+        before[1] = Some((Region::Rail, rail));
+        let mut a = Aims::default();
+        a.observe(&before);
+        assert!(a.regions().is_empty(), "no commit: nothing compared");
+        a.unpoint(P, vec![R]);
+        a.expect(before);
+        let mut later = before;
+        later[1] = Some((Region::Rail, rail));
+        a.expect(later);
+        assert!(!a.is_empty(), "a check waits for the next frame");
+        let mut now: Fences = [None; MOST];
+        now[0] = Some((P, Rect { x: 120., ..R }));
+        now[1] = Some((Region::Rail, narrower));
+        now[2] = Some((Region::Right, rail));
+        a.observe(&now);
+        assert_eq!(a.unplanned, vec![Region::Rail, Region::Right], "the rail moved and the right panel came, unlisted; P was listed");
+        let r = a.aim(Region::Rail).expect("the rail unpointed");
+        assert_eq!(r.rects, vec![rail, narrower], "where it was and is");
+        assert!(a.aim(Region::Right).is_some_and(|x| x.rects == vec![rail]), "new: where it is");
+        a.observe(&before);
+        assert_eq!(a.unplanned.len(), 2, "one frame compares, once");
     }
 
     #[test]
