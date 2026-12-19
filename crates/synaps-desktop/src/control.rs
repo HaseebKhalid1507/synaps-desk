@@ -1039,3 +1039,7 @@ mod reaim_tests;
 #[cfg(all(test, unix))]
 #[path = "control_oracle_tests.rs"]
 mod oracle_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_r41_tests.rs"]
+mod r41_tests;
