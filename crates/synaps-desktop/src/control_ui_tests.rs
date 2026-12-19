@@ -123,6 +123,36 @@ fn the_agents_split_is_an_empty_pane_and_the_focus_stays(cx: &mut TestAppContext
     view.read_with(cx, |v, _| assert_ne!(v.panes.focused, P0, "the user's split focuses its pane"));
 }
 
+/// `split_into`, under both the user's split and the agent's: the new pane
+/// on `at`'s store only for a session that store has (A: one attachment,
+/// two lists); for one it hasn't (B, on no store) and for none, a fresh
+/// store of its own, with nothing on it.
+#[gpui_kit::test]
+fn split_into_shares_a_store_only_for_its_session(cx: &mut TestAppContext) {
+    let (w, view, client, _a, _attaches, _events) = on_a_listing(cx, "d2b-split-into", (1920., 1080.), false);
+    use crate::split::Side::{Down, Right};
+    let into = |cx: &mut TestAppContext, side, session: Option<&str>| {
+        let new = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_into(P0, Some(side), session, window, cx)));
+        frame(cx, w);
+        new.unwrap().expect("room to split")
+    };
+    let live = |cx: &mut TestAppContext, p| view.read_with(cx, |v, _| v.panes.get(p).map(|p| p.live).expect("the pane"));
+    let a = live(cx, P0);
+    let shared = into(cx, Right, Some(A));
+    assert_eq!(live(cx, shared), a, "A is on P0's store: the same one");
+    for (session, what) in [(Some(B), "B, on no store"), (None, "no session")] {
+        let new = into(cx, Down, session);
+        let l = live(cx, new);
+        assert_ne!(l, a, "{what}: a store of its own");
+        view.read_with(cx, |v, _| {
+            let s = &v.model.lives[l];
+            assert!(s.active.is_none() && !s.is_wanted(B) && !s.is_wanted(A), "{what}: nothing on it");
+        });
+    }
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
 /// R4-1's trace (DESIGN §6, family 2): B, shown by the user in P1, which
 /// isn't focused, is ahead of its baseline. The agent closes P1: B's
 /// baseline and UNREAD stay through the step and B's `Detached`; the

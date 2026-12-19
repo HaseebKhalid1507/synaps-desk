@@ -355,7 +355,11 @@ fn on_a_in(
 fn ctrl_backslash_splits_beside_and_the_last_tab_closes_the_pane(cx: &mut TestAppContext) {
     let (window, view, client, mut a, attaches, _events) = on_a(cx, "panes-split", None);
     let first = view.read_with(cx, |v, _| (v.panes.cur.id, v.panes.cur.live, v.panes.cur.disp.len()));
+    let drawn = view.read_with(cx, |v, _| v.model.rail_gen);
     key(cx, window, "ctrl-\\");
+    // Its new tab: a generation past the one drawn (a cache keeps the
+    // last it saw, so one back could be one it has).
+    assert!(view.read_with(cx, |v, _| v.model.rail_gen) > drawn, "the rail drawn again");
     view.read_with(cx, |v, _| {
         assert_eq!(v.panes.len(), 2, "two panes");
         assert_ne!(v.panes.focused, first.0, "the new one is focused");
@@ -2440,7 +2444,9 @@ fn the_palette_lists_the_pane_actions_and_runs_them(cx: &mut TestAppContext) {
 /// the pane to the right of the focused one; with none, in a new pane on
 /// the right; and with no room for one, in the next pane in reading order.
 /// A session already on screen focuses its pane, as a click does (§0: a
-/// click never makes a second copy).
+/// click never makes a second copy). C into the pane on B's store of its
+/// own: B's attachment, which that store holds, goes before C's attach
+/// beside the others (`detach_held`).
 #[gpui_kit::test]
 fn open_to_the_side_follows_its_order(cx: &mut TestAppContext) {
     const C: &str = "20261121-030000-cccc";
@@ -2461,7 +2467,7 @@ fn open_to_the_side_follows_its_order(cx: &mut TestAppContext) {
     let visible = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.model.tabs.visible().and_then(|t| t.session.clone()));
     // One pane: a new pane on the right, B in it, focused.
     side(cx, B);
-    let _b = attach(cx, B);
+    let mut b = attach(cx, B);
     let _ = names(&mut a);
     let (n, focused, order) = view.read_with(cx, |v, _| (v.panes.len(), v.panes.focused, v.reading_order()));
     assert_eq!(n, 2, "one pane: a new pane");
@@ -2472,6 +2478,9 @@ fn open_to_the_side_follows_its_order(cx: &mut TestAppContext) {
     frame(cx, window);
     side(cx, C);
     let _c = attach(cx, C);
+    let on_b = names(&mut b);
+    assert!(on_b.iter().any(|c| c == "detach"), "the store's B goes, C's attach beside the others: {on_b:?}");
+    assert!(!names(&mut a).iter().any(|c| c == "detach"), "A stays");
     let (n, focused) = view.read_with(cx, |v, _| (v.panes.len(), v.panes.focused));
     assert_eq!((n, focused), (2, order[1]), "into the right neighbour");
     let tabs = view.read_with(cx, |v, _| v.model.tabs.iter().filter_map(|t| t.session.clone()).collect::<Vec<_>>());
