@@ -44,7 +44,13 @@ fn on_the_bracket(cx: &mut TestAppContext, view: &gpui_kit::Entity<AppView>) -> 
 fn run(cx: &mut TestAppContext, case: Case, compiled_out: bool) -> Outcome {
     let name = format!("f2-pointer-{case:?}-{compiled_out}");
     let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, &name, attached(B, None), (1600., 900.));
-    view.update(cx, |v, _| v.marks.compiled_out = compiled_out);
+    // Compiled out: none of the harness's own marks either.
+    view.update(cx, |v, _| {
+        if compiled_out {
+            v.marks = crate::mark::Marks::default();
+            v.marks.compiled_out = true;
+        }
+    });
     // Where P1 will be once split down: its top-left bracket then.
     let r = drawn_rect(cx, &view, Region::Pane(P1));
     let at = point(px(r.x + crate::mark::INSET + 1.), px(r.y + crate::mark::INSET + 1.));

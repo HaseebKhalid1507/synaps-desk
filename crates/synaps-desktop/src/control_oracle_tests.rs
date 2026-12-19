@@ -65,29 +65,40 @@ struct Step<'a> {
     conns: Vec<Conn>,
 }
 
-/// What the user's turn holds: their destination, the read book, the fold.
+/// What the user's turn holds: their destination `D` (I4: the focused
+/// element and pane, that pane's current tab, tab list, Find bar and
+/// scroll anchor), the read book, the fold.
 #[derive(Debug, PartialEq)]
-struct D {
+pub(super) struct D {
     focused: PaneId,
     tab: Option<u64>,
+    tabs: Vec<u64>,
+    find: bool,
     keys: Option<gpui_kit::FocusHandle>,
-    top: (usize, f32),
+    anchor: Anchor,
     book: crate::readbook::Book,
     folded: bool,
 }
 
-fn d(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> D {
+/// A pane's scroll anchor (I4): following the tail, or its top item. An
+/// allowed resize may reflow pixel offsets, never this.
+#[derive(Debug, PartialEq)]
+pub(super) enum Anchor {
+    Tail,
+    Top(usize),
+}
+
+pub(super) fn d(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> D {
     cx.update_window(w, |_, window, cx| {
-        view.update(cx, |v, cx| {
-            let top = v.panes.cur.list.logical_scroll_top();
-            D {
-                focused: v.panes.focused,
-                tab: v.model.tabs.current().map(|t| t.id),
-                keys: window.focused(cx),
-                top: (top.item_ix, f32::from(top.offset_in_item)),
-                book: v.model.read.snapshot(),
-                folded: crate::layout::effective(&v.layout_in(v.fx.scale())).folded,
-            }
+        view.update(cx, |v, cx| D {
+            focused: v.panes.focused,
+            tab: v.model.tabs.current().map(|t| t.id),
+            tabs: v.model.tabs.iter().map(|t| t.id).collect(),
+            find: v.panes.cur.search.open,
+            keys: window.focused(cx),
+            anchor: if v.at_end() == Some(true) { Anchor::Tail } else { Anchor::Top(v.panes.cur.list.logical_scroll_top().item_ix) },
+            book: v.model.read.snapshot(),
+            folded: crate::layout::effective(&v.layout_in(v.fx.scale())).folded,
         })
     })
     .expect("the window")

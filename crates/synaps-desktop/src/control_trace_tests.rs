@@ -62,31 +62,11 @@ fn verb(d: &mut Dice, v: &AppView) -> Verb {
     }
 }
 
-/// The user's turn as it stands: D, the read book, the fold, the draft.
-#[derive(Debug, PartialEq)]
-struct Users {
-    focused: PaneId,
-    tab: Option<u64>,
-    keys: Option<gpui_kit::FocusHandle>,
-    top: usize,
-    book: crate::readbook::Book,
-    folded: bool,
-    draft: String,
-}
-
-fn users(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<AppView>) -> Users {
-    cx.update_window(w, |_, window, cx| {
-        view.update(cx, |v, cx| Users {
-            focused: v.panes.focused,
-            tab: v.model.tabs.current().map(|t| t.id),
-            keys: window.focused(cx),
-            top: v.panes.cur.list.logical_scroll_top().item_ix,
-            book: v.model.read.snapshot(),
-            folded: crate::layout::effective(&v.layout_in(v.fx.scale())).folded,
-            draft: v.panes.cur.composer.read(cx).value().to_string(),
-        })
-    })
-    .expect("the window")
+/// The user's turn as it stands: D, the read book and the fold (the
+/// oracle's), and the draft.
+fn users(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<AppView>) -> (super::oracle_tests::D, String) {
+    let draft = view.read_with(cx, |v, cx| v.panes.cur.composer.read(cx).value().to_string());
+    (super::oracle_tests::d(cx, w, view), draft)
 }
 
 /// Every attach at the daemon now, answered as the store that asked
