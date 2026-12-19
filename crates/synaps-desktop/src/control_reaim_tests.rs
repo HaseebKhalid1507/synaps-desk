@@ -248,7 +248,9 @@ fn a_later_change_takes_the_aim_back_and_two_commits_before_a_frame_are_one(cx: 
 /// A divider an agent moved is fenced as the panes beside it are: its 1 px
 /// line belongs to no pane, so each pane's region reaches over it
 /// (`reaim::fence`). Down on it does nothing until a move after the frame
-/// and `JUST_MOVED`; then it grabs.
+/// and `JUST_MOVED`; then it grabs. Its handle blocks the mouse to what is
+/// under it, the root included, so the window sees each press, move and
+/// release by itself (re-aim's, and G5's: the button held, there too).
 #[gpui_kit::test]
 fn a_press_on_a_divider_an_agent_moved_waits_for_the_re_aim_too(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, "d2b3-reaim-divider", attached(B, None), (1600., 900.));
@@ -258,6 +260,8 @@ fn a_press_on_a_divider_an_agent_moved_waits_for_the_re_aim_too(cx: &mut TestApp
     let down = |cx: &mut TestAppContext| {
         let mut vcx = VisualTestContext::from_window(w, cx);
         vcx.simulate_mouse_down(line, MouseButton::Left, Modifiers::none());
+        let held = view.read_with(&vcx, |v, _| v.lane.pointer.as_ref().map(|p| (p.at, p.pressed)));
+        assert_eq!(held, Some(((f32::from(line.x), f32::from(line.y)), true)), "G5: a button held on the divider");
         let got = view.read_with(&vcx, |v, _| (v.panes.grab.is_some(), v.aims.note.is_some(), format!("{:?}", v.aims)));
         vcx.simulate_mouse_up(line, MouseButton::Left, Modifiers::none());
         got
