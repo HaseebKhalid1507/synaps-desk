@@ -1,0 +1,68 @@
+# Throwaway (wip/traces-* only, never merged): D2's trace families, fast.
+name: wip traces fast
+on:
+  push:
+    branches: ["wip/traces-fast", "wip/traces-red"]
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wip-traces-client
+          cache-on-failure: true
+      - name: fmt
+        if: always()
+        run: |
+          cargo fmt --all --check 2>&1 | head -80; exit ${PIPESTATUS[0]}
+      - name: clippy (client)
+        if: always()
+        run: |
+          cargo clippy -p synaps-client --all-targets --locked -- -D warnings 2>&1 | grep -E "^(error|warning)" -A14 | head -300; exit ${PIPESTATUS[0]}
+      - name: test (client control)
+        if: always()
+        run: |
+          cargo test -p synaps-client --locked --lib -- control 2>&1 | grep -v " ok$" | grep -E -A6 "^(error|warning)|-->|^test |test result|panicked" | head -200; exit ${PIPESTATUS[0]}
+      - id: pin
+        if: always()
+        run: echo "rev=$(sed -n 's/^cards-spec = .*synaps-cards", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: always()
+        id: cards
+        with:
+          path: ~/cards-pinned
+          key: cards-pinned-${{ runner.os }}-${{ steps.pin.outputs.rev }}
+      - if: always() && steps.cards.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/HaseebKhalid1507/synaps-cards --rev ${{ steps.pin.outputs.rev }} cards-ext --root ~/cards-pinned
+      - name: family 1
+        if: always()
+        run: |
+          for i in $(seq 1 ${{ github.ref == 'refs/heads/wip/traces-fast' && 8 || 1 }}); do
+            echo "== run $i"
+            DESK_PINNED_CARDS_BIN=~/cards-pinned/bin timeout 600 cargo test -p synaps-client --locked --test control_family1 -- family1 > f1.log 2>&1 || { tail -150 f1.log; exit 1; }
+            grep -E 'older than|control_family1:' f1.log
+          done
+  desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wip-d2a3
+          cache-on-failure: true
+      - name: apt
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev >/dev/null
+      - name: clippy
+        if: always()
+        run: |
+          cargo clippy -p synaps-desktop --all-targets --locked -- -D warnings 2>&1 | grep -E "^(error|warning)" -A14 | head -300; exit ${PIPESTATUS[0]}
+      - name: test (desktop control)
+        if: always()
+        run: |
+          cargo test -p synaps-desktop --locked --bin synaps-desktop -- control 2>&1 | grep -v " ok$" | grep -E -A4 "^(error|warning)|-->|^test |test result|panicked" | head -300; exit ${PIPESTATUS[0]}
