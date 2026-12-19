@@ -192,3 +192,19 @@ fn the_aggregate_holds_with_guards_on_many_threads() {
     assert!(w.peak() <= CAP, "{} held at once", w.peak());
     assert_eq!(w.held(), 0, "all given back");
 }
+
+/// A handle is the same budget (`p3b-source.md` §5): its guards and the
+/// window's reservations share one cap, on any thread, and go back on drop.
+#[test]
+fn a_handle_reserves_from_its_windows_budget() {
+    let mut w: Work<u32> = Work::with_cap(100);
+    let h = w.handle();
+    let job = w.reserve(60).expect("fits");
+    assert!(h.guard(41).is_none(), "past the window's room");
+    let g = std::thread::spawn(move || h.guard(40)).join().unwrap().expect("its room");
+    assert_eq!(w.held(), 100);
+    assert!(w.reserve(1).is_none(), "the handle's guard counted");
+    drop(g);
+    w.release(job);
+    assert_eq!(w.held(), 0);
+}

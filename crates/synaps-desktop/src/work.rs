@@ -210,7 +210,7 @@ impl<K: PartialEq + Clone> Work<K> {
 
     /// Its handle for another thread: guards from this same budget. (Its
     /// window's supervisor takes it in P3b-1b slice 3b.)
-    #[cfg_attr(not(all(test, feature = "pdf", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn handle(&self) -> Reserve {
         Reserve { cap: self.cap, ledger: self.ledger.clone() }
     }
