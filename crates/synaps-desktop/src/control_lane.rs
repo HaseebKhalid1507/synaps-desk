@@ -92,7 +92,7 @@ pub(crate) struct Ctl {
     pub(crate) lit: Option<Instant>,
     pub(crate) read: Option<Instant>,
     /// The summary last given the lane.
-    summary: Option<Summary>,
+    pub(crate) summary: Option<Summary>,
     /// Audit lines handed to the file so far, and its thread's queue.
     written: u64,
     file: Option<SyncSender<String>>,
@@ -142,14 +142,16 @@ impl Ctl {
         drop(r);
     }
 
-    /// The lane: told to close at its next wake, never joined.
+    /// The lane: told to close at its next wake, never joined. The pump
+    /// goes first, so the thread's last wake (its connection closed) wakes
+    /// nothing.
     fn close(&mut self) {
+        self._pump = None;
+        self.rx = None;
         #[cfg(unix)]
         if let Some(l) = self.lane.take() {
             l.close();
         }
-        self.rx = None;
-        self._pump = None;
         self.summary = None;
         self.found = Found::Idle;
     }
@@ -218,6 +220,10 @@ fn audit_file(path: Option<PathBuf>) -> Option<SyncSender<String>> {
         .name("synaps-desk audit".into())
         .spawn(move || {
             use std::io::Write as _;
+            // The settings folder, made if the settings were never saved.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             let open = || std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
             let mut f = open();
             let mut size = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -243,8 +249,12 @@ fn audit_file(path: Option<PathBuf>) -> Option<SyncSender<String>> {
 /// The daemon's host as the row names it (§4.2): the launcher's, for a
 /// daemon it forwards from another machine; else this machine's.
 pub(crate) fn daemon_host() -> SharedString {
-    let remote = std::env::var(crate::model_list::ENV_HOST).ok().map(|h| host_label(&h)).filter(|h| !h.is_empty());
-    remote.unwrap_or_else(desk_host).into()
+    daemon_host_in(std::env::var(crate::model_list::ENV_HOST).ok())
+}
+
+/// [`daemon_host`], the launcher's host being `remote`.
+fn daemon_host_in(remote: Option<String>) -> SharedString {
+    remote.map(|h| host_label(&h)).filter(|h| !h.is_empty()).unwrap_or_else(desk_host).into()
 }
 
 /// This machine's host label, in the wire's grammar (`desk.hello`'s
@@ -258,20 +268,16 @@ pub(crate) fn host_label(s: &str) -> String {
     s.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(HOST_MAX).collect()
 }
 
-#[cfg(unix)]
 fn hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is ours, and its length is what's passed.
-    let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if r != 0 {
-        return None;
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is ours, and its length is what's passed.
+        let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        (r == 0).then(|| String::from_utf8(buf[..end].to_vec()).ok()).flatten()
     }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..end].to_vec()).ok()
-}
-
-#[cfg(not(unix))]
-fn hostname() -> Option<String> {
+    #[cfg(not(unix))]
     std::env::var("COMPUTERNAME").ok()
 }
 
@@ -330,7 +336,7 @@ impl AppView {
         });
         // Tests: the synthetic transport has no `Welcome`.
         #[cfg(test)]
-        let found = found.or_else(|| Some((DeskId::mint([7; 16]), DaemonLife { boot_id: "b-test".into(), generation: 1, pid: 1 })));
+        let found = found.or_else(|| test_daemon::DAEMON.with(|d| d.borrow().clone()));
         found
     }
 
@@ -568,6 +574,29 @@ impl AppView {
     }
 }
 
+/// Tests: the daemon a window's synthetic client stands for (`None`: not
+/// connected), this thread's.
+#[cfg(test)]
+pub(crate) mod test_daemon {
+    use std::cell::RefCell;
+
+    use cards_spec::control::DeskId;
+    use cards_spec::control::frame::DaemonLife;
+
+    thread_local! {
+        pub(crate) static DAEMON: RefCell<Option<(DeskId, DaemonLife)>> =
+            RefCell::new(Some((DeskId::mint([7; 16]), life("b-test"))));
+    }
+
+    pub(crate) fn life(boot: &str) -> DaemonLife {
+        DaemonLife { boot_id: boot.into(), generation: 1, pid: 1 }
+    }
+
+    pub(crate) fn set(d: Option<(DeskId, DaemonLife)>) {
+        DAEMON.with(|x| *x.borrow_mut() = d);
+    }
+}
+
 /// What the registry says `cmd` is: a read, an agent verb, the user's
 /// alone, or nothing it knows.
 pub(crate) fn known(cmd: &str) -> Known {
@@ -641,14 +670,130 @@ mod tests {
         }
     }
 
+    /// A fresh directory of this test's own.
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("synaps-audit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The lines the audit file's thread has written, in the file and its
+    /// previous generation, once `want` of them are there (10 s at most).
+    fn written(path: &std::path::Path, want: usize) -> (usize, usize) {
+        let lines = |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |t| t.lines().count());
+        let old = path.with_extension("jsonl.1");
+        let by = Instant::now() + Duration::from_secs(10);
+        while lines(path) + lines(&old) < want && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // What's still on its way would show in another 100 ms.
+        std::thread::sleep(Duration::from_millis(100));
+        (lines(&old), lines(path))
+    }
+
+    /// The roll is exact: lines filling 1 MiB to the byte stay in the
+    /// file; the next one starts a new file. A first line past 1 MiB is
+    /// written to the fresh file, with no previous generation made.
+    #[test]
+    fn the_audit_file_rolls_exactly_at_1_mib() {
+        let d = dir("exact");
+        let path = d.join(super::AUDIT_FILE);
+        let tx = super::audit_file(Some(path.clone())).unwrap();
+        let line = "y".repeat(1023);
+        for _ in 0..1_024 {
+            tx.send(line.clone()).unwrap();
+        }
+        assert_eq!(written(&path, 1_024), (0, 1_024), "1,024 lines of 1,024 B: exactly 1 MiB, kept");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), super::AUDIT_FILE_MAX);
+        tx.send(line).unwrap();
+        assert_eq!(written(&path, 1_025), (1_024, 1));
+        drop(tx);
+        let d = dir("big");
+        // Its folder not made yet (the settings never saved): made.
+        let path = d.join("synaps-desktop").join(super::AUDIT_FILE);
+        let tx = super::audit_file(Some(path.clone())).unwrap();
+        tx.send("z".repeat(super::AUDIT_FILE_MAX as usize + 10)).unwrap();
+        assert_eq!(written(&path, 1), (0, 1));
+        assert!(!path.with_extension("jsonl.1").exists(), "nothing to roll");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The chip's light and dot: on from the call for exactly 20 s and
+    /// 10 s; the lane in words as the row says it.
+    #[test]
+    fn the_chips_light_and_the_lanes_words() {
+        let t = Instant::now();
+        let mut c = super::Ctl::new(DeskId::mint([3; 16]), super::test_daemon::life("b"), t);
+        assert!(!c.lit_at(t) && !c.dot_at(t), "nothing yet");
+        (c.lit, c.read) = (Some(t), Some(t));
+        let ns = Duration::from_nanos(1);
+        assert!(c.lit_at(t) && c.lit_at(t + super::LIT - ns) && !c.lit_at(t + super::LIT));
+        assert!(c.dot_at(t) && c.dot_at(t + super::READ_DOT - ns) && !c.dot_at(t + super::READ_DOT));
+        c.host = "bella".into();
+        let mut said = Vec::new();
+        for f in [super::Found::Idle, super::Found::Finding, super::Found::Nowhere, super::Found::Failed("no room".into())] {
+            c.found = f;
+            said.push(c.words());
+        }
+        assert_eq!(said, ["", "looking for the control lane on bella", "no control lane on bella", "no control lane on bella: no room"]);
+    }
+
+    /// The host a row names: the launcher's for a daemon it forwards (in
+    /// the wire's grammar), else this machine's, which is the OS's name.
+    #[test]
+    fn the_daemons_host_is_the_launchers_else_this_machines() {
+        let here = super::desk_host();
+        assert_eq!(super::daemon_host_in(Some(" bella\n".into())).as_ref(), "bella");
+        assert_eq!(super::daemon_host_in(Some(" \n".into())).as_ref(), here);
+        assert_eq!(super::daemon_host_in(None).as_ref(), here);
+        let os = super::hostname().expect("the OS names this machine");
+        assert!(!os.is_empty() && !os.contains('\0'), "{os:?}");
+        assert_eq!(here, super::host_label(&os));
+        #[cfg(target_os = "linux")]
+        assert_eq!(os, std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap().trim());
+    }
+
+    /// A lane that can't be reached: the row says why, and that it keeps
+    /// trying.
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_out_of_reach_says_why() {
+        use cards_spec::control::frame::DeskHello;
+        use synaps_client::control::lane::{Config, Lane};
+        let d = dir("gone");
+        let me = DeskId::mint([3; 16]);
+        let life = super::test_daemon::life("b");
+        let mut c = super::Ctl::new(me, life.clone(), Instant::now());
+        let hello = DeskHello { instance: me, host: "desk".into(), version: "0".into(), daemon: life };
+        let cfg = Config::new(d.join("none.sock"), synaps_client::peer::uid(), hello, Arc::new(|| {}));
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        c.lane = Some(Lane::start(cfg, c.desk.fences().clone(), c.desk.summary(&[]), tx).unwrap());
+        (c.found, c.host) = (super::Found::Up, "bella".into());
+        let by = Instant::now() + Duration::from_secs(5);
+        while !c.words().ends_with("; trying again") && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let said = c.words();
+        assert!(said.starts_with("no control lane on bella: ") && said.ends_with("; trying again"), "{said}");
+        c.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A grant's eight bytes are fresh each time.
+    #[test]
+    fn grants_are_fresh() {
+        let (a, b) = (super::random8(), super::random8());
+        assert_ne!(a, b);
+        assert!(a != [0; 8] && a != [1; 8]);
+    }
+
     /// §4.5: the audit file's thread appends each line; at 1 MiB the file
     /// becomes the previous generation (one kept) and a new one starts;
     /// neither is ever past 1 MiB.
     #[test]
     fn the_audit_file_rolls_at_1_mib_and_keeps_two() {
-        let dir = std::env::temp_dir().join(format!("synaps-audit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir("roll");
         let path = dir.join(super::AUDIT_FILE);
         let tx = super::audit_file(Some(path.clone())).expect("a thread");
         let line = "x".repeat(999);

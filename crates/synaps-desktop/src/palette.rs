@@ -2069,6 +2069,15 @@ mod tests {
         e
     }
 
+    /// Each group's head is its own word (Agent control's, app control's).
+    #[test]
+    fn each_group_heads_its_rows() {
+        use crate::fonts::label;
+        assert_eq!(Group::Control.head(), label::AGENT_CONTROL);
+        assert_eq!(Group::Themes.head(), label::THEME);
+        assert_eq!(Group::Commands.head(), label::COMMANDS);
+    }
+
     /// polish.md P16: a prefix ranks first, then a word's start, then
     /// anywhere, then the letters in order; ties by rank (recency).
     #[test]

@@ -64,19 +64,38 @@ pub(crate) fn stop_scope() -> String {
     format!("STOP ({}) stops this window, not other desks.", stop_label(cfg!(target_os = "macos")))
 }
 
+/// How far a lit label goes toward the ink, at its peak.
+const LIT_INK: f32 = 0.5;
+
+/// ANY CALLER's colour, `k` (1: just lit, 0: at rest) of the way lit.
+pub(crate) fn lit_ink(p: &Palette, k: f32) -> Hsla {
+    crate::motion::mix(p.warn_ch, p.ink, LIT_INK * k)
+}
+
+/// The lane's words in the row: the warning's colour when there's none.
+fn lane_ink(p: &Palette, words: &str) -> Hsla {
+    if words.starts_with("no control lane") { p.warn_k } else { p.dim_k }
+}
+
+/// The diamond's corners in its box at `o`: top, right, bottom, left,
+/// 1 px in from each side.
+fn diamond_points(o: Point<Pixels>) -> [Point<Pixels>; 4] {
+    let (s, m) = (CHIP_MARK, CHIP_MARK / 2.);
+    [(m, 1.), (s - 1., m), (m, s - 1.), (1., m)].map(|(x, y)| point(o.x + px(x), o.y + px(y)))
+}
+
 /// The chip's diamond: its outline at rest, filled while lit (the glyph
 /// family's 10 px box, 1.5 px stroke).
 fn diamond(color: Hsla, filled: bool) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
-            let (o, s) = (b.origin, CHIP_MARK);
-            let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+            let [top, right, bottom, left] = diamond_points(b.origin);
             let mut path = if filled { PathBuilder::fill() } else { PathBuilder::stroke(px(1.5)) };
-            path.move_to(at(s / 2., 1.));
-            path.line_to(at(s - 1., s / 2.));
-            path.line_to(at(s / 2., s - 1.));
-            path.line_to(at(1., s / 2.));
+            path.move_to(top);
+            path.line_to(right);
+            path.line_to(bottom);
+            path.line_to(left);
             path.close();
             if let Ok(path) = path.build() {
                 window.paint_path(path, color);
@@ -119,8 +138,7 @@ impl AppView {
         }
         // Lit: toward the ink, settling back over the motion system's
         // decay once [`LIT`] has passed (Reduced: at once; Off: never lit).
-        let k = self.fx.decay(c.lit, LIT, crate::motion::GLOW);
-        let ink = crate::motion::mix(p.warn_ch, p.ink, 0.5 * k);
+        let ink = lit_ink(p, self.fx.decay(c.lit, LIT, crate::motion::GLOW));
         let tip: SharedString = format!("Any caller on {host} can control this window. Click for agent control; STOP ends it.").into();
         let any = h_flex()
             .id("control-any")
@@ -132,10 +150,10 @@ impl AppView {
             .items_center()
             .cursor_pointer()
             .bg(p.raised)
-            .child(diamond(p.warn_mark_ch, lit))
+            .child(div().flex_none().when(lit, |d| d.debug_selector(|| "control-lit".into())).child(diamond(p.warn_mark_ch, lit)))
             .child(display(label::ANY_CALLER, size::D_S, ink))
             // The read's dot: its room is always kept.
-            .child(div().flex_none().size(px(CHIP_DOT)).when(dot, |d| d.bg(p.warn_mark_ch)))
+            .child(div().flex_none().size(px(CHIP_DOT)).when(dot, |d| d.bg(p.warn_mark_ch).debug_selector(|| "control-dot".into())))
             .child(mono("·", size::META, p.dim_ch))
             .tooltip(move |window, cx| crate::overlay::tip(tip.clone(), window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -205,7 +223,6 @@ impl AppView {
         let host = self.control_host();
         let (head, body) = disclosure(&host);
         let words = self.ctl.as_ref().map(|c| c.words()).filter(|w| !w.is_empty());
-        let lane_bad = words.as_deref().is_some_and(|w| w.starts_with("no control lane"));
         let recent: Vec<SharedString> = self.ctl.as_ref().map_or_else(Vec::new, |c| {
             let log = c.desk.audit().log(w1(), 4, None);
             log["entries"]
@@ -235,10 +252,13 @@ impl AppView {
                 .child(div().font_family(crate::fonts::SANS).text_px(13.).font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(head))
                 .child(div().font_family(crate::fonts::SANS).text_px(12.5).line_height(px(18.)).text_color(p.prose_k).child(body))
                 .child(div().font_family(crate::fonts::SANS).text_px(12.5).line_height(px(18.)).text_color(p.prose_k).child(stop_scope()))
-                .when_some(words, |d, w| d.child(mono(w, size::META, if lane_bad { p.warn_k } else { p.dim_k })))
+                .when_some(words, |d, w| {
+                    d.child(div().debug_selector(|| "control-lane-words".into()).child(mono(w.clone(), size::META, lane_ink(p, &w))))
+                })
                 .when(!recent.is_empty(), |d| {
                     d.child(
                         v_flex()
+                            .debug_selector(|| "control-recent".into())
                             .pt(px(4.))
                             .child(mono("recent calls · caller not authenticated", size::META, p.dim_k))
                             .children(recent.into_iter().map(|r| mono(r, size::META, p.prose_k))),
@@ -250,13 +270,34 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::Hsla;
+    use gpui_kit::{Hsla, point, px};
 
     use crate::theme::{MARK, Palette, TEXT, luminance_hsla, resolve};
 
     fn con(a: Hsla, b: Hsla) -> f64 {
         let (x, y) = (f64::from(luminance_hsla(a)), f64::from(luminance_hsla(b)));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// STOP's key in the palette's words; the diamond's corners; the
+    /// label's lit colour from rest to its peak; the lane's words warn
+    /// only when there's no lane.
+    #[test]
+    fn the_chips_parts() {
+        assert_eq!((super::stop_label(false), super::stop_label(true)), ("Ctrl+Alt+Q", "⌘⌥Q"));
+        assert_eq!((super::stop_key(false), super::stop_key(true)), ("ctrl-alt-q", "cmd-alt-q"));
+        let o = point(px(100.), px(200.));
+        assert_eq!(
+            super::diamond_points(o),
+            [point(px(105.), px(201.)), point(px(109.), px(205.)), point(px(105.), px(209.)), point(px(101.), px(205.))]
+        );
+        let (name, raw) = crate::palettes::THEMES[0];
+        let p = Palette::of(&resolve(&raw, None).0);
+        assert_eq!(super::lit_ink(&p, 0.), crate::motion::mix(p.warn_ch, p.ink, 0.), "{name}");
+        assert_eq!(super::lit_ink(&p, 1.), crate::motion::mix(p.warn_ch, p.ink, 0.5));
+        assert_eq!(super::lit_ink(&p, 0.5), crate::motion::mix(p.warn_ch, p.ink, 0.25));
+        assert_eq!(super::lane_ink(&p, "no control lane on bella"), p.warn_k);
+        assert_eq!(super::lane_ink(&p, "connected to the control lane on bella"), p.dim_k);
     }
 
     /// The chip reads in every theme and with any accent: its words at

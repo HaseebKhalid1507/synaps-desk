@@ -9,7 +9,7 @@
 
 use cards_spec::control::frame::{Cmd, DeskCall};
 use cards_spec::control::{BootTag, Clock, Code, ENTRY_MS, Fault, GrantId, RelayBoot, RequestId, Why};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 use synaps_client::control::{Reply, ToDesk};
 
@@ -62,6 +62,14 @@ fn turn(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, msg
     assert!(took, "one message, one turn");
     settle(cx, w, 8);
     view.update(cx, |v, _| v.ctl.as_mut().expect("Any's state").kept.pop())
+}
+
+/// The palette's row for Agent control…, opened as the user does.
+fn door(cx: &mut TestAppContext, w: AnyWindowHandle) {
+    VisualTestContext::from_window(w, cx).simulate_keystrokes(crate::app::palette_keys(cfg!(target_os = "macos")).1);
+    VisualTestContext::from_window(w, cx).simulate_input("agent control");
+    VisualTestContext::from_window(w, cx).simulate_keystrokes("enter");
+    settle(cx, w, 8);
 }
 
 fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &'static str) -> bool {
@@ -180,8 +188,10 @@ fn any_shows_the_chip_and_stop_ends_it_in_one_turn(cx: &mut TestAppContext) {
     view.read_with(cx, |v, cx| {
         let c = v.ctl.as_ref().unwrap();
         assert!(c.dot_at(cx.background_executor().now()), "a read's dot");
+        assert!(!c.lit_at(cx.background_executor().now()), "a read doesn't light it");
         assert_eq!(c.desk.fences().check(&seal), Ok(()));
     });
+    assert!(drawn(cx, w, "control-dot") && !drawn(cx, w, "control-lit"));
     // A verb, refused for now: its entry outlives the grant, to answer a
     // retry.
     turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2)).expect("answered");
@@ -237,6 +247,7 @@ fn state_is_an_export_and_drafts_and_secrets_never_go(cx: &mut TestAppContext) {
     assert!(!text.contains(SECRET) && !text.contains("7f3a91"), "{text}");
     let st = &out["result"];
     assert_eq!(st["window"]["id"], "w1");
+    assert_eq!(st["window"]["split"], json!({ "pane": "p1" }), "one pane, named");
     assert!(st["window"]["rev"].is_u64());
     assert!(st["window"]["focus"].is_string());
     let pane = &st["panes"][0];
@@ -244,6 +255,7 @@ fn state_is_an_export_and_drafts_and_secrets_never_go(cx: &mut TestAppContext) {
     let current: Vec<&Value> = pane["tabs"].as_array().unwrap().iter().filter(|t| t["current"] == true).collect();
     assert_eq!(current.len(), 1, "{st}");
     assert!(current[0]["id"].as_str().unwrap().starts_with('t'));
+    assert_eq!(current[0]["kind"], "chat");
     assert_eq!(current[0]["has_unsent"], true, "what a draft leaves: that it's there");
     assert!(st["sessions"]["chats"].is_array(), "{st}");
     assert!(text.len() <= cards_spec::control::STATE_MAX);
@@ -282,6 +294,7 @@ fn a_verb_is_refused_for_now_and_lights_the_chip(cx: &mut TestAppContext) {
     let panes = view.read_with(cx, |v, _| v.panes.iter().count());
     let r = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)).unwrap();
     assert_eq!(r.outcome.unwrap_err().fault, Fault::with(Code::Unsupported, Why::Phase));
+    assert!(drawn(cx, w, "control-lit"), "the diamond, filled");
     view.read_with(cx, |v, cx| {
         let c = v.ctl.as_ref().unwrap();
         assert!(c.lit_at(cx.background_executor().now()), "lit");
@@ -293,6 +306,7 @@ fn a_verb_is_refused_for_now_and_lights_the_chip(cx: &mut TestAppContext) {
     assert_eq!(r.outcome.unwrap_err().fault, Fault::plain(Code::BadParams));
     wait(cx, w, &view, LIT.as_millis() as u64 + 1_000);
     view.read_with(cx, |v, cx| assert!(!v.ctl.as_ref().unwrap().lit_at(cx.background_executor().now()), "out after 20 s"));
+    assert!(!drawn(cx, w, "control-lit"), "drawn out, on the light's own timer");
 }
 
 /// §1.3, §1.7: the lane is dialed only while Any is on, at
@@ -300,7 +314,7 @@ fn a_verb_is_refused_for_now_and_lights_the_chip(cx: &mut TestAppContext) {
 /// nothing dials again.
 #[gpui_kit::test]
 fn the_lane_is_dialed_while_any_and_closed_at_off(cx: &mut TestAppContext) {
-    use std::io::Read as _;
+    use std::io::{BufRead as _, Write as _};
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
     let (w, view) = window(cx);
@@ -324,19 +338,46 @@ fn the_lane_is_dialed_while_any_and_closed_at_off(cx: &mut TestAppContext) {
     assert!(accept(&l, Duration::from_millis(300)).is_none(), "nothing dials before Any");
     any(cx, w, &view);
     cx.run_until_parked();
-    let mut s = accept(&l, Duration::from_secs(5)).expect("dialed");
+    let s = accept(&l, Duration::from_secs(5)).expect("dialed");
     s.set_nonblocking(false).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let mut got = Vec::new();
-    let mut buf = [0u8; 512];
-    while !got.contains(&b'\n') {
-        let n = s.read(&mut buf).expect("hello");
-        assert!(n > 0, "closed before hello");
-        got.extend_from_slice(&buf[..n]);
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+    let mut wr = s;
+    let mut read = || {
+        let mut line = String::new();
+        assert!(r.read_line(&mut line).unwrap() > 0, "closed");
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let mut write = |v: Value| wr.write_all(format!("{v}\n").as_bytes()).unwrap();
+    let host = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().host.clone());
+    let words = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().words());
+    assert_eq!(words(cx), format!("connecting to the control lane on {host}"), "dialed, not yet through");
+    // The relay's side of the handshake.
+    assert_eq!(read(), json!({ "id": 0, "method": "hello", "params": { "role": "desk", "protocol": 1 } }));
+    let daemon = crate::control_lane::test_daemon::life("b-test");
+    write(json!({ "id": 0, "result": {
+        "relay_boot": RelayBoot::mint([5; 16]), "features": [],
+        "daemon": { "pid": daemon.pid, "generation": daemon.generation, "boot_id": daemon.boot_id, "profile": null },
+    } }));
+    let hello = read();
+    assert_eq!(
+        (hello["method"].as_str(), hello["params"]["instance"].as_str()),
+        (Some("desk.hello"), Some(cards_spec::control::DeskId::mint([7; 16]).to_string().as_str()))
+    );
+    write(json!({ "id": 1, "result": {} }));
+    let summary = read();
+    assert_eq!(summary["method"], "desk.summary");
+    assert_eq!(summary["params"]["windows"][0]["any"], true, "{summary}");
+    let by = std::time::Instant::now() + Duration::from_secs(5);
+    while words(cx) != format!("connected to the control lane on {host}") && std::time::Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(20));
     }
-    let hello = String::from_utf8_lossy(&got);
-    assert!(hello.contains("\"hello\"") && hello.contains("\"desk\""), "{hello}");
-    view.read_with(cx, |v, _| assert_eq!(v.ctl.as_ref().unwrap().found, Found::Up));
+    assert_eq!(words(cx), format!("connected to the control lane on {host}"));
+    view.read_with(cx, |v, _| {
+        let c = v.ctl.as_ref().unwrap();
+        assert_eq!(c.found, Found::Up);
+        assert!(c.summary.as_ref().is_some_and(|s| s.windows.len() == 1), "the lane has the window's summary: {:?}", c.summary);
+    });
     view.update(cx, |v, cx| v.control_off(cx));
     view.read_with(cx, |v, _| assert!(v.ctl.is_none(), "Off, nothing to expire: the lane and the rest freed"));
     assert!(accept(&l, Duration::from_millis(2_500)).is_none(), "nothing dials after Off");
@@ -364,4 +405,309 @@ fn stops_key_clashes_with_nothing() {
             assert_ne!(parse(k), stop, "{k}");
         }
     }
+}
+
+/// Clicking ANY CALLER opens the row, Any the current one; the row names
+/// the daemon's host.
+#[gpui_kit::test]
+fn the_chip_opens_the_row(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    any(cx, w, &view);
+    let at = VisualTestContext::from_window(w, cx).debug_bounds("control-any").unwrap().center();
+    VisualTestContext::from_window(w, cx).simulate_click(at, gpui_kit::Modifiers::none());
+    settle(cx, w, 8);
+    view.read_with(cx, |v, _| {
+        let pal = v.palette.as_ref().expect("the palette, open");
+        let rows = pal.sub.as_ref().expect("the row, in place");
+        assert_eq!(pal.selected().map(|e| e.act.clone()), Some(Act::Control(true)));
+        assert_eq!(rows[1].title.to_string(), format!("Any caller on {}", crate::control_lane::daemon_host()));
+        assert!(!crate::control_lane::daemon_host().is_empty());
+    });
+    assert!(drawn(cx, w, "control-disclosure"));
+}
+
+/// The row says where the lane is once Any is on (here: nowhere, in the
+/// warning's words), and the last calls once there are some.
+#[gpui_kit::test]
+fn the_row_says_where_the_lane_is_and_the_last_calls(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    door(cx, w);
+    assert!(drawn(cx, w, "control-disclosure"));
+    assert!(!drawn(cx, w, "control-lane-words") && !drawn(cx, w, "control-recent"), "off: no lane, no calls");
+    VisualTestContext::from_window(w, cx).simulate_keystrokes("escape");
+    settle(cx, w, 8);
+    let g = any(cx, w, &view);
+    let words = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().words());
+    assert!(words.starts_with("no control lane on "), "{words}");
+    door(cx, w);
+    assert!(drawn(cx, w, "control-lane-words") && !drawn(cx, w, "control-recent"));
+    VisualTestContext::from_window(w, cx).simulate_keystrokes("escape");
+    settle(cx, w, 8);
+    turn(cx, w, &view, call("state", json!({}), g, 1));
+    door(cx, w);
+    assert!(drawn(cx, w, "control-recent"), "a call: the last calls");
+}
+
+/// What a turn reads is the window's: `rev` (a read's answer carries the
+/// view's), `commands` (the registry's listing), and the registry's enum
+/// words (only those go verbatim into the audit).
+#[gpui_kit::test]
+fn a_turn_reads_the_window(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    let r0 = view.read_with(cx, |v, _| v.rev());
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
+    settle(cx, w, 8);
+    let now = r0 + 1;
+    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1));
+    turn(cx, w, &view, call("pane.split", json!({ "side": "down" }), g, 2));
+    let listing = turn(cx, w, &view, call("commands", json!({}), g, 3)).unwrap().outcome.expect("commands");
+    assert_eq!(listing["rev"], json!(now), "a read's answer: the view's rev");
+    assert_eq!(listing["result"], crate::control_lane::commands(false));
+    assert!(!listing["result"].is_null(), "the registry's listing");
+    turn(cx, w, &view, call("state", json!({ "nope": "abc" }), g, 4));
+    let log = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.audit().log(crate::control_lane::w1(), 10, None));
+    let args: Vec<Value> = log["entries"].as_array().unwrap().iter().map(|l| l["args"].clone()).collect();
+    assert_eq!(args[0], json!({ "side": "right" }), "an enum word, verbatim");
+    assert_eq!(args[3], json!({ "nope": { "len": 3 } }), "anything else, its length");
+}
+
+/// The audit file gets each call's line, with the desk and the time.
+#[gpui_kit::test]
+fn each_call_goes_to_the_audit_file(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    let msg = call("state", json!({}), g, 0xa7);
+    let ToDesk::Call { call: c, .. } = &msg else { unreachable!() };
+    let rid = c.request_id.as_str().to_string();
+    turn(cx, w, &view, msg);
+    let path = crate::theme::settings_path().unwrap().with_file_name(crate::control_lane::AUDIT_FILE);
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let line = loop {
+        let found = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().find(|l| l.contains(&rid)).map(str::to_string));
+        match found {
+            Some(l) => break l,
+            None if std::time::Instant::now() < by => std::thread::sleep(std::time::Duration::from_millis(20)),
+            None => panic!("{rid} never reached {}", path.display()),
+        }
+    };
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["cmd"], "state");
+    assert_eq!(v["desk"], json!(cards_spec::control::DeskId::mint([7; 16]).to_string()));
+    assert!(v["at"].as_u64().is_some_and(|at| at > 1_700_000_000_000), "{line}");
+}
+
+/// No daemon (the client never welcomed): Any can't be switched on, and
+/// the palette says why.
+#[gpui_kit::test]
+fn no_daemon_no_any(cx: &mut TestAppContext) {
+    crate::control_lane::test_daemon::set(None);
+    let (w, view) = window(cx);
+    let refused = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap();
+    assert_eq!(refused, Err(crate::control_lane::NO_DAEMON));
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.open_palette(Mode::Commands, window, cx))).unwrap();
+    settle(cx, w, 8);
+    let why = view.read_with(cx, |v, _| {
+        v.palette.as_ref().unwrap().commands.iter().find(|e| matches!(e.act, Act::App(AppAct::AgentControl))).and_then(|e| e.off.clone())
+    });
+    assert_eq!(why.as_deref(), Some(crate::control_lane::NO_DAEMON));
+    view.read_with(cx, |v, _| assert!(v.ctl.is_none()));
+    crate::control_lane::test_daemon::set(Some((
+        cards_spec::control::DeskId::mint([7; 16]),
+        crate::control_lane::test_daemon::life("b-test"),
+    )));
+}
+
+/// Any again after Off keeps what's left of the same daemon's lifetime;
+/// another daemon's starts afresh.
+#[gpui_kit::test]
+fn another_daemon_starts_afresh(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1));
+    let off = |cx: &mut TestAppContext| view.update(cx, |v, cx| v.control_off(cx));
+    let pushed = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.ctl.as_ref().map(|c| c.desk.audit().pushed()));
+    off(cx);
+    assert_eq!(pushed(cx), Some(1), "the refused entry lingers");
+    any(cx, w, &view);
+    assert_eq!(pushed(cx), Some(1), "the same daemon: kept");
+    off(cx);
+    let me = cards_spec::control::DeskId::mint([7; 16]);
+    crate::control_lane::test_daemon::set(Some((me, crate::control_lane::test_daemon::life("b-other"))));
+    any(cx, w, &view);
+    assert_eq!(pushed(cx), Some(0), "another daemon: afresh");
+    crate::control_lane::test_daemon::set(Some((me, crate::control_lane::test_daemon::life("b-test"))));
+}
+
+/// A narrow window: the chip is `■ STOP`, and STOP still works.
+#[gpui_kit::test]
+fn a_narrow_window_keeps_stop(cx: &mut TestAppContext) {
+    let (w, view, _events) = open_at(cx, (480., 700.), crate::theme::Panels::default().text_size);
+    motion_level(cx, &view, Level::Off);
+    settle(cx, w, 8);
+    any(cx, w, &view);
+    assert!(drawn(cx, w, "control-stop") && !drawn(cx, w, "control-any"), "short: STOP only");
+    stop_key(cx, w);
+    assert!(!drawn(cx, w, "control-stop"));
+}
+
+/// `state` says the window's facts as they are now: who has the keys (its
+/// kind only), a waiting prompt freezes its pane and needs you, either
+/// input typed into and a draft kept in another tab leave `has_unsent`,
+/// a cursor only with `--sessions`; the names stay put across turns.
+#[gpui_kit::test]
+fn state_says_the_windows_facts(cx: &mut TestAppContext) {
+    use synaps_client::protocol::SessionEvent;
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    let n = std::cell::Cell::new(0u8);
+    let state = |cx: &mut TestAppContext, args: Value| {
+        n.set(n.get() + 1);
+        turn(cx, w, &view, call("state", args, g, n.get())).unwrap().outcome
+    };
+    let blur = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| window.blur(cx)).unwrap();
+        settle(cx, w, 8);
+    };
+    let resolve = |cx: &mut TestAppContext| {
+        view.update(cx, |v, cx| {
+            let ids: Vec<u64> = v.model.transcript.pending_prompts().iter().map(|p| p.id).collect();
+            for prompt_id in ids {
+                v.model.transcript.apply(&SessionEvent::PromptResolved { prompt_id });
+            }
+            cx.notify();
+        });
+        settle(cx, w, 8);
+    };
+    let current = |st: &Value| st["panes"][0]["tabs"].as_array().unwrap().iter().find(|t| t["current"] == true).unwrap().clone();
+    resolve(cx);
+    blur(cx);
+    let st = state(cx, json!({})).unwrap()["result"].clone();
+    assert_eq!((st["window"]["focus"].as_str(), st["panes"][0]["frozen"].as_bool()), (Some("list"), Some(false)), "{st}");
+    assert_eq!(st["panes"][0]["focused"], true, "the one pane has the focus");
+    assert_eq!((current(&st)["needs_you"].as_bool(), current(&st)["has_unsent"].as_bool()), (Some(false), Some(false)));
+    view.update(cx, |v, cx| {
+        let request = synaps_client::protocol::PromptRequest {
+            id: 31,
+            kind: json!("secret"),
+            title: "Secret requested".into(),
+            prompt: "Password for sudo".into(),
+            raised_at: None,
+            confirm_scope: None,
+        };
+        v.model.transcript.apply(&SessionEvent::Prompt { request });
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    blur(cx);
+    let st = state(cx, json!({})).unwrap()["result"].clone();
+    assert_eq!((st["window"]["focus"].as_str(), st["panes"][0]["frozen"].as_bool()), (Some("card"), Some(true)), "{st}");
+    assert_eq!((current(&st)["needs_you"].as_bool(), st["window"]["attention"]["rail"].as_bool()), (Some(true), Some(true)));
+    resolve(cx);
+    // Either input typed into, alone: unsent.
+    for (composer, secret, unsent) in [("draft", "", true), ("", "pw", true), ("", "", false)] {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.panes.cur.composer.update(cx, |s, cx| s.set_value(composer, window, cx));
+                v.panes.cur.secret_input.update(cx, |s, cx| s.set_value(secret, window, cx));
+            })
+        })
+        .unwrap();
+        let st = state(cx, json!({})).unwrap()["result"].clone();
+        assert_eq!(current(&st)["has_unsent"].as_bool(), Some(unsent), "{composer:?} {secret:?}");
+    }
+    // The composer has the keys.
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.panes.cur.composer.read(cx).focus_handle(cx), cx)))
+        .unwrap();
+    settle(cx, w, 8);
+    assert_eq!(state(cx, json!({})).unwrap()["result"]["window"]["focus"], "composer");
+    // Another tab, the first's draft kept: the first says unsent.
+    let first = view.update(cx, |v, cx| {
+        let first = v.model.tabs.current().and_then(|t| t.session.clone()).expect("a chat tab");
+        v.model.tabs.open("20261101-000000-ab12", "two", crate::tabs::Place::New);
+        cx.notify();
+        first
+    });
+    settle(cx, w, 8);
+    view.update(cx, |v, _| v.drafts.put(&first, crate::tabs::Draft { text: "kept".into(), cursor: 4, note: None }));
+    let st = state(cx, json!({})).unwrap()["result"].clone();
+    let tab_of =
+        |st: &Value, chat: &str| st["panes"][0]["tabs"].as_array().unwrap().iter().find(|t| t["chat"] == json!(chat)).unwrap().clone();
+    let tab = tab_of(&st, &first);
+    assert_eq!((tab["current"].as_bool(), tab["has_unsent"].as_bool()), (Some(false), Some(true)), "{st}");
+    // A tab whose chat asks, with no prompt in the pane's store: frozen,
+    // and it needs you.
+    assert_eq!(st["panes"][0]["frozen"], false);
+    view.update(cx, |v, cx| {
+        v.model.sessions.push(synaps_client::SessionMeta { id: "20261101-000000-ab12".into(), awaiting_input: 1, ..Default::default() });
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let st = state(cx, json!({})).unwrap()["result"].clone();
+    assert_eq!(
+        (st["panes"][0]["frozen"].as_bool(), tab_of(&st, "20261101-000000-ab12")["needs_you"].as_bool()),
+        (Some(true), Some(true)),
+        "{st}"
+    );
+    assert_eq!(tab_of(&st, &first)["needs_you"], false, "{st}");
+    // Text in the composer is the current tab's, not another's.
+    view.update(cx, |v, cx| {
+        v.model.tabs.open("20261101-000000-ab13", "three", crate::tabs::Place::New);
+        v.model.tabs.open("20261101-000000-ab12", "two", crate::tabs::Place::New);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.panes.cur.composer.update(cx, |s, cx| s.set_value("typed", window, cx))))
+        .unwrap();
+    let st = state(cx, json!({})).unwrap()["result"].clone();
+    let (two, three) = (tab_of(&st, "20261101-000000-ab12"), tab_of(&st, "20261101-000000-ab13"));
+    assert_eq!((two["current"].as_bool(), two["has_unsent"].as_bool()), (Some(true), Some(true)), "{st}");
+    assert_eq!((three["current"].as_bool(), three["has_unsent"].as_bool()), (Some(false), Some(false)), "{st}");
+    // A view has the keys.
+    view.update(cx, |v, cx| {
+        v.model.tabs.open_view(crate::tabs::Kind::Settings);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    blur(cx);
+    assert_eq!(state(cx, json!({})).unwrap()["result"]["window"]["focus"], "view");
+    // A cursor goes only with --sessions.
+    assert_eq!(state(cx, json!({ "cursor": "c0" })).unwrap_err().fault, Fault::plain(Code::BadParams));
+    assert!(state(cx, json!({ "sessions": true, "cursor": "c0" })).unwrap()["result"]["sessions"]["chats"].is_array());
+    // Turn after turn, nothing new to name: the names stay as they were.
+    let named = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().names.named());
+    let _ = state(cx, json!({}));
+    assert_eq!(view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().names.named()), named);
+}
+
+/// The signature is the split tree to 1 %: its axis and its shares count,
+/// a smaller drag doesn't.
+#[gpui_kit::test]
+fn the_signature_is_the_split_tree_to_1_percent(cx: &mut TestAppContext) {
+    use crate::split::{Axis, Node};
+    let (_w, view) = window(cx);
+    view.update(cx, |v, _| {
+        let id = v.panes.focused;
+        let keep = std::mem::replace(&mut v.panes.tree, Node::Leaf(id));
+        let leaf = v.signature();
+        let mut at = |axis: Axis, r: f32| {
+            v.panes.tree = Node::Split { axis, kids: vec![Node::Leaf(id), Node::Leaf(id)], ratios: vec![r, 1. - r] };
+            v.signature()
+        };
+        let (half, near, far, column) = (at(Axis::Row, 0.5), at(Axis::Row, 0.504), at(Axis::Row, 0.55), at(Axis::Column, 0.5));
+        assert_eq!(half, near, "under 1 %: the same");
+        assert!(half != far && half != column && half != leaf);
+        v.panes.tree = keep;
+    });
+}
+
+/// A read's dot goes out on its own timer, 10 s on.
+#[gpui_kit::test]
+fn a_reads_dot_goes_out_on_time(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    turn(cx, w, &view, call("state", json!({}), g, 1));
+    assert!(drawn(cx, w, "control-dot"));
+    wait(cx, w, &view, READ_DOT.as_millis() as u64 + 500);
+    assert!(!drawn(cx, w, "control-dot"), "drawn out, on the dot's own timer");
 }

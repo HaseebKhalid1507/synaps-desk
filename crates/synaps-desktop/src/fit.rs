@@ -839,6 +839,8 @@ mod tests {
         assert_eq!(fit_top(&WORDS, &TopIn { width: 2560., chip: true, ..busy }).chip, WORDS.chip_full());
         let f = fit_top(&WORDS, &TopIn { width: 560., chip: true, ..busy });
         assert_eq!(f.chip, WORDS.chip_short(), "{f:?}");
+        // However narrow, no chip asked for, none drawn (its step taken).
+        assert_eq!(fit_top(&WORDS, &TopIn { width: 100., ..busy }).chip, 0.);
         // The width counts the chip and its space after the brand block.
         let i = TopIn { width: 2560., chip: true, ..busy };
         let (with, without) = (fit_top(&WORDS, &i), fit_top(&WORDS, &TopIn { width: 2560., ..busy }));
