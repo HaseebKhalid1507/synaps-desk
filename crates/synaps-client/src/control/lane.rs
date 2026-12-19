@@ -88,6 +88,8 @@ pub enum Status {
 
 struct Shared {
     stop: AtomicBool,
+    /// Tests: end the relay connection, as a reset would ([`Lane::sever`]).
+    sever: AtomicBool,
     out: Mutex<VecDeque<Reply>>,
     summary: Mutex<Summary>,
     dirty: AtomicBool,
@@ -116,6 +118,7 @@ impl Lane {
         wake_r.set_nonblocking(true)?;
         let sh = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            sever: AtomicBool::new(false),
             out: Mutex::new(VecDeque::new()),
             summary: Mutex::new(summary),
             dirty: AtomicBool::new(false),
@@ -167,6 +170,14 @@ impl Lane {
 
     pub fn status(&self) -> Status {
         self.sh.status.lock().expect("lane").clone()
+    }
+
+    /// Tests: the relay connection ends at the thread's next wake, as a
+    /// reset would end it, and the thread dials again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sever(&self) {
+        self.sh.sever.store(true, Ordering::SeqCst);
+        self.poke();
     }
 
     /// End the lane: the thread closes the socket at its next wake.

@@ -483,6 +483,25 @@ fn a_relay_restart_is_redialled_and_the_ui_told() {
     assert_eq!(p.read(), json!({ "id": 6, "result": { "fresh": true } }), "the old connection's reply never reached this one");
 }
 
+/// Tests' sever: the connection ends as a reset would end it, the UI is
+/// told, and the lane dials the same relay again (family 3's desk
+/// disconnect).
+#[test]
+fn a_severed_connection_is_told_and_dialled_again() {
+    let t = start();
+    let mut p = t.connected();
+    t.lane.sever();
+    assert_eq!(t.next(), ToDesk::Closed { conn: 1 });
+    assert!(p.closed(), "the relay's end closed");
+    let mut p = accept(&t.l, Duration::from_secs(3)).expect("dialled again");
+    p.through(1, &life());
+    p.line(&call(4, "state"));
+    match t.next() {
+        ToDesk::Call { conn, id, .. } => assert_eq!((conn, id), (2, 4), "a connection of its own"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn summaries_go_on_change_at_most_four_a_second_newest_only() {
     let t = start();

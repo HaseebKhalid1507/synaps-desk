@@ -620,6 +620,25 @@ fn a_read_needs_the_windows_live_grant() {
     assert!(d.call(3, "state", json!({}), new).outcome.is_ok());
 }
 
+/// Tests' handle on a desk's own table (`Desk::table_mut`, the window's
+/// STOP-with-every-queue-full trace's): what it fills is the desk's.
+#[test]
+fn a_desks_own_table_is_the_one_filled() {
+    let mut d = Desk::new(me(), life(), Arc::new(Fences::new()), Instant::now());
+    let gr = d.enable(w(1), [1; 8]).unwrap();
+    let e = table::Entry {
+        op: op(1),
+        grant: gr,
+        window: w(1),
+        is: Is::Refused(Fault::plain(Code::NotFound)),
+        waiters: 0,
+        deadline_ms: 0,
+        expires_ms: u64::MAX,
+    };
+    d.table_mut().fill(ENTRIES_MAX, e);
+    assert_eq!(d.table().len(), ENTRIES_MAX);
+}
+
 #[test]
 fn stop_ends_every_grant_and_moves_the_epoch() {
     let mut d = D::new();
