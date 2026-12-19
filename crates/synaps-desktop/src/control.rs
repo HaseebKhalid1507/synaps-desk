@@ -1035,3 +1035,7 @@ mod nav_tests;
 #[cfg(all(test, unix))]
 #[path = "control_reaim_tests.rs"]
 mod reaim_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_oracle_tests.rs"]
+mod oracle_tests;
