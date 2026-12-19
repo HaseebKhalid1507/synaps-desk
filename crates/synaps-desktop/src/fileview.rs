@@ -736,7 +736,14 @@ impl AppView {
     /// size and kind (sniffed from its bytes, never its media type), why
     /// there's no preview, and Copy name. A PDF never reaches a text view.
     fn render_doc_card(&self, f: &FileTab, d: &Doc, p: &Palette, m: &Metrics) -> AnyElement {
-        let (kind, size, why) = card_facts(d);
+        let why = card_facts(d).2;
+        self.doc_card(f, d, why.into(), None, p, m)
+    }
+
+    /// A document's info card, its line `why` (a PDF's state's, P3b-1c-3,
+    /// with its Retry under it).
+    pub(crate) fn doc_card(&self, f: &FileTab, d: &Doc, why: String, action: Option<AnyElement>, p: &Palette, m: &Metrics) -> AnyElement {
+        let (kind, size, _) = card_facts(d);
         let fact = |label: &'static str, value: String| {
             h_flex()
                 .gap(px(12.))
@@ -755,7 +762,8 @@ impl AppView {
                     .child(fact("name", f.raw.to_string()))
                     .child(fact("size", size))
                     .child(fact("kind", kind))
-                    .child(mono(why, m.meta, p.dim).pt(px(6.)).debug_selector(|| "doc-card why".into())),
+                    .child(mono(why, m.meta, p.dim).pt(px(6.)).debug_selector(|| "doc-card why".into()))
+                    .children(action),
             )
             .into_any_element()
     }
@@ -1623,6 +1631,10 @@ impl AppView {
                     self.pdf_shown(tab, cx);
                     if let Some(pages) = self.render_pdf(tab, &f, d, w, h, p, m, window, cx) {
                         return pages;
+                    }
+                    // No pages: its state's card (P3b-1c-3).
+                    if let Some(card) = self.render_pdf_card(tab, &f, d, p, m, cx) {
+                        return card;
                     }
                 }
                 return self.render_doc_card(&f, d, p, m);
