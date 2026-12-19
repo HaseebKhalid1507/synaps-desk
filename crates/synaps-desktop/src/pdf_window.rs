@@ -529,9 +529,6 @@ impl Pdfs {
     /// Why tab `tab`'s PDF draws no pages (`None`: it has its column, or
     /// no view).
     pub(crate) fn card(&self, tab: u64) -> Option<Card> {
-        if cfg!(test) {
-            return None; // RED
-        }
         let v = self.viewers.get(&tab).filter(|v| v.column.is_none())?;
         Some(match &v.doc {
             Some(Err(e)) => Card::Failed(e.clone()),
@@ -543,18 +540,12 @@ impl Pdfs {
 
     /// Why page `page` of tab `tab`'s PDF is broken (`None`: it isn't).
     pub(crate) fn broke(&self, tab: u64, page: usize) -> Option<Broke> {
-        if cfg!(test) {
-            return None; // RED
-        }
         Some(self.viewers.get(&tab)?.broken.get(&page)?.1)
     }
 
     /// Tab `tab`'s document's flags and its rasters' (§4.4), once it's
     /// answered: what to say it can't show.
     pub(crate) fn notes(&self, tab: u64) -> Option<(u32, u32)> {
-        if cfg!(test) {
-            return None; // RED
-        }
         let v = self.viewers.get(&tab)?;
         Some((v.doc.as_ref()?.as_ref().ok()?.flags, v.flags))
     }
@@ -566,9 +557,6 @@ impl Pdfs {
     /// that couldn't start tried again. Each is asked for again as it's
     /// drawn, the Retry applied before.
     pub(crate) fn retry(&mut self, tab: u64, store: &mut SourceStore) {
-        if cfg!(test) {
-            return; // RED
-        }
         self.failed = None;
         let Some(v) = self.viewers.get_mut(&tab) else { return };
         if let Some(r) = store.reach(v.source) {
