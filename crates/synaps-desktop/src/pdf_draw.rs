@@ -10,11 +10,12 @@
 //!
 //! Its states (P3b-1c-3): a document that draws no pages is its info card,
 //! its line saying why ([`card_words`]), with **Retry** where one can
-//! change it. A broken page says so, with **Retry**: on its blank page, or
-//! at the foot of the older raster it still holds (R230-01: kept, never
-//! hiding the failure). What it can't show (`p3-pdf-spike.md` §4.4,
-//! [`note_words`]): its document's own notes (XFA, `NeedAppearances`) a
-//! banner each under its caption; a page's, one line at its foot
+//! change it. A broken page says so, with **Retry**, always in its part in
+//! view: centred there on its blank page (R230-04), or at its foot over
+//! the older raster it still holds (R230-01: kept, never hiding the
+//! failure). What it can't show (`p3-pdf-spike.md` §4.4, [`note_words`]):
+//! its document's own notes (XFA, `NeedAppearances`) a banner each under
+//! its caption; a page's, one line at the foot of its part in view
 //! ([`page_line`]): its raster's own, with the document-wide font ones
 //! (bits 0–5) once any page has said them (R230-02).
 
@@ -83,15 +84,20 @@ impl AppView {
             .map(|i| {
                 let (l, t, pw, ph) = c.page(i);
                 let page = rect((l, t), (l + pw, t + ph));
+                // How far the page runs past each side of the viewport (left,
+                // top, right, bottom): its part in view is the rest. What
+                // it says of itself is drawn there (R230-01, R230-04).
+                let past = {
+                    let ((x, y), (x2, y2)) = (fr.port((l, t)), fr.port((l + pw, t + ph)));
+                    ((-x).max(0.), (-y).max(0.), (x2 - port.0).max(0.), (y2 - port.1).max(0.))
+                };
                 let pdfs = &self.file_views.pdfs;
                 let (raster, broke) = (pdfs.raster(tab, i), pdfs.broke(tab, i));
                 let page = match (raster, broke) {
                     (Some(r), _) => {
                         // Its raster, an older one too, kept. At the foot of
-                        // its part in view (from its side or the viewport's
-                        // to the other's; its bottom, or the viewport's), its
-                        // current ask's failure with Retry (R230-01) and what
-                        // it can't show (R230-02).
+                        // its part in view, its current ask's failure with
+                        // Retry (R230-01) and what it can't show (R230-02).
                         let foot = broke.map(|b| {
                             let words = broke_words(b);
                             h_flex()
@@ -117,13 +123,12 @@ impl AppView {
                         });
                         let page = page.overflow_hidden().child(img(r.image.clone()).object_fit(ObjectFit::Fill).size_full());
                         let page = if foot.is_some() || line.is_some() {
-                            let ((x, _), (x2, y2)) = (fr.port((l, t)), fr.port((l + pw, t + ph)));
                             page.child(
                                 v_flex()
                                     .absolute()
-                                    .left(px((-x).max(0.)))
-                                    .right(px((x2 - port.0).max(0.)))
-                                    .bottom(px((y2 - port.1).max(0.)))
+                                    .left(px(past.0))
+                                    .right(px(past.2))
+                                    .bottom(px(past.3))
                                     .bg(p.code)
                                     .border_t_1()
                                     .border_color(p.hair)
@@ -136,17 +141,25 @@ impl AppView {
                         page.debug_selector(move || format!("pdf-raster {i}"))
                     }
                     (None, Some(b)) => {
+                        // Its words and Retry centred in its part in view.
                         let words = broke_words(b);
-                        page.bg(p.well)
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.))
-                            .overflow_hidden()
-                            .child(mono(words, m.meta, p.dim))
-                            .child(self.pdf_retry_button(tab, i + 1, p, m, cx))
-                            .debug_selector(move || format!("pdf-broken {i} {words}"))
+                        page.bg(p.well).overflow_hidden().child(
+                            div()
+                                .absolute()
+                                .left(px(past.0))
+                                .top(px(past.1))
+                                .right(px(past.2))
+                                .bottom(px(past.3))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.))
+                                .overflow_hidden()
+                                .child(mono(words, m.meta, p.dim).max_w_full().overflow_hidden().text_ellipsis())
+                                .child(self.pdf_retry_button(tab, i + 1, p, m, cx))
+                                .debug_selector(move || format!("pdf-broken {i} {words}")),
+                        )
                     }
                     (None, None) => page.bg(p.well).debug_selector(move || format!("pdf-page {i}")),
                 };
