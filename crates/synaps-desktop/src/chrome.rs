@@ -1257,6 +1257,9 @@ impl AppView {
         let tied = self.panel_fx.sides.map(|f| f.tie.is_some());
         let order = if tied[0] { [1, 0] } else { [0, 1] };
         for i in order {
+            // Cut ([`crate::cut`]): this side lands in this frame, tied or
+            // not; the other flies on unless it's cut too.
+            let _cut = crate::motion::Motion::cut_scope(&self.fx, self.cuts.now.panels[i]);
             let side = sides[i];
             if let Some(t) = self.panel_fx.sides[i].tie {
                 self.tied_frame(i, t, side, sides[t.by]);

@@ -162,6 +162,12 @@ const fn positional(name: &'static str, kind: Kind) -> Arg {
     Arg { name, kind, required: true, positional: true }
 }
 
+/// A positional argument with another form, so not required: `tab.show
+/// <tab> | --nth/--next/--prev/--last` (DESIGN §3.3; Shady #212 P3).
+const fn positional_or(name: &'static str, kind: Kind) -> Arg {
+    Arg { name, kind, required: false, positional: true }
+}
+
 /// A row's chords, per OS, as GPUI spells them (`ctrl-\`), and the key
 /// context they're bound in. The first is the one its label shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

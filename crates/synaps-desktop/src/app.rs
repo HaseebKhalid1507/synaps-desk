@@ -2702,6 +2702,9 @@ pub struct AppView {
     /// The window's motion (motion.md): the frame's clock, what animates,
     /// the one timer.
     pub(crate) fx: Rc<crate::motion::Motion>,
+    /// app-control's cuts: armed by a change, drawn by the next frame
+    /// ([`crate::cut`]).
+    pub(crate) cuts: crate::cut::Cuts,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
     /// The answer this window sent to the card, until its prompt resolves.
@@ -3504,6 +3507,7 @@ impl AppView {
             usage_tick: None,
             visible: i.visible,
             fx: Rc::default(),
+            cuts: Default::default(),
             receipts: HashMap::new(),
             sent: None,
             halted: None,
@@ -5899,6 +5903,8 @@ impl AppView {
     /// held ↓ never stacks them, and a switch straight back shows no slide.
     /// Settings and Usage draw in their own pane: no layer. Full only.
     fn column_layer(&mut self) {
+        // Cut ([`crate::cut`]): the column arrives as no layer.
+        let _cut = crate::motion::Motion::cut_scope(&self.fx, self.cuts.now.tabs_of(self.panes.cur.id));
         let tabs = &self.model.tabs;
         let key = (self.panes.cur.rows_session.clone(), self.motion_column(), tabs.visible().map(|t| t.id));
         if key == self.panes.cur.column_key {
@@ -5961,6 +5967,8 @@ impl AppView {
 
     /// The column's layer this frame: its offset and strength, or none.
     fn layer_now(&mut self) -> Option<(f32, f32, f32)> {
+        // Cut ([`crate::cut`]): a layer under way lands.
+        let _cut = crate::motion::Motion::cut_scope(&self.fx, self.cuts.now.tabs_of(self.panes.cur.id));
         let (at, dx, dy) = self.panes.cur.layer?;
         let t = self.fx.now().saturating_duration_since(at).as_secs_f32();
         let d = crate::motion::Spring::from_rest(crate::motion::SHIFT, crate::motion::GLIDE_RESPONSE, t);
@@ -10736,6 +10744,8 @@ impl AppView {
     /// Reduced and Off: the tree, at once
     /// ([`crate::motion::Motion::spring_jump`] starts nothing).
     pub(crate) fn pane_flight_frame(&mut self, area: crate::split::Rect) -> crate::split::Node {
+        // Cut ([`crate::cut`]): the flight lands in this frame.
+        let _cut = crate::motion::Motion::cut_scope(&self.fx, self.cuts.now.layout);
         let drawn = self.pane_flight_step(area);
         // Where the next flight starts (Shady #42 M1), and when.
         self.panes.drawn = drawn.clone();
@@ -11012,6 +11022,8 @@ impl Render for AppView {
         let low_power = self.fx.low_power(cx);
         self.fx.set_visible(self.visible);
         self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.app_tick());
+        // This frame's cut: what changes armed since the last ([`crate::cut`]).
+        self.cuts.frame();
         self.fx.set_scale(window.scale_factor());
         // The rail lays its notes out as the window's text system does.
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {
