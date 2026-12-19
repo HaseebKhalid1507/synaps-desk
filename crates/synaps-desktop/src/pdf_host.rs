@@ -1565,6 +1565,16 @@ impl Supervisor {
         if len > proto::DOC_MAX as usize {
             return Err(PdfError::TooLarge);
         }
+        // Open in the helper already: no Open, so no stream buffer
+        // (Shady #214, R214-01).
+        if let Some(h) = self.helper.as_mut()
+            && let Some(info) = self.docs.get(&(d.doc, d.gen_))
+            && let Some(i) = h.open.iter().position(|&o| o == (d.doc, d.gen_))
+        {
+            let o = h.open.remove(i);
+            h.open.push(o);
+            return Ok(info.clone());
+        }
         // A wire PDF's stream buffer, reserved before anything else (§5):
         // refused, nothing is spawned or written.
         let guard = match &d.bytes {
@@ -1573,13 +1583,6 @@ impl Supervisor {
         };
         self.ensure_helper()?;
         let h = self.helper.as_mut().expect("a helper");
-        if let Some(i) = h.open.iter().position(|&o| o == (d.doc, d.gen_)) {
-            let o = h.open.remove(i);
-            h.open.push(o);
-            if let Some(info) = self.docs.get(&(d.doc, d.gen_)) {
-                return Ok(info.clone());
-            }
-        }
         // Another generation of this id is replaced by the helper itself.
         h.open.retain(|o| o.0 != d.doc);
         self.docs.retain(|k, _| k.0 != d.doc);
