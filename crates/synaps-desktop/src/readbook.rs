@@ -152,6 +152,17 @@ impl ReadBook {
         self.seen.get(id).copied()
     }
 
+    /// Tests: the unread set and every baseline, sorted (family 2's
+    /// "unchanged after every agent step").
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> (Vec<String>, Vec<(String, (usize, bool))>) {
+        let mut unread: Vec<String> = self.unread.iter().cloned().collect();
+        let mut seen: Vec<(String, (usize, bool))> = self.seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        unread.sort();
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        (unread, seen)
+    }
+
     /// Tests: no UNREAD mark.
     #[cfg(test)]
     pub(crate) fn no_unread(&self) -> bool {

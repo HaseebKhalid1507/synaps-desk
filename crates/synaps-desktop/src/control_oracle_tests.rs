@@ -12,6 +12,10 @@
 //!   exactly when the plan has ATTACH, and a detach on one of the
 //!   daemon's open attachments exactly when it has DETACH; none
 //!   otherwise.
+//! - the user's destination `D` (the focused pane, its tab, the element
+//!   with the keys, its list's scroll anchor), the unread set and seen
+//!   baselines, and the fold: identical after the step and after its
+//!   landing (§6, "after every agent step and agent-origin landing").
 //! Each refused step changes nothing: no attach, no detach, the same `rev`.
 
 use std::io::BufRead as _;
@@ -60,6 +64,34 @@ struct Step<'a> {
     conns: Vec<Conn>,
 }
 
+/// What the user's turn holds: their destination, the read book, the fold.
+#[derive(Debug, PartialEq)]
+struct D {
+    focused: PaneId,
+    tab: Option<u64>,
+    keys: Option<gpui_kit::FocusHandle>,
+    top: (usize, f32),
+    book: (Vec<String>, Vec<(String, (usize, bool))>),
+    folded: bool,
+}
+
+fn d(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> D {
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let top = v.panes.cur.list.logical_scroll_top();
+            D {
+                focused: v.panes.focused,
+                tab: v.model.tabs.current().map(|t| t.id),
+                keys: window.focused(cx),
+                top: (top.item_ix, f32::from(top.offset_in_item)),
+                book: v.model.read.snapshot(),
+                folded: crate::layout::effective(&v.layout_in(v.fx.scale())).folded,
+            }
+        })
+    })
+    .expect("the window")
+}
+
 /// How many of the daemon's open attachments `conns` were left since
 /// last asked (a `Detach` frame each), within `wait`.
 fn detaches(conns: &mut [Conn], wait: Duration) -> usize {
@@ -81,8 +113,10 @@ impl Step<'_> {
     /// `verb` admitted: its plan's attach and only it at the daemon (a
     /// chat it attaches lands as `answer`), and nothing moved unplanned.
     fn admits(&mut self, verb: Verb, answer: Option<&str>) -> Receipt {
+        let before = d(self.cx, self.w, self.view);
         let r = agent(self.cx, self.w, self.view, &verb).unwrap_or_else(|e| panic!("{verb:?} refused: {e:?}"));
         self.seen.0.push((r.cmd, true));
+        assert_eq!(d(self.cx, self.w, self.view), before, "{verb:?}: the user's D, read book and fold, after the step");
         if r.effects.has(Effects::ATTACH) {
             let mut c = self.attaches.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{verb:?}: its attach"));
             if let Some(chat) = answer {
@@ -91,6 +125,7 @@ impl Step<'_> {
                 test_waits::feed(self.cx, self.w, &view, self.events, "the landing", move |v| {
                     v.panes.iter().any(|p| v.model.lives[p.live].is_active(&chat))
                 });
+                assert_eq!(d(self.cx, self.w, self.view), before, "{verb:?}: the user's D, read book and fold, after its landing");
             }
             self.conns.push(c);
         }
