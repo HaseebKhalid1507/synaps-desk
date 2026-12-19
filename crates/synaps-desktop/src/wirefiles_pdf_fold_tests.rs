@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
+use synaps_client::transcript::capture::Refused;
 use synaps_client::transcript::docs::{self, DocKey};
 
 use super::*;
@@ -488,4 +489,102 @@ fn a_lineage_replaced_takes_its_waiting_reads_and_checks_off_the_queue() {
     w.released();
     assert!(!w.store.contains(id));
     settled(&w);
+}
+
+// ── one cap, both admissions, a check's actual lifetime (Shady R209-01) ─
+
+/// `n` PDFs of `session`, folded as one message, none checked.
+fn many(w: &mut Wire, session: &str, n: usize, seed: u32) -> (Lineage, Vec<DocKey>) {
+    let data: Vec<String> = (0..n as u32).map(|i| pdf(12, seed + i)).collect();
+    let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+    let l = lineage(session, 0);
+    let m = msg(&refs);
+    let ks = keys(&m, 0);
+    w.fold(&l, CWD, &mut [m], None);
+    (l, ks)
+}
+
+fn count(w: &Wire, l: &Lineage, ks: &[DocKey], want: fn(Option<PdfState>) -> bool) -> usize {
+    ks.iter().filter(|k| want(state(w, l, k))).count()
+}
+
+fn is_pending(s: Option<PdfState>) -> bool {
+    matches!(s, Some(PdfState::Pending(_)))
+}
+
+/// PDFs first, text after: a text document's read counts the PDFs' checks
+/// waiting. Past [`DOC_JOBS_MAX`] it's refused, says so, and holds
+/// nothing (its reservation given back); every waiting job is one counted.
+#[test]
+fn pdf_checks_waiting_count_against_a_text_documents_read() {
+    let mut w = Wire::default();
+    let (_, ks) = many(&mut w, "s1", DOC_JOBS_MAX, 0);
+    let t = texts(&["one\n"]);
+    let kt = keys(&t, 0)[0];
+    let lt = lineage("s2", 0);
+    w.fold(&lt, CWD, &mut [t], None);
+    let d = w.doc(&lt, &kt).expect("its record");
+    assert_eq!(d.text, Held::Refused(Refused::NoRoom, 4), "past the cap: refused, and said so");
+    assert_eq!((w.doc_jobs.queued(), w.store.waiting()), (0, 0), "nothing held for it");
+    assert_eq!(w.work.queued(), DOC_JOBS_MAX, "every job waiting is one counted");
+    assert_eq!(w.run_doc_jobs(), DOC_JOBS_MAX);
+    let _ = ks;
+    // Their checks done, a read is admitted again.
+    let t = texts(&["two\n"]);
+    let kt = keys(&t, 0)[0];
+    let lt = lineage("s3", 0);
+    w.fold(&lt, CWD, &mut [t], None);
+    assert_eq!(w.doc_jobs.queued(), 1);
+    w.run_doc_jobs();
+    assert!(w.doc(&lt, &kt).unwrap().text.id().is_some());
+}
+
+/// A running check whose document went (its lineage replaced) is no
+/// longer its document's, but its worker still runs: it holds its slot
+/// till it ends, then gives it back; its source goes once its lend does.
+#[test]
+fn a_running_check_counts_until_its_worker_ends_whatever_became_of_its_row() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1)])];
+    let k = keys(&h[0], 0)[0];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let id = pending(&w, &l, &k);
+    let lend = w.pdf_lend(id).expect("lent: running");
+    w.fold(&lineage("s1", 1), CWD, &mut [], None);
+    assert!(state(&w, &l, &k).is_none(), "its row gone");
+    // One slot is the stale check's.
+    let (b, kb) = many(&mut w, "s2", DOC_JOBS_MAX, 100);
+    assert_eq!(count(&w, &b, &kb, is_pending), DOC_JOBS_MAX - 1);
+    assert_eq!(state(&w, &b, &kb[DOC_JOBS_MAX - 1]), Some(PdfState::Refused(PdfRefused::TooMany)));
+    let t = texts(&["one\n"]);
+    let kt = keys(&t, 0)[0];
+    w.fold(&lineage("s3", 0), CWD, &mut [t], None);
+    assert_eq!(w.doc(&lineage("s3", 0), &kt).unwrap().text, Held::Refused(Refused::NoRoom, 4), "nor a read");
+    // Its worker ends: nothing lands, its slot and its source go.
+    w.pdf_checked(id, check_pdf(lend));
+    assert!(state(&w, &l, &k).is_none());
+    w.released();
+    assert!(!w.store.contains(id), "its source let go of once its lend went");
+    let (c, kc) = many(&mut w, "s4", 1, 9000);
+    assert_eq!(count(&w, &c, &kc, is_pending), 1, "its slot back");
+    settled(&w);
+}
+
+/// A text read replaced while it waits, at the cap: the old one's slot is
+/// the new one's, never refused for it.
+#[test]
+fn a_waiting_read_replaced_at_the_cap_keeps_its_slot() {
+    let mut w = Wire::default();
+    many(&mut w, "s1", DOC_JOBS_MAX - 1, 0);
+    let t = vec![texts(&["one\n"])];
+    let kt = keys(&t[0], 0)[0];
+    let lt = lineage("s2", 0);
+    w.fold(&lt, CWD, &mut t.clone(), None);
+    assert_eq!(w.doc_jobs.queued(), 1, "the last slot");
+    w.replace(&lt, CWD, &mut t.clone(), None);
+    assert_eq!(w.doc_jobs.queued(), 1, "replaced in its slot");
+    assert!(!matches!(w.doc(&lt, &kt).unwrap().text, Held::Refused(..)));
+    w.run_doc_jobs();
+    assert!(w.doc(&lt, &kt).unwrap().text.id().is_some());
 }
