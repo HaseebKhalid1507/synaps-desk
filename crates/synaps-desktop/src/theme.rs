@@ -1253,8 +1253,9 @@ pub fn resolve(t: &Raw, accent: Option<u32>) -> (Roles, Vec<Check>) {
     r.warn_mark = f.mark("warn_mark", t.warning_color, &[canvas, tool, tool_out, user, card, card_hi]);
     r.run_mark = f.mark("run_mark", t.status_streaming, &[canvas, tool, tool_out, user]);
     r.focus = f.mark("focus", focus, &[canvas, chrome]);
-    // app-control D2b-2's red: not resolved yet.
-    r.agent_mark = r.focus;
+    // app-control's change mark (D-C): the agent's colour, never the
+    // user's accent, on both grounds it is drawn on.
+    r.agent_mark = f.mark("agent_mark", t.claude_label, &[canvas, chrome]);
     r.tb2 = f.mark("tb2", t.table_border_color, &[canvas]);
     // A filled button's label is `bg`: the fill is lifted until it reads.
     let btn = f.mark("btn_fill", you, &[user, card, card_d]);

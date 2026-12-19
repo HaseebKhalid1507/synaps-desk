@@ -13,6 +13,11 @@
 //! agent can make a chat look unread, never read. The poll and the prune
 //! are never held. `AppView::agent` and `AppView::agent_events` (D2b) set
 //! it.
+//!
+//! An agent's arrival is kept apart (D2b-2, `agent_shown`): a chat an
+//! agent's attach brought on screen is no baseline of the user's until a
+//! human selects its pane. `saw` skips it, and the poll judges it as if it
+//! were off screen. The poll forgets it once it is off screen.
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,7 +38,6 @@ pub(crate) struct ReadBook {
     /// Sessions an agent brought on screen (§4.4 step 3, `agent_shown`):
     /// until a human selects their pane, `saw` skips them and the poll
     /// judges them as if they were off screen.
-    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
     agent_shown: HashSet<String>,
 }
 
@@ -56,10 +60,10 @@ impl ReadBook {
     }
 
     /// `saw_active`'s: the session on screen, `now` as its transcript has
-    /// it, is the baseline UNREAD compares the next poll with. Held:
-    /// nothing.
+    /// it, is the baseline UNREAD compares the next poll with. Held, or
+    /// on screen by an agent's account only: nothing.
     pub(crate) fn saw(&mut self, id: &str, now: (usize, bool)) {
-        if self.held {
+        if self.held || self.agent_shown.contains(id) {
             return;
         }
         match self.seen.get_mut(id) {
@@ -79,14 +83,15 @@ impl ReadBook {
         self.unread.remove(journal);
     }
 
-    /// The poll (never held). UNREAD: off screen (`on_screen` says not), a
-    /// turn ended or messages came that the user has not seen (their own
-    /// turns too, if they left them running). Not news: a session a TUI is
-    /// attached to (it is on a screen there). Each listed session's
-    /// baseline becomes the list's; one no longer listed loses its own.
+    /// The poll (never held). UNREAD: off screen (`on_screen` says not, or
+    /// only an agent brought it on), a turn ended or messages came that the
+    /// user has not seen (their own turns too, if they left them running).
+    /// Not news: a session a TUI is attached to (it is on a screen there).
+    /// Each listed session's baseline becomes the list's; one no longer
+    /// listed loses its own. An agent-shown session off screen is forgotten.
     pub(crate) fn polled(&mut self, sessions: &[SessionMeta], on_screen: impl Fn(&str) -> bool) {
         for new in sessions {
-            if on_screen(&new.id) {
+            if on_screen(&new.id) && !self.agent_shown.contains(&new.id) {
                 continue;
             }
             let elsewhere = new.roster.iter().any(|c| c.kind == "tui");
@@ -107,6 +112,7 @@ impl ReadBook {
             }
         }
         self.seen.retain(|id, _| sessions.iter().any(|n| n.id == *id));
+        self.agent_shown.retain(|id| on_screen(id));
     }
 
     /// The prune (never held): UNREAD marks of sessions in no list, as
@@ -118,14 +124,12 @@ impl ReadBook {
         self.unread.retain(|k| listed(k));
     }
 
-    /// An agent brought session `id` on screen.
-    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
+    /// An agent's attach brought session `id` on screen (its landing).
     pub(crate) fn agent_show(&mut self, id: &str) {
         self.agent_shown.insert(id.to_string());
     }
 
     /// A human selected the pane showing session `id`: it is theirs again.
-    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
     pub(crate) fn human_selected(&mut self, id: &str) {
         self.agent_shown.remove(id);
     }

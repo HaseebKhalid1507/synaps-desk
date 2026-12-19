@@ -2708,7 +2708,6 @@ pub struct AppView {
     /// app-control's agent-origin state ([`crate::control::Lane`]).
     pub(crate) lane: crate::control::Lane,
     /// app-control's change marks ([`crate::mark`]).
-    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
     pub(crate) marks: crate::mark::Marks,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
@@ -3691,7 +3690,10 @@ impl AppView {
         if let Some((seq, _)) = agent {
             self.agent_events(seq, true, false);
         }
-        self.apply_event_now(ev);
+        // An agent's attach fills only the tab it was for (§5.5).
+        if self.lands(&ev) {
+            self.apply_event_now(ev);
+        }
         if let Some((seq, gone)) = agent {
             self.agent_events(seq, false, gone);
         }
@@ -11089,6 +11091,8 @@ impl Render for AppView {
         self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.app_tick());
         // This frame's cut: what changes armed since the last ([`crate::cut`]).
         self.cuts.frame();
+        // And its change marks ([`crate::mark`]): none, nothing done.
+        let marks = self.marks_frame(window.scale_factor(), cx);
         self.fx.set_scale(window.scale_factor());
         // The rail lays its notes out as the window's text system does.
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {
@@ -12035,6 +12039,9 @@ impl Render for AppView {
             )
             // Drag and drop's targets and preview (split panes step 4).
             .children(drop_layer.into_iter().map(crate::views::over_panes))
+            // The change marks, over the panes and the sides, under the
+            // menus, the popups and the palette.
+            .children(marks)
             .children(retired)
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
                 d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))

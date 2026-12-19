@@ -153,7 +153,9 @@ fn the_agents_session_open_is_a_new_tab_or_the_one_open_already(cx: &mut TestApp
     assert_eq!(r.tab, Some(c_tab), "the tab it opened");
     let (all, cur) = tabs(cx, &view, P1);
     assert_eq!((all.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), cur), (vec![Some(B.into()), Some(C.into())], Some(c_tab)));
-    attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach at the daemon, in the turn");
+    // Kept: a daemon end dropped closes its connection, and the client
+    // attaches again (a reconnect, not this call's).
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach at the daemon, in the turn");
     assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
     // Open already: its tab, nothing changes.
     let a_tab = tab_of(cx, &view, P0, A);
@@ -308,6 +310,37 @@ fn an_agent_shown_chat_is_off_screen_to_the_read_book_until_its_pane_is_selected
         assert!(!v.lane.seqs.contains(&b_seq), "no longer agent-origin");
         assert!(!v.lane.sent.iter().any(|r| r.1 == P1), "its record went");
     });
+    // A human before the landing: the user back in P0, the agent shows C
+    // in P1, the user selects P1 before C lands. Its record holds, so it
+    // lands; but its seq is the user's now, and C is not agent-shown.
+    user(cx, w, &view, |v, _, cx| v.focus_pane(P0, crate::pane::KeysTo::Follow, cx));
+    let c_tab = tab_of(cx, &view, P1, C);
+    agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: c_tab }).expect("admitted");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    user(cx, w, &view, |v, _, cx| v.focus_pane(P1, crate::pane::KeysTo::Follow, cx));
+    assert!(view.read_with(cx, |v, _| !v.lane.seqs.contains(&c_seq)), "selected: no longer agent-origin");
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.lane.landing_of(c_seq), Some(Landing::Landed), "its record held");
+        assert!(!v.model.read.is_agent_shown(C), "the user's: not agent-shown");
+    });
+}
+
+/// D2a's receipt keeps the latest [`LANDED_MAX`] landings, and a retry
+/// sees the current one (§5.5).
+#[test]
+fn the_landings_kept_are_the_latest() {
+    let mut lane = Lane::default();
+    for seq in 0..LANDED_MAX as u64 + 3 {
+        lane.land(seq, Landing::Landed);
+    }
+    assert_eq!(lane.landed.len(), LANDED_MAX, "at most LANDED_MAX");
+    assert_eq!(lane.landing_of(2), None, "the oldest went");
+    assert_eq!(lane.landing_of(3), Some(Landing::Landed), "the latest kept");
+    lane.land(3, Landing::Superseded);
+    assert_eq!(lane.landing_of(3), Some(Landing::Superseded), "a retry sees the current one");
 }
 
 /// The change mark (D-C): each region an agent change touches is marked
