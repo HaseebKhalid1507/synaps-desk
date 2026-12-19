@@ -145,6 +145,9 @@ pub(crate) enum PdfError {
     /// The window's work budget has no room for an Open's stream buffer
     /// (§5): refused before anything is written.
     NoWork,
+    /// Its view no longer wants it (closed, hidden or superseded,
+    /// `p3b-source.md` §6): answered unrun.
+    Closed,
 }
 
 impl From<Violation> for Failure {
@@ -1332,6 +1335,8 @@ pub(crate) struct Supervisor {
     /// Where an Open's stream buffer is reserved (§5): its window's work
     /// budget, or one of its own.
     work: Reserve,
+    /// Source control posted by its window (§6).
+    mail: Arc<Mutex<Mail>>,
 }
 
 impl Supervisor {
@@ -1352,6 +1357,7 @@ impl Supervisor {
             recycles: 0,
             last_ended: None,
             work: Reserve::own(FILE_WORK_BYTES),
+            mail: Arc::default(),
         }
     }
 
@@ -1366,7 +1372,6 @@ impl Supervisor {
     }
 
     /// Its window's work budget, for its Opens' stream buffers.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_work(&mut self, work: Reserve) {
         self.work = work;
     }
@@ -1434,6 +1439,69 @@ impl Supervisor {
 
     /// Idle retirement, CPU recycling and `Job::Retire`: Quit under one
     /// deadline. An overrun is a helper failure.
+    /// Takes the mailbox's whole map, detached, and applies it (§6):
+    /// close, retry, or for a source gone its Close and its failure
+    /// records dropped. `control`: a [`Job::Control`] dequeued, the only
+    /// take that clears the poke.
+    pub(crate) fn take_mail(&mut self, control: bool) {
+        let batch = {
+            let mut m = self.mail.lock().expect("the mailbox");
+            m.poked &= !control;
+            let batch = std::mem::take(&mut m.map);
+            #[cfg(test)]
+            {
+                m.in_channel -= usize::from(control);
+                m.batch_peak = m.batch_peak.max(batch.len());
+            }
+            batch
+        };
+        for ((doc, gen_), r) in batch {
+            if r.close || r.gone {
+                self.close(doc, gen_);
+            }
+            if r.gone {
+                self.failed.retain(|k, _| (k.doc, k.gen_) != (doc, gen_));
+            } else if r.retry {
+                self.retry(doc, gen_);
+            }
+        }
+    }
+
+    /// Runs one dequeued job; `stale`: the failure it fails with, unrun.
+    fn run(&mut self, job: Job, stale: Option<PdfError>) {
+        match job {
+            Job::Open(d, reply) => {
+                let r = match stale {
+                    Some(e) => Err(e),
+                    None => self.open(&d),
+                };
+                let _ = reply.send(r);
+            }
+            Job::Render { doc, page, scale, box_w, box_h, reply } => {
+                let r = match stale {
+                    Some(e) => Err(e),
+                    None => self.render(&doc, page, scale, box_w, box_h),
+                };
+                let _ = reply.send(r);
+            }
+            // Its view moved on or closed: dropped unrun, its reply sender
+            // with it, which its answer reads as `Closed` (§5 "Terminal
+            // answers").
+            Job::For { want, seq, .. } if !crate::pdf_jobs::wanted(&want, seq) => {}
+            Job::For { job, .. } => self.run(*job, stale),
+            Job::Retire => self.retire(),
+            Job::Status(reply) => {
+                let _ = reply.send(self.status());
+            }
+            Job::Control => {}
+            #[cfg(test)]
+            Job::Hold { held, go } => {
+                let _ = held.send(());
+                let _ = go.recv();
+            }
+        }
+    }
+
     pub(crate) fn retire(&mut self) {
         if let Some(h) = self.helper.take() {
             self.docs.clear();
@@ -1688,11 +1756,129 @@ pub(crate) enum Job {
         box_h: u16,
         reply: mpsc::Sender<Result<Raster, PdfError>>,
     },
-    Close(u32, u32),
-    Retry(u32, u32),
-    /// Quit the helper now, as idle retirement does.
+    /// Quit the helper now, as idle retirement does. (Close and Retry are
+    /// the mailbox's, §6: [`Reach`].)
     Retire,
     Status(mpsc::Sender<Status>),
+    /// A view's job (§6): run only while its view still wants `seq`, else
+    /// answered [`PdfError::Closed`], unrun.
+    For {
+        want: Arc<AtomicU64>,
+        seq: u64,
+        /// Its slot in its window's table, given back with it (§5).
+        _slot: crate::pdf_jobs::Slot,
+        job: Box<Job>,
+    },
+    /// The mailbox has entries (§6): at most one is ever in the channel.
+    Control,
+    /// Tests: the supervisor says it's held here, then waits until told
+    /// (or the sender drops).
+    #[cfg(test)]
+    Hold {
+        held: mpsc::Sender<()>,
+        go: mpsc::Receiver<()>,
+    },
+}
+
+/// What's posted for a source token (§6): `gone` absorbs the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Retire {
+    pub close: bool,
+    pub retry: bool,
+    pub gone: bool,
+}
+
+impl Retire {
+    pub(crate) fn merge(&mut self, r: Retire) {
+        self.gone |= r.gone;
+        self.close = !self.gone && (self.close || r.close);
+        self.retry = !self.gone && (self.retry || r.retry);
+    }
+}
+
+/// Source control's mailbox (§6), shared by a window and its supervisor:
+/// one entry a token, merged; `poked` while a [`Job::Control`] is in the
+/// channel.
+#[derive(Debug, Default)]
+pub(crate) struct Mail {
+    pub(crate) map: HashMap<(u32, u32), Retire>,
+    poked: bool,
+    /// Tests: `Control`s in the channel, and the largest batch taken.
+    #[cfg(test)]
+    in_channel: usize,
+    #[cfg(test)]
+    batch_peak: usize,
+}
+
+/// A window's end of the mailbox: it posts and pokes. Its [`Service`]
+/// holds the one `Arc`; each [`Reach`] a `Weak`, so the sender goes with
+/// the window.
+struct Post {
+    tx: mpsc::Sender<(u64, Job)>,
+    wake: Arc<Wake>,
+    mail: Arc<Mutex<Mail>>,
+}
+
+impl Post {
+    /// Merges `r` into `key`'s entry, and pokes the supervisor if no poke
+    /// is pending. Never waits for queue space or helper I/O, never drops
+    /// an entry.
+    fn post(&self, key: (u32, u32), r: Retire) {
+        let mut m = self.mail.lock().expect("the mailbox");
+        m.map.entry(key).or_default().merge(r);
+        if !m.poked {
+            m.poked = true;
+            #[cfg(test)]
+            {
+                m.in_channel += 1;
+            }
+            let _ = self.tx.send((self.wake.epoch(), Job::Control));
+        }
+    }
+}
+
+/// A source token a job reached (§6): what may post its control. Made
+/// with its first sent job ([`Service::reach`]); Close and Retry are its;
+/// Gone consumes it, so nothing is posted for a token after its Gone (no
+/// resurrection). Not `Clone`.
+pub(crate) struct Reach {
+    key: (u32, u32),
+    post: std::sync::Weak<Post>,
+    /// A job reached the Service since the last Close.
+    sent: bool,
+}
+
+impl Reach {
+    /// A job of it sent.
+    pub(crate) fn sent(&mut self) {
+        self.sent = true;
+    }
+
+    fn post(&self, r: Retire) {
+        if let Some(p) = self.post.upgrade() {
+            p.post(self.key, r);
+        }
+    }
+
+    /// Its last view closed: Close, if a job reached the Service since the
+    /// last one.
+    pub(crate) fn close(&mut self) {
+        if std::mem::take(&mut self.sent) {
+            self.post(Retire { close: true, ..Retire::default() });
+        }
+    }
+
+    /// The user's explicit retry, on a live source.
+    pub(crate) fn retry(&self) {
+        self.post(Retire { retry: true, ..Retire::default() });
+    }
+
+    /// Its source died: its last control. (The ledger's sweep posts it in
+    /// P3b-1c; here, the tests.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn gone(self) {
+        self.post(Retire { gone: true, ..Retire::default() });
+    }
 }
 
 /// What a window's supervisor can say about itself (diagnostics, and
@@ -1706,6 +1892,11 @@ pub(crate) struct Status {
     pub helper: Option<(u32, ProcStatus, u64)>,
     /// The last helper ended, and its exit if the reaper has seen it.
     pub last_ended: Option<(u64, Option<String>)>,
+    /// Its `DocInfo`s (the helper-open set) and failure records.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub docs: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub failed: usize,
 }
 
 impl Supervisor {
@@ -1716,6 +1907,8 @@ impl Supervisor {
             slot: self.slot.phase(),
             helper: self.helper.as_ref().map(|h| (h.pid, proc_status(h.pid).unwrap_or_default(), h.as_limit)),
             last_ended: self.last_ended.map(|id| (id, self.reaper.exit_of(id))),
+            docs: self.docs.len(),
+            failed: self.failed.len(),
         }
     }
 }
@@ -1724,17 +1917,34 @@ impl Supervisor {
 /// the window (the helper's `PDEATHSIG` follows the thread that spawned
 /// it). The UI never waits on it: replies come back on channels.
 pub(crate) struct Service {
-    tx: Option<mpsc::Sender<(u64, Job)>>,
+    post: Option<Arc<Post>>,
     wake: Arc<Wake>,
 }
 
 impl Service {
     pub(crate) fn start(cfg: Config, idle: Duration, reaper: Arc<Reaper>, helpers: Arc<Budget>, rasters: Arc<Budget>) -> io::Result<Self> {
+        Self::start_with(cfg, idle, reaper, helpers, rasters, Reserve::own(FILE_WORK_BYTES))
+    }
+
+    /// Its window's: an Open's stream buffer reserved from `work`, that
+    /// window's work budget (§5).
+    pub(crate) fn start_with(
+        cfg: Config,
+        idle: Duration,
+        reaper: Arc<Reaper>,
+        helpers: Arc<Budget>,
+        rasters: Arc<Budget>,
+        work: Reserve,
+    ) -> io::Result<Self> {
         let wake = Wake::new()?;
         let (tx, rx) = mpsc::channel::<(u64, Job)>();
+        let mail = Arc::new(Mutex::new(Mail::default()));
         let w = wake.clone();
+        let m = mail.clone();
         std::thread::Builder::new().name("pdf-supervisor".into()).spawn(move || {
             let mut sup = Supervisor::new(cfg, w, reaper, helpers, rasters);
+            sup.set_work(work);
+            sup.mail = m;
             loop {
                 match rx.recv_timeout(idle) {
                     Ok(_) if sup.wake.closing() => {
@@ -1744,37 +1954,23 @@ impl Service {
                     Ok((epoch, job)) => {
                         // A cancel aimed at no operation is dropped.
                         sup.wake.clear();
+                        // Source control first (§6): a Close posted before
+                        // this job was sent is applied before it runs, and
+                        // one that fails sets the boundary it's checked by.
+                        sup.take_mail(matches!(job, Job::Control));
                         // Work sent before a failure fails with it, unrun:
                         // no wait for the reaper, no replacement helper.
                         // The boundary is set where a helper fails
                         // (`note_failure`), never from a reply: a
                         // remembered failure is an answer, not a new one.
                         let stale = sup.wake.stale(epoch);
-                        match job {
-                            Job::Open(d, reply) => {
-                                let r = match stale {
-                                    Some(e) => Err(e),
-                                    None => sup.open(&d),
-                                };
-                                let _ = reply.send(r);
-                            }
-                            Job::Render { doc, page, scale, box_w, box_h, reply } => {
-                                let r = match stale {
-                                    Some(e) => Err(e),
-                                    None => sup.render(&doc, page, scale, box_w, box_h),
-                                };
-                                let _ = reply.send(r);
-                            }
-                            Job::Close(doc, gen_) => sup.close(doc, gen_),
-                            Job::Retry(doc, gen_) => sup.retry(doc, gen_),
-                            Job::Retire => sup.retire(),
-                            Job::Status(reply) => {
-                                let _ = reply.send(sup.status());
-                            }
-                        }
+                        sup.run(job, stale);
                     }
                     // Idle: retire the helper, even with a PDF on screen.
-                    Err(mpsc::RecvTimeoutError::Timeout) => sup.retire(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        sup.take_mail(false);
+                        sup.retire();
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         sup.shutdown();
                         return;
@@ -1782,13 +1978,40 @@ impl Service {
                 }
             }
         })?;
-        Ok(Service { tx: Some(tx), wake })
+        Ok(Service { post: Some(Arc::new(Post { tx, wake: wake.clone(), mail })), wake })
     }
 
     pub(crate) fn send(&self, job: Job) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send((self.wake.epoch(), job));
+        if let Some(p) = &self.post {
+            let _ = p.tx.send((self.wake.epoch(), job));
         }
+    }
+
+    /// Token `key`'s [`Reach`], made with its first sent job (§6).
+    pub(crate) fn reach(&self, key: (u32, u32)) -> Reach {
+        Reach { key, post: self.post.as_ref().map_or_else(std::sync::Weak::new, Arc::downgrade), sent: false }
+    }
+
+    /// Tests: the mailbox's entries now, `Control`s in the channel, and
+    /// the largest batch the supervisor took.
+    #[cfg(test)]
+    pub(crate) fn mail_len(&self) -> usize {
+        self.mail(|m| m.map.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pokes(&self) -> usize {
+        self.mail(|m| m.in_channel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn batch_peak(&self) -> usize {
+        self.mail(|m| m.batch_peak)
+    }
+
+    #[cfg(test)]
+    fn mail(&self, f: impl FnOnce(&Mail) -> usize) -> usize {
+        self.post.as_ref().map_or(0, |p| f(&p.mail.lock().expect("the mailbox")))
     }
 
     /// Ends the operation in flight, through the Failed path. Its caller
@@ -1804,7 +2027,7 @@ impl Drop for Service {
     /// Window close: the thread ends its operation and its helper, and
     /// exits; nothing here waits for it.
     fn drop(&mut self) {
-        self.tx = None;
+        self.post = None;
         self.wake.close();
     }
 }
