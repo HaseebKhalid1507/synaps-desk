@@ -158,58 +158,12 @@ impl From<Violation> for Failure {
 
 // ---- budgets: charges that follow the process --------------------------------------------
 
-#[derive(Debug)]
-pub(crate) struct Budget {
-    cap: u64,
-    used: Mutex<u64>,
-}
+pub(crate) use crate::budget::{Budget, Charge};
 
-/// Bytes held from a [`Budget`] until dropped.
-#[derive(Debug)]
-pub(crate) struct Charge {
-    budget: Arc<Budget>,
-    bytes: u64,
-}
-
-impl Budget {
-    pub(crate) fn new(cap: u64) -> Arc<Self> {
-        Arc::new(Budget { cap, used: Mutex::new(0) })
-    }
-
-    pub(crate) fn take(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        let next = used.checked_add(bytes).filter(|&n| n <= self.cap)?;
-        *used = next;
-        Some(Charge { budget: self.clone(), bytes })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> u64 {
-        *self.used.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl Charge {
-    pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    fn shrink(&mut self, to: u64) {
-        if to < self.bytes {
-            *self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.bytes - to;
-            self.bytes = to;
-        }
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        *self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.bytes;
-    }
-}
-
-/// App-wide: four helpers' worth, and 256 MiB of rasters in flight (a
-/// stand-in for `VIEWER_BYTES` until the viewer, P3b).
+/// App-wide: four helpers' worth, and 256 MiB of rasters in flight for
+/// renders that bring no charge of their own (the survival run's). A
+/// window's are paid from its viewers' budget ([`crate::images::VIEWER_BYTES`],
+/// R228-01): its service's own is none ([`crate::pdf_window::own_service`]).
 pub(crate) fn budgets() -> (Arc<Budget>, Arc<Budget>) {
     static B: OnceLock<(Arc<Budget>, Arc<Budget>)> = OnceLock::new();
     B.get_or_init(|| (Budget::new(4 * Config::linux().charge_bytes()), Budget::new(256 * MIB))).clone()
@@ -1325,6 +1279,8 @@ pub(crate) struct Supervisor {
     failures: VecDeque<Instant>,
     disabled: Option<String>,
     spawns: u64,
+    /// Renders sent to a helper (tests: what ran, not answered unrun).
+    rendered: u64,
     recycles: u64,
     /// The last helper ended, for attribution.
     last_ended: Option<u64>,
@@ -1350,6 +1306,7 @@ impl Supervisor {
             failures: VecDeque::new(),
             disabled: None,
             spawns: 0,
+            rendered: 0,
             recycles: 0,
             last_ended: None,
             work: Reserve::own(FILE_WORK_BYTES),
@@ -1403,8 +1360,25 @@ impl Supervisor {
         r
     }
 
-    /// One page into a raster at most `box_w × box_h`.
+    /// One page into a raster at most `box_w × box_h`, its bytes reserved
+    /// from the service's raster budget (tests: a window's bring their own).
+    #[cfg(test)]
     pub(crate) fn render(&mut self, d: &DocBytes, page: u32, scale: f32, box_w: u16, box_h: u16) -> Result<Raster, PdfError> {
+        self.render_charged(d, page, scale, box_w, box_h, None)
+    }
+
+    /// [`Self::render`], its bytes paid by `charge` if given (a window's
+    /// viewers' budget, reserved as its view sent it: R228-01), else
+    /// reserved from the service's.
+    fn render_charged(
+        &mut self,
+        d: &DocBytes,
+        page: u32,
+        scale: f32,
+        box_w: u16,
+        box_h: u16,
+        charge: Option<Charge>,
+    ) -> Result<Raster, PdfError> {
         let open_key = FailKey { doc: d.doc, gen_: d.gen_, page: None };
         let key = FailKey { doc: d.doc, gen_: d.gen_, page: Some((page, bucket(box_w, box_h))) };
         if let Some(e) = self.failed.get(&open_key).or_else(|| self.failed.get(&key)) {
@@ -1416,7 +1390,8 @@ impl Supervisor {
                 Err(e)
             }
             Ok(_) => {
-                let r = self.render_open(d, page, scale, box_w, box_h);
+                self.rendered += 1;
+                let r = self.render_open(d, page, scale, box_w, box_h, charge);
                 if let Err(e) = &r {
                     self.remember(key, e);
                 }
@@ -1490,10 +1465,10 @@ impl Supervisor {
                 };
                 let _ = reply.send(r);
             }
-            Job::Render { doc, page, scale, box_w, box_h, reply } => {
+            Job::Render { doc, page, scale, box_w, box_h, reply, charge } => {
                 let r = match stale {
                     Some(e) => Err(e),
-                    None => self.render(&doc, page, scale, box_w, box_h),
+                    None => self.render_charged(&doc, page, scale, box_w, box_h, charge),
                 };
                 let _ = reply.send(r);
             }
@@ -1731,7 +1706,15 @@ impl Supervisor {
         }
     }
 
-    fn render_open(&mut self, d: &DocBytes, page: u32, scale: f32, box_w: u16, box_h: u16) -> Result<Raster, PdfError> {
+    fn render_open(
+        &mut self,
+        d: &DocBytes,
+        page: u32,
+        scale: f32,
+        box_w: u16,
+        box_h: u16,
+        charge: Option<Charge>,
+    ) -> Result<Raster, PdfError> {
         let pages = self.docs.get(&(d.doc, d.gen_)).map_or(0, |i| i.sizes.len());
         if page as usize >= pages {
             return Err(PdfError::Doc(Code::NoSuchPage));
@@ -1741,7 +1724,12 @@ impl Supervisor {
             return Err(PdfError::Doc(Code::BadRequest));
         }
         // Reserved before the request is sent; the payload is read into it.
-        let mut charge = self.rasters.take(4 * box_w as u64 * box_h as u64).ok_or(PdfError::NoBudget)?;
+        let need = 4 * box_w as u64 * box_h as u64;
+        let mut charge = match charge {
+            Some(c) if c.bytes() >= need => c,
+            Some(_) => return Err(PdfError::NoBudget),
+            None => self.rasters.take(need).ok_or(PdfError::NoBudget)?,
+        };
         let h = self.helper.as_mut().expect("a helper");
         let rq = RenderReq { req: h.next_req(), ..rq };
         let deadline = Instant::now() + self.cfg.page_time;
@@ -1768,6 +1756,9 @@ pub(crate) enum Job {
         box_w: u16,
         box_h: u16,
         reply: mpsc::Sender<Result<Raster, PdfError>>,
+        /// Its bytes, reserved by its sender (a window's viewers' budget);
+        /// none: the service's.
+        charge: Option<Charge>,
     },
     /// Quit the helper now, as idle retirement does. (Close and Retry are
     /// the mailbox's, §6: [`Reach`].)
@@ -1946,6 +1937,9 @@ impl Reach {
 pub(crate) struct Status {
     pub spawns: u64,
     pub recycles: u64,
+    /// Renders run (sent to a helper), not answered unrun.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub rendered: u64,
     pub slot: SlotPhase,
     /// The live helper: its pid, `/proc` status and address-space limit.
     pub helper: Option<(u32, ProcStatus, u64)>,
@@ -1963,6 +1957,7 @@ impl Supervisor {
         Status {
             spawns: self.spawns,
             recycles: self.recycles,
+            rendered: self.rendered,
             slot: self.slot.phase(),
             helper: self.helper.as_ref().map(|h| (h.pid, proc_status(h.pid).unwrap_or_default(), h.as_limit)),
             last_ended: self.last_ended.map(|id| (id, self.reaper.exit_of(id))),

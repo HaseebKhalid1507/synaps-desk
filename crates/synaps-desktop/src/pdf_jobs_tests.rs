@@ -23,6 +23,11 @@ fn status(svc: &Service) -> Status {
     rx.recv_timeout(Duration::from_secs(10)).unwrap()
 }
 
+/// A render's charge, `w × h` RGBA, from a budget of its own.
+fn paid(w: u16, h: u16) -> Charge {
+    Budget::new(1 << 40).take(4 * u64::from(w) * u64::from(h)).expect("room")
+}
+
 fn bytes(id: u32) -> DocBytes {
     DocBytes { doc: id, gen_: 1, bytes: vec![1, 2, 3].into() }
 }
@@ -95,7 +100,7 @@ fn a_hidden_views_queued_render_is_superseded_and_showing_it_renders() {
     let v = jobs.view();
     ready(jobs.open(&svc, &v, &mut reach, bytes(1)).unwrap().wait()).unwrap();
     let go = hold(&svc);
-    let before = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10).unwrap();
+    let before = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10, paid(10, 10)).unwrap();
     // Not answered while the supervisor is held: still waiting, its slot kept.
     let Got::Waiting(before) = before.take() else { panic!("answered while held") };
     assert_eq!(jobs.outstanding(), 1);
@@ -103,10 +108,26 @@ fn a_hidden_views_queued_render_is_superseded_and_showing_it_renders() {
     assert_eq!(seq, 1);
     go.send(()).unwrap();
     discarded(before.wait());
-    let after = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10).unwrap();
+    let after = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10, paid(10, 10)).unwrap();
     assert!(ready(after.wait()).is_ok());
     status(&svc);
     assert_eq!(jobs.outstanding(), 0);
+}
+
+/// R228-01: a render pays for its box with the charge it brings; one
+/// short of it is refused (`NoBudget`) before it's sent, and remembered
+/// as nothing: paid in full, the same page renders.
+#[test]
+fn a_render_paid_short_of_its_box_is_refused() {
+    let svc = service("fake:ok");
+    let mut jobs = Jobs::default();
+    let mut reach = svc.reach((1, 1));
+    let v = jobs.view();
+    ready(jobs.open(&svc, &v, &mut reach, bytes(1)).unwrap().wait()).unwrap();
+    let short = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10, paid(10, 9)).unwrap();
+    assert_eq!(ready(short.wait()).err(), Some(PdfError::NoBudget));
+    let full = jobs.render(&svc, &v, &mut reach, bytes(1), 0, 1.0, 10, 10, paid(10, 10)).unwrap();
+    assert!(ready(full.wait()).is_ok());
 }
 
 /// §6: two views of one source, one closed: the other's demand stands.
@@ -141,7 +162,7 @@ fn a_closed_view_sends_nothing() {
     assert_eq!(jobs.open(&svc, &closed, &mut reach, d).err(), Some(Unsent::Closed), "Open");
     assert!(lend.upgrade().is_none(), "Open: its lend dropped at once");
     let (d, lend) = wire(1);
-    assert_eq!(jobs.render(&svc, &closed, &mut reach, d, 0, 1.0, 8, 8).err(), Some(Unsent::Closed), "Render");
+    assert_eq!(jobs.render(&svc, &closed, &mut reach, d, 0, 1.0, 8, 8, paid(8, 8)).err(), Some(Unsent::Closed), "Render");
     assert!(lend.upgrade().is_none(), "Render: its lend dropped at once");
     assert_eq!((jobs.outstanding(), closed.holders()), (0, 1), "no slot; its want held by it alone");
     reach.close();
@@ -150,6 +171,9 @@ fn a_closed_view_sends_nothing() {
     assert_eq!((s.spawns, s.docs, s.failed), (0, 0, 0), "the helper untouched");
     let a = jobs.open(&svc, &other, &mut reach, bytes(1)).expect("another view sends");
     assert_eq!(ready(a.wait()).map(|i| i.sizes.len()), Ok(1));
+    // The job's slot goes as the supervisor drops it, after its reply:
+    // past a round trip, it has.
+    status(&svc);
     assert_eq!(jobs.outstanding(), 0);
 }
 
@@ -167,7 +191,7 @@ fn closed_is_never_wanted_by_the_supervisor_or_an_answer() {
     let (open_tx, open_rx) = mpsc::channel();
     svc.send(at_closed(Job::Open(too_large(1), open_tx)));
     let (render_tx, render_rx) = mpsc::channel();
-    svc.send(at_closed(Job::Render { doc: bytes(2), page: 0, scale: 1.0, box_w: 8, box_h: 8, reply: render_tx }));
+    svc.send(at_closed(Job::Render { doc: bytes(2), page: 0, scale: 1.0, box_w: 8, box_h: 8, reply: render_tx, charge: None }));
     let s = status(&svc);
     assert_eq!((s.spawns, s.failed), (0, 0), "neither ran");
     assert!(matches!(open_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)), "the Open dropped unrun");
@@ -198,7 +222,7 @@ fn the_table_holds_48_and_control_coalesces_while_nothing_is_consumed() {
         assert_eq!(jobs.outstanding(), i + 1);
     }
     assert_eq!(jobs.open(&svc, &v, &mut reaches[0], bytes(1)).err(), Some(Unsent::Full), "the 49th waits");
-    assert_eq!(jobs.render(&svc, &v, &mut reaches[0], bytes(1), 0, 1.0, 1, 1).err(), Some(Unsent::Full));
+    assert_eq!(jobs.render(&svc, &v, &mut reaches[0], bytes(1), 0, 1.0, 1, 1, paid(1, 1)).err(), Some(Unsent::Full));
     assert_eq!(jobs.outstanding(), PDF_JOBS_MAX);
     assert_eq!(v.holders(), 1 + 2 * PDF_JOBS_MAX, "the view, each job, each answer");
     for _ in 0..1000 {
@@ -375,7 +399,7 @@ fn jobs_queued_when_the_window_goes_are_released_when_its_supervisor_exits() {
         let (d, weak) = wire(id);
         weaks.push(weak);
         if id % 2 == 0 {
-            answers.push(jobs.render(&svc, &v, &mut reach, d, 0, 1.0, 8, 8).unwrap());
+            answers.push(jobs.render(&svc, &v, &mut reach, d, 0, 1.0, 8, 8, paid(8, 8)).unwrap());
         } else {
             opens.push(jobs.open(&svc, &v, &mut reach, d).unwrap());
         }

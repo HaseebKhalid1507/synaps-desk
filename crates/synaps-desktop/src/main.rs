@@ -71,6 +71,7 @@ mod blockfiles;
 mod blocks;
 mod board;
 mod broker_source;
+mod budget;
 mod cards;
 mod changes;
 mod chart;
@@ -162,6 +163,9 @@ mod pane;
 // (G1–G7) passes.
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_alloc;
+// P3b-1c-2: a PDF tab's pages drawn, and their input.
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_draw;
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_helper;
 #[cfg(all(feature = "pdf", target_os = "linux"))]

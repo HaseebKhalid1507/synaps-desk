@@ -736,7 +736,6 @@ impl AppView {
     /// size and kind (sniffed from its bytes, never its media type), why
     /// there's no preview, and Copy name. A PDF never reaches a text view.
     fn render_doc_card(&self, f: &FileTab, d: &Doc, p: &Palette, m: &Metrics) -> AnyElement {
-        let sent = d.at.as_deref().and_then(clock).map(|t| format!(" · sent {t}")).unwrap_or_default();
         let (kind, size, why) = card_facts(d);
         let fact = |label: &'static str, value: String| {
             h_flex()
@@ -744,6 +743,27 @@ impl AppView {
                 .child(mono(label, m.meta, p.dim).w(px(48.)).flex_none())
                 .child(mono(shown(&value), m.meta, p.ink).debug_selector(move || format!("doc-card {label}")))
         };
+        v_flex()
+            .size_full()
+            .bg(p.code)
+            .debug_selector(|| "doc-card".into())
+            .child(self.doc_caption(f, d, p, m))
+            .child(
+                v_flex()
+                    .p(px(16.))
+                    .gap(px(6.))
+                    .child(fact("name", f.raw.to_string()))
+                    .child(fact("size", size))
+                    .child(fact("kind", kind))
+                    .child(mono(why, m.meta, p.dim).pt(px(6.)).debug_selector(|| "doc-card why".into())),
+            )
+            .into_any_element()
+    }
+
+    /// A document's caption: its name, `attachment · sent 14:00`, Copy
+    /// name (its card's, and a PDF's pages').
+    pub(crate) fn doc_caption(&self, f: &FileTab, d: &Doc, p: &Palette, m: &Metrics) -> Div {
+        let sent = d.at.as_deref().and_then(clock).map(|t| format!(" · sent {t}")).unwrap_or_default();
         let name = f.raw.to_string();
         let copy = mono("Copy name", m.meta, p.dim)
             .id("doc-copy-name")
@@ -754,7 +774,7 @@ impl AppView {
         // The opener (#185) joins Copy name here for a PDF once its bytes
         // are a source the ledger holds (a bytes class, not yet): a text
         // document's tab already has Open outside, its kept text the file.
-        let caption = h_flex()
+        h_flex()
             .h(px(m.mono_line + 16.))
             .flex_none()
             .w_full()
@@ -774,22 +794,7 @@ impl AppView {
                     .text_ellipsis()
                     .debug_selector(|| "file-says".into()),
             )
-            .child(copy);
-        v_flex()
-            .size_full()
-            .bg(p.code)
-            .debug_selector(|| "doc-card".into())
-            .child(caption)
-            .child(
-                v_flex()
-                    .p(px(16.))
-                    .gap(px(6.))
-                    .child(fact("name", f.raw.to_string()))
-                    .child(fact("size", size))
-                    .child(fact("kind", kind))
-                    .child(mono(why, m.meta, p.dim).pt(px(6.)).debug_selector(|| "doc-card why".into())),
-            )
-            .into_any_element()
+            .child(copy)
     }
 
     /// Path key `key` of session `session`'s index (Go To's FILES, §5) in
@@ -952,6 +957,11 @@ impl AppView {
     /// lines, Ctrl/Cmd+A selects every line it has. `false`: not the file
     /// tab's.
     pub(crate) fn file_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        // The PDF on screen's bare keys (P3b-1c-2).
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        if self.pdf_key(ks, cx) {
+            return true;
+        }
         let m = &ks.modifiers;
         let secondary = if cfg!(target_os = "macos") { m.platform } else { m.control };
         if !secondary || m.shift || m.alt {
@@ -1057,16 +1067,20 @@ impl AppView {
             self.file_views.releases = true;
             self.listen_for_releases(cx);
         }
+        // A PDF viewer's share of the viewers' bytes now (R228-01).
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        let share = self.pdf_share();
         let of = &mut self.model.open_files;
         let fv = &mut self.file_views;
         // PDFs let go of since the last frame: their documents say so
         // (bounded: each died once since the last look).
         of.wire.settle_pdfs();
-        // Their viewers follow their tabs (P3b-1c).
+        // Their viewers follow their tabs (P3b-1c), each within its share
+        // before any is drawn.
         #[cfg(all(feature = "pdf", target_os = "linux"))]
         {
             let tabs = of.pdf_tabs();
-            fv.pdfs.frame(&tabs, &mut of.wire.store, &of.wire.work);
+            fv.pdfs.frame(&tabs, share, &mut of.wire.store, &of.wire.work);
         }
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
@@ -1117,18 +1131,39 @@ impl AppView {
     /// Its PDF service started: the window takes each view's answer as
     /// its job ends, and draws again if one was taken (a slot back, a
     /// document answered) or a view on screen waits for the room a job's
-    /// end gave back ([`crate::pdf_window::Pdfs::answers`], R222-01).
+    /// end gave back ([`crate::pdf_window::Pdfs::answers`], R222-01). A
+    /// document's column and a page's image are made off the UI thread
+    /// ([`crate::pdf_window::land`]), then kept if still wanted, and the
+    /// window draws again; the rasters that let go of leave the atlas.
     #[cfg(all(feature = "pdf", target_os = "linux"))]
     fn listen_for_pdfs(&mut self, cx: &Context<Self>) {
         let Some(answered) = self.file_views.pdfs.take_answered() else { return };
         cx.spawn(async move |this, cx| {
             while answered.recv().await.is_ok() {
-                let taken = this.update(cx, |v, cx| {
+                let Ok(landing) = this.update(cx, |v, cx| {
                     if v.file_views.pdfs.answers() {
                         cx.notify();
                     }
+                    v.file_views.pdfs.take_landing()
+                }) else {
+                    break;
+                };
+                if landing.is_empty() {
+                    continue;
+                }
+                let landed = cx.background_spawn(async move { landing.into_iter().map(crate::pdf_window::land).collect::<Vec<_>>() }).await;
+                let kept = this.update(cx, |v, cx| {
+                    let mut any = false;
+                    for l in landed {
+                        any |= v.file_views.pdfs.landed(l);
+                    }
+                    v.pdf_gone(None, cx);
+                    // A landing let go of pays for what waits (R228-01).
+                    if any || v.file_views.pdfs.waiting() {
+                        cx.notify();
+                    }
                 });
-                if taken.is_err() {
+                if kept.is_err() {
                     break;
                 }
             }
@@ -1582,8 +1617,14 @@ impl AppView {
         if matches!(f.target, Target::Doc(_)) {
             let look = self.model.open_files.look(tab, &f, true);
             if let Some(d) = look.doc.as_ref().filter(|d| d.chip.kind != DocKind::Text) {
+                // A valid PDF's pages, once its column is made (P3b-1c-2).
                 #[cfg(all(feature = "pdf", target_os = "linux"))]
-                self.pdf_shown(tab, cx);
+                {
+                    self.pdf_shown(tab, cx);
+                    if let Some(pages) = self.render_pdf(tab, &f, d, w, h, p, m, window, cx) {
+                        return pages;
+                    }
+                }
                 return self.render_doc_card(&f, d, p, m);
             }
         }

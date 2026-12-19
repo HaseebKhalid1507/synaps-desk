@@ -35,7 +35,13 @@
 //!   it, all are asked for smaller, by one factor, and where a pixel each
 //!   is past it, only the pages it pays for ([`Column::rasters`]). At most
 //!   [`RASTERS_MAX`] pages are asked for at once.
-#![cfg_attr(not(test), expect(dead_code, reason = "P3b-1c: the viewer draws it"))]
+//! - **Zoom about a point** ([`Column::zoom_to`]): the column point under
+//!   the cursor (or the viewport's middle) stays under it, in f64 from
+//!   the frame it was drawn with to the one it will be (Shady #204's
+//!   boundary): a step, a pad's scale, a pinch, Fit ↔ 100%.
+//! - **Pages drawn**: those in view, at most [`DRAWN_MAX`] one by one, the
+//!   rest of them one strip ([`Column::drawn`]): a frame's elements are
+//!   bounded, whatever its pages' sizes.
 
 use std::ops::Range;
 
@@ -57,6 +63,9 @@ pub(crate) const BOX_STEP: u32 = 256;
 pub(crate) const RASTERS_MAX: usize = 32;
 /// A raster's least bytes: a pixel, RGBA.
 pub(crate) const ASK_MIN: u64 = 4;
+/// The most pages a frame draws one by one: past them, the pages in view
+/// are one strip.
+pub(crate) const DRAWN_MAX: usize = 64;
 
 /// One page's raster to ask for: its page, its scale (device px a point, as
 /// the helper takes it) and its box (device px).
@@ -170,9 +179,15 @@ impl Column {
         Room { img: (w, h), port, fit: ((port.0 - 2. * PAD).max(1.) / w).min(zoom::MAX) }
     }
 
-    /// `at`'s scale here (Fit's at Fit, held in range), logical px a point.
+    /// `at`'s scale here (Fit's at Fit, held in range): logical px a page
+    /// px, `zoom`'s.
+    pub(crate) fn scale(&self, port: (f32, f32), at: Spot) -> f32 {
+        self.room(port).scale(Zoom { scale: at.scale, centre: (0., 0.) })
+    }
+
+    /// `at`'s scale here, logical px a point.
     fn per_pt(&self, port: (f32, f32), at: Spot) -> f64 {
-        per_pt(self.room(port).scale(Zoom { scale: at.scale, centre: (0., 0.) }))
+        per_pt(self.scale(port, at))
     }
 
     /// The centre `c` at `per_pt` held in bounds, `zoom`'s rule.
@@ -206,6 +221,38 @@ impl Column {
         Spot { scale, centre: self.clamp(port, s, (c.0 - f64::from(d.0) / s, c.1 - f64::from(d.1) / s)) }
     }
 
+    /// `at` at scale `to` (`None`: Fit; else held in range), the column
+    /// point drawn under viewport point `q` (logical px) now kept under it,
+    /// as far as the bounds let it. f64 from the frame `at` draws to the
+    /// one it will (Shady #204): never through `Room`'s f32 placement.
+    pub(crate) fn zoom_to(&self, port: (f32, f32), at: Spot, to: Option<f32>, q: (f32, f32)) -> Spot {
+        let f = self.frame(port, at);
+        let (qx, qy) = (f64::from(q.0), f64::from(q.1));
+        let p = (f.corner.0 + qx / f.per_pt, f.corner.1 + qy / f.per_pt);
+        let room = self.room(port);
+        let scale = to.map(|s| s.clamp(room.floor(), zoom::MAX));
+        let s = self.per_pt(port, Spot { scale, centre: (0., 0.) });
+        let c = (p.0 - (qx - f64::from(port.0) / 2.) / s, p.1 - (qy - f64::from(port.1) / 2.) / s);
+        Spot { scale, centre: self.clamp(port, s, c) }
+    }
+
+    /// `n` notches ([`Room::stepped`]: stopping at Fit and 100% on the
+    /// way) about viewport point `q`.
+    pub(crate) fn step(&self, port: (f32, f32), at: Spot, n: f32, q: (f32, f32)) -> Spot {
+        self.zoom_to(port, at, self.room(port).stepped(self.scale(port, at), n), q)
+    }
+
+    /// Fit ↔ 100% about viewport point `q` (a double-click, the readout).
+    pub(crate) fn toggle(&self, port: (f32, f32), at: Spot, q: (f32, f32)) -> Spot {
+        self.zoom_to(port, at, at.scale.is_none().then_some(1.), q)
+    }
+
+    /// `at`'s scale times `k` about viewport point `q` (a pad's scale: no
+    /// stop at Fit or 100%).
+    pub(crate) fn scaled(&self, port: (f32, f32), at: Spot, k: f32, q: (f32, f32)) -> Spot {
+        self.zoom_to(port, at, Some(self.scale(port, at) * k), q)
+    }
+
     /// `at` with page `i`'s top at the viewport's top (page N typed, a page
     /// key), held in bounds (none: the column's top).
     pub(crate) fn to_page(&self, port: (f32, f32), at: Spot, i: usize) -> Spot {
@@ -224,6 +271,15 @@ impl Column {
         let first = if first < self.pages() && y0 - self.tops[first] >= f64::from(self.pts[first].1) { first + 1 } else { first };
         let last = self.tops.partition_point(|&t| t < y1);
         if first < last { first..last } else { 0..0 }
+    }
+
+    /// The pages `f` draws in `port` one by one: those in view
+    /// ([`Column::visible`]), at most [`DRAWN_MAX`]; and the rest of those
+    /// in view, drawn as one strip (none: none).
+    pub(crate) fn drawn(&self, f: Frame, port: (f32, f32)) -> (Range<usize>, Option<Range<usize>>) {
+        let v = self.visible(f, port);
+        let cut = v.end.min(v.start + DRAWN_MAX);
+        (v.start..cut, (cut < v.end).then_some(cut..v.end))
     }
 
     /// The page at the viewport's middle line, else the last one above it

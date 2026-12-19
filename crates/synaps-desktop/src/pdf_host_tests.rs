@@ -576,7 +576,7 @@ fn an_idle_helper_retires_and_comes_back() {
     assert!(st.helper.is_none(), "retired with the document still shown");
     assert_eq!((st.slot, helpers.used()), (SlotPhase::Free, 0));
     let (tx, rx) = mpsc::channel();
-    svc.send(Job::Render { doc: doc(1, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: tx });
+    svc.send(Job::Render { doc: doc(1, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: tx, charge: None });
     rx.recv().unwrap().unwrap();
     assert_eq!(status().spawns, 2, "respawned and reopened for the page");
 }
@@ -1109,7 +1109,7 @@ fn queued_work_fails_with_the_failure_before_it() {
         let (rtx, rrx) = mpsc::channel();
         svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
         svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
-        svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+        svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx, charge: None });
         if cancel {
             std::thread::sleep(Duration::from_millis(100));
             svc.cancel();
@@ -1155,7 +1155,7 @@ fn a_control_failure_fails_the_work_queued_behind_it(case: &str, control: impl F
     control(&svc);
     let (rtx, rrx) = mpsc::channel();
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
-    svc.send(Job::Render { doc: doc(2, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    svc.send(Job::Render { doc: doc(2, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx, charge: None });
     let second = rx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop);
     let t = Instant::now();
     let third = rrx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop);
@@ -1199,7 +1199,7 @@ fn a_remembered_failure_fails_only_its_own_document() {
     let fresh = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
     assert_eq!(fresh, PdfError::Helper { failure: Failure::Deadline(Phase::Read), allocator: false });
     let (rtx, rrx) = mpsc::channel();
-    svc.send(Job::Render { doc: doc(1, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    svc.send(Job::Render { doc: doc(1, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx, charge: None });
     svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
     svc.send(Job::Open(doc(2, vec![1]), tx));
     assert_eq!(rrx.recv_timeout(Duration::from_secs(3)).unwrap().map(drop), Err(fresh.clone()), "remembered");
@@ -1229,7 +1229,7 @@ fn queued_work_fails_while_the_exit_is_withheld() {
     let (rtx, rrx) = mpsc::channel();
     svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
-    svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx, charge: None });
     let first = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap_err();
     assert_eq!(first, PdfError::Helper { failure: Failure::Deadline(Phase::Read), allocator: false });
     let t = Instant::now();
@@ -1299,7 +1299,7 @@ fn work_queued_before_a_rejected_hello_stays_failed_across_a_retry() {
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
     svc.send(Job::Hold { held, go: wait });
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
-    svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
+    svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx, charge: None });
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
     assert!(matches!(&first, PdfError::Disabled(w) if w.starts_with("version 2")), "{first:?}");
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(first.clone()), "queued before the Retry");
