@@ -9268,12 +9268,18 @@ fn go_to_ranks_sessions_by_state_before_list_order(cx: &mut TestAppContext) {
     use crate::named::RowAction;
     use crate::palette::{Act, Group};
     let (window, view, client, _a, _attaches, _events) = on_a(cx, "goto-rank", None);
-    let metas: Vec<synaps_client::protocol::SessionMeta> = serde_json::from_value(json!([
-        {"id": A, "model": "m", "lifecycle": "live", "created_at": "2026-11-21T01:00:00Z"},
-        {"id": "calm", "model": "m", "lifecycle": "live", "created_at": "2026-11-21T03:00:00Z"},
-        {"id": "busy", "model": "m", "lifecycle": "live", "busy": true, "created_at": "2026-11-21T02:00:00Z"},
-    ]))
-    .expect("sessions");
+    // Newest first: calm, six more at rest, busy, A. The six put busy's
+    // place further from calm's than their states are apart (Idle 6,
+    // Running 1), so no mix of the two weighs place over state.
+    let mut metas = vec![
+        json!({"id": A, "model": "m", "lifecycle": "live", "created_at": "2026-11-21T01:00:00Z"}),
+        json!({"id": "calm", "model": "m", "lifecycle": "live", "created_at": "2026-11-21T03:00:00Z"}),
+        json!({"id": "busy", "model": "m", "lifecycle": "live", "busy": true, "created_at": "2026-11-21T02:00:00Z"}),
+    ];
+    metas.extend((1..=6).map(
+        |n| json!({"id": format!("rest{n}"), "model": "m", "lifecycle": "live", "created_at": format!("2026-11-21T02:{:02}:00Z", n * 5)}),
+    ));
+    let metas: Vec<synaps_client::protocol::SessionMeta> = serde_json::from_value(Value::Array(metas)).expect("sessions");
     view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(metas)], cx));
     frame(cx, window);
     let (order, ranks) = view.read_with(cx, |v, cx| {
@@ -9288,7 +9294,7 @@ fn go_to_ranks_sessions_by_state_before_list_order(cx: &mut TestAppContext) {
         (order, (rank("calm"), rank("busy")))
     });
     let at = |id: &str| order.iter().position(|o| o == id).expect("listed");
-    assert!(at("calm") < at("busy"), "the one at rest is listed first: {order:?}");
+    assert!(at("busy") > at("calm") + 5, "the one at rest is listed first, six places before: {order:?}");
     assert!(ranks.1 < ranks.0, "running ranks before at rest: {ranks:?}");
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
