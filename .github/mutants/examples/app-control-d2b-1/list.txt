@@ -1,0 +1,10 @@
+crates/synaps-desktop/src/app.rs:4731:9: replace AppView::detach_held with ()
+crates/synaps-desktop/src/pane.rs:1273:9: replace crate::app::AppView::split_at -> Option<PaneId> with None
+crates/synaps-desktop/src/pane.rs:1273:9: replace crate::app::AppView::split_at -> Option<PaneId> with Some(Default::default())
+crates/synaps-desktop/src/pane.rs:1283:33: replace += with -= in crate::app::AppView::split_at
+crates/synaps-desktop/src/pane.rs:1283:33: replace += with *= in crate::app::AppView::split_at
+crates/synaps-desktop/src/pane.rs:1320:9: replace crate::app::AppView::split_into -> Result<PaneId, crate::split::Refused> with Ok(Default::default())
+crates/synaps-desktop/src/pane.rs:1326:35: replace match guard self.model.lives[l].is_active(s) || self.model.lives[l].is_wanted(s) with true in crate::app::AppView::split_into
+crates/synaps-desktop/src/pane.rs:1326:35: replace match guard self.model.lives[l].is_active(s) || self.model.lives[l].is_wanted(s) with false in crate::app::AppView::split_into
+crates/synaps-desktop/src/pane.rs:1326:68: replace || with && in crate::app::AppView::split_into
+crates/synaps-desktop/src/pane.rs:1698:9: replace crate::app::AppView::release_live with ()

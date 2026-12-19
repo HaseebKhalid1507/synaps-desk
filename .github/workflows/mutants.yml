@@ -1,0 +1,244 @@
+# Targeted mutants, strict. Any branch or PR can mutate the functions or
+# files it names, on the lines it changed, against its tests. The run FAILS
+# unless it tested what it was asked to (.github/mutants/judge.py):
+# - the selection isn't empty, and it holds every mutant the run's expect
+#   file names;
+# - every shard's outcomes are present and are exactly its share;
+# - every mutant was caught or unviable, or is claimed equivalent, with its
+#   reason, in the run's equivalent file;
+# - every claim names a survivor of this run;
+# - every expected mutant was caught.
+# A timeout fails like a survivor. Each shard runs its own baseline first;
+# a baseline that fails fails the shard. Nothing tested is never clean.
+#
+# The inputs (.github/mutants/README.md has examples):
+#   package      the package to mutate
+#   files        paths or globs, separated by spaces or new lines
+#   functions    function paths, one per line, matched literally and whole
+#                (`AppView::split_at`)
+#   re           regexes over the mutants' names, one per line
+#   exclude_re   regexes to leave out, one per line
+#   base         only the lines changed since the merge base with this
+#                branch of origin (default main); empty: whole functions
+#   test_args    the test tool's arguments, one per line (nextest's: a
+#                filter such as `-E` and `test(/^control::/)`); empty: every
+#                test of the package
+#   expect       the run's expect file: mutants that must be caught
+#   equivalent   the run's equivalent file: survivors claimed equivalent
+#   max_shards   at most this many shards, each its own runner
+#   name         (workflow_call only) this call's name, for its artifacts,
+#                when one workflow calls this more than once
+# A mutant is selected when it is in one of the files (any file of the
+# package if none is named) and matches one of the functions or regexes
+# (any if none is named). At least one file, function or regex must be
+# named. Inputs reach the shell only as environment (.github/mutants/
+# select.sh), never as workflow text.
+#
+# Start it by hand on a branch:
+#   gh workflow run mutants.yml --ref <branch> -f functions=AppView::split_at ...
+# or from a workflow of the branch, with the same inputs:
+#   jobs:
+#     strict:
+#       uses: ./.github/workflows/mutants.yml
+#       with: { functions: "AppView::split_at", expect: path/to/expect.txt }
+name: Mutants (targeted, strict)
+run-name: Mutants (targeted, strict) on ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      package: { type: string, default: synaps-desktop, description: "The package to mutate" }
+      files: { type: string, default: "", description: "Paths or globs, space or newline separated" }
+      functions: { type: string, default: "", description: "Function paths, one per line, matched literally and whole" }
+      re: { type: string, default: "", description: "Regexes over mutant names, one per line" }
+      exclude_re: { type: string, default: "", description: "Regexes to leave out, one per line" }
+      base: { type: string, default: main, description: "Changed lines since the merge base with origin/<base>; empty: whole functions" }
+      test_args: { type: string, default: "", description: "The test tool's arguments, one per line; empty: every test" }
+      expect: { type: string, default: "", description: "The run's expect file (must be caught)" }
+      equivalent: { type: string, default: "", description: "The run's equivalent file (claims, each with its reason)" }
+      max_shards: { type: number, default: 16, description: "At most this many shards" }
+  workflow_call:
+    inputs:
+      package: { type: string, default: synaps-desktop }
+      files: { type: string, default: "" }
+      functions: { type: string, default: "" }
+      re: { type: string, default: "" }
+      exclude_re: { type: string, default: "" }
+      base: { type: string, default: main }
+      test_args: { type: string, default: "" }
+      expect: { type: string, default: "" }
+      equivalent: { type: string, default: "" }
+      max_shards: { type: number, default: 16 }
+      name: { type: string, default: run }
+
+permissions:
+  contents: read
+
+env:
+  # The names as the outcome files spell them come from `--colors never`;
+  # this colours the rest of the log.
+  CARGO_TERM_COLOR: always
+  CM: https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+  APT: libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+  # The selection (.github/mutants/select.sh), the same in every job.
+  MUTANTS_PACKAGE: ${{ inputs.package }}
+  MUTANTS_FILES: ${{ inputs.files }}
+  MUTANTS_FUNCTIONS: ${{ inputs.functions }}
+  MUTANTS_RE: ${{ inputs.re }}
+  MUTANTS_EXCLUDE_RE: ${{ inputs.exclude_re }}
+  MUTANTS_DIFF: ${{ inputs.base != '' && 'mutants.diff' || '' }}
+  MUTANTS_TEST_ARGS: ${{ inputs.test_args }}
+  EXPECT: ${{ inputs.expect }}
+  EQUIVALENT: ${{ inputs.equivalent }}
+  # The artifacts' names: this call's own.
+  ART: mutants-${{ inputs.name || 'run' }}
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      n: ${{ steps.shards.outputs.n }}
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The judge's and the selection's own tests
+        run: |
+          python3 -W error .github/mutants/judge_test.py
+          bash .github/mutants/select_test.sh
+      - name: Toolchain and cargo-mutants
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -sSL "$CM" | tar -xz -C "$HOME/.cargo/bin"
+      - name: The lines changed since the base
+        if: inputs.base != ''
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          # A refspec, never an option, whatever the input says.
+          git fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/mutants-base"
+          mb=$(git merge-base refs/remotes/mutants-base HEAD)
+          git diff "$mb" HEAD > mutants.diff
+          echo "base $BASE, merge base $mb, head $(git rev-parse HEAD): $(grep -c '^+++ ' mutants.diff || true) files changed"
+          if [ ! -s mutants.diff ]; then
+            echo "::error::no change since the merge base with $BASE: nothing to mutate (base: '' mutates whole functions)"
+            exit 1
+          fi
+      - name: The selection
+        run: |
+          . .github/mutants/select.sh
+          printf 'argument: <%s>\n' "${SELECT[@]}"
+          [ ${#TESTS[@]} -eq 0 ] || printf 'test argument: <%s>\n' "${TESTS[@]}"
+          cargo mutants "${SELECT[@]}" --colors never --list > list.txt
+          cat list.txt
+      - name: Not empty, every expected mutant in it
+        run: |
+          args=()
+          [ -z "$EXPECT" ] || args=(--expect "$EXPECT")
+          python3 .github/mutants/judge.py list list.txt "${args[@]}"
+      - id: shards
+        name: The shards (one per mutant, at most max_shards)
+        env:
+          MAX: ${{ inputs.max_shards }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          n = sum(1 for l in open('list.txt') if l.strip())
+          k = min(n, int(os.environ['MAX']))
+          assert k >= 1, 'max_shards must be at least 1'
+          print(f'n={k}')
+          print(f'shards={json.dumps(list(range(k)))}')
+          EOF
+          cat "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ env.ART }}-list
+          path: |
+            list.txt
+            mutants.diff
+          if-no-files-found: ignore
+
+  shard:
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.list.outputs.shards) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      SHARD: ${{ matrix.shard }}/${{ needs.list.outputs.n }}
+    steps:
+      - uses: actions/checkout@v4
+      # The list job's diff: every shard selects from the same lines.
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ART }}-list
+      - name: Toolchain and cargo-mutants
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          curl -sSL "$CM" | tar -xz -C "$HOME/.cargo/bin"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Linux system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - name: This shard's share
+        run: |
+          . .github/mutants/select.sh
+          cargo mutants "${SELECT[@]}" --shard "$SHARD" --colors never --list > share.txt
+          cat share.txt
+      - name: Mutants (shard ${{ matrix.shard }} of ${{ needs.list.outputs.n }})
+        env:
+          CARGO_INCREMENTAL: 1
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          . .github/mutants/select.sh
+          rc=0
+          cargo mutants --in-place "${SELECT[@]}" --test-tool nextest --shard "$SHARD" \
+            --timeout 1800 --build-timeout 2400 "${TESTS[@]}" || rc=$?
+          # 2: survivors, 3: timeouts (the judge names them); anything
+          # else (1 usage, 4 baseline failed, 70 internal) fails here.
+          echo "cargo-mutants exit $rc"
+          [ $rc -eq 0 ] || [ $rc -eq 2 ] || [ $rc -eq 3 ]
+      - name: Its share tested, no survivor unclaimed
+        if: always()
+        run: |
+          args=()
+          [ -z "$EQUIVALENT" ] || args=(--equivalent "$EQUIVALENT")
+          python3 .github/mutants/judge.py shard mutants.out share.txt "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ env.ART }}-shard-${{ matrix.shard }}
+          path: |
+            mutants.out
+            share.txt
+
+  verdict:
+    needs: [list, shard]
+    if: always() && needs.list.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ART }}-list
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.ART }}-shard-*
+          path: shards
+      - name: The selection, all tried, every expected mutant caught, every claim used
+        run: |
+          args=()
+          [ -z "$EXPECT" ] || args+=(--expect "$EXPECT")
+          [ -z "$EQUIVALENT" ] || args+=(--equivalent "$EQUIVALENT")
+          python3 .github/mutants/judge.py all list.txt shards/* "${args[@]}"
+      - name: Every shard green
+        env:
+          SHARDS: ${{ needs.shard.result }}
+        run: '[ "$SHARDS" = success ]'

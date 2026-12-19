@@ -1,0 +1,9 @@
+# Run 50484442378's expect file, as 574742d9 left it: the survivors run
+# 50475536525 found, each of which the new tests must catch. The sixth,
+# split_at's `+=` -> `*=`, was here when the run started and moved to
+# equivalent.txt after it (README.md).
+crates/synaps-desktop/src/pane.rs: replace += with -= in crate::app::AppView::split_at
+crates/synaps-desktop/src/pane.rs: replace match guard self.model.lives[l].is_active(s) || self.model.lives[l].is_wanted(s) with true in crate::app::AppView::split_into
+crates/synaps-desktop/src/app.rs: replace AppView::detach_held with ()
+crates/synaps-desktop/src/pane.rs: replace match guard self.model.lives[l].is_active(s) || self.model.lives[l].is_wanted(s) with false in crate::app::AppView::split_into
+crates/synaps-desktop/src/pane.rs: replace || with && in crate::app::AppView::split_into

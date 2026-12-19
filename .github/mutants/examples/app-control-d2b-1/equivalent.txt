@@ -1,0 +1,3 @@
+# Run 50484442378's equivalent file, as 574742d9 left it: one claim,
+# accepted by Shady (#217, MERGE 9/10), who kept the explicit bump.
+crates/synaps-desktop/src/pane.rs: replace += with *= in crate::app::AppView::split_at  # `rail_gen *= 1` leaves it as it was, so this is the bump's deletion. split_at's focus_pane(new) has already bumped it: split_into just pushed `new` into `rest` and `new` is a free id, so mark_pane's enter_pane finds it and `focused` changes (pane.rs:1183). No frame or reader (refresh_rail, the tab strip's key, chrome's cache) runs between the two bumps, and every reader compares for equality with the last generation it saw, so g+1 and g+2 draw the same. `-=` is not equivalent: net zero, the drawn generation (caught, shard 3)

@@ -1,0 +1,90 @@
+# Targeted mutants, strict
+
+`.github/workflows/mutants.yml` mutates the functions or files a branch names, on the lines it changed, and tests each mutant against the branch's tests. It fails unless the run tested what it was asked to:
+
+- **The selection isn't empty.** An empty list tests nothing, and nothing tested is never clean.
+- **Every shard's outcomes are present**, and they are exactly that shard's share.
+- **Every mutant is accounted for:** caught, or unviable (it doesn't build), or claimed equivalent in the run's equivalent file, with its reason. A survivor or a timeout that isn't claimed fails the run.
+- **Every claim names a survivor of this run.** A claim for a mutant that was caught, or one this run didn't select, fails it.
+- **Every mutant in the run's expect file was caught.** Unviable doesn't count, and neither does missing.
+
+Each shard runs its own baseline first. A failing baseline fails the shard.
+
+## Running it
+
+Start it by hand on any branch, once this workflow is on main:
+
+```sh
+gh workflow run mutants.yml --ref feat/my-branch \
+  -f package=synaps-desktop \
+  -f files=crates/synaps-desktop/src/control/policy.rs \
+  -f functions='admit
+AppView::agent' \
+  -f test_args='-E
+test(/^control::/)' \
+  -f expect=.github/mutants/runs/my-branch/expect.txt
+```
+
+Or call it from a workflow on the branch. Give a `name` when one workflow calls it more than once, so the artifacts don't collide:
+
+```yaml
+jobs:
+  gates:
+    uses: ./.github/workflows/mutants.yml
+    with:
+      name: gates
+      files: crates/synaps-desktop/src/control.rs crates/synaps-desktop/src/control/policy.rs
+      test_args: |
+        -E
+        test(/^control::/)
+      equivalent: .github/mutants/runs/my-branch/equivalent.txt
+```
+
+| Input | What it is | Default |
+|---|---|---|
+| `package` | The package to mutate (`-p`) | `synaps-desktop` |
+| `files` | Paths or globs, separated by spaces or new lines (`-f`) | none: every file of the package |
+| `functions` | Function paths, one per line, matched literally and whole at both ends: `AppView::split_at` matches `crate::app::AppView::split_at`, not `split_at_x` | none |
+| `re` | Regexes over the mutants' names as `--list` shows them, one per line (`--re`) | none |
+| `exclude_re` | Regexes to leave out, one per line (`--exclude-re`) | none |
+| `base` | Only the lines changed since the merge base with `origin/<base>` (`--in-diff`). Empty: whole functions. No change at all fails the run | `main` |
+| `test_args` | The test tool's own arguments (nextest's), one per line. One line is one argument | none: every test of the package |
+| `expect` | The run's expect file: mutants that must be caught | none |
+| `equivalent` | The run's equivalent file: survivors claimed equivalent | none: no claim |
+| `max_shards` | At most this many shards, each on its own runner (one per mutant below that) | 16 |
+| `name` | `workflow_call` only: this call's name, for its artifacts | `run` |
+
+A mutant is selected when two things hold:
+- it is in one of the files (any file, if none is named);
+- it matches one of the functions or regexes (any, if none is named).
+
+At least one file, function or regex must be named, because the run is targeted.
+
+The inputs reach the shell only as environment variables, read by `select.sh`, never as workflow text. A regex arrives as typed. The bug that made run 50482446708 select nothing came from a regex kept in an unquoted variable: the shell passed its quote characters through literally. It can't recur here.
+
+## The run's files
+
+Both files belong to the run, and each run names its own. Nothing here is global, and the judge reads no file it isn't given. Keep them with the branch they judge, for example under `.github/mutants/runs/<branch>/`, so the claims are reviewed with the change.
+
+Write one mutant per line, as cargo-mutants names it, with the line and column dropped. A `#` starts a comment.
+
+```
+# expect.txt: these must be caught
+crates/synaps-desktop/src/pane.rs: replace += with -= in crate::app::AppView::split_at
+```
+
+Every claim in the equivalent file ends with its reason after a `#`. A claim with no reason fails the run. The reviewer rules on each claim.
+
+```
+# equivalent.txt
+crates/synaps-desktop/src/pane.rs: replace += with *= in crate::app::AppView::split_at  # why no test can tell it apart
+```
+
+`examples/app-control-d2b-1/` is a real run: its files, its outcomes and the history of its one claim.
+
+## The files here
+
+- `select.sh` builds the selection from the inputs as bash arrays, one argument per element. `select_test.sh` holds its own tests.
+- `judge.py` is the judge, with `list`, `shard` and `all` modes. `judge_test.py` holds its own tests; the last two judge the example's real run.
+
+The workflow's `list` job runs both sets of tests before anything else, and CI's `ci` job runs them on every push.

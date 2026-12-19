@@ -1,0 +1,268 @@
+"""The judge's own tests: every way a run can test less than it was asked
+to goes red; only a run that tried its whole selection, with every
+expected mutant caught and nothing surviving unclaimed, is clean. Each red
+case must be red for its own reason, not for a crash. The last ones judge
+a real run, app-control D2b-1's kill run 50484442378, from its example
+(examples/app-control-d2b-1/).
+
+usage: python3 .github/mutants/judge_test.py"""
+import json, pathlib, shutil, subprocess, sys, tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+JUDGE = HERE / 'judge.py'
+D2B1 = HERE / 'examples' / 'app-control-d2b-1'
+A = 'crates/x/src/a.rs:10:9: replace f with ()'
+B = 'crates/x/src/a.rs:20:33: replace += with -= in g'
+C = 'crates/x/src/a.rs:30:9: replace h -> bool with true'
+
+
+def write(p, lines):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(''.join(l + '\n' for l in lines))
+
+
+def out(d, caught=(), missed=(), timeout=(), unviable=(), outcomes=True, total=None):
+    m = d / 'mutants.out'
+    m.mkdir(parents=True, exist_ok=True)
+    kinds = dict(caught=caught, missed=missed, timeout=timeout, unviable=unviable)
+    for k, v in kinds.items():
+        write(m / f'{k}.txt', v)
+    if outcomes:
+        n = sum(len(v) for v in kinds.values())
+        (m / 'outcomes.json').write_text(json.dumps(dict(total_mutants=n if total is None else total, **{k: len(v) for k, v in kinds.items()})))
+    return m
+
+
+def judge(*args):
+    r = subprocess.run([sys.executable, str(JUDGE), *map(str, args)], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+CASES = []
+
+
+def case(want, why):
+    def wrap(f):
+        CASES.append((f.__name__, want, why, f))
+        return f
+    return wrap
+
+
+@case(1, 'no mutants selected')
+def list_empty(t):
+    write(t / 'list.txt', [])
+    return judge('list', t / 'list.txt')
+
+
+@case(1, 'no mutants selected')
+def list_missing(t):
+    write(t / 'list.txt', [])
+    (t / 'list.txt').unlink()
+    return judge('list', t / 'list.txt')
+
+
+@case(1, 'expected, not selected')
+def list_without_an_expected_one(t):
+    write(t / 'list.txt', [A, C])
+    write(t / 'expect.txt', ['crates/x/src/a.rs: replace += with -= in g'])
+    return judge('list', t / 'list.txt', '--expect', t / 'expect.txt')
+
+
+@case(1, 'names no mutant')
+def an_empty_expect_file(t):
+    write(t / 'list.txt', [A])
+    write(t / 'expect.txt', ['# nothing'])
+    return judge('list', t / 'list.txt', '--expect', t / 'expect.txt')
+
+
+@case(0, '2 mutants selected')
+def list_good(t):
+    write(t / 'list.txt', [A, B])
+    write(t / 'expect.txt', ['crates/x/src/a.rs: replace += with -= in g'])
+    return judge('list', t / 'list.txt', '--expect', t / 'expect.txt')
+
+
+@case(1, 'no outcomes.json')
+def shard_without_outcomes(t):
+    write(t / 'share.txt', [A])
+    out(t, outcomes=False)
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'no outcomes.json')
+def shard_no_artifact_at_all(t):
+    write(t / 'share.txt', [A])
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'was given no mutants')
+def shard_given_nothing(t):
+    write(t / 'share.txt', [])
+    out(t)
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'zero mutants tested')
+def shard_zero_tested(t):
+    write(t / 'share.txt', [A])
+    out(t, total=0)
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'in its share, no outcome')
+def shard_short_of_its_share(t):
+    write(t / 'share.txt', [A, B])
+    out(t, caught=[A])
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'total_mutants 3, its share 2')
+def shard_total_not_its_share(t):
+    write(t / 'share.txt', [A, B])
+    out(t, caught=[A, B], total=3)
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'SURVIVED')
+def shard_a_survivor(t):
+    write(t / 'share.txt', [A, B])
+    out(t, caught=[A], missed=[B])
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(1, 'TIMEOUT')
+def shard_a_timeout(t):
+    write(t / 'share.txt', [A, B])
+    out(t, caught=[A], timeout=[B])
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+@case(0, 'clean')
+def shard_good(t):
+    write(t / 'share.txt', [A, B, C])
+    out(t, caught=[A, B], unviable=[C])
+    return judge('shard', t / 'mutants.out', t / 'share.txt')
+
+
+def two_shards(t, second_caught=(B,), second_unviable=()):
+    write(t / 'list.txt', [A, B, C])
+    write(t / 'expect.txt', ['crates/x/src/a.rs: replace += with -= in g'])
+    write(t / 's0' / 'share.txt', [A])
+    out(t / 's0', caught=[A])
+    write(t / 's1' / 'share.txt', [B, C])
+    out(t / 's1', caught=[*second_caught, C], unviable=second_unviable)
+
+
+@case(1, 'selected, never tried')
+def all_a_shard_missing(t):
+    two_shards(t)
+    return judge('all', t / 'list.txt', t / 's0', '--expect', t / 'expect.txt')
+
+
+@case(1, 'no shard artifacts')
+def all_no_shards(t):
+    two_shards(t)
+    return judge('all', t / 'list.txt', '--expect', t / 'expect.txt')
+
+
+@case(1, 'expected caught, was not')
+def all_expected_unviable_not_caught(t):
+    two_shards(t, second_caught=(), second_unviable=(B,))
+    return judge('all', t / 'list.txt', t / 's0', t / 's1', '--expect', t / 'expect.txt')
+
+
+@case(1, 'was given no mutants')
+def all_an_empty_shard(t):
+    two_shards(t)
+    write(t / 's2' / 'share.txt', [])
+    return judge('all', t / 'list.txt', t / 's0', t / 's1', t / 's2', '--expect', t / 'expect.txt')
+
+
+@case(0, '1/1 expected caught')
+def all_good(t):
+    two_shards(t)
+    return judge('all', t / 'list.txt', t / 's0', t / 's1', '--expect', t / 'expect.txt')
+
+
+# The run's own equivalent file: named per run, read only when named.
+
+
+@case(0, 'EQUIVALENT')
+def shard_a_survivor_claimed(t):
+    write(t / 'share.txt', [A, B])
+    out(t, caught=[A], missed=[B])
+    write(t / 'eq.txt', ['crates/x/src/a.rs: replace += with -= in g  # g is only ever 0 here'])
+    return judge('shard', t / 'mutants.out', t / 'share.txt', '--equivalent', t / 'eq.txt')
+
+
+@case(1, 'claimed equivalent without a reason')
+def a_claim_without_its_reason(t):
+    write(t / 'share.txt', [A, B])
+    out(t, caught=[A], missed=[B])
+    write(t / 'eq.txt', ['crates/x/src/a.rs: replace += with -= in g  #   '])
+    return judge('shard', t / 'mutants.out', t / 'share.txt', '--equivalent', t / 'eq.txt')
+
+
+@case(1, 'the equivalent file named does not exist')
+def an_equivalent_file_missing(t):
+    write(t / 'share.txt', [A])
+    out(t, caught=[A])
+    return judge('shard', t / 'mutants.out', t / 'share.txt', '--equivalent', t / 'eq.txt')
+
+
+@case(1, 'the expect file named does not exist')
+def an_expect_file_missing(t):
+    write(t / 'list.txt', [A])
+    return judge('list', t / 'list.txt', '--expect', t / 'expect.txt')
+
+
+@case(1, 'no survivor of that name in this run')
+def all_a_claim_for_a_caught_one(t):
+    two_shards(t)
+    write(t / 'eq.txt', ['crates/x/src/a.rs: replace h -> bool with true  # stale: a test catches it now'])
+    return judge('all', t / 'list.txt', t / 's0', t / 's1', '--expect', t / 'expect.txt', '--equivalent', t / 'eq.txt')
+
+
+def d2b1(t):
+    """Run 50484442378's ten mutants, one shard each, with their outcomes."""
+    shutil.copy(D2B1 / 'list.txt', t / 'list.txt')
+    for k, line in enumerate(names(D2B1 / 'outcomes.tsv')):
+        kind, name = line.split('\t')
+        write(t / f's{k}' / 'share.txt', [name])
+        out(t / f's{k}', **{kind: [name]})
+    return [t / f's{k}' for k in range(len(names(D2B1 / 'list.txt')))]
+
+
+@case(1, 'SURVIVED crates/synaps-desktop/src/pane.rs:1283:33: replace += with *=')
+def d2b1_before_the_claim(t):
+    dirs = d2b1(t)
+    return judge('all', t / 'list.txt', *dirs, '--expect', D2B1 / 'expect.txt')
+
+
+@case(0, '10 selected, 10 tried in 10 shards, 5/5 expected caught, 1 claimed equivalent')
+def d2b1_with_the_claim(t):
+    dirs = d2b1(t)
+    return judge('all', t / 'list.txt', *dirs, '--expect', D2B1 / 'expect.txt', '--equivalent', D2B1 / 'equivalent.txt')
+
+
+def names(p):
+    return [l for l in pathlib.Path(p).read_text().splitlines() if l.strip() and not l.startswith('#')]
+
+
+def main():
+    failed = 0
+    for name, want, why, f in CASES:
+        with tempfile.TemporaryDirectory() as d:
+            code, text = f(pathlib.Path(d))
+        # Red for its reason, not for a crash (a traceback exits 1 too).
+        ok = code == want and why in text and 'Traceback' not in text
+        failed += not ok
+        print(f'{"ok  " if ok else "FAIL"} {name}: exit {code}, want {want} ({why})')
+        if not ok:
+            print(text)
+    print(f'{len(CASES) - failed}/{len(CASES)} judge cases')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
