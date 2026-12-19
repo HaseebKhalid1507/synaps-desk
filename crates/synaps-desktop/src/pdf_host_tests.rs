@@ -1143,7 +1143,7 @@ fn status(svc: &Service) -> Status {
 /// R199-02, round 2: a helper that fails on a control request is a
 /// boundary too. The work queued behind it fails with that failure, unrun
 /// and on no replacement; work sent after it runs.
-fn a_control_failure_fails_the_work_queued_behind_it(case: &str, control: Job, want: Failure) {
+fn a_control_failure_fails_the_work_queued_behind_it(case: &str, control: impl FnOnce(&Service), want: Failure) {
     let mut cfg = config(case);
     cfg.close_time = Duration::from_millis(300);
     cfg.quit_time = Duration::from_millis(300);
@@ -1152,7 +1152,7 @@ fn a_control_failure_fails_the_work_queued_behind_it(case: &str, control: Job, w
     svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
     rx.recv_timeout(Duration::from_secs(5)).unwrap().expect("opened");
     let want = PdfError::Helper { failure: want, allocator: false };
-    svc.send(control);
+    control(&svc);
     let (rtx, rrx) = mpsc::channel();
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
     svc.send(Job::Render { doc: doc(2, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
@@ -1171,13 +1171,19 @@ fn a_control_failure_fails_the_work_queued_behind_it(case: &str, control: Job, w
 /// A Close that times out.
 #[test]
 fn a_close_failure_fails_the_work_queued_behind_it() {
-    a_control_failure_fails_the_work_queued_behind_it("fake:close_never", Job::Close(1, 1), Failure::Deadline(Phase::Read));
+    // Posted to the mailbox (`p3b-source.md` §6), as the viewer does.
+    let close = |svc: &Service| {
+        let mut r = svc.reach((1, 1));
+        r.sent();
+        r.close();
+    };
+    a_control_failure_fails_the_work_queued_behind_it("fake:close_never", close, Failure::Deadline(Phase::Read));
 }
 
 /// A Quit that overruns (retirement, CPU recycling and `Job::Retire`).
 #[test]
 fn a_quit_overrun_fails_the_work_queued_behind_it() {
-    a_control_failure_fails_the_work_queued_behind_it("fake:ignore_quit", Job::Retire, Failure::Deadline(Phase::Quit));
+    a_control_failure_fails_the_work_queued_behind_it("fake:ignore_quit", |svc| svc.send(Job::Retire), Failure::Deadline(Phase::Quit));
 }
 
 /// R199-02, round 2: a remembered failure is an answer, not a new failure.
@@ -1284,15 +1290,23 @@ fn work_queued_before_a_rejected_hello_stays_failed_across_a_retry() {
     let svc = service(cfg, reaper.clone());
     let (tx, rx) = mpsc::channel();
     let (rtx, rrx) = mpsc::channel();
+    // The Retry is the mailbox's (`p3b-source.md` §6): posted once the
+    // failure is in, while the supervisor is held with work queued behind
+    // it, and applied before that work's stale check.
+    let (go, wait) = mpsc::channel();
+    let (held, there) = mpsc::channel();
     svc.send(Job::Open(doc(1, vec![1]), tx.clone()));
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
-    svc.send(Job::Retry(2, 1));
+    svc.send(Job::Hold { held, go: wait });
     svc.send(Job::Open(doc(2, vec![1]), tx.clone()));
     svc.send(Job::Render { doc: doc(3, vec![1]), page: 0, scale: 1.0, box_w: 10, box_h: 10, reply: rtx });
     let first = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
     assert!(matches!(&first, PdfError::Disabled(w) if w.starts_with("version 2")), "{first:?}");
-    let t = Instant::now();
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(first.clone()), "queued before the Retry");
+    there.recv_timeout(Duration::from_secs(5)).expect("held");
+    svc.reach((2, 1)).retry();
+    go.send(()).unwrap();
+    let t = Instant::now();
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(first.clone()), "queued after the Retry");
     assert_eq!(rrx.recv_timeout(Duration::from_secs(5)).unwrap().map(drop), Err(first.clone()), "queued after the Retry");
     assert!(t.elapsed() < Duration::from_millis(100), "queued work ran: {:?}", t.elapsed());

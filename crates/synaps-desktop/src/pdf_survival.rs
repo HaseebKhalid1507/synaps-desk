@@ -44,6 +44,7 @@ pub(crate) fn error_name(e: &PdfError) -> String {
         PdfError::Stranded => "stranded".into(),
         PdfError::NoBudget => "no_budget".into(),
         PdfError::NoWork => "no_work".into(),
+        PdfError::Closed => "closed".into(),
     }
 }
 
@@ -105,11 +106,14 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
             svc.send(Job::Retire);
         }
         // An explicit retry per document: one hostile file's failures never
-        // pause the next.
-        svc.send(Job::Retry(d.doc, d.gen_));
+        // pause the next. Its control goes through the mailbox, as the
+        // viewer's does (`p3b-source.md` §6).
+        let mut reach = svc.reach((d.doc, d.gen_));
+        reach.retry();
         let t = Instant::now();
         let (tx, rx) = mpsc::channel();
         svc.send(Job::Open(job(), tx));
+        reach.sent();
         let Ok(open) = rx.recv() else { return 1 };
         let open_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut row = json!({ "file": f, "bytes": bytes.len(), "open_ms": (open_ms * 10.0).round() / 10.0 });
@@ -175,7 +179,7 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        svc.send(Job::Close(d.doc, d.gen_));
+        reach.close();
         println!("{row}");
     }
     drop(svc);

@@ -156,6 +156,8 @@ mod pdf_helper;
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_host;
 #[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_jobs;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_proto;
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_sandbox;
