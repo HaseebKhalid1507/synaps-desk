@@ -7,8 +7,10 @@
 #                       whole at both ends (`AppView::split_at` matches
 #                       `crate::app::AppView::split_at`, not `split_at_x`
 #                       or `MyAppView::split_at`)
-#   MUTANTS_RE          regexes, one per line (`--re`)
-#   MUTANTS_EXCLUDE_RE  regexes, one per line (`--exclude-re`)
+#   MUTANTS_RE          regexes, one per line (`--re`), in the subset Rust's
+#                       `regex` and Python's `re` read alike (judge.py's
+#                       `portable`: no \b \d \w \s, flags or look-arounds)
+#   MUTANTS_EXCLUDE_RE  regexes, one per line (`--exclude-re`), likewise
 #   MUTANTS_DIFF        a diff file: only the lines it touches (`--in-diff`)
 #   MUTANTS_TEST_ARGS   the test tool's own arguments, one per line (after `--`)
 # A mutant is selected when it is in one of the files (any file, if none is
@@ -54,10 +56,14 @@ done
 [ "$mutants_noglob" = 1 ] || set +f
 
 while IFS= read -r mutants_f; do
-  # Literal: every regex metacharacter escaped; whole at both ends.
+  # Literal: every regex metacharacter escaped; whole at both ends, by an
+  # ASCII class spelled out, not `\b`: Rust's and Python's Unicode word
+  # classes differ, and judge.py reads the regex with Python's
+  # (`portable`). A function's name is ASCII, as every one here is.
   mutants_f="$(printf '%s' "$mutants_f" | sed -e 's/[][\\.*^$()+?{}|]/\\&/g')"
-  SELECT+=(--re "\\b${mutants_f}\\b")
-  JUDGE+=(--re "\\b${mutants_f}\\b")
+  mutants_f="(?:^|[^A-Za-z0-9_])${mutants_f}(?:\$|[^A-Za-z0-9_])"
+  SELECT+=(--re "$mutants_f")
+  JUDGE+=(--re "$mutants_f")
   mutants_targeted=1
 done < <(mutants_lines "${MUTANTS_FUNCTIONS:-}")
 

@@ -212,7 +212,9 @@ jobs:
         if: always()
         run: |
           args=()
-          [ -z "$EQUIVALENT" ] || args=(--equivalent "$EQUIVALENT")
+          # A claim names one site of the whole selection (list.txt, the
+          # list job's), not of this share alone.
+          [ -z "$EQUIVALENT" ] || args=(--list list.txt --equivalent "$EQUIVALENT")
           python3 .github/mutants/judge.py shard mutants.out share.txt "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()

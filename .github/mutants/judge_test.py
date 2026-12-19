@@ -221,7 +221,7 @@ def shard_a_survivor_claimed(t):
     write(t / 'share.txt', [A, B])
     out(t, caught=[A], missed=[B])
     write(t / 'eq.txt', ['crates/x/src/a.rs: replace += with -= in g  # g is only ever 0 here'])
-    return judge('shard', t / 'mutants.out', t / 'share.txt', '--equivalent', t / 'eq.txt')
+    return judge('shard', t / 'mutants.out', t / 'share.txt', '--list', t / 'share.txt', '--equivalent', t / 'eq.txt')
 
 
 @case(1, 'claimed equivalent without a reason')
@@ -229,14 +229,14 @@ def a_claim_without_its_reason(t):
     write(t / 'share.txt', [A, B])
     out(t, caught=[A], missed=[B])
     write(t / 'eq.txt', ['crates/x/src/a.rs: replace += with -= in g  #   '])
-    return judge('shard', t / 'mutants.out', t / 'share.txt', '--equivalent', t / 'eq.txt')
+    return judge('shard', t / 'mutants.out', t / 'share.txt', '--list', t / 'share.txt', '--equivalent', t / 'eq.txt')
 
 
 @case(1, 'the equivalent file named does not exist')
 def an_equivalent_file_missing(t):
     write(t / 'share.txt', [A])
     out(t, caught=[A])
-    return judge('shard', t / 'mutants.out', t / 'share.txt', '--equivalent', t / 'eq.txt')
+    return judge('shard', t / 'mutants.out', t / 'share.txt', '--list', t / 'share.txt', '--equivalent', t / 'eq.txt')
 
 
 @case(1, 'the expect file named does not exist')
@@ -245,7 +245,7 @@ def an_expect_file_missing(t):
     return judge('list', t / 'list.txt', '--expect', t / 'expect.txt')
 
 
-@case(1, 'no survivor of that name in this run')
+@case(1, 'claimed equivalent, not a survivor in this run')
 def all_a_claim_for_a_caught_one(t):
     two_shards(t)
     write(t / 'eq.txt', ['crates/x/src/a.rs: replace h -> bool with true  # stale: a test catches it now'])
@@ -276,6 +276,26 @@ def all_one_claim_for_two_sites(t):
     dirs = two_sites(t)
     write(t / 'eq.txt', [BARE + '  # the reason for one of them'])
     return judge('all', t / 'list.txt', *dirs, '--equivalent', t / 'eq.txt')
+
+
+# The pair Shady found in proof run 50491778017's mutants-stray-list.
+T1 = 'crates/synaps-client/src/transcript.rs:3199:25: delete field tool_id from struct ToolCall expression in Transcript::apply_stream'
+T2 = 'crates/synaps-client/src/transcript.rs:3223:45: delete field tool_id from struct ToolCall expression in Transcript::apply_stream'
+
+
+@case(1, 'ambiguous: 2 sites (3199:25, 3223:45)')
+def all_the_proof_runs_two_field_deletions_one_claim(t):
+    write(t / 'list.txt', [T1, T2])
+    write(t / 's0' / 'share.txt', [T1, T2])
+    out(t / 's0', missed=[T1, T2])
+    write(t / 'eq.txt', [norm_name(T1) + '  # reviewed for 3199:25 only'])
+    return judge('all', t / 'list.txt', t / 's0', '--equivalent', t / 'eq.txt')
+
+
+def norm_name(n):
+    """`n` without its line and column, as a shorthand entry writes it."""
+    path, _, rest = n.partition(':')
+    return path + ': ' + rest.split(': ', 1)[1]
 
 
 @case(1, 'SURVIVED crates/x/src/a.rs:44:21')
