@@ -242,18 +242,17 @@ fn look(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, u64, (bool, 
 /// Shady's split ruling (#236): where two panes don't fit, a split is
 /// `busy: no_room`, exactly, and changes nothing (panes, `rev`, panels,
 /// sides, fold): it never folds or yields a side to make room. Widened,
-/// the same split is admitted. Both horizontal sides, beside both panels
-/// shut and beside the rail open, at the narrowest width where its plan
-/// says no room.
+/// the same split is admitted. Split right (the wire's sides are right
+/// and down; at this height only right runs out of width), beside both
+/// panels shut and beside the rail open, at the narrowest width where its
+/// plan says no room.
 #[gpui_kit::test]
 fn a_narrow_split_is_no_room_and_changes_nothing(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     split_on(cx, &view, true);
     let g = any(cx, w, &view);
     let mut n = 0u8;
-    for (rail, side, wire) in
-        [(false, Side::Right, "right"), (false, Side::Left, "left"), (true, Side::Right, "right"), (true, Side::Left, "left")]
-    {
+    for (rail, side, wire) in [(false, Side::Right, "right"), (true, Side::Right, "right")] {
         user(cx, w, &view, |v, _| (v.panels.rail_collapsed, v.panels.right_collapsed) = (!rail, true));
         let split = Verb::PaneSplit { pane: P0, side: Some(side) };
         let at = resize_where(cx, w, &view, (400..2600).step_by(10).map(|x| x as f32), |v| {
