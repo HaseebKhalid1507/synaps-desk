@@ -343,6 +343,12 @@ jobs:
       # The measuring runner fails closed (fake test binaries, no build).
       - name: The measuring runner's own tests
         run: bash scripts/measure-run-test.sh
+      # The strict mutants judge and its selection (.github/mutants/, run
+      # by mutants.yml): no build, so here on every run.
+      - name: The mutants judge's and selection's own tests
+        run: |
+          python3 -W error .github/mutants/judge_test.py
+          bash .github/mutants/select_test.sh
       - name: Every test of every lane ran once and passed
         id: report
         run: python3 scripts/ci-tests.py artifacts Linux-workspace Windows-workspace Linux-split-on
