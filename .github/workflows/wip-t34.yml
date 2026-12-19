@@ -1,0 +1,91 @@
+# Throwaway (wip/t34-* only, never merged): D2's trace families 3 and 4, the desk's half, fast.
+name: wip t34
+on:
+  push:
+    branches: ["wip/t34-fast", "wip/t34-red"]
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wip-traces-client
+          cache-on-failure: true
+      - name: fmt
+        if: always()
+        run: |
+          cargo fmt --all --check 2>&1 | head -80; exit ${PIPESTATUS[0]}
+      - name: clippy (client)
+        if: always()
+        run: |
+          cargo clippy -p synaps-client --all-targets --locked -- -D warnings 2>&1 | grep -E "^(error|warning)" -A14 | head -300; exit ${PIPESTATUS[0]}
+      - name: test (client control)
+        if: always()
+        run: |
+          cargo test -p synaps-client --locked --lib -- control 2>&1 | grep -v " ok$" | grep -E -A6 "^(error|warning)|-->|^test |test result|panicked" | head -200; exit ${PIPESTATUS[0]}
+      - id: pin
+        if: always()
+        run: echo "rev=$(sed -n 's/^cards-spec = .*synaps-cards", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        if: always()
+        id: cards
+        with:
+          path: ~/cards-pinned
+          key: cards-pinned-${{ runner.os }}-${{ steps.pin.outputs.rev }}
+      - if: always() && steps.cards.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/HaseebKhalid1507/synaps-cards --rev ${{ steps.pin.outputs.rev }} cards-ext --root ~/cards-pinned
+      - name: families 1, 3, 4
+        if: always()
+        run: |
+          for i in $(seq 1 ${{ github.ref == 'refs/heads/wip/t34-fast' && 3 || 1 }}); do
+            echo "== run $i"
+            for f in 1 3 4; do
+              DESK_PINNED_CARDS_BIN=~/cards-pinned/bin timeout 900 cargo test -p synaps-client --locked --test control_family$f -- family$f > f$f.log 2>&1 || { tail -150 f$f.log; exit 1; }
+              grep -E '^case|control_family' f$f.log
+            done
+          done
+  desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wip-d2a3
+          cache-on-failure: true
+      - name: apt
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev >/dev/null
+      - name: fmt
+        if: always()
+        run: |
+          cargo fmt --all --check 2>&1 | head -80; exit ${PIPESTATUS[0]}
+      - name: clippy
+        if: always()
+        run: |
+          cargo clippy -p synaps-desktop --all-targets --locked -- -D warnings 2>&1 | grep -E "^(error|warning)" -A14 | head -300; exit ${PIPESTATUS[0]}
+      - name: build tests
+        if: always()
+        run: |
+          cargo test -p synaps-desktop --locked --bin synaps-desktop --no-run 2>&1 | grep -E "^(error|warning)" -A14 | head -200; exit ${PIPESTATUS[0]}
+      - name: test (traces)
+        if: always()
+        run: |
+          cargo test -p synaps-desktop --locked --bin synaps-desktop --no-run > /dev/null 2>&1 || exit 1
+          rc=0
+          for i in $(seq 1 ${{ github.ref == 'refs/heads/wip/t34-fast' && 3 || 1 }}); do
+            for t in control_trace4 control_trace3 control_pump; do
+              echo "== run $i: $t"
+              timeout -s KILL 300 cargo test -p synaps-desktop --locked --bin synaps-desktop -- $t --nocapture > t.log 2>&1 || rc=1
+              grep -v " ok$" t.log | grep -E -A8 "^test |test result|panicked|^child:|STOP|^error" | head -150
+            done
+          done
+          exit $rc
+      - name: test (desktop control)
+        if: always()
+        run: |
+          cargo test -p synaps-desktop --locked --bin synaps-desktop -- control 2>&1 | grep -v " ok$" | grep -E -A4 "^(error|warning)|-->|^test |test result|panicked" | head -300; exit ${PIPESTATUS[0]}
