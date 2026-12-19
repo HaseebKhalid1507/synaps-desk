@@ -17,7 +17,9 @@
 //! - **Closed** (its tab gone, or showing another source): its view goes,
 //!   and with a source's last view, its Close.
 //! - **Answers** wake the window ([`Service::answered`]): each view's is
-//!   taken, or discarded if it moved on, its slot back.
+//!   taken, or discarded if it moved on, its slot back. A wake also draws
+//!   it again when a slot came back with no answer kept (its view hidden
+//!   or closed) while a view on screen waits for room (R222-01).
 
 use std::collections::HashMap;
 use std::io;
@@ -174,8 +176,10 @@ impl Pdfs {
         self.answered.take()
     }
 
-    /// Takes every answer in: each view's, or discarded; `true`: one was
-    /// (a slot back, a document answered).
+    /// Takes every answer in: each view's, or discarded. `true`: the
+    /// window draws again, as one was (a slot back, a document answered),
+    /// or a view on screen waits and the table has room for it (a slot
+    /// back from a job whose view went, R222-01).
     pub(crate) fn answers(&mut self) -> bool {
         let mut any = false;
         for v in self.viewers.values_mut() {
@@ -189,7 +193,16 @@ impl Pdfs {
                 Got::Waiting(a) => v.open = Some(a),
             }
         }
-        any
+        any || self.waiting()
+    }
+
+    /// A view on screen lacks its document with nothing asked for (the
+    /// table had no room), and the table has room now (its service not
+    /// failed).
+    fn waiting(&self) -> bool {
+        self.failed.is_none()
+            && self.jobs.outstanding() < PDF_JOBS_MAX
+            && self.viewers.values().any(|v| v.shown && v.doc.is_none() && v.open.is_none())
     }
 
     /// Tab `tab`'s document, as answered (its pages: what the next slice

@@ -1116,7 +1116,8 @@ impl AppView {
 
     /// Its PDF service started: the window takes each view's answer as
     /// its job ends, and draws again if one was taken (a slot back, a
-    /// document answered).
+    /// document answered) or a view on screen waits for the room a job's
+    /// end gave back ([`crate::pdf_window::Pdfs::answers`], R222-01).
     #[cfg(all(feature = "pdf", target_os = "linux"))]
     fn listen_for_pdfs(&mut self, cx: &Context<Self>) {
         let Some(answered) = self.file_views.pdfs.take_answered() else { return };
