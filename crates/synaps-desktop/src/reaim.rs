@@ -23,8 +23,11 @@
 //!   next input ([`Aims::refuses`]). "In a region": until a frame draws
 //!   it, inside where it was before the change or is after it (a press
 //!   before the change's frame hits what the last frame drew); from then
-//!   on, where frames drew it (where it was is another region's now). A region re-aimed [`JUST_MOVED`] ago is pointed again: it
-//!   goes.
+//!   on, where frames drew it (where it was is another region's now). A
+//!   region re-aimed [`JUST_MOVED`] ago, at the frame that still shows it
+//!   where it is, is pointed again: it goes. A frame drawing it elsewhere
+//!   since takes the aim back, the frame due to retire it included: it
+//!   waits for a move at its next still frame, and that frame's 600 ms.
 //! - **Dividers** are fenced with the panes beside them: a pane's region
 //!   reaches over its 1 px lines, within the centre ([`fence`]).
 //! - **Never unpointed:** the chip and STOP (the top bar is no region),
@@ -227,16 +230,18 @@ impl Aims {
     }
 
     /// A frame at `now`, each unpointed region as it is about to draw it
-    /// (`seen`): those pointed again and those gone go; what it draws is
-    /// what its paint records ([`record`]).
+    /// (`seen`): those pointed again ([`pointed_again`]) and those gone
+    /// go; what it draws is what its paint records ([`record`]).
     pub(crate) fn frame(&mut self, now: Instant, seen: impl Fn(Region) -> Seen) -> Shown {
         let mut shown: Shown = [None; MOST];
         let mut slots = shown.iter_mut();
+        let drawn = self.drawn.borrow();
         self.unpointed.retain_mut(|a| {
-            if a.aimed.is_some_and(|t| now >= t + JUST_MOVED) {
+            let is = seen(a.region);
+            if pointed_again(&drawn, a, now, is) {
                 return false;
             }
-            match seen(a.region) {
+            match is {
                 Seen::Gone => false,
                 Seen::Drawn(rect, moving) => {
                     // Where it was and is: this frame draws it, and what
@@ -250,6 +255,7 @@ impl Aims {
                 Seen::Hidden => true,
             }
         });
+        drop(drawn);
         let left = &self.unpointed;
         self.drawn.borrow_mut().retain(|d| left.iter().any(|a| a.region == d.region));
         shown
@@ -460,6 +466,23 @@ impl AppView {
 /// The still frame that drew `a` at its generation, if one did.
 fn still<'a>(drawn: &'a [Drawn], a: &Aim) -> Option<&'a Drawn> {
     drawn.iter().find(|d| d.region == a.region && d.generation == a.generation && !d.moving)
+}
+
+/// Whether the frame at `now`, drawing `a`'s region as `is`, points it
+/// again: re-aimed at the frame that is still its still one, as a press
+/// checks ([`Aims::refuses`]), [`JUST_MOVED`] ago, and not drawn elsewhere
+/// by this frame. A frame since its aim that drew it elsewhere took the
+/// aim back, and this one would ([`record`] moves it): it stays unpointed
+/// past the old 600 ms, until a move at its next still frame.
+fn pointed_again(drawn: &[Drawn], a: &Aim, now: Instant, is: Seen) -> bool {
+    let Some(d) = a.aimed.and_then(|t| still(drawn, a).filter(|d| d.at == t)) else {
+        return false;
+    };
+    let elsewhere = match is {
+        Seen::Drawn(rect, _) => rect != d.rect,
+        Seen::Hidden | Seen::Gone => false,
+    };
+    now >= d.at + JUST_MOVED && !elsewhere
 }
 
 /// A frame's paint at `now`: what it drew of each unpointed region
