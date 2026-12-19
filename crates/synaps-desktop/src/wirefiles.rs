@@ -3876,9 +3876,6 @@ pub(crate) fn spans(l: &ReadLines) -> String {
         .join(", ")
 }
 
-/// A document job's work, off the UI thread: its source read once
-/// ([`docs::read`]); handed back when what was folded again isn't what
-/// was held, to be read for its own.
 /// A wire PDF's check (`p3b-source.md` §4 step 4), off the UI thread: its
 /// base64 decoded once, strictly, its exact length and its sum, nothing
 /// kept; its lend let go of before it answers (waking its window's sweep).
@@ -3888,6 +3885,9 @@ pub(crate) fn check_pdf(lend: Lend) -> Read {
     r
 }
 
+/// A document job's work, off the UI thread: its source read once
+/// ([`docs::read`]); handed back when what was folded again isn't what
+/// was held, to be read for its own.
 pub(crate) fn read_doc(mut i: DocInput) -> (DocInput, Read, Option<String>) {
     let keep = i.expect.is_none().then_some(i.keep);
     let r = docs::read(&i.src, i.base64, keep);
