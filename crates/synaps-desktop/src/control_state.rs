@@ -647,7 +647,8 @@ mod tests {
     /// CI's provenance probe proves the compiler keeps `Text`'s side.
     #[test]
     fn no_export_type_holds_a_raw_string() {
-        let src = include_str!("control_state.rs");
+        // As checked out: Windows' has CRLF line ends.
+        let src = include_str!("control_state.rs").replace('\r', "");
         let src = &src[..src.find("#[cfg(test)]\nmod tests").expect("the tests' module")];
         let (mut checked, mut bad) = (Vec::new(), Vec::new());
         let mut at = 0;
