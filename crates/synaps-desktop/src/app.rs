@@ -439,14 +439,16 @@ actions!(
 /// (Ctrl+1–9 on macOS, whose Cmd+1–9 are the tab keys), one per pane up
 /// to [`crate::pane::PANES_MAX`]; F6 / Shift+F6
 /// the next / previous pane; Ctrl+Alt+→ / ← move the active tab to the
-/// next / previous pane. Cmd on macOS for the splits and the moves.
+/// next / previous pane. Cmd on macOS for the splits and the moves. The
+/// splits are pane.split's rows in the registry ([`crate::commands`]).
 pub(crate) const fn pane_keys(mac: bool) -> [(&'static str, PaneKey); 16] {
+    use crate::commands::{SPLIT_DOWN, SPLIT_RIGHT};
     use PaneKey::*;
     if mac {
         [
-            ("cmd-\\", Split),
-            ("cmd-shift-\\", SplitDown),
-            ("cmd-|", SplitDown),
+            (SPLIT_RIGHT.keys.mac[0], Split),
+            (SPLIT_DOWN.keys.mac[0], SplitDown),
+            (SPLIT_DOWN.keys.mac[1], SplitDown),
             ("ctrl-1", Nth(0)),
             ("ctrl-2", Nth(1)),
             ("ctrl-3", Nth(2)),
@@ -463,9 +465,9 @@ pub(crate) const fn pane_keys(mac: bool) -> [(&'static str, PaneKey); 16] {
         ]
     } else {
         [
-            ("ctrl-\\", Split),
-            ("ctrl-shift-\\", SplitDown),
-            ("ctrl-|", SplitDown),
+            (SPLIT_RIGHT.keys.linux[0], Split),
+            (SPLIT_DOWN.keys.linux[0], SplitDown),
+            (SPLIT_DOWN.keys.linux[1], SplitDown),
             ("alt-1", Nth(0)),
             ("alt-2", Nth(1)),
             ("alt-3", Nth(2)),
@@ -716,47 +718,51 @@ pub(crate) enum TabKey {
 /// (Cmd+Tab is the app switcher), plus Cmd+Shift+] / [ (spelled both ways:
 /// AppKit may report the shifted key as `}` / `{`). None is bound by the
 /// inputs (they take Tab, PageUp/PageDown and Ctrl/Cmd+[ / ] unshifted).
+/// Close, the next and previous, 1–8 and the last are tab.close's and
+/// tab.show's rows in the registry ([`crate::commands`]); New and Reopen
+/// join it with session.new and tab.reopen (D3).
 pub(crate) fn tab_keys(mac: bool) -> &'static [(&'static str, TabKey)] {
+    use crate::commands::{CLOSE_TAB, LAST_TAB, NEXT_TAB, PREV_TAB, TAB_NTH as N};
     use TabKey::*;
     const LINUX: [(&str, TabKey); 16] = [
         ("ctrl-t", New),
-        ("ctrl-w", Close),
+        (CLOSE_TAB.keys.linux[0], Close),
         ("ctrl-shift-t", Reopen),
-        ("ctrl-tab", Next),
-        ("ctrl-shift-tab", Prev),
-        ("ctrl-pagedown", Next),
-        ("ctrl-pageup", Prev),
-        ("ctrl-1", Nth(0)),
-        ("ctrl-2", Nth(1)),
-        ("ctrl-3", Nth(2)),
-        ("ctrl-4", Nth(3)),
-        ("ctrl-5", Nth(4)),
-        ("ctrl-6", Nth(5)),
-        ("ctrl-7", Nth(6)),
-        ("ctrl-8", Nth(7)),
-        ("ctrl-9", Last),
+        (NEXT_TAB.keys.linux[0], Next),
+        (PREV_TAB.keys.linux[0], Prev),
+        (NEXT_TAB.keys.linux[1], Next),
+        (PREV_TAB.keys.linux[1], Prev),
+        (N[0].keys.linux[0], Nth(0)),
+        (N[1].keys.linux[0], Nth(1)),
+        (N[2].keys.linux[0], Nth(2)),
+        (N[3].keys.linux[0], Nth(3)),
+        (N[4].keys.linux[0], Nth(4)),
+        (N[5].keys.linux[0], Nth(5)),
+        (N[6].keys.linux[0], Nth(6)),
+        (N[7].keys.linux[0], Nth(7)),
+        (LAST_TAB.keys.linux[0], Last),
     ];
     const MAC: [(&str, TabKey); 20] = [
         ("cmd-t", New),
-        ("cmd-w", Close),
+        (CLOSE_TAB.keys.mac[0], Close),
         ("cmd-shift-t", Reopen),
-        ("ctrl-tab", Next),
-        ("ctrl-shift-tab", Prev),
-        ("cmd-shift-]", Next),
-        ("cmd-shift-[", Prev),
-        ("cmd-}", Next),
-        ("cmd-{", Prev),
-        ("cmd-pagedown", Next),
-        ("cmd-pageup", Prev),
-        ("cmd-1", Nth(0)),
-        ("cmd-2", Nth(1)),
-        ("cmd-3", Nth(2)),
-        ("cmd-4", Nth(3)),
-        ("cmd-5", Nth(4)),
-        ("cmd-6", Nth(5)),
-        ("cmd-7", Nth(6)),
-        ("cmd-8", Nth(7)),
-        ("cmd-9", Last),
+        (NEXT_TAB.keys.mac[0], Next),
+        (PREV_TAB.keys.mac[0], Prev),
+        (NEXT_TAB.keys.mac[1], Next),
+        (PREV_TAB.keys.mac[1], Prev),
+        (NEXT_TAB.keys.mac[2], Next),
+        (PREV_TAB.keys.mac[2], Prev),
+        (NEXT_TAB.keys.mac[3], Next),
+        (PREV_TAB.keys.mac[3], Prev),
+        (N[0].keys.mac[0], Nth(0)),
+        (N[1].keys.mac[0], Nth(1)),
+        (N[2].keys.mac[0], Nth(2)),
+        (N[3].keys.mac[0], Nth(3)),
+        (N[4].keys.mac[0], Nth(4)),
+        (N[5].keys.mac[0], Nth(5)),
+        (N[6].keys.mac[0], Nth(6)),
+        (N[7].keys.mac[0], Nth(7)),
+        (LAST_TAB.keys.mac[0], Last),
     ];
     if mac { &MAC } else { &LINUX }
 }
@@ -773,9 +779,12 @@ const fn text_keys(mac: bool) -> [&'static str; 5] {
 }
 
 /// The fold keys (`KeyBinding::new` does not resolve `secondary-`, and
-/// panics on a keystroke it cannot parse: spelled per OS).
+/// panics on a keystroke it cannot parse: spelled per OS): panel.set's
+/// rows in the registry ([`crate::commands::TOGGLE_RAIL`], `TOGGLE_RIGHT`).
 pub(crate) const fn panel_keys(mac: bool) -> (&'static str, &'static str) {
-    if mac { ("cmd-b", "cmd-alt-b") } else { ("ctrl-b", "ctrl-alt-b") }
+    use crate::commands::{Os, TOGGLE_RAIL, TOGGLE_RIGHT};
+    let os = if mac { Os::Mac } else { Os::Linux };
+    (TOGGLE_RAIL.keys.on(os)[0], TOGGLE_RIGHT.keys.on(os)[0])
 }
 
 /// The rail's and the right panel's widths in the 1280-px layout: the auto

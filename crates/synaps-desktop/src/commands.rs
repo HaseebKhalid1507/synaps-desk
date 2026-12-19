@@ -507,8 +507,31 @@ pub(crate) static SPECS: [Spec; 11] = [
 /// `chord` (as GPUI spells it) as the palette shows it: `Ctrl+Shift+\` on
 /// Linux and Windows, `⌘⇧\` on macOS, modifiers in the chord's order.
 pub(crate) fn label(chord: &str, mac: bool) -> String {
-    let _ = (chord, mac);
-    String::new()
+    // The key follows the last `-`; `ctrl--` is Ctrl and the minus key.
+    let (mods, key) = match chord.strip_suffix("--") {
+        Some(mods) => (mods, "-"),
+        None => chord.rsplit_once('-').unwrap_or(("", chord)),
+    };
+    let mut out = String::new();
+    for m in mods.split('-').filter(|m| !m.is_empty()) {
+        out.push_str(match m {
+            "ctrl" if mac => "⌃",
+            "ctrl" => "Ctrl+",
+            "alt" if mac => "⌥",
+            "alt" => "Alt+",
+            "shift" if mac => "⇧",
+            "shift" => "Shift+",
+            "cmd" => "⌘",
+            other => other,
+        });
+    }
+    match key {
+        "tab" => out.push_str("Tab"),
+        "pageup" => out.push_str("PageUp"),
+        "pagedown" => out.push_str("PageDown"),
+        k => out.push_str(&k.to_uppercase()),
+    }
+    out
 }
 
 /// The registry as the lane's `commands` read and the CLI's cached listing
@@ -516,8 +539,7 @@ pub(crate) fn label(chord: &str, mac: bool) -> String {
 /// its args, effects, agent version and rows, each row's chords and labels
 /// on each OS.
 pub(crate) fn listing() -> Value {
-    let _ = (spec_json, row_json);
-    Value::Null
+    Value::Array(SPECS.iter().map(spec_json).collect())
 }
 
 fn spec_json(s: &Spec) -> Value {

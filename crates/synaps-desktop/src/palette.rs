@@ -17,6 +17,7 @@ use gpui_kit::*;
 use synaps_client::CommandReply;
 
 use crate::app::{AppView, display, mono};
+use crate::commands as cmd;
 use crate::fonts::TextPx as _;
 use crate::fonts::{self, label, size};
 use crate::named::RowAction;
@@ -1038,7 +1039,8 @@ impl AppView {
             e.lead = Lead::Session(st);
             e.clock = crate::rail::key_of(&s.id);
             e.rank = state_rank(st) * 10_000 + i as u32;
-            e.key = tab.filter(|&t| t < 8).map(|t| format!("{}{}", if mac { "⌘" } else { "Ctrl+" }, t + 1).into());
+            // tab.show's label for its place (Ctrl+1–8).
+            e.key = tab.and_then(|t| crate::commands::TAB_NTH.get(t)).and_then(crate::commands::Row::label_here);
             goto.push(e);
         }
         // WORKERS: the attached session's, as its chips.
@@ -1076,10 +1078,9 @@ impl AppView {
             goto.push(e);
         }
         let k = |linux: &'static str, macos: &'static str| -> Option<SharedString> { Some(if mac { macos } else { linux }.into()) };
-        for (act, title, key) in [(AppAct::Settings, "Settings", k("Ctrl+,", "⌘,")), (AppAct::Usage, "Usage", k("Ctrl+Shift+U", "⌘⇧U"))]
-        {
-            let mut e = Entry::new(Group::Views, Act::App(act), title);
-            e.key = key;
+        for (act, row) in [(AppAct::Settings, &crate::commands::SETTINGS), (AppAct::Usage, &crate::commands::USAGE)] {
+            let mut e = Entry::new(Group::Views, Act::App(act), row.title);
+            e.key = row.label_here();
             goto.push(e);
         }
         goto.extend(self.files_entries(now));
@@ -1091,10 +1092,10 @@ impl AppView {
         let theme = cx.global::<crate::theme::Scheme>().choice.theme.clone();
         let apps: [AppRow; 19] = [
             (AppAct::NewSession, "New session", k("Ctrl+T", "⌘T"), "in a new tab".into(), None),
-            (AppAct::ToggleRail, "Toggle sessions rail", k("Ctrl+B", "⌘B"), "".into(), None),
-            (AppAct::ToggleRight, "Toggle right panel", k("Ctrl+Alt+B", "⌘⌥B"), "".into(), None),
-            (AppAct::Settings, "Settings", k("Ctrl+,", "⌘,"), "".into(), None),
-            (AppAct::Usage, "Usage", k("Ctrl+Shift+U", "⌘⇧U"), "".into(), None),
+            (AppAct::ToggleRail, cmd::TOGGLE_RAIL.title, cmd::TOGGLE_RAIL.label_here(), "".into(), None),
+            (AppAct::ToggleRight, cmd::TOGGLE_RIGHT.title, cmd::TOGGLE_RIGHT.label_here(), "".into(), None),
+            (AppAct::Settings, cmd::SETTINGS.title, cmd::SETTINGS.label_here(), "".into(), None),
+            (AppAct::Usage, cmd::USAGE.title, cmd::USAGE.label_here(), "".into(), None),
             (AppAct::ThemeNext, "Next theme", None, format!("now {theme}").into(), None),
             (AppAct::ThemePrev, "Previous theme", None, format!("now {theme}").into(), None),
             (AppAct::ChangeTheme, "Change theme…", None, "previews as you move".into(), self.theme_pin()),
@@ -1133,8 +1134,8 @@ impl AppView {
             ),
             (
                 AppAct::Detach,
-                "Detach (close tab)",
-                k("Ctrl+W", "⌘W"),
+                cmd::CLOSE_TAB.title,
+                cmd::CLOSE_TAB.label_here(),
                 "the session keeps running".into(),
                 (!on_session).then_some("no session tab on screen"),
             ),
@@ -1648,8 +1649,14 @@ impl AppView {
             }
         };
         let mut v = vec![
-            (AppAct::SplitRight, "Split right", k("Ctrl+\\", "⌘\\"), "".into(), self.split_refusal(None)),
-            (AppAct::SplitDown, "Split down", k("Ctrl+Shift+\\", "⌘⇧\\"), "".into(), self.split_refusal(Some(crate::split::Side::Down))),
+            (AppAct::SplitRight, cmd::SPLIT_RIGHT.title, cmd::SPLIT_RIGHT.label_here(), "".into(), self.split_refusal(None)),
+            (
+                AppAct::SplitDown,
+                cmd::SPLIT_DOWN.title,
+                cmd::SPLIT_DOWN.label_here(),
+                "".into(),
+                self.split_refusal(Some(crate::split::Side::Down)),
+            ),
         ];
         for i in 0..crate::pane::PANES_MAX {
             const TITLES: [&str; crate::pane::PANES_MAX] = [
@@ -1683,7 +1690,13 @@ impl AppView {
             (AppAct::MoveTabNext, "Move tab to the next pane", k("Ctrl+Alt+→", "⌘⌥→"), "".into(), mv(false)),
             (AppAct::MoveTabPrev, "Move tab to the previous pane", k("Ctrl+Alt+←", "⌘⌥←"), "".into(), mv(true)),
             (AppAct::Equalise, "Equalise pane sizes", None, "".into(), one.or_else(|| self.equalise_refusal())),
-            (AppAct::ClosePane, "Close pane", None, "closes its tabs; Ctrl+Shift+T reopens them".into(), one),
+            (
+                AppAct::ClosePane,
+                cmd::CLOSE_PANE.title,
+                cmd::CLOSE_PANE.label_here(),
+                "closes its tabs; Ctrl+Shift+T reopens them".into(),
+                one,
+            ),
             (AppAct::JoinPanes, "Join all panes", None, "every tab into this pane".into(), one),
         ]);
         v
