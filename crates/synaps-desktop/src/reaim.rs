@@ -20,10 +20,10 @@
 //! - **A press** acts only in a re-aimed region, and at least
 //!   [`JUST_MOVED`] after that frame; otherwise it does nothing and the
 //!   window says `this moved just now` where it was pressed, until the
-//!   next input ([`Aims::refuses`]). "In a region": inside where the
-//!   region was before the change or is after it (a press before the
-//!   change's frame hits what the last frame drew), or where a frame drew
-//!   it since. A region re-aimed [`JUST_MOVED`] ago is pointed again: it
+//!   next input ([`Aims::refuses`]). "In a region": until a frame draws
+//!   it, inside where it was before the change or is after it (a press
+//!   before the change's frame hits what the last frame drew); from then
+//!   on, where frames drew it (where it was is another region's now). A region re-aimed [`JUST_MOVED`] ago is pointed again: it
 //!   goes.
 //! - **Never unpointed:** the chip and STOP (the top bar is no region),
 //!   and keys. A press already down stays bound to its target until
@@ -60,7 +60,8 @@ pub(crate) struct Aim {
     pub(crate) region: Region,
     /// Its generation: the window's next, at the change.
     pub(crate) generation: u64,
-    /// Where it was before the change and is after it.
+    /// Where it was before the change and is after it, until a frame
+    /// draws it: from then on, what frames drew of it ([`Drawn`]).
     pub(crate) rects: Vec<Rect>,
     /// The frame a move re-aimed it at: presses act from [`JUST_MOVED`]
     /// after it.
@@ -147,13 +148,16 @@ impl Aims {
     pub(crate) fn frame(&mut self, now: Instant, seen: impl Fn(Region) -> Seen) -> Shown {
         let mut shown: Shown = [None; MOST];
         let mut slots = shown.iter_mut();
-        self.unpointed.retain(|a| {
+        self.unpointed.retain_mut(|a| {
             if a.aimed.is_some_and(|t| now >= t + JUST_MOVED) {
                 return false;
             }
             match seen(a.region) {
                 Seen::Gone => false,
                 Seen::Drawn(rect, moving) => {
+                    // Where it was and is: this frame draws it, and what
+                    // it draws is all that is on screen of it from here.
+                    a.rects.clear();
                     if let Some(slot) = slots.next() {
                         *slot = Some((a.region, a.generation, rect, moving));
                     }

@@ -49,12 +49,25 @@ fn hover(cx: &mut TestAppContext, w: AnyWindowHandle, at: Point<Pixels>) {
     VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
 }
 
-/// A press and release at `at`: whether it reached the window's targets.
-fn press(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, at: Point<Pixels>) -> bool {
+/// A press and release at `at`: whether it reached the window's targets,
+/// and the aims before it (a failing assertion's message).
+fn press(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, at: Point<Pixels>) -> (bool, String) {
+    let now = cx.executor().now();
+    let was = view.read_with(cx, |v, _| format!("pressed at {at:?}, now {now:?}, aims {:?}", v.aims));
     let mut vcx = VisualTestContext::from_window(w, cx);
     vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-    view.read_with(cx, |v, _| v.aims.note.is_none())
+    (view.read_with(cx, |v, _| v.aims.note.is_none()), was)
+}
+
+fn acts(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, at: Point<Pixels>, what: &str) {
+    let (acted, was) = press(cx, w, view, at);
+    assert!(acted, "{what}: refused, {was}");
+}
+
+fn refused(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, at: Point<Pixels>, what: &str) {
+    let (acted, was) = press(cx, w, view, at);
+    assert!(!acted, "{what}: acted, {was}");
 }
 
 /// The pointer leaves: G5's lease ends (it would refuse the next turn).
@@ -98,13 +111,13 @@ fn routed_and_fenced(cx: &mut TestAppContext, lvl: Level) {
         assert!(regions.contains(&Region::Pane(P1)), "{lvl:?}: the new pane unpointed: {regions:?}");
         assert!(marked.contains(&Region::Pane(P1)), "{lvl:?}: and marked from its first frame: {marked:?}");
         let at = drawn_at(cx, &view, Region::Pane(P1));
-        assert!(!press(cx, w, &view, at), "{lvl:?}: a parked press");
+        refused(cx, w, &view, at, &format!("{lvl:?}: a parked press"));
         assert_eq!(view.read_with(cx, |v, _| v.panes.focused), P0, "{lvl:?}: reached nothing");
         hover(cx, w, at);
         let aimed = view.read_with(cx, |v, _| v.aims.aim(Region::Pane(P1)).and_then(|a| a.aimed)).expect("re-aimed");
-        assert!(!press(cx, w, &view, at), "{lvl:?}: under 600 ms after its frame");
+        refused(cx, w, &view, at, &format!("{lvl:?}: under 600 ms after its frame"));
         cx.executor().advance_clock((aimed + JUST_MOVED).saturating_duration_since(cx.executor().now()));
-        assert!(press(cx, w, &view, at), "{lvl:?}: re-aimed and 600 ms on");
+        acts(cx, w, &view, at, &format!("{lvl:?}: re-aimed and 600 ms on"));
         assert_eq!(view.read_with(cx, |v, _| v.panes.focused), P1, "{lvl:?}: the user's press selected P1");
         // The marks are paint: a press on one is a press on what is under it.
         assert_eq!(panes(cx, &view), 2);
@@ -146,36 +159,39 @@ fn on_the_lanes_path_g1_g3_g4_and_g5_refuse(cx: &mut TestAppContext) {
 fn a_later_change_and_two_commits_before_a_frame_on_the_lanes_path(cx: &mut TestAppContext) {
     let (w, view, g) = live(cx, Level::Full);
     ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
-    let at = drawn_at(cx, &view, Region::Pane(P0));
+    let at = drawn_at(cx, &view, Region::Pane(P1));
     hover(cx, w, at);
-    let first = view.read_with(cx, |v, _| v.aims.aim(Region::Pane(P0)).cloned()).expect("P0 unpointed by the split");
+    let first = view.read_with(cx, |v, _| v.aims.aim(Region::Pane(P1)).cloned()).expect("p2 unpointed by the split");
     assert!(first.aimed.is_some(), "re-aimed");
     pointer_gone(cx, &view);
-    // Two calls, taken in one UI turn: one frame after both.
+    // Two calls taken in one UI turn, one frame after both. Scrolls: a
+    // layout verb's flight is under way until a frame lands it, so a
+    // second layout verb before that frame is busy (G4).
     let tx = view.update(cx, |v, _| v.control_inject());
-    tx.send(call("pane.close", json!({ "_": ["p2"] }), g, 2)).unwrap();
-    tx.send(call("pane.split", json!({ "side": "down" }), g, 3)).unwrap();
+    tx.send(call("scroll.to", json!({ "_": ["top"], "pane": "p2" }), g, 2)).unwrap();
+    tx.send(call("scroll.to", json!({ "_": ["bottom"], "pane": "p2" }), g, 3)).unwrap();
     let took = cx
         .update_window(w, |_, window, cx| view.update(cx, |v, cx| (v.control_turn(window, cx), v.control_turn(window, cx))))
         .expect("the window");
     assert_eq!(took, (true, true), "both in one turn");
-    let again = view.read_with(cx, |v, _| v.aims.aim(Region::Pane(P0)).cloned()).expect("unpointed again");
+    let kept = view.update(cx, |v, _| std::mem::take(&mut v.ctl.as_mut().expect("Any").kept));
+    assert!(kept.iter().all(|r| r.outcome.is_ok()), "both ran: {kept:?}");
+    let again = view.read_with(cx, |v, _| v.aims.aim(Region::Pane(P1)).cloned()).expect("unpointed again");
     assert!(again.generation >= first.generation + 2 && again.aimed.is_none(), "{first:?} then {again:?}");
     settle(cx, w, 8);
-    let drawn = view.read_with(cx, |v, _| v.aims.recorder().borrow().iter().find(|d| d.region == Region::Pane(P0)).map(|d| d.generation));
+    let drawn = view.read_with(cx, |v, _| v.aims.recorder().borrow().iter().find(|d| d.region == Region::Pane(P1)).map(|d| d.generation));
     assert_eq!(drawn, Some(again.generation), "the frame after both drew the latest");
     cx.executor().advance_clock(JUST_MOVED * 2);
-    let at = drawn_at(cx, &view, Region::Pane(P0));
-    assert!(!press(cx, w, &view, at), "the old aim counts for nothing");
+    let at = drawn_at(cx, &view, Region::Pane(P1));
+    refused(cx, w, &view, at, "the old aim counts for nothing");
     hover(cx, w, at);
     cx.executor().advance_clock(JUST_MOVED);
-    assert!(press(cx, w, &view, at), "re-aimed at the frame after both");
+    acts(cx, w, &view, at, "re-aimed at the frame after both");
 }
 
 #[gpui_kit::test]
-fn stop_before_the_change_is_presented_and_stop_while_regions_are_unpointed(cx: &mut TestAppContext) {
+fn stop_in_the_commits_own_turn_before_any_frame_presents_it(cx: &mut TestAppContext) {
     let (w, view, g) = live(cx, Level::Off);
-    // A commit and STOP in one UI turn: STOP before any frame shows it.
     let tx = view.update(cx, |v, _| v.control_inject());
     tx.send(call("pane.split", json!({ "side": "right" }), g, 1)).unwrap();
     let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any").desk.fences().clone());
@@ -190,14 +206,17 @@ fn stop_before_the_change_is_presented_and_stop_while_regions_are_unpointed(cx: 
     settle(cx, w, 8);
     assert_eq!(fences.epoch(), epoch + 1, "STOP, before the split was presented");
     assert_eq!(panes(cx, &view), 2, "what committed stays");
-    // Any again; a change unpoints both panes; STOP, clicked, still acts.
-    let g = any(cx, w, &view);
-    ok(turn(cx, w, &view, call("pane.close", json!({ "_": ["p2"] }), g, 2)));
+}
+
+#[gpui_kit::test]
+fn stop_clicked_while_regions_are_unpointed_acts(cx: &mut TestAppContext) {
+    let (w, view, g) = live(cx, Level::Off);
+    ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
     assert!(!view.read_with(cx, |v, _| v.aims.regions().is_empty()), "a region unpointed");
     let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any").desk.fences().clone());
     let epoch = fences.epoch();
     let stop = VisualTestContext::from_window(w, cx).debug_bounds("control-stop").expect("STOP drawn").center();
-    assert!(press(cx, w, &view, stop), "STOP is never unpointed");
+    acts(cx, w, &view, stop, "STOP is never unpointed");
     settle(cx, w, 8);
     assert_eq!(fences.epoch(), epoch + 1, "STOP acted");
 }
