@@ -1332,8 +1332,7 @@ impl AppView {
     /// and PDF tabs' (P3b-1c-2: their rasters).
     pub(crate) fn viewers_on_screen(&self) -> usize {
         #[cfg(all(feature = "pdf", target_os = "linux"))]
-        // RED: PDFs not counted.
-        let pdfs = 0;
+        let pdfs = self.model.open_files.pdf_tabs().iter().filter(|t| t.2).count();
         #[cfg(not(all(feature = "pdf", target_os = "linux")))]
         let pdfs = 0;
         self.tabs_on_screen().filter(|x| x.visible().is_some_and(|v| v.image.is_some())).count() + pdfs

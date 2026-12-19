@@ -185,8 +185,10 @@ pub(crate) fn land(l: Landing) -> Landed {
     match l {
         Landing::Doc { tab, view, sizes } => Landed::Doc { tab, view, column: Column::new(&sizes) },
         Landing::Page { tab, view, ask, raster } => {
-            let Raster { w, h, rgba, charge, .. } = raster;
-            // RED: not made BGRA.
+            let Raster { w, h, mut rgba, charge, .. } = raster;
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
             let image = image::RgbaImage::from_raw(u32::from(w), u32::from(h), rgba)
                 .map(|b| (Arc::new(RenderImage::new(vec![image::Frame::new(b)])), charge));
             Landed::Page { tab, view, ask, image }
@@ -432,12 +434,25 @@ impl Pdfs {
     /// share; pages broken as the plan no longer asks forgotten; then each
     /// raster the plan asks for that it lacks sent, as the table has room.
     pub(crate) fn want(&mut self, tab: u64, plan: Vec<Ask>, share: u64, store: &mut SourceStore) {
-        // RED: the plan kept; nothing trimmed, superseded or sent.
-        let _ = store;
-        if let Some(v) = self.viewers.get_mut(&tab) {
-            v.plan = plan;
-            v.share = share;
+        let Pdfs { svc, jobs, viewers, gone, .. } = self;
+        let (Some(svc), Some(v)) = (svc.as_ref(), viewers.get_mut(&tab)) else { return };
+        if v.renders.iter().any(|(p, (a, _))| plan.iter().any(|b| b.page == *p && b != a)) {
+            v.view.bump();
+            v.renders.clear();
         }
+        v.plan = plan;
+        v.share = share;
+        v.trim(gone);
+        let plan = std::mem::take(&mut v.plan);
+        v.broken.retain(|_, a| plan.contains(a));
+        // Until the table is full (the rest wait).
+        let lacking: Vec<Ask> = plan.iter().filter(|a| v.lacks(a)).copied().collect();
+        for ask in &lacking {
+            let Some((d, reach)) = store.pdf_job(v.source, svc) else { break };
+            let Ok(a) = jobs.render(svc, &v.view, reach, d, ask.page as u32, ask.scale, ask.box_w, ask.box_h) else { break };
+            v.renders.insert(ask.page, (*ask, a));
+        }
+        v.plan = plan;
     }
 
     /// Tab `tab`'s place in viewport `port` (logical px), its column made:

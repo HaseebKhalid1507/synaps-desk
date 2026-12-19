@@ -233,9 +233,7 @@ impl Column {
         let scale = to.map(|s| s.clamp(room.floor(), zoom::MAX));
         let s = self.per_pt(port, Spot { scale, centre: (0., 0.) });
         let c = (p.0 - (qx - f64::from(port.0) / 2.) / s, p.1 - (qy - f64::from(port.1) / 2.) / s);
-        let _ = c;
-        // RED: the centre kept, not the point under `q`.
-        Spot { scale, centre: self.clamp(port, s, at.centre) }
+        Spot { scale, centre: self.clamp(port, s, c) }
     }
 
     /// `n` notches ([`Room::stepped`]: stopping at Fit and 100% on the
@@ -280,9 +278,8 @@ impl Column {
     /// in view, drawn as one strip (none: none).
     pub(crate) fn drawn(&self, f: Frame, port: (f32, f32)) -> (Range<usize>, Option<Range<usize>>) {
         let v = self.visible(f, port);
-        // RED: every page in view, one by one.
-        let _ = DRAWN_MAX;
-        (v, None)
+        let cut = v.end.min(v.start + DRAWN_MAX);
+        (v.start..cut, (cut < v.end).then_some(cut..v.end))
     }
 
     /// The page at the viewport's middle line, else the last one above it
