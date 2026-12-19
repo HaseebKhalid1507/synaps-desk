@@ -270,6 +270,25 @@ jobs:
           DESK_PINNED_CARDS_BIN=~/cards-pinned/bin cargo test -p synaps-client --locked --test control_family1 -- family1 2>&1 | tee family1.log
           # Run, not skipped: the family's own count.
           grep -E '^control_family1: 1 passed, 0 skipped, 0 failed' family1.log
+      # Again, its boot clock 2 h on (a time namespace: CLOCK_BOOTTIME and
+      # CLOCK_MONOTONIC moved for everything in it, the relay, the CLI and
+      # the desk alike), so an id of this boot older than H can be minted:
+      # `DESK_TRACE_REQUIRE_EXPIRY` makes that case run, never skipped
+      # (Shady #233 B1). The family as the runner's own user, not root.
+      - name: Family 1, its boot clock 2 h on (same-boot expiry required)
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          bin=$(cargo test -p synaps-client --locked --test control_family1 --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "control_family1"][-1])')
+          test -x "$bin" || { echo "::error::no control_family1 binary"; exit 1; }
+          sudo unshare --time --fork --boottime 7500 --monotonic 7500 \
+            setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- \
+            env -i PATH="$PATH" HOME="$HOME" DESK_PINNED_CARDS_BIN="$HOME/cards-pinned/bin" DESK_TRACE_REQUIRE_EXPIRY=1 \
+            "$bin" family1 2>&1 | tee family1-expiry.log
+          grep -E '^control_family1: 1 passed, 0 skipped, 0 failed' family1-expiry.log
+          grep -E '^    older than H: checked' family1-expiry.log
 
   release:
     name: release build (${{ matrix.os }})

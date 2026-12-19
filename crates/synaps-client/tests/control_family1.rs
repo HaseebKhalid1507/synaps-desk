@@ -19,9 +19,24 @@
 //!
 //! Every case asserts §3.6's exact code, in the CLI's JSON and as its exit
 //! (`Code::exit`), and at most one commit per id; the run ends by checking
-//! that over every id the desks ran. Not here, because no entry waits past
-//! its turn before D2b's G4 waits: a join while Waiting, and two waiters
-//! (one disconnecting, one out of time).
+//! that over every id the desks ran.
+//!
+//! **Not here, and still D2's gates** (Shady #233 B1): a join while
+//! Waiting, a `cancelled: disconnected` then its retry, and two waiters
+//! (one disconnecting, one out of time). No entry waits past its turn
+//! before D2b's G4 waits: a call is reserved, run and settled in one turn
+//! (`Desk::verb`), so none of them can happen yet, by any process.
+//!
+//! **Every wait is bounded** (Shady #233 B2): each step has its deadline,
+//! and a child that outlives it is killed, reaped and named
+//! ([`Proc`]); its output is drained as it comes, so a full pipe never
+//! holds it. The run as a whole has [`FAMILY_S`]. `harness_bounds` checks
+//! the bounds themselves: a hung child and a truncated answer each fail
+//! at once, by name, and leave no process behind.
+//!
+//! **Older than H on this boot** needs a boot clock older than H. CI runs
+//! the family again in a time namespace with the boot clock 2 h on, and
+//! `DESK_TRACE_REQUIRE_EXPIRY=1`: there the case must run, not be skipped.
 
 #[cfg(unix)]
 mod unix {
@@ -31,9 +46,9 @@ mod unix {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
     use std::sync::Arc;
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
     use std::time::{Duration, Instant};
 
     use cards_spec::control::frame::{self, DaemonLife, DeskHello, EntryState, Failure, Held, Method, Seen, Summary};
@@ -52,6 +67,88 @@ mod unix {
 
     fn w1() -> WindowId {
         WindowId::new(1).unwrap()
+    }
+
+    /// The family's whole run, at most: past it, the parent kills it.
+    const FAMILY_S: u64 = 600;
+    /// One `synaps-desk` attempt, at most.
+    const ATTEMPT: Duration = Duration::from_secs(20);
+    /// `synaps-desk request-id`, at most.
+    const MINT: Duration = Duration::from_secs(10);
+    /// cards-ext's `initialize` answer, at most.
+    const INIT: Duration = Duration::from_secs(15);
+
+    /// A child process, killed and reaped however it's left (its end
+    /// waited for, a deadline passed, a panic): none outlives its step.
+    /// Its stdout is drained on a thread of its own as it comes.
+    struct Proc {
+        name: String,
+        child: Child,
+        out: Option<Receiver<Vec<u8>>>,
+    }
+
+    impl Proc {
+        /// `cmd`, its stdout piped and drained.
+        fn spawn(name: impl Into<String>, cmd: &mut Command) -> Proc {
+            let name = name.into();
+            let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("{name}: didn't start: {e}"));
+            let mut stdout = child.stdout.take().expect("piped");
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = stdout.read_to_end(&mut all);
+                let _ = tx.send(all);
+            });
+            Proc { name, child, out: Some(rx) }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// Its end, if it came by `by`: its status and all it wrote. Else
+        /// it is killed and reaped, and `None`.
+        fn end_by(&mut self, by: Instant, mut meanwhile: impl FnMut()) -> Option<(ExitStatus, Vec<u8>)> {
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    let left = by.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+                    let out = self.out.take().expect("read once").recv_timeout(left).unwrap_or_default();
+                    return Some((status, out));
+                }
+                if Instant::now() >= by {
+                    self.kill();
+                    return None;
+                }
+                meanwhile();
+            }
+        }
+
+        /// Its end by `within`, or a named failure (it killed and reaped).
+        fn end_within(&mut self, within: Duration, meanwhile: impl FnMut()) -> (ExitStatus, Vec<u8>) {
+            let by = Instant::now() + within;
+            match self.end_by(by, meanwhile) {
+                Some(e) => e,
+                None => panic!("{}: no end within {within:?} (killed and reaped)", self.name),
+            }
+        }
+
+        fn kill(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for Proc {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    /// No process `pid` (it was reaped).
+    fn gone(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     /// A bounded wait: `done` checked until it holds or `within` is spent,
@@ -137,25 +234,46 @@ mod unix {
     }
 
     /// `cards-ext`, the relay's process.
+    /// The last cards-ext started (`harness_bounds` checks it was reaped).
+    static LAST_EXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     struct Ext {
         child: Child,
         stdin: Option<ChildStdin>,
-        stdout: BufReader<ChildStdout>,
+        /// Its messages, read on a thread of their own as they come.
+        msgs: Receiver<Result<Value, String>>,
     }
 
     impl Ext {
         /// In a cleared environment with the host's variables, `initialize`d
-        /// with `control` on; its control socket bound.
+        /// with `control` on (its answer within [`INIT`]); its control
+        /// socket bound. Held from its start: a failed `initialize` still
+        /// ends it ([`Drop`]).
         fn start(home: &Home, exe: &Path) -> Ext {
+            Ext::start_within(home, exe, INIT)
+        }
+
+        fn start_within(home: &Home, exe: &Path, init: Duration) -> Ext {
             let _ = fs::remove_file(home.sock());
             let mut cmd = Command::new(exe);
             cmd.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("LANG", "C.UTF-8").env("TERM", "dumb");
             cmd.env("XDG_RUNTIME_DIR", home.dir.join("xdg")).env("HOME", &home.dir);
             let mut child =
                 cmd.current_dir(&home.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+            LAST_EXT.store(child.id(), std::sync::atomic::Ordering::SeqCst);
             let stdin = child.stdin.take();
-            let stdout = BufReader::new(child.stdout.take().unwrap());
-            let mut e = Ext { child, stdin, stdout };
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let (tx, msgs) = channel();
+            std::thread::spawn(move || {
+                loop {
+                    let m = Ext::read(&mut stdout);
+                    let end = m.is_err();
+                    if tx.send(m).is_err() || end {
+                        return;
+                    }
+                }
+            });
+            let mut e = Ext { child, stdin, msgs };
             let plugin = home.dir.join(".synaps-cli/plugins/cards");
             let r = e.request(
                 "initialize",
@@ -163,32 +281,50 @@ mod unix {
                     "synaps_version": "0.13.0", "extension_protocol_version": 1, "plugin_id": "cards", "plugin_root": plugin,
                     "config": { "control": true }, "features": [],
                 }),
+                init,
             );
             assert!(r.get("result").is_some(), "initialize: {r}");
             within(Duration::from_secs(15), "the control socket bound", || home.sock().exists().then_some(()));
             e
         }
 
-        fn request(&mut self, method: &str, params: Value) -> Value {
-            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
-            let stdin = self.stdin.as_mut().unwrap();
-            write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            stdin.flush().unwrap();
-            let mut len = 0;
+        /// One message off its output: `Err` once that ends or breaks.
+        fn read(r: &mut BufReader<std::process::ChildStdout>) -> Result<Value, String> {
+            let mut len = None;
             loop {
                 let mut line = String::new();
-                assert!(self.stdout.read_line(&mut line).unwrap() > 0, "cards-ext closed its output");
+                if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                    return Err("cards-ext closed its output".into());
+                }
                 let line = line.trim_end();
                 if line.is_empty() {
                     break;
                 }
                 if let Some(n) = line.strip_prefix("Content-Length: ") {
-                    len = n.parse().unwrap();
+                    len = Some(n.parse::<usize>().map_err(|e| format!("Content-Length: {e}"))?);
                 }
             }
-            let mut body = vec![0; len];
-            self.stdout.read_exact(&mut body).unwrap();
-            serde_json::from_slice(&body).unwrap()
+            let mut body = vec![0; len.ok_or("a message with no Content-Length")?];
+            r.read_exact(&mut body).map_err(|e| format!("cards-ext's message cut short: {e}"))?;
+            serde_json::from_slice(&body).map_err(|e| format!("cards-ext's message isn't JSON: {e}"))
+        }
+
+        /// `method`'s answer, within `within`, or a named failure.
+        fn request(&mut self, method: &str, params: Value, within: Duration) -> Value {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+            let stdin = self.stdin.as_mut().unwrap();
+            write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            stdin.flush().unwrap();
+            let by = Instant::now() + within;
+            loop {
+                let left = by.saturating_duration_since(Instant::now());
+                match self.msgs.recv_timeout(left) {
+                    Ok(Ok(m)) if m["id"] == json!(1) => return m,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => panic!("cards-ext {method}: {e}"),
+                    Err(_) => panic!("cards-ext {method}: no answer within {within:?}"),
+                }
+            }
         }
 
         /// The end of its input, as a reload ends it: it exits, and its
@@ -422,18 +558,23 @@ mod unix {
     }
 
     impl Cli {
-        fn spawn(&self, args: &[&str]) -> Child {
+        fn spawn(&self, args: &[&str]) -> Proc {
             let mut c = Command::new(&self.bin);
             c.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("HOME", &self.home);
             c.env("SYNAPS_DESK_CONTROL_SOCKET", &self.sock);
-            c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap()
+            c.args(args).stdin(Stdio::null()).stderr(Stdio::inherit());
+            Proc::spawn(format!("synaps-desk {}", args.join(" ")), &mut c)
         }
 
-        /// `synaps-desk request-id`: one id, for resending across processes.
+        /// `synaps-desk request-id`: one id, for resending across processes;
+        /// within [`MINT`].
         fn mint(&self) -> String {
-            let out = Command::new(&self.bin).arg("request-id").env_clear().env("HOME", &self.home).output().unwrap();
-            assert!(out.status.success());
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            let mut c = Command::new(&self.bin);
+            c.arg("request-id").env_clear().env("HOME", &self.home).stdin(Stdio::null()).stderr(Stdio::inherit());
+            let mut p = Proc::spawn("synaps-desk request-id", &mut c);
+            let (status, out) = p.end_within(MINT, || std::thread::sleep(Duration::from_millis(5)));
+            assert!(status.success(), "synaps-desk request-id: {status}");
+            String::from_utf8(out).unwrap().trim().to_string()
         }
 
         /// A process run to its end, the desk taking its turns meanwhile.
@@ -457,19 +598,17 @@ mod unix {
         }
     }
 
-    /// `c` run to its end (at most 20 s), the desk taking its turns.
-    fn ended(ui: &mut Ui, mut c: Child) -> Attempt {
-        let by = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(status) = c.try_wait().unwrap() {
-                let mut s = String::new();
-                c.stdout.take().unwrap().read_to_string(&mut s).unwrap();
-                let out = serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {s:?}"));
-                return Attempt { exit: status.code().expect("an exit"), out };
-            }
-            assert!(Instant::now() < by, "synaps-desk never ended");
-            ui.pump(Duration::from_millis(5));
-        }
+    /// `c` run to its end (at most [`ATTEMPT`]), the desk taking its turns;
+    /// past it, killed, reaped and named.
+    fn ended(ui: &mut Ui, c: Proc) -> Attempt {
+        ended_within(c, ATTEMPT, || ui.pump(Duration::from_millis(5)))
+    }
+
+    fn ended_within(mut c: Proc, within: Duration, meanwhile: impl FnMut()) -> Attempt {
+        let (status, out) = c.end_within(within, meanwhile);
+        let s = String::from_utf8_lossy(&out);
+        let out = serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("{}: not JSON ({e}): {s:?}", c.name));
+        Attempt { exit: status.code().unwrap_or_else(|| panic!("{}: no exit code ({status})", c.name)), out }
     }
 
     // ── a desk played by hand ───────────────────────────────────────────
@@ -563,6 +702,55 @@ mod unix {
         }
     }
 
+    /// What `f` panicked with, if it did, the panic printed nowhere.
+    fn panics(f: impl FnOnce()) -> Option<String> {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        std::panic::set_hook(hook);
+        let e = r.err()?;
+        Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
+    }
+
+    /// The harness's own bounds (Shady #233 B2): a hung `synaps-desk`, a
+    /// truncated answer and a relay that never answers `initialize` each
+    /// fail at their deadline, by name, and leave no process behind.
+    fn harness_bounds(home: &Home) {
+        let quick = Duration::from_millis(300);
+        let nap = || std::thread::sleep(Duration::from_millis(5));
+        // Hung.
+        let p = Proc::spawn("a hung synaps-desk", Command::new("sleep").arg("30").stdin(Stdio::null()));
+        let pid = p.id();
+        let t = Instant::now();
+        let said = panics(|| {
+            ended_within(p, quick, nap);
+        });
+        assert_eq!(said.as_deref(), Some("a hung synaps-desk: no end within 300ms (killed and reaped)"));
+        assert!(t.elapsed() < Duration::from_secs(2), "at its deadline: {:?}", t.elapsed());
+        assert!(gone(pid), "reaped");
+        // Truncated.
+        let p = Proc::spawn("a cut synaps-desk", Command::new("sh").args(["-c", r#"printf '{"ok":tr'"#]).stdin(Stdio::null()));
+        let pid = p.id();
+        let said = panics(|| {
+            ended_within(p, Duration::from_secs(10), nap);
+        })
+        .expect("refused");
+        assert!(said.starts_with("a cut synaps-desk: not JSON"), "{said}");
+        assert!(gone(pid), "reaped");
+        // A relay that never answers.
+        let hung = home.dir.join("hung-relay");
+        fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Instant::now();
+        let said = panics(|| {
+            Ext::start_within(home, &hung, quick);
+        });
+        assert_eq!(said.as_deref(), Some("cards-ext initialize: no answer within 300ms"));
+        assert!(t.elapsed() < Duration::from_secs(2), "at its deadline: {:?}", t.elapsed());
+        assert!(gone(LAST_EXT.load(std::sync::atomic::Ordering::SeqCst)), "the relay killed and reaped");
+        let _ = fs::remove_file(&hung);
+    }
+
     /// The split every case runs, `args` before it.
     fn split<'a>(args: &[&'a str]) -> Vec<&'a str> {
         let mut v = args.to_vec();
@@ -575,6 +763,7 @@ mod unix {
         daemon(&home);
         let cli = Cli { bin: cli_bin.into(), sock: home.sock(), home: home.dir.clone() };
         let mut run = Run { home, bins: (ext_bin.into(), cli_bin.into()), cli, lines: Vec::new() };
+        run.case("harness_bounds", |r| harness_bounds(&r.home));
         let mut ext = Ext::start(&run.home, &run.bins.0);
         let mut ui = Ui::start(&run.home.sock(), 1);
         ui.ready();
@@ -588,8 +777,7 @@ mod unix {
             let mut c = r.cli.spawn(&args);
             let held = ui.next_call(Duration::from_secs(10));
             // The reply's reader goes before the UI reaches the call.
-            c.kill().unwrap();
-            c.wait().unwrap();
+            c.kill();
             ui.turn(held);
             assert_eq!(ui.win.committed, std::slice::from_ref(&x), "committed, its reply lost");
             let a = r.cli.attempt(&mut ui, &args);
@@ -700,7 +888,14 @@ mod unix {
                         .is("unknown_outcome: expired", "older than H");
                     println!("    older than H: checked");
                 }
-                None => println!("    older than H: not checked (this host booted {} s ago, under H + 1 min)", ms / 1_000),
+                None => {
+                    assert!(
+                        std::env::var_os("DESK_TRACE_REQUIRE_EXPIRY").is_none(),
+                        "older than H: required here, but the boot clock is {} s old, under H + 1 min",
+                        ms / 1_000
+                    );
+                    println!("    older than H: not checked (this host booted {} s ago, under H + 1 min)", ms / 1_000)
+                }
             }
             assert_eq!(ui.desk.table().len(), table, "none reached the desk's table");
         });
@@ -794,7 +989,7 @@ mod unix {
             r.cli.routed(&mut ui, g);
             ui.win.busy = true;
             // Faster than the relay's 20, then 4 a second.
-            let burst: Vec<Child> = (0..40).map(|_| r.cli.spawn(&split(&[]))).collect();
+            let burst: Vec<Proc> = (0..40).map(|_| r.cli.spawn(&split(&[]))).collect();
             let attempts: Vec<Attempt> = burst.into_iter().map(|c| ended(&mut ui, c)).collect();
             let relay = attempts.iter().find(|a| a.said() == "rate_limited" && !a.desk_named()).expect("the relay's rate refused one");
             relay.is("rate_limited", "the relay's rate");
@@ -874,7 +1069,22 @@ mod unix {
         // family runs in this binary again, as `control_family1 daemon`.
         if std::env::args().nth(1).as_deref() != Some("daemon") {
             let me = std::env::current_exe().unwrap();
-            let status = Command::new(me).arg("daemon").status().unwrap();
+            let mut child = Command::new(me).arg("daemon").stdin(Stdio::null()).spawn().unwrap();
+            let within = Duration::from_secs(FAMILY_S);
+            let by = Instant::now() + within;
+            let status = loop {
+                if let Some(s) = child.try_wait().unwrap() {
+                    break s;
+                }
+                if Instant::now() >= by {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    println!("case family1 ... FAILED (no end within {within:?}: killed and reaped)");
+                    println!("control_family1: 0 passed, 0 skipped, 1 failed");
+                    std::process::exit(1);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
             std::process::exit(status.code().unwrap_or(1));
         }
         match std::panic::catch_unwind(|| family1(&ext, &cli)) {
