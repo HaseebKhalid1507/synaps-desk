@@ -4,7 +4,7 @@
 //! else; the view only turns the transcript's splice into rows per frame.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -427,14 +427,9 @@ pub struct Model {
     /// a session's own stream, and a session list equal to the last): the
     /// view rebuilds its rows only then.
     pub rail_gen: u64,
-    /// Sessions (and their journals) whose turn ended, or which got new
-    /// messages, while not on screen: UNREAD until opened.
-    unread: HashSet<String>,
-    /// What the user has seen of each held session, `(messages, busy)`:
-    /// the last poll for one off screen; for the one on screen its
-    /// transcript, which runs ahead of the poll (taken at every poll and
-    /// when the user moves away). UNREAD is the next poll against this.
-    seen: HashMap<String, (usize, bool)>,
+    /// What the user has read: UNREAD, and each held session's baseline
+    /// (app-control DESIGN v4.1 §4.4, [`crate::readbook`]).
+    pub(crate) read: crate::readbook::ReadBook,
     /// Set by every event but a session list equal to the last: the view
     /// draws again only then (the 3-second poll of an idle daemon is free).
     pub view_dirty: bool,
@@ -524,8 +519,7 @@ impl Model {
             sessions_listed: false,
             lists: 0,
             rail_gen: 0,
-            unread: HashSet::new(),
-            seen: HashMap::new(),
+            read: Default::default(),
             view_dirty: false,
             daemon: None,
             daemon_gen: 0,
@@ -959,7 +953,7 @@ impl Model {
     }
 
     fn is_unread(&self, s: &SessionMeta) -> bool {
-        self.unread.contains(&s.id) || (!s.journal_id.is_empty() && self.unread.contains(&s.journal_id))
+        self.read.is_unread(&s.id) || (!s.journal_id.is_empty() && self.read.is_unread(&s.journal_id))
     }
 
     /// A saved (not held) session's glyph.
@@ -969,7 +963,7 @@ impl Model {
 
     /// A saved session's state without OPENING (see [`Model::fact`]).
     pub fn saved_fact(&self, v: &SavedSession) -> State {
-        if self.unread.contains(&v.id) { State::Unread } else { State::Saved }
+        if self.read.is_unread(&v.id) { State::Unread } else { State::Saved }
     }
 
     fn saved_opening(&self, v: &SavedSession) -> bool {
@@ -1058,7 +1052,7 @@ impl Model {
 
     #[cfg(test)]
     pub fn mark_unread_for_test(&mut self, id: &str) {
-        self.unread.insert(id.to_string());
+        self.read.mark(id);
     }
 
     /// The favourite a held session is, if any.
@@ -1071,7 +1065,7 @@ impl Model {
     pub fn fav_state(&self, f: &crate::favourites::Favourite) -> State {
         if self.named.resuming.as_ref().is_some_and(|r| f.knows(&r.req.target)) {
             State::Opening
-        } else if f.ids().any(|id| self.unread.contains(id)) {
+        } else if f.ids().any(|id| self.read.is_unread(id)) {
             State::Unread
         } else {
             State::Saved
@@ -1557,21 +1551,13 @@ impl Model {
             return;
         }
         let now = (l.transcript.history_len(), l.transcript.busy());
-        match self.seen.get_mut(&a.session_id) {
-            Some(e) => *e = now,
-            None => {
-                self.seen.insert(a.session_id.clone(), now);
-            }
-        }
+        self.read.saw(&a.session_id, now);
     }
 
     /// UNREAD marks of sessions in no list (closed, or past what is listed).
     fn prune_unread(&mut self) {
-        if self.unread.is_empty() {
-            return;
-        }
         let (sessions, n) = (&self.sessions, &self.named);
-        self.unread.retain(|k| sessions.iter().any(|s| s.is(k)) || n.saved.iter().chain(&n.recent).any(|v| v.id == *k));
+        self.read.prune(|k| sessions.iter().any(|s| s.is(k)) || n.saved.iter().chain(&n.recent).any(|v| v.id == *k));
     }
 
     /// The input waiting on `ticket` in attachment `seq`, which a tab switch
@@ -1899,31 +1885,9 @@ impl Model {
             Event::Sessions(s) => {
                 self.saw_active(lid);
                 // UNREAD: off screen, a turn ended or messages came that the
-                // user has not seen (their own turns too, if they left them
-                // running). Not news: a session a TUI is attached to (it is
-                // on a screen there).
-                for new in &s {
-                    if self.is_active(&new.id) {
-                        continue;
-                    }
-                    let elsewhere = new.roster.iter().any(|c| c.kind == "tui");
-                    if let Some(&(messages, busy)) = self.seen.get(&new.id)
-                        && !elsewhere
-                        && ((busy && !new.busy) || new.messages > messages)
-                    {
-                        self.unread.insert(new.id.clone());
-                        if !new.journal_id.is_empty() {
-                            self.unread.insert(new.journal_id.clone());
-                        }
-                    }
-                    match self.seen.get_mut(&new.id) {
-                        Some(e) => *e = (new.messages, new.busy),
-                        None => {
-                            self.seen.insert(new.id.clone(), (new.messages, new.busy));
-                        }
-                    }
-                }
-                self.seen.retain(|id, _| s.iter().any(|n| n.id == *id));
+                // user has not seen (the book's poll).
+                let lives = &self.lives;
+                self.read.polled(&s, |id| lives.on(id).is_some());
                 self.tabs.listed(&s);
                 // A row leaving OPEN (closed, or evicted to history).
                 let left = self.sessions.iter().any(|o| !s.iter().any(|n| n.id == o.id));
@@ -2059,8 +2023,7 @@ impl Model {
                 // The one on screen until now, as the user saw it.
                 self.saw_active(lid);
                 // Opened: read.
-                self.unread.remove(&attached.meta.id);
-                self.unread.remove(&attached.meta.journal_id);
+                self.read.opened(&attached.meta.id, &attached.meta.journal_id);
                 self.named.attaching.take_if(|(s, _)| *s == attach_seq);
                 if self.named.opening.take_if(|o| o.attach_seq == Some(attach_seq)).is_some() {
                     self.named.opened = true;
@@ -3118,6 +3081,66 @@ mod tests {
         assert_eq!(st(&m), State::Unread);
     }
 
+    /// app-control D1d (DESIGN v4.1 §4.4, R4-1): held, leaving a session
+    /// writes no baseline and opening one reads nothing, so the next poll
+    /// marks what came; let go, both are as `unread_is_what_was_not_seen`
+    /// has them.
+    #[test]
+    fn a_held_book_keeps_a_departures_baseline_and_an_opens_mark() {
+        let mut m = Model::new(ConnState::Connecting);
+        let list = |busy: bool, messages: usize| {
+            metas(json!([{"id": "s", "lifecycle": "live", "busy": busy, "messages": messages, "roster": []},
+                         {"id": "b", "lifecycle": "live"}]))
+        };
+        let st = |m: &Model| m.state(m.sessions.iter().find(|s| s.id == "s").unwrap());
+        let history = |seq: u64, n: usize| Event::History {
+            attach_seq: seq,
+            session_id: "s".into(),
+            seq: 0,
+            update: HistoryUpdate::Append {
+                base_len: 0,
+                messages: (0..n).map(|i| json!({"role": "assistant", "content": format!("m{i}")})).collect(),
+            },
+            hashed: None,
+        };
+        m.apply(Event::Sessions(list(true, 0)));
+        attach(&mut m, 1);
+        m.apply(session(1, SessionEvent::TurnStarted { turn_baseline: 0, trigger: "user".into(), user_text: None }));
+        m.apply(history(1, 2));
+        m.apply(session(1, SessionEvent::Idle));
+        // Left under the hold (in D2, an agent's departure).
+        m.read.set_held(true);
+        m.want(LiveId::FIRST, 2);
+        m.apply(attached_ev(2, attached("b")));
+        m.read.set_held(false);
+        m.apply(Event::Sessions(list(false, 2)));
+        assert_eq!(st(&m), State::Unread, "held, leaving wrote no baseline: the turn's end is news");
+        // Opened under the hold: still marked.
+        m.read.set_held(true);
+        attach(&mut m, 3);
+        m.read.set_held(false);
+        assert!(m.read.is_unread("s"), "held, opening it read nothing");
+        // Let go: opened, read.
+        m.want(LiveId::FIRST, 4);
+        m.apply(attached_ev(4, attached("b")));
+        attach(&mut m, 5);
+        assert!(!m.read.is_unread("s"), "let go, opened: read");
+    }
+
+    /// The prune keeps the UNREAD mark of a session the saved list holds
+    /// (app-control D1d's changed line: `prune_unread` now asks the book),
+    /// and drops one in no list.
+    #[test]
+    fn the_prune_keeps_a_saved_sessions_mark() {
+        let mut m = Model::new(ConnState::Connecting);
+        m.apply(connected(&["saved_sessions"]));
+        m.mark_unread_for_test("j");
+        m.mark_unread_for_test("gone");
+        m.apply(saved_list(json!([{"id": "j", "name": "kept", "live": false}])));
+        assert!(m.read.is_unread("j"), "in the saved list: kept");
+        assert!(!m.read.is_unread("gone"), "in no list: pruned");
+    }
+
     /// L10: a resume is a held session's OPENING by id or journal, and by
     /// name only when it was asked by name.
     #[test]
@@ -3144,7 +3167,7 @@ mod tests {
         m.apply(Event::Sessions(one("u2", false)));
         assert_eq!(m.state(&m.sessions[0]), State::Unread, "a new id, the same journal");
         m.apply(Event::Sessions(Vec::new()));
-        assert!(m.unread.is_empty(), "in no list: pruned");
+        assert!(m.read.no_unread(), "in no list: pruned");
     }
 
     /// H4: a window that never renders applies every event as it comes;

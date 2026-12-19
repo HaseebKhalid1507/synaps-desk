@@ -1,0 +1,131 @@
+//! The read book (app-control DESIGN v4.1 §4.4, R4-1, D1): what the user
+//! has read of each session. It holds `unread`, the sessions (and their
+//! journals) whose turn ended or which got messages while off screen, and
+//! `seen`, each held session's baseline as `(messages, busy)`. Its writers
+//! are today's only ones, the model's: `saw_active` ([`ReadBook::saw`]),
+//! "opened: read" ([`ReadBook::opened`]), the poll ([`ReadBook::polled`])
+//! and the prune ([`ReadBook::prune`]).
+//!
+//! While the book is **held**, `saw` and `opened` do nothing: an agent's
+//! departure from a chat (D2: every agent-origin UI turn, and the events
+//! of a seq an agent attached or released) leaves its baseline where the
+//! last poll put it, so the next poll marks anything newer unread. An
+//! agent can make a chat look unread, never read. The poll and the prune
+//! are never held. In D1 nothing sets the hold.
+
+use std::collections::{HashMap, HashSet};
+
+use synaps_client::protocol::SessionMeta;
+
+#[derive(Debug, Default)]
+pub(crate) struct ReadBook {
+    /// Sessions (and their journals) whose turn ended, or which got new
+    /// messages, while not on screen: UNREAD until opened.
+    unread: HashSet<String>,
+    /// What the user has seen of each held session, `(messages, busy)`:
+    /// the last poll for one off screen; for the one on screen its
+    /// transcript, which runs ahead of the poll (taken at every poll and
+    /// when the user moves away). UNREAD is the next poll against this.
+    seen: HashMap<String, (usize, bool)>,
+    /// `saw` and `opened` do nothing (D2's agent-origin turns and seqs).
+    held: bool,
+}
+
+impl ReadBook {
+    /// `id` (a session's, or its journal's) is UNREAD.
+    pub(crate) fn is_unread(&self, id: &str) -> bool {
+        self.unread.contains(id)
+    }
+
+    /// Whether the book is held.
+    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's guard reads it"))]
+    pub(crate) fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Holds the book, or lets it go: D2's guard, opened and dropped by
+    /// `LaneCx` around an agent-origin turn and an agent seq's events.
+    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: LaneCx's guard sets it; never set in D1"))]
+    pub(crate) fn set_held(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    /// `saw_active`'s: the session on screen, `now` as its transcript has
+    /// it, is the baseline UNREAD compares the next poll with. Held:
+    /// nothing.
+    pub(crate) fn saw(&mut self, id: &str, now: (usize, bool)) {
+        if self.held {
+            return;
+        }
+        match self.seen.get_mut(id) {
+            Some(e) => *e = now,
+            None => {
+                self.seen.insert(id.to_string(), now);
+            }
+        }
+    }
+
+    /// Opened: read, the session and its journal. Held: nothing.
+    pub(crate) fn opened(&mut self, id: &str, journal: &str) {
+        if self.held {
+            return;
+        }
+        self.unread.remove(id);
+        self.unread.remove(journal);
+    }
+
+    /// The poll (never held). UNREAD: off screen (`on_screen` says not), a
+    /// turn ended or messages came that the user has not seen (their own
+    /// turns too, if they left them running). Not news: a session a TUI is
+    /// attached to (it is on a screen there). Each listed session's
+    /// baseline becomes the list's; one no longer listed loses its own.
+    pub(crate) fn polled(&mut self, sessions: &[SessionMeta], on_screen: impl Fn(&str) -> bool) {
+        for new in sessions {
+            if on_screen(&new.id) {
+                continue;
+            }
+            let elsewhere = new.roster.iter().any(|c| c.kind == "tui");
+            if let Some(&(messages, busy)) = self.seen.get(&new.id)
+                && !elsewhere
+                && ((busy && !new.busy) || new.messages > messages)
+            {
+                self.unread.insert(new.id.clone());
+                if !new.journal_id.is_empty() {
+                    self.unread.insert(new.journal_id.clone());
+                }
+            }
+            match self.seen.get_mut(&new.id) {
+                Some(e) => *e = (new.messages, new.busy),
+                None => {
+                    self.seen.insert(new.id.clone(), (new.messages, new.busy));
+                }
+            }
+        }
+        self.seen.retain(|id, _| sessions.iter().any(|n| n.id == *id));
+    }
+
+    /// The prune (never held): UNREAD marks of sessions in no list, as
+    /// `listed` says.
+    pub(crate) fn prune(&mut self, listed: impl Fn(&str) -> bool) {
+        if self.unread.is_empty() {
+            return;
+        }
+        self.unread.retain(|k| listed(k));
+    }
+
+    /// Tests: `id` marked UNREAD.
+    #[cfg(test)]
+    pub(crate) fn mark(&mut self, id: &str) {
+        self.unread.insert(id.to_string());
+    }
+
+    /// Tests: no UNREAD mark.
+    #[cfg(test)]
+    pub(crate) fn no_unread(&self) -> bool {
+        self.unread.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[path = "readbook_tests.rs"]
+mod tests;

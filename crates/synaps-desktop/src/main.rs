@@ -174,6 +174,7 @@ mod rail_wishes;
 mod rail_workers;
 #[cfg(all(test, feature = "stills"))]
 mod rail_workers_stills;
+mod readbook;
 mod recall;
 #[cfg(test)]
 mod receipt_tests;
