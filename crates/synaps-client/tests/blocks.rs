@@ -1399,6 +1399,56 @@ fn the_disposer_admits_a_bounded_backlog_and_drops_the_rest_in_place() {
     assert!(wrong.is_empty(), "an unbounded disposer: {wrong:#?}");
 }
 
+/// A detached disposer's thread drained its bin of `items` and the
+/// `inputs` they held: waited for (`wait` between looks, 10 s at most),
+/// then checked.
+fn drained(
+    bin: &synaps_client::blocks::dispose::Bin,
+    items: usize,
+    inputs: &[(std::sync::Weak<Value>, usize)],
+    mut wait: impl FnMut(),
+) -> Result<(), String> {
+    let _ = items;
+    let t0 = std::time::Instant::now();
+    while alive_bytes(inputs) > 0 && t0.elapsed() < std::time::Duration::from_secs(10) {
+        wait();
+    }
+    let b = bin.backlog();
+    if alive_bytes(inputs) > 0 || (b.items, b.bytes) != (0, 0) { Err(format!("detached: never drained ({b:?})")) } else { Ok(()) }
+}
+
+/// #226: a detached disposer's drain, seen whole. Its thread held between
+/// dropping a round and uncharging it, the window a slow Windows runner
+/// hit (run 50488237958): the inputs are gone, the charge and the count
+/// not yet. The drain is waited for until the thread says it's done.
+#[test]
+fn a_detached_disposers_drain_is_seen_whole() {
+    use synaps_client::blocks::dispose::Disposer;
+    let pad = "s".repeat(4_000);
+    let disposer = Disposer::start();
+    let bin = disposer.bin();
+    let _in = disposer.install();
+    let mut d = Desk::of(attach(&plain()));
+    for e in live_start() {
+        d.apply(&e);
+    }
+    let charge = disposer.hold_charge();
+    fat_round(&mut d, "w", 40, &pad);
+    let inputs = inputs_of(&d, "w");
+    d.apply(&reset());
+    charge.reached();
+    let b = bin.backlog();
+    assert_eq!((alive_bytes(&inputs), b.items, b.dropped), (0, 1, 0), "dropped, not yet uncharged: {b:?}");
+    assert!(b.bytes > 0, "{b:?}");
+    assert!(!disposer.shutdown(), "detached");
+    let mut charge = Some(charge);
+    let let_go = || {
+        drop(charge.take());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(drained(&bin, 1, &inputs, let_go), Ok(()));
+}
+
 /// Shady #101 R5-1: an owned disposer shuts down. With work queued, its
 /// owner's shutdown drains it and joins its thread; a log that outlives
 /// it drops what it lets go in place. Its thread wedged (held), shutdown
@@ -1464,12 +1514,8 @@ fn an_owned_disposer_drains_and_joins_at_shutdown() {
             wrong.push(format!("wedged: joined {joined} after {took:?}"));
         }
         drop(hold);
-        let t0 = Instant::now();
-        while alive_bytes(&inputs) > 0 && t0.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if alive_bytes(&inputs) > 0 || bin.backlog().bytes > 0 {
-            wrong.push(format!("detached: never drained ({:?})", bin.backlog()));
+        if let Err(e) = drained(&bin, 1, &inputs, || std::thread::sleep(Duration::from_millis(5))) {
+            wrong.push(e);
         }
     }
     // Its thread never started.
