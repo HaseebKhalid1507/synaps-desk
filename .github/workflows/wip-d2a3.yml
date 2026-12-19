@@ -1,0 +1,35 @@
+# Throwaway (wip/d2a3-* only, never merged): D2a-3, fast.
+name: wip d2a3 fast
+on:
+  push:
+    branches: ["wip/d2a3-fast", "wip/d2a3-red"]
+jobs:
+  desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wip-d2a3
+          cache-on-failure: true
+      - name: apt
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev >/dev/null
+      - name: fmt
+        if: always()
+        run: |
+          cargo fmt --all --check 2>&1 | head -80; exit ${PIPESTATUS[0]}
+      - name: clippy
+        if: always()
+        run: |
+          cargo clippy -p synaps-client -p synaps-desktop --all-targets --locked -- -D warnings 2>&1 | grep -E "^(error|warning)" -A14 | head -400; exit ${PIPESTATUS[0]}
+      - name: test (desktop control)
+        if: always()
+        run: |
+          cargo test -p synaps-desktop --locked --bin synaps-desktop -- control 2>&1 | grep -v " ok$" | grep -E -A4 "^(error|warning)|-->|^test |test result|panicked" | head -300; exit ${PIPESTATUS[0]}
+      - name: test (desktop control, split on)
+        if: always()
+        run: |
+          cargo test -p synaps-desktop --locked --bin synaps-desktop --features split-on-tests -- control 2>&1 | grep -v " ok$" | grep -E -A4 "^(error|warning)|-->|^test |test result|panicked" | head -300; exit ${PIPESTATUS[0]}
