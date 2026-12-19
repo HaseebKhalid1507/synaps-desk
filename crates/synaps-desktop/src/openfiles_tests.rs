@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use synaps_client::history::HistoryUpdate;
 use synaps_client::protocol::{Attached, DaemonFrame, SessionEvent, decode_event, decode_frame};
+use synaps_client::transcript::docs::DocKey;
 
 use super::*;
 use crate::tabs::{FileMode, FileTab, Target};
@@ -819,7 +820,8 @@ fn a_document_is_never_a_path() {
 }
 
 /// P2b: a text document's tab shows its text, `attachment · sent 14:00`;
-/// a PDF's has no version (never a text view), only the document.
+/// a PDF's has no version (never a text view), only the document, and
+/// (P3b-1c) holds its source once it's checked valid, as its viewer's.
 #[test]
 fn a_text_document_is_its_text_and_a_pdf_never_text() {
     let mut o = OpenFiles::default();
@@ -838,7 +840,8 @@ fn a_text_document_is_its_text_and_a_pdf_never_text() {
         (d.chip.kind, d.chip.name(), d.text),
         (synaps_client::transcript::docs::DocKind::Pdf, "spec.pdf", crate::wirefiles::Held::None)
     );
-    assert_eq!(o.holds(), 1, "a PDF's tab holds nothing");
+    assert_eq!(o.holds(), 2, "a valid PDF's tab holds its source");
+    assert_eq!(o.pdf_source(2), d.pdf.and_then(crate::wirefiles::PdfState::source));
 }
 
 /// P2b: past [`crate::wirefiles::DOCS_MAX`] documents, the oldest goes,
@@ -1485,4 +1488,75 @@ fn a_frame_reconciles_an_output_the_ledger_let_go() {
     assert_eq!(o.wire.churn.evicted, 1);
     let ix = o.wire.retained.index(lid).expect("its index");
     assert_eq!(ix.receipt(id).map(|r| r.state(Form::History)), Some(State::Evicted));
+}
+
+/// A user message with one PDF a datum (`seed`s its bytes).
+fn pdf_message(seeds: &[u32], n: usize) -> Value {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let content: Vec<Value> = seeds
+        .iter()
+        .map(|&seed| {
+            let mut b = b"%PDF-1.7\n".to_vec();
+            b.extend((0..n.saturating_sub(9) as u32).map(|i| (i.wrapping_mul(31) ^ seed) as u8));
+            let mut out = String::new();
+            for c in b.chunks(3) {
+                let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+                for k in 0..4 {
+                    out.push(if k <= c.len() { A[((v >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+                }
+            }
+            json!({"type": "document", "title": format!("{seed}.pdf"), "source": {"type": "base64", "media_type": "application/pdf", "data": out}})
+        })
+        .collect();
+    json!({"role": "user", "content": content, "_synaps_at": at(1)})
+}
+
+fn pdf_doc_tab(o: &OpenFiles, session: &str, key: DocKey) -> FileTab {
+    FileTab {
+        lineage: o.lineage(session).expect("folded"),
+        target: Target::Doc(key),
+        raw: "d.pdf".into(),
+        mode: FileMode::Source,
+        own: true,
+        anchor: None,
+        col: None,
+        sel: None,
+    }
+}
+
+/// P3b-1c (`p3b-source.md` §3): a valid PDF's tab holds its source, as a
+/// text tab holds its text: never evicted while it's on screen, kept as
+/// an orphan once its row goes; one not yet checked holds nothing.
+#[test]
+fn a_valid_pdfs_tab_holds_its_source() {
+    use crate::wirefiles::PdfState;
+    let mut o = OpenFiles::default();
+    let m = pdf_message(&[1, 2], 3000);
+    let keys: Vec<DocKey> = synaps_client::transcript::docs::chips(m["content"].as_array().unwrap(), 0).iter().map(|c| c.key).collect();
+    o.attached(&mut attached("s", "c1", &[m], &[]));
+    let l = o.lineage("s").unwrap();
+    o.look(1, &pdf_doc_tab(&o, "s", keys[0]), true);
+    assert_eq!((o.holds(), o.pdf_source(1)), (0, None), "being checked: nothing held");
+    o.wire.run_doc_jobs();
+    let id = match o.wire.doc(&l, &keys[0]).unwrap().pdf {
+        Some(PdfState::Valid(id)) => id,
+        other => panic!("{other:?}"),
+    };
+    o.look(1, &pdf_doc_tab(&o, "s", keys[0]), true);
+    o.look(2, &pdf_doc_tab(&o, "s", keys[0]), false);
+    assert_eq!(o.holds(), 2);
+    assert_eq!(o.pdf_tabs(), [(1, id, true), (2, id, false)]);
+    let other = match o.wire.doc(&l, &keys[1]).unwrap().pdf {
+        Some(PdfState::Valid(id)) => id,
+        other => panic!("{other:?}"),
+    };
+    // Its session closed: its rows go; the one in tabs stays, an orphan,
+    // and the other goes.
+    o.listed(&HashSet::new(), &HashSet::new());
+    assert!(o.wire.store.contains(id), "kept for its tabs");
+    assert!(!o.wire.store.contains(other));
+    // The tabs closed: an orphan opened this run, kept within its cap.
+    o.frame(&[], &HashSet::new());
+    assert!(o.wire.store.contains(id));
+    assert_eq!(o.pdf_tabs(), []);
 }

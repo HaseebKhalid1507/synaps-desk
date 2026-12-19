@@ -1,0 +1,218 @@
+//! A window's PDF viewers (`p3b-source.md` §5–§6; P3b-1c): each file tab
+//! showing a valid wire PDF has a view of its source, and every view's
+//! demand goes through the window's one table ([`Jobs`]) to its one
+//! [`Service`], started with the first. A source's control is its
+//! ledger's: its one `Reach`, made with its first job
+//! ([`SourceStore::pdf_job`]), its Close posted when its last view
+//! closes, its Gone as the ledger lets it go. No GPUI. Here a view opens
+//! its document and keeps its answer; drawing its pages is the next
+//! slice's.
+//!
+//! - **Shown** (its tab on screen): its Open is sent, as the table has
+//!   room; one at a time, never again once answered.
+//! - **Hidden** isn't closed: its view is bumped, so what it asked for and
+//!   hasn't had is superseded (answered unrun), and asked again when it's
+//!   shown.
+//! - **Closed** (its tab gone, or showing another source): its view goes,
+//!   and with a source's last view, its Close.
+//! - **Answers** wake the window ([`Service::answered`]): each view's is
+//!   taken, or discarded if it moved on, its slot back.
+
+use std::collections::HashMap;
+use std::io;
+use std::time::Duration;
+
+use crate::pdf_host::{self, DocInfo, PdfError, Reaper, Service};
+use crate::pdf_jobs::{Answer, Got, Jobs, PDF_JOBS_MAX, View};
+use crate::viewcache::FileJob;
+use crate::wirefiles::{SourceId, SourceStore};
+use crate::work::{Reserve, Work};
+
+/// A helper idle this long is retired, even with a PDF on screen.
+pub(crate) const PDF_IDLE: Duration = Duration::from_secs(20);
+
+/// How a window starts its service (tests: their own helpers).
+type Start = Box<dyn Fn(Reserve) -> io::Result<Service>>;
+
+/// A tab's viewer: its view of one source, and its document's answer.
+struct Viewer {
+    source: SourceId,
+    view: View,
+    shown: bool,
+    open: Option<Answer<DocInfo>>,
+    doc: Option<Result<DocInfo, PdfError>>,
+}
+
+/// A window's viewers, its table and its service.
+#[derive(Default)]
+pub(crate) struct Pdfs {
+    svc: Option<Service>,
+    /// Its service couldn't start: nothing is asked for in this window.
+    failed: Option<String>,
+    jobs: Jobs,
+    viewers: HashMap<u64, Viewer>,
+    /// Each source's views: its Close goes with its last.
+    views: HashMap<SourceId, usize>,
+    /// The service's answers' wake, until the window listens.
+    answered: Option<async_channel::Receiver<()>>,
+    start: Option<Start>,
+}
+
+impl Pdfs {
+    /// A window's, its service started by `start` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_start(start: impl Fn(Reserve) -> io::Result<Service> + 'static) -> Self {
+        Pdfs { start: Some(Box::new(start)), ..Pdfs::default() }
+    }
+
+    /// The window's file tabs holding a valid PDF
+    /// ([`crate::openfiles::OpenFiles::pdf_tabs`]): views of tabs gone or
+    /// now of another source close, a source's Close with its last; hidden
+    /// ones are bumped; shown ones ask for what they lack.
+    pub(crate) fn frame(&mut self, tabs: &[(u64, SourceId, bool)], store: &mut SourceStore, work: &Work<FileJob>) {
+        let live: HashMap<u64, SourceId> = tabs.iter().map(|&(t, s, _)| (t, s)).collect();
+        let mut closed = Vec::new();
+        self.viewers.retain(|t, v| {
+            let keep = live.get(t) == Some(&v.source);
+            if !keep {
+                closed.push(v.source);
+            }
+            keep
+        });
+        for s in closed {
+            self.closed(s, store);
+        }
+        for &(tab, source, shown) in tabs {
+            if shown {
+                self.show(tab, source, store, work);
+            } else if let Some(v) = self.viewers.get_mut(&tab).filter(|v| v.shown) {
+                v.shown = false;
+                v.view.bump();
+                v.open = None;
+            }
+        }
+    }
+
+    /// Tab `tab` drawn, showing `source`: its viewer, made if new, sends
+    /// its Open if it has none answered or asked for and the table has
+    /// room.
+    pub(crate) fn show(&mut self, tab: u64, source: SourceId, store: &mut SourceStore, work: &Work<FileJob>) {
+        if let Some(old) = self.viewers.get(&tab).map(|v| v.source).filter(|&s| s != source) {
+            self.viewers.remove(&tab);
+            self.closed(old, store);
+        }
+        let Pdfs { svc, failed, jobs, viewers, views, answered, start } = self;
+        let v = viewers.entry(tab).or_insert_with(|| {
+            *views.entry(source).or_default() += 1;
+            Viewer { source, view: jobs.view(), shown: false, open: None, doc: None }
+        });
+        v.shown = true;
+        if v.doc.is_some() || v.open.is_some() || jobs.outstanding() >= PDF_JOBS_MAX || failed.is_some() {
+            return;
+        }
+        if svc.is_none() {
+            let reserve = work.handle();
+            let s = match start {
+                Some(start) => start(reserve),
+                // Tests start their own helpers, or none.
+                None if cfg!(test) => Err(io::Error::other("a test's window starts no helper of its own")),
+                None => own_service(reserve),
+            };
+            match s {
+                Ok(s) => {
+                    *answered = Some(s.answered());
+                    *svc = Some(s);
+                }
+                Err(e) => {
+                    *failed = Some(e.to_string());
+                    return;
+                }
+            }
+        }
+        let svc = svc.as_ref().expect("started");
+        let Some((d, reach)) = store.pdf_job(source, svc) else { return };
+        v.open = jobs.open(svc, &v.view, reach, d).ok();
+    }
+
+    /// A view of source `s` closed: its Close, if that was its last.
+    fn closed(&mut self, s: SourceId, store: &mut SourceStore) {
+        let Some(n) = self.views.get_mut(&s) else { return };
+        *n -= 1;
+        if *n > 0 {
+            return;
+        }
+        self.views.remove(&s);
+        if let Some(r) = store.reach(s) {
+            r.close();
+        }
+    }
+
+    /// The service's answers' wake, once: the window listens to it.
+    pub(crate) fn take_answered(&mut self) -> Option<async_channel::Receiver<()>> {
+        self.answered.take()
+    }
+
+    /// Takes every answer in: each view's, or discarded; `true`: one was
+    /// (a slot back, a document answered).
+    pub(crate) fn answers(&mut self) -> bool {
+        let mut any = false;
+        for v in self.viewers.values_mut() {
+            let Some(a) = v.open.take() else { continue };
+            match a.take() {
+                Got::Ready(r) => {
+                    v.doc = Some(r);
+                    any = true;
+                }
+                Got::Discarded => any = true,
+                Got::Waiting(a) => v.open = Some(a),
+            }
+        }
+        any
+    }
+
+    /// Tab `tab`'s document, as answered (its pages: what the next slice
+    /// draws).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn doc(&self, tab: u64) -> Option<&Result<DocInfo, PdfError>> {
+        self.viewers.get(&tab)?.doc.as_ref()
+    }
+
+    /// Tests: its service, if started; the jobs outstanding; its views.
+    #[cfg(test)]
+    pub(crate) fn service(&self) -> Option<&Service> {
+        self.svc.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.jobs.outstanding()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn views(&self) -> usize {
+        self.viewers.len()
+    }
+
+    /// Tests: views on screen with no answer yet.
+    #[cfg(test)]
+    pub(crate) fn unanswered(&self) -> usize {
+        self.viewers.values().filter(|v| v.shown && v.doc.is_none()).count()
+    }
+
+    /// Tests: a view's id and seq (`None`: none).
+    #[cfg(test)]
+    pub(crate) fn view(&self, tab: u64) -> Option<(u64, u64)> {
+        self.viewers.get(&tab).map(|v| (v.view.id(), v.view.seq()))
+    }
+}
+
+/// A window's own service: the desk re-executed as its helper, under the
+/// app's budgets.
+fn own_service(reserve: Reserve) -> io::Result<Service> {
+    let (helpers, rasters) = pdf_host::budgets();
+    Service::start_with(pdf_host::Config::linux(), PDF_IDLE, Reaper::global(), helpers, rasters, reserve)
+}
+
+#[cfg(test)]
+#[path = "pdf_window_tests.rs"]
+mod tests;

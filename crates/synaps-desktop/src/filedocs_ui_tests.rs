@@ -252,6 +252,107 @@ fn a_replaced_pdfs_copy_is_checked_off_the_ui_thread(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0, "the copy's charge back");
 }
 
+/// P3b-1c (`p3b-source.md` §5, §6): a valid PDF's tab, drawn, opens its
+/// document through the window's own service with no other action, its
+/// answer taken on the service's wake; its tab closed, its source's Close
+/// is posted; its row gone while lent, its release sweeps it, posts its
+/// Gone, and the window draws again (Shady #209: a PDF state's change
+/// redraws).
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+#[gpui_kit::test]
+fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppContext) {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use crate::pdf_host::{Budget, Job, Reaper, Retire, Service};
+    use crate::wirefiles::{FILE_PAYLOAD_MAX, FILE_SOURCE_BYTES, SourceStore};
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    // Its supervisor answers from a thread of its own.
+    cx.executor().allow_parking();
+    view.update(cx, |v, _| {
+        // Orphans aren't kept: a source whose row and tabs go, goes.
+        v.model.open_files.wire.store = SourceStore::with_caps(FILE_SOURCE_BYTES, 0, FILE_PAYLOAD_MAX);
+        v.file_views.releases = false;
+        v.file_views.pdfs = crate::pdf_window::Pdfs::with_start(|work| {
+            let cfg = crate::pdf_test_roles::config("fake:ok");
+            Service::start_with(
+                cfg,
+                Duration::from_secs(60),
+                Reaper::new(Duration::from_secs(2)),
+                Budget::new(1 << 40),
+                Budget::new(1 << 40),
+                work,
+            )
+        });
+    });
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: history() };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let user = chip_rows(cx, &view)[0].0;
+    press(cx, w, &format!("doc-chip {user} 1"), MouseButton::Left, Modifiers::none());
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap());
+    let until = Instant::now() + Duration::from_secs(30);
+    while view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).is_none()) {
+        assert!(Instant::now() < until, "never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    let sizes = view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).unwrap().as_ref().map(|d| d.sizes.clone()).ok());
+    assert_eq!(sizes, Some(vec![(612.0, 792.0)]));
+    let (id, t) = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        let id = of.pdf_source(tab).expect("its source held");
+        (id, (of.wire.store.token(id).expect("a token").0, 1))
+    });
+    let hold = |cx: &mut TestAppContext| {
+        let (go, wait) = mpsc::channel();
+        let (held, there) = mpsc::channel();
+        view.read_with(cx, |v, _| v.file_views.pdfs.service().unwrap().send(Job::Hold { held, go: wait }));
+        there.recv_timeout(Duration::from_secs(10)).expect("held");
+        go
+    };
+    let posted = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.file_views.pdfs.service().unwrap().posted(t));
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.pdfs.service().unwrap().reaches(t)), 1);
+    // Its tab closed: its Close.
+    let go = hold(cx);
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|x| x.id == tab).expect("its tab");
+        v.close_tab(ix);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert_eq!(posted(cx), Some(Retire { close: true, ..Retire::default() }));
+    go.send(()).unwrap();
+    // The window's notifications, counted.
+    let told = std::rc::Rc::new(std::cell::Cell::new(0));
+    let t2 = told.clone();
+    cx.update(|cx| cx.observe(&view, move |_, _| t2.set(t2.get() + 1)).detach());
+    // Its row gone while lent: kept, and nothing said.
+    let lend = view.update(cx, |v, _| {
+        let store = &mut v.model.open_files.wire.store;
+        let lend = store.lend_pdf(id).expect("held");
+        store.drop_row(id);
+        lend
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.model.open_files.wire.store.contains(id)), "lent: kept");
+    let before = told.get();
+    cx.run_until_parked();
+    assert_eq!(told.get(), before, "quiet");
+    // Released: swept, its Gone, and the window told.
+    let go = hold(cx);
+    drop(lend);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |v, _| v.model.open_files.wire.store.contains(id)), "swept on its release");
+    assert_eq!(posted(cx), Some(Retire { gone: true, ..Retire::default() }));
+    assert!(told.get() > before, "its death drew the window again");
+    go.send(()).unwrap();
+}
+
 /// The card's and a chip's words, from what each document is.
 #[test]
 fn a_cards_and_a_chips_words() {

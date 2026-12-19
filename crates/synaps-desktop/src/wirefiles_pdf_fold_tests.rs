@@ -1106,3 +1106,96 @@ fn a_replace_at_the_max_with_its_check_running_is_too_many() {
     w.run_doc_jobs();
     settled(&w);
 }
+
+/// Its document's token (`p3b-source.md` §6): its `doc` and its length.
+fn token(w: &Wire, id: SourceId) -> (u32, u32) {
+    w.store.token(id).expect("a token")
+}
+
+/// P3b-1c, §4 step 5 and §6: a PDF checked valid lands with a token of its
+/// own, its `doc` taken by checked add as it lands, with the length its
+/// check read; one not valid, or not yet checked, has none. A token is
+/// never given again, whatever went.
+#[test]
+fn a_valid_pdf_lands_with_a_token_never_given_again() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let mut bad = pdf(3000, 3).into_bytes();
+    bad[1000] = b'!';
+    let bad = String::from_utf8(bad).unwrap();
+    let h = vec![msg(&[&pdf(3000, 1), &pdf(5000, 2)])];
+    let ks = keys(&h[0], 0);
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let first = pending(&w, &l, &ks[0]);
+    assert_eq!(w.store.token(first), None, "not checked: no token");
+    w.run_doc_jobs();
+    let (a, b) = (valid(&w, &l, &ks[0]), valid(&w, &l, &ks[1]));
+    assert_eq!((token(&w, a), token(&w, b)), ((1, 3000), (2, 5000)), "in the order they land, each its length");
+    // One not valid takes none.
+    let l2 = lineage("s2", 0);
+    let mut h2 = vec![msg(&[&bad])];
+    let k2 = keys(&h2[0], 0)[0];
+    w.fold(&l2, CWD, &mut h2, None);
+    w.run_doc_jobs();
+    assert_eq!(state(&w, &l2, &k2), Some(PdfState::Invalid));
+    // Both let go of: the next is 3, never 1 or 2 again.
+    w.closed(&l.endpoint, &l.session);
+    assert!(!w.store.contains(a) && !w.store.contains(b));
+    let l3 = lineage("s3", 0);
+    let mut h3 = vec![msg(&[&pdf(3000, 1)])];
+    let k3 = keys(&h3[0], 0)[0];
+    w.fold(&l3, CWD, &mut h3, None);
+    w.run_doc_jobs();
+    assert_eq!(token(&w, valid(&w, &l3, &k3)), (3, 3000), "the same bytes: a token of its own");
+    settled(&w);
+}
+
+/// §6: at the last token, a PDF checked valid is refused, never wrapped:
+/// `not kept`, its source let go of, nothing held for it.
+#[test]
+fn a_valid_pdf_with_no_token_left_is_refused_and_let_go_of() {
+    let mut w = Wire::default();
+    w.store.set_tokens(u32::MAX - 1);
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1), &pdf(3000, 2)])];
+    let ks = keys(&h[0], 0);
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let second = pending(&w, &l, &ks[1]);
+    w.run_doc_jobs();
+    assert_eq!(token(&w, valid(&w, &l, &ks[0])), (u32::MAX, 3000), "the last one");
+    assert_eq!(state(&w, &l, &ks[1]), Some(PdfState::Refused(PdfRefused::NoToken)));
+    assert!(!w.store.contains(second), "let go of");
+    assert_eq!(held(&w).len(), 1);
+    settled(&w);
+}
+
+/// §7 with §6: a replace's copy, the same bytes, keeps its source and its
+/// token; different valid bytes are a new source with a token of their
+/// own; with none left, the copy is refused and let go of.
+#[test]
+fn a_replaced_pdfs_token_is_its_sources() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, id) = folded(&mut w, &l, &data);
+    assert_eq!(token(&w, id), (1, 30_000));
+    w.replace(&l, CWD, &mut one(&data), None);
+    w.run_doc_jobs();
+    assert_eq!(valid(&w, &l, &k), id);
+    assert_eq!(token(&w, id), (1, 30_000), "the same source, the same token");
+    let new = changed_at(&data, 20_000, None);
+    w.replace(&l, CWD, &mut one(&new), None);
+    w.run_doc_jobs();
+    let now = valid(&w, &l, &k);
+    assert_eq!(token(&w, now), (2, 30_000), "another source, another token");
+    // None left: the next different copy is refused, its source let go of.
+    w.store.set_tokens(u32::MAX);
+    let before = held(&w);
+    w.replace(&l, CWD, &mut one(&changed_at(&data, 20_001, None)), None);
+    w.run_doc_jobs();
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::NoToken)));
+    assert!(held(&w).is_disjoint(&before), "the old one's row gone, the copy never kept");
+    assert!(held(&w).is_empty());
+    assert_eq!(w.work.held(), 0, "its charge back");
+    settled(&w);
+}

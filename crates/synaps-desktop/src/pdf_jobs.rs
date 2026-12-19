@@ -1,8 +1,8 @@
 //! A window's PDF demand (`p3b-source.md` §5–§6): its views, each with
 //! what it wants now; at most [`PDF_JOBS_MAX`] jobs outstanding, each slot
 //! held from its send until its job has ended and its answer has been
-//! taken or discarded. No GPUI.
-//! The viewer (P3b-1c) is its first caller; here, its tests.
+//! taken or discarded. No GPUI. Its caller is the window's viewers
+//! ([`crate::pdf_window`]).
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
