@@ -1,0 +1,224 @@
+//! app-control D2b-2's verbs through the view (`AppView::agent`, no lane):
+//! the navigation path's `tab.show`, `session.open`, `tab.close` and
+//! `view.open` (DESIGN v4.1 §3.3, §4.4 R3-2), against a client on a real
+//! socket (`split_motion_tests`' harness, as `control_ui_tests`). Each
+//! verb shows into a pane that isn't focused, never the focused one; its
+//! attach goes in its own turn, with no gate; a chat that isn't live is
+//! never shown (G6); what was open already is answered, not opened again.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use serde_json::json;
+use synaps_client::Event;
+use synaps_client::protocol::SessionMeta;
+
+use super::ui_tests::{Harness, P0, P1, a_and_b_with, agent, poll};
+use super::*;
+use crate::split_motion_tests::{A, B, Conn, attached, frame};
+use crate::tabs::{Kind, Place};
+use crate::test_waits;
+
+const C: &str = "20261121-020000-cccc";
+const D: &str = "20261121-020000-dddd";
+
+/// [`super::ui_tests::a_and_b`] (A in the focused P0, B in P1), with C and
+/// D live in the list too, and the daemon's later attaches.
+fn a_and_b_and_more(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>) {
+    let (h, attaches) = a_and_b_with(cx, name, attached(B, None), (1600., 900.));
+    poll(cx, &h.1, &[(A, 4, 0), (B, 1, 0), (C, 2, 0), (D, 3, 0)]);
+    (h, attaches)
+}
+
+/// The daemon's list: `(id, lifecycle)` each.
+fn listed(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, &str)]) {
+    let list: Vec<SessionMeta> = sessions
+        .iter()
+        .map(|(id, life)| serde_json::from_value(json!({"id": id, "lifecycle": life, "messages": 1})).expect("a session"))
+        .collect();
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(list)], cx));
+}
+
+/// A pane's tabs, `(id, session, kind)` each, and its current tab.
+type Strip = (Vec<(u64, Option<String>, Kind)>, Option<u64>);
+
+/// Pane `pane`'s [`Strip`].
+fn tabs(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Strip {
+    view.read_with(cx, |v, _| {
+        let p = v.panes.get(pane).expect("the pane");
+        let t = v.tabs_of(p);
+        (t.iter().map(|t| (t.id, t.session.clone(), t.kind)).collect(), t.current().map(|t| t.id))
+    })
+}
+
+/// Pane `pane`'s tab of `session`.
+fn tab_of(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId, session: &str) -> u64 {
+    tabs(cx, view, pane).0.into_iter().find(|t| t.1.as_deref() == Some(session)).map(|t| t.0).expect("its tab")
+}
+
+/// Pane `pane`'s current tab's session.
+fn showing(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Option<String> {
+    let (all, cur) = tabs(cx, view, pane);
+    all.into_iter().find(|t| Some(t.0) == cur).and_then(|t| t.1)
+}
+
+/// The user opens C in P1 as a new tab, as a rail click there would: C
+/// attached in P1, B's store gone to the cache.
+fn user_opens_c_in_p1(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    attaches: &mpsc::Receiver<Conn>,
+    events: &async_channel::Receiver<Event>,
+) -> Conn {
+    view.update(cx, |v, cx| {
+        v.in_pane(P1, |v| {
+            v.model.tabs.open(C, "c", Place::New);
+            v.model.rail_gen += 1;
+            v.reconcile(None);
+        });
+        cx.notify();
+    });
+    let mut c = test_waits::next_attach(cx, w, attaches, "C's attach at the daemon");
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, view, events, "C attached in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    frame(cx, w);
+    c
+}
+
+/// The focused pane, its tab and its session: the user's, never moved.
+fn the_users(cx: &mut TestAppContext, view: &Entity<AppView>) -> (PaneId, PaneId, Option<String>) {
+    view.read_with(cx, |v, _| (v.panes.focused, v.panes.cur.id, v.model.tabs.current_session().map(String::from)))
+}
+
+/// `tab.show` in a pane that isn't focused: its tab comes up there, by the
+/// navigation path. Its attach goes in this turn, with no gate (the test's
+/// clock never moves, so a gated attach would never go), and the chat it
+/// leaves in no pane is released. The focus, the focused pane's tab and
+/// B's read state stay as they were, its landing included (R4-1).
+#[gpui_kit::test]
+fn the_agents_tab_show_shows_an_unfocused_panes_tab_by_the_navigation_path(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-tab-show");
+    let _c = user_opens_c_in_p1(cx, w, &view, &attaches, &events);
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(C), "the user's C in P1");
+    let seen = view.read_with(cx, |v, _| v.model.read.seen_of(B));
+    let b_tab = tab_of(cx, &view, P1, B);
+    let r = agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: b_tab }).expect("admitted");
+    assert_eq!(r.cmd, "tab.show");
+    assert_eq!(r.effects, Effects::SHOW.and(Effects::ATTACH).and(Effects::DETACH).and(Effects::PERSIST), "C is left in no pane");
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(B), "B is up in P1");
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
+    let mut b = attaches.recv_timeout(Duration::from_secs(5)).expect("B's attach at the daemon, in the turn: no gate");
+    view.read_with(cx, |v, _| {
+        let p = v.panes.get(P1).expect("P1");
+        assert!(v.model.lives[p.live].is_wanted(B), "P1's store asked for B");
+        assert!(!v.model.lives.ids().iter().any(|&l| v.model.lives[l].is_active(C)), "C released");
+    });
+    b.send(attached(B, None));
+    test_waits::feed(cx, w, &view, &events, "B landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(B)));
+    frame(cx, w);
+    assert_eq!(view.read_with(cx, |v, _| v.model.read.seen_of(B)), seen, "B's read state: as the poll left it");
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())));
+}
+
+/// `tab.show`'s refusals, each changing nothing: the focused pane (G1), a
+/// tab the pane hasn't, a chat that isn't live nor attached elsewhere (G6).
+#[gpui_kit::test]
+fn tab_show_is_refused_on_the_focused_pane_a_missing_tab_and_a_chat_not_live(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-tab-show-refused");
+    let _c = user_opens_c_in_p1(cx, w, &view, &attaches, &events);
+    let a_tab = tab_of(cx, &view, P0, A);
+    assert_eq!(agent(cx, w, &view, &Verb::TabShow { pane: P0, tab: a_tab }), Err(policy::FOCUSED_PANE));
+    assert_eq!(agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: a_tab }), Err(NO_TAB), "A's tab is P0's");
+    listed(cx, &view, &[(A, "live"), (B, "parked"), (C, "live")]);
+    let b_tab = tab_of(cx, &view, P1, B);
+    assert_eq!(agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: b_tab }), Err(NOT_LIVE), "B is parked, and on no store");
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(C), "P1 still shows C");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach");
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())));
+}
+
+/// `session.open --pane P1`: a new tab of C in P1, attached in this turn;
+/// B, left in no pane, released. A chat open already answers with its
+/// tab and changes nothing, even named for the focused pane; one not live
+/// is refused (G6); a new one for the focused pane is G1's.
+#[gpui_kit::test]
+fn the_agents_session_open_is_a_new_tab_or_the_one_open_already(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_and_more(cx, "d2b2-session-open");
+    let r = agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    assert_eq!((r.cmd, r.already_open), ("session.open", false));
+    assert_eq!(r.effects, Effects::SHOW.and(Effects::ATTACH).and(Effects::DETACH).and(Effects::PERSIST), "B is left in no pane");
+    let c_tab = tab_of(cx, &view, P1, C);
+    assert_eq!(r.tab, Some(c_tab), "the tab it opened");
+    let (all, cur) = tabs(cx, &view, P1);
+    assert_eq!((all.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), cur), (vec![Some(B.into()), Some(C.into())], Some(c_tab)));
+    attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach at the daemon, in the turn");
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
+    // Open already: its tab, nothing changes.
+    let a_tab = tab_of(cx, &view, P0, A);
+    for pane in [P1, P0] {
+        let r = agent(cx, w, &view, &Verb::SessionOpen { session: A.into(), pane }).expect("answered");
+        assert_eq!((r.already_open, r.tab, r.effects), (true, Some(a_tab), Effects::NONE), "A, named for {pane:?}");
+    }
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(C), "P1 still shows C");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach for one open already");
+    assert_eq!(agent(cx, w, &view, &Verb::SessionOpen { session: "20261121-020000-eeee".into(), pane: P1 }), Err(NOT_LIVE), "not listed");
+    assert_eq!(agent(cx, w, &view, &Verb::SessionOpen { session: D.into(), pane: P0 }), Err(policy::FOCUSED_PANE));
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())));
+}
+
+/// `tab.close`: the shown tab closes and what it reveals comes up by the
+/// navigation path (B attached in this turn, C released). A reveal that
+/// isn't live refuses the whole call. A pane's last tab closes the pane.
+#[gpui_kit::test]
+fn the_agents_tab_close_reveals_by_the_navigation_path_and_a_last_tab_closes_its_pane(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-tab-close");
+    let _c = user_opens_c_in_p1(cx, w, &view, &attaches, &events);
+    let c_tab = tab_of(cx, &view, P1, C);
+    // A reveal that isn't live: refused whole.
+    listed(cx, &view, &[(A, "live"), (B, "parked"), (C, "live")]);
+    assert_eq!(agent(cx, w, &view, &Verb::TabClose { pane: P1, tab: c_tab }), Err(REVEALS_NOT_LIVE));
+    assert_eq!(tabs(cx, &view, P1).0.len(), 2, "both tabs stay");
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(C));
+    listed(cx, &view, &[(A, "live"), (B, "live"), (C, "live")]);
+    let r = agent(cx, w, &view, &Verb::TabClose { pane: P1, tab: c_tab }).expect("admitted");
+    assert_eq!(r.cmd, "tab.close");
+    assert_eq!(r.effects, Effects::REMOVE.and(Effects::SHOW).and(Effects::ATTACH).and(Effects::DETACH).and(Effects::PERSIST));
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(B), "B revealed");
+    assert_eq!(tabs(cx, &view, P1).0.len(), 1);
+    let mut b = attaches.recv_timeout(Duration::from_secs(5)).expect("B's attach at the daemon, in the turn");
+    b.send(attached(B, None));
+    test_waits::feed(cx, w, &view, &events, "B landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(B)));
+    frame(cx, w);
+    // The last tab: the pane closes, and B's attachment with it.
+    let b_tab = tab_of(cx, &view, P1, B);
+    let r = agent(cx, w, &view, &Verb::TabClose { pane: P1, tab: b_tab }).expect("admitted");
+    assert_eq!(r.effects, Effects::REMOVE.and(Effects::LAYOUT).and(Effects::DETACH).and(Effects::PERSIST), "pane.close's");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.panes.len(), 1, "P1 closed");
+        assert!(!v.model.lives.ids().iter().any(|&l| v.model.lives[l].is_active(B)), "B released");
+    });
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())));
+}
+
+/// `view.open settings --pane P1`: Settings covers P1, the session tab
+/// behind it current still; the focus stays. Open already: that pane,
+/// nothing changes. The focused pane: G1's.
+#[gpui_kit::test]
+fn the_agents_view_open_covers_an_unfocused_pane_once(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_and_more(cx, "d2b2-view-open");
+    let r = agent(cx, w, &view, &Verb::ViewOpen { kind: Kind::Settings, pane: P1 }).expect("admitted");
+    assert_eq!((r.cmd, r.effects, r.already_open), ("view.open", Effects::SHOW, false));
+    view.read_with(cx, |v, _| {
+        let p = v.panes.get(P1).expect("P1");
+        assert_eq!(v.tabs_of(p).view(), Some(Kind::Settings), "Settings over P1");
+        assert_eq!(v.tabs_of(p).current_session(), Some(B), "B's tab behind it");
+        assert!(v.model.lives[p.live].is_active(B), "B stays attached");
+    });
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus stays");
+    let r = agent(cx, w, &view, &Verb::ViewOpen { kind: Kind::Settings, pane: P1 }).expect("answered");
+    assert_eq!((r.already_open, r.pane, r.effects), (true, Some(P1), Effects::NONE), "open already: that pane");
+    assert_eq!(agent(cx, w, &view, &Verb::ViewOpen { kind: Kind::Usage, pane: P0 }), Err(policy::FOCUSED_PANE));
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach");
+}
