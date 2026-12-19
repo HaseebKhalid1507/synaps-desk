@@ -1854,13 +1854,13 @@ impl Motion {
     /// Fluid motion the agent causes plays (fluid.md §5): Full, and not in
     /// low power, which stops it (the user's scroll asks [`Motion::level`]).
     pub(crate) fn fluid(&self) -> bool {
-        self.ambient.get()
+        self.ambient.get() && !self.cut.get()
     }
 
     /// Spatial motion plays: [`Level::Full`], and not in a cut
     /// ([`Motion::cut_scope`]).
     pub(crate) fn full(&self) -> bool {
-        self.level.get() == Level::Full
+        self.level.get() == Level::Full && !self.cut.get()
     }
 
     /// Whether a cut is in scope ([`Motion::cut_scope`]).
@@ -2494,6 +2494,7 @@ impl Motion {
         let Some(since) = since else { return 1. };
         let dur = match (self.level.get(), kind) {
             (Level::Off, _) | (Level::Reduced, Kind::Spatial) => return 1.,
+            (_, Kind::Spatial) if self.cut.get() => return 1.,
             (Level::Reduced, _) => dur.min(QUICK),
             (Level::Full, _) => dur,
         };

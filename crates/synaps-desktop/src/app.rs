@@ -5865,6 +5865,17 @@ impl AppView {
         if !self.panes.cur.scroller.active() {
             return;
         }
+        // Cut ([`crate::cut`]): the glide lands where it was going, in
+        // this frame (Reduced's path drops it: no glide starts there).
+        if self.cuts.now.scroll_of(self.panes.cur.id) {
+            let s = &self.panes.cur.scroller;
+            if s.ends() {
+                self.panes.cur.list.scroll_to_end();
+            } else if s.remaining() != 0. {
+                self.panes.cur.list.scroll_by(px(s.remaining()));
+            }
+            return s.cancel();
+        }
         if self.panes.cur.list.is_scrollbar_dragging() || self.fx.level() != crate::motion::Level::Full {
             return self.panes.cur.scroller.cancel();
         }

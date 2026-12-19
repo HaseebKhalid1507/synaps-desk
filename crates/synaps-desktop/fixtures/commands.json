@@ -54,7 +54,7 @@
         "name": "tab",
         "kind": "id:tab",
         "required": false,
-        "positional": false
+        "positional": true
       },
       {
         "name": "nth",

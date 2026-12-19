@@ -395,7 +395,7 @@ pub(crate) static SPECS: [Spec; 11] = [
         title: "Show a tab",
         summary: "Show a tab in its pane",
         args: &[
-            arg("tab", Kind::Id("tab")),
+            positional_or("tab", Kind::Id("tab")),
             arg("nth", Kind::Int(1, 8)),
             arg("next", Kind::Flag),
             arg("prev", Kind::Flag),

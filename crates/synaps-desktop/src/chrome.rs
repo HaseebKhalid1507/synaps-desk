@@ -1314,7 +1314,7 @@ impl AppView {
         if f.response == 0. {
             f.response = crate::motion::SHEET_RESPONSE;
         }
-        if !by.moving {
+        if !by.moving || self.fx.cutting() {
             f.tie = None;
             (f.shown, f.moving) = (self.fx.snap(to), false);
             self.fx.spring_jump(PANEL_W[i], to, to, f.response);
