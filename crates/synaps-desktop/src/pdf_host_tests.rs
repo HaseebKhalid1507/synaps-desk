@@ -1363,13 +1363,41 @@ fn a_cancel_during_quit_is_cancelled_and_never_counted() {
 fn a_helper_dead_before_its_quit_is_a_failure() {
     let mut s = sup("fake:exit_after_open");
     s.open(&doc(1, vec![1])).unwrap();
-    let pid = s.helper().unwrap().pid();
+    let h = s.helper().unwrap();
+    let (pid, id, fd) = (h.pid(), h.id(), h.stdin_fd());
+    // Its exit, only now: the Open answered and everything past its reply
+    // looked at. (It exited unasked before: its exit raced the parent's
+    // look past the reply, which found the pipe's end, Gone.)
+    assert!(!exited(pid), "it waits to be told");
+    // SAFETY: one byte to our own pipe.
+    assert_eq!(unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) }, 1);
     wait_for("its exit", Duration::from_secs(3), || exited(pid));
     let epoch = s.wake.epoch();
     s.retire();
-    assert_eq!(s.failures.len(), 1, "counted");
+    let seen = (s.spawns, s.recycles, s.last_ended == Some(id), s.reaper.exit_of(id), s.slot());
+    assert_eq!(s.failures.len(), 1, "counted: (spawns, recycles, ended, exit, slot) {seen:?}");
     assert!(matches!(s.wake.stale(epoch), Some(PdfError::Helper { .. })), "a boundary");
     wait_for("the reaper", Duration::from_secs(3), || s.slot() == SlotPhase::Free);
+}
+
+/// Nor when its pipe still has a reader: a descriptor a fork on another
+/// thread inherited between this helper's pipes and their close here
+/// (until that fork's exec) keeps `Q`'s write from failing. Its exit,
+/// seen before `Q`, is what says it didn't quit.
+#[test]
+fn a_helper_dead_before_its_quit_is_a_failure_though_its_pipe_has_a_reader() {
+    let mut s = sup("fake:exit_after_open");
+    s.open(&doc(1, vec![1])).unwrap();
+    let h = s.helper().unwrap();
+    let (pid, fd) = (h.pid(), h.stdin_fd());
+    // Its stdin's read end, held here as a stray fork's would be.
+    let stray = std::fs::File::open(format!("/proc/{pid}/fd/0")).unwrap();
+    // SAFETY: one byte to our own pipe.
+    assert_eq!(unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) }, 1);
+    wait_for("its exit", Duration::from_secs(3), || exited(pid));
+    s.retire();
+    assert_eq!(s.failures.len(), 1, "counted");
+    drop(stray);
 }
 
 /// A leader reaped elsewhere (ECHILD), for the `Exit` seam: what was done
