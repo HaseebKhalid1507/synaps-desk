@@ -78,6 +78,36 @@ impl Drop for Guard {
     }
 }
 
+/// A budget's handle for another thread: it takes guards and nothing else
+/// ([`Work::handle`]), so the PDF supervisor reserves an Open's stream
+/// buffer from its window's budget (`p3b-source.md` §5).
+#[cfg_attr(not(all(feature = "pdf", target_os = "linux")), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) struct Reserve {
+    cap: usize,
+    ledger: Arc<Ledger>,
+}
+
+#[cfg_attr(not(all(feature = "pdf", target_os = "linux")), allow(dead_code))]
+impl Reserve {
+    /// A budget of its own, of `cap` (a supervisor with no window's).
+    pub(crate) fn own(cap: usize) -> Self {
+        Reserve { cap, ledger: Arc::default() }
+    }
+
+    /// `bytes` held till the guard drops, if they fit beside what else
+    /// is held.
+    pub(crate) fn guard(&self, bytes: usize) -> Option<Guard> {
+        self.ledger.change(self.cap, 0, bytes, 0).then(|| Guard { bytes, cap: self.cap, ledger: self.ledger.clone() })
+    }
+
+    /// Tests: a handle on what it holds ([`Witness`]).
+    #[cfg(test)]
+    pub(crate) fn witness(&self) -> Witness {
+        Witness(self.ledger.clone())
+    }
+}
+
 /// What a budget holds, and the most it held at once: shared with its
 /// guards, changed by whichever thread takes or gives back.
 #[derive(Debug, Default)]
@@ -116,6 +146,12 @@ pub(crate) struct Witness(Arc<Ledger>);
 impl Witness {
     pub(crate) fn held(&self) -> usize {
         self.0.held.load(Ordering::Acquire)
+    }
+
+    /// The most it held at once.
+    #[cfg_attr(not(all(feature = "pdf", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn peak(&self) -> usize {
+        self.0.peak.load(Ordering::Acquire)
     }
 }
 
@@ -170,6 +206,13 @@ impl<K: PartialEq + Clone> Work<K> {
     #[cfg(test)]
     pub(crate) fn witness(&self) -> Witness {
         Witness(self.ledger.clone())
+    }
+
+    /// Its handle for another thread: guards from this same budget. (Its
+    /// window's supervisor takes it in P3b-1b slice 3b.)
+    #[cfg_attr(not(all(test, feature = "pdf", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn handle(&self) -> Reserve {
+        Reserve { cap: self.cap, ledger: self.ledger.clone() }
     }
 
     /// Tests: from now on, after each change, `account`'s heap and what

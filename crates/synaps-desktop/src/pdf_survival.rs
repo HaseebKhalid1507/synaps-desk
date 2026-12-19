@@ -35,6 +35,7 @@ pub(crate) fn error_name(e: &PdfError) -> String {
                 Failure::Violation(_) => "violation".into(),
                 Failure::Rejected(_) => "rejected".into(),
                 Failure::Cancelled => "cancelled".into(),
+                Failure::Mismatch => "mismatch".into(),
             };
             if *allocator { format!("helper:{f}:allocator") } else { format!("helper:{f}") }
         }
@@ -42,6 +43,7 @@ pub(crate) fn error_name(e: &PdfError) -> String {
         PdfError::Paused => "paused".into(),
         PdfError::Stranded => "stranded".into(),
         PdfError::NoBudget => "no_budget".into(),
+        PdfError::NoWork => "no_work".into(),
     }
 }
 
@@ -96,7 +98,9 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 continue;
             }
         };
-        let d = DocBytes { doc: i as u32 + 1, gen_: 1, bytes: bytes.clone() };
+        // Each job owns its own source (`p3b-source.md` §5).
+        let d = DocBytes { doc: i as u32 + 1, gen_: 1, bytes: bytes.clone().into() };
+        let job = || DocBytes { doc: d.doc, gen_: d.gen_, bytes: bytes.clone().into() };
         if fresh {
             svc.send(Job::Retire);
         }
@@ -105,7 +109,7 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
         svc.send(Job::Retry(d.doc, d.gen_));
         let t = Instant::now();
         let (tx, rx) = mpsc::channel();
-        svc.send(Job::Open(d.clone(), tx));
+        svc.send(Job::Open(job(), tx));
         let Ok(open) = rx.recv() else { return 1 };
         let open_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut row = json!({ "file": f, "bytes": bytes.len(), "open_ms": (open_ms * 10.0).round() / 10.0 });
@@ -120,7 +124,7 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 for page in 0..pages.min(info.sizes.len() as u32) {
                     let t = Instant::now();
                     let (tx, rx) = mpsc::channel();
-                    svc.send(Job::Render { doc: d.clone(), page, scale, box_w: box_px, box_h: box_px, reply: tx });
+                    svc.send(Job::Render { doc: job(), page, scale, box_w: box_px, box_h: box_px, reply: tx });
                     let Ok(r) = rx.recv() else { return 1 };
                     max_ms = max_ms.max(t.elapsed().as_secs_f64() * 1e3);
                     match r {

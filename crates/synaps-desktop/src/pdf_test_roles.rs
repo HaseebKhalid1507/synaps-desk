@@ -175,6 +175,16 @@ fn rd(r: &mut File) -> Option<(u8, Vec<u8>)> {
     Some((h[4], p))
 }
 
+/// [`rd`], one byte a read: the parent's writes come back short.
+fn rd_slow(r: &mut File) -> Option<(u8, Vec<u8>)> {
+    let mut one = |b: &mut [u8]| b.iter_mut().try_for_each(|x| r.read_exact(std::slice::from_mut(x)).ok());
+    let mut h = [0u8; 5];
+    one(&mut h)?;
+    let mut p = vec![0; proto::u32_at(&h, 0) as usize];
+    one(&mut p)?;
+    Some((h[4], p))
+}
+
 fn wr(w: &mut File, b: &[u8]) {
     if w.write_all(b).is_err() {
         std::process::exit(4);
@@ -233,6 +243,11 @@ fn fake(case: &str) -> i32 {
         "stop_reading" => sleep(),
         _ => {}
     }
+    if case == "pattern_slow" {
+        // A one-page pipe, read a byte at a time: every write is short.
+        // SAFETY: fcntl on our own stdin.
+        unsafe { libc::fcntl(0, libc::F_SETPIPE_SZ, 4096) };
+    }
     let mut last_req = 0;
     loop {
         let Some((k, p)) = rd(r) else { return 0 };
@@ -267,12 +282,23 @@ fn fake(case: &str) -> i32 {
                 }
                 let mut got = 0;
                 while got < len as usize {
-                    let Some((_, c)) = rd(r) else { return 3 };
-                    // `pattern`: the document is `pattern(len)`, in order.
-                    if case == "pattern" && c.iter().enumerate().any(|(i, &b)| b != pattern_byte(got + i)) {
+                    let c = if case == "pattern_slow" { rd_slow(r) } else { rd(r) };
+                    let Some((kind, c)) = c else { return 3 };
+                    // `pattern`: the document is `pattern(len)`, in order,
+                    // in chunk frames of at most `CHUNK`.
+                    let patterned = matches!(case, "pattern" | "pattern_slow" | "pattern_drip");
+                    if patterned && (kind != proto::K_CHUNK || c.len() > proto::CHUNK) {
+                        return 44;
+                    }
+                    if patterned && c.iter().enumerate().any(|(i, &b)| b != pattern_byte(got + i)) {
                         return 43;
                     }
                     got += c.len();
+                    if case == "pattern_drip" {
+                        // A chunk every 300 ms: an Open longer than its
+                        // deadline, its pulls between.
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
                 }
                 if case == "grandchild" || case == "setsid" {
                     // SAFETY: fork in a single-threaded process; the child

@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use crate::pdf_proto::{self as proto, Code, Decoder, Expect, HelloReply, RenderReq, Reply, Violation};
 use crate::pdf_sandbox;
+use crate::wirefiles::Lend;
+use crate::work::{FILE_WORK_BYTES, Reserve};
 
 const MIB: u64 = 1 << 20;
 /// What the parent keeps of the helper's stderr (never shown, never logged
@@ -112,6 +114,8 @@ pub(crate) enum Failure {
     /// Hello failed the acceptance matrix, or a control didn't verify.
     Rejected(String),
     Cancelled,
+    /// Red stub (P3b-1b slice 3a): never made.
+    Mismatch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +138,8 @@ pub(crate) enum PdfError {
     Stranded,
     /// The app-wide helper or raster budget is spent.
     NoBudget,
+    /// Red stub (P3b-1b slice 3a): never returned.
+    NoWork,
 }
 
 impl From<Violation> for Failure {
@@ -1095,13 +1101,50 @@ fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
 
 // ---- the supervisor: one window's helper ---------------------------------------------------
 
-/// A document, as bytes the parent holds (P3b reads local files from their
-/// validated handle one chunk at a time).
-#[derive(Clone, Debug)]
+/// A document, as its source the parent holds (P3b reads local files from
+/// their validated handle one chunk at a time, later).
+#[derive(Debug)]
 pub(crate) struct DocBytes {
     pub doc: u32,
     pub gen_: u32,
-    pub bytes: Arc<[u8]>,
+    pub bytes: DocSource,
+}
+
+/// What a document is read from (`p3b-source.md` §5): its bytes whole
+/// (`--pdf-survival`, the tests), or a wire PDF's base64 lent from its
+/// window's ledger with its checked decoded length, decoded only as it's
+/// streamed, one chunk at a time. Each job owns its own; a `Wire` one's
+/// lend pins its source till the job drops.
+#[derive(Debug)]
+pub(crate) enum DocSource {
+    Bytes(Arc<[u8]>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Wire {
+        src: Lend,
+        len: u32,
+    },
+}
+
+impl DocSource {
+    /// Its decoded length.
+    fn len(&self) -> usize {
+        match self {
+            DocSource::Bytes(b) => b.len(),
+            DocSource::Wire { len, .. } => *len as usize,
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for DocSource {
+    fn from(b: Arc<[u8]>) -> Self {
+        DocSource::Bytes(b)
+    }
+}
+
+impl From<Vec<u8>> for DocSource {
+    fn from(b: Vec<u8>) -> Self {
+        DocSource::Bytes(b.into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1148,6 +1191,8 @@ pub(crate) struct Supervisor {
     recycles: u64,
     /// The last helper ended, for attribution.
     last_ended: Option<u64>,
+    /// Red stub: held, never reserved from.
+    work: Reserve,
 }
 
 impl Supervisor {
@@ -1167,6 +1212,7 @@ impl Supervisor {
             spawns: 0,
             recycles: 0,
             last_ended: None,
+            work: Reserve::own(FILE_WORK_BYTES),
         }
     }
 
@@ -1178,6 +1224,20 @@ impl Supervisor {
     #[cfg(test)]
     pub(crate) fn helper(&self) -> Option<&Helper> {
         self.helper.as_ref()
+    }
+
+    /// Red stub.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_work(&mut self, work: Reserve) {
+        self.work = work;
+    }
+
+    /// Tests: the documents it holds a `DocInfo` for, in order.
+    #[cfg(test)]
+    pub(crate) fn doc_infos(&self) -> Vec<(u32, u32)> {
+        let mut k: Vec<_> = self.docs.keys().copied().collect();
+        k.sort_unstable();
+        k
     }
 
     /// An explicit retry: forgets this document's failures, the pause and a
@@ -1355,12 +1415,16 @@ impl Supervisor {
     }
 
     fn ensure_open(&mut self, d: &DocBytes) -> Result<DocInfo, PdfError> {
-        if d.bytes.is_empty() {
+        let n = d.bytes.len();
+        if n == 0 {
             return Err(PdfError::Doc(Code::Invalid));
         }
-        if d.bytes.len() > proto::DOC_MAX as usize {
+        if n > proto::DOC_MAX as usize {
             return Err(PdfError::TooLarge);
         }
+        // Red stub: a wire PDF isn't streamed.
+        let DocSource::Bytes(bytes) = &d.bytes else { return Err(PdfError::Doc(Code::Invalid)) };
+        let _ = &self.work;
         self.ensure_helper()?;
         let h = self.helper.as_mut().expect("a helper");
         if let Some(i) = h.open.iter().position(|&o| o == (d.doc, d.gen_)) {
@@ -1386,7 +1450,7 @@ impl Supervisor {
         out.push(&open);
         for (k, head) in heads.iter().enumerate() {
             out.push(head);
-            out.push(&d.bytes[k * proto::CHUNK..k * proto::CHUNK + proto::chunk_len(len, k)]);
+            out.push(&bytes[k * proto::CHUNK..k * proto::CHUNK + proto::chunk_len(len, k)]);
         }
         let deadline = Instant::now() + self.cfg.open_time;
         let r = h.exchange(&out, Expect::Open { req, doc: d.doc, gen_: d.gen_ }, deadline, &self.wake);
