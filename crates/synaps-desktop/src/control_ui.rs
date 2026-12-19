@@ -90,7 +90,7 @@ fn diamond(color: Hsla, filled: bool) -> impl IntoElement {
 impl AppView {
     /// The chip (§4.5), while this window has Any; `short`: `■ STOP`.
     pub(crate) fn render_chip(&self, p: &Palette, short: bool, cx: &Context<Self>) -> Option<Div> {
-        let c = self.ctl.as_ref().filter(|c| c.desk.grant(w1()).is_some() && short && !short)?;
+        let c = self.ctl.as_ref().filter(|c| c.desk.grant(w1()).is_some())?;
         let now = cx.background_executor().now();
         let (lit, dot) = (c.lit_at(now), c.dot_at(now));
         let host = c.host.clone();
@@ -168,8 +168,9 @@ impl AppView {
         } else {
             mark(&mut off)
         }
-        let _ = (off, any, window);
-        return;
+        if let Some(pal) = self.palette.as_mut() {
+            pal.open_sub(vec![off, any], &Act::Control(on));
+        }
         self.palette_input.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }

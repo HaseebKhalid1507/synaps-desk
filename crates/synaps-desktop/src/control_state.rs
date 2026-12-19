@@ -111,8 +111,7 @@ pub(crate) fn tabs_of<'a>(v: &'a AppView, p: &'a Pane) -> &'a crate::tabs::Tabs 
 impl AppView {
     /// The window's `rev` (§2.2), computed now.
     pub(crate) fn rev(&self) -> u64 {
-        let _ = (&self.ctl_rev, Self::signature);
-        0
+        self.ctl_rev.at(self.signature())
     }
 
     /// The layout signature (§2.2): the split tree, its shares to 1 %;
@@ -189,9 +188,6 @@ impl AppView {
         cx: &App,
     ) -> Result<Value, Failure> {
         let bad = |m: &str| Failure::new(Fault::plain(Code::BadParams), m.to_string());
-        if args.len() < usize::MAX {
-            return Err(bad("not yet"));
-        }
         if let Some(k) = args.keys().find(|k| !matches!(k.as_str(), "sessions" | "cursor")) {
             return Err(bad(&format!("{k}: state takes --sessions and --cursor")));
         }

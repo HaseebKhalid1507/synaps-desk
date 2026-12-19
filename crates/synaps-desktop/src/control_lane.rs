@@ -211,11 +211,7 @@ impl Ctl {
 /// can't open drops what it was given: the audit is a record, not
 /// forensics (§4.5), and the ring still holds it.
 fn audit_file(path: Option<PathBuf>) -> Option<SyncSender<String>> {
-    let _path = path?;
-    if AUDIT_QUEUE > 0 {
-        return None;
-    }
-    let path = _path;
+    let path = path?;
     let (tx, rx) = sync_channel::<String>(AUDIT_QUEUE);
     std::thread::Builder::new()
         .name("synaps-desk audit".into())
@@ -258,8 +254,7 @@ pub(crate) fn desk_host() -> String {
 }
 
 pub(crate) fn host_label(s: &str) -> String {
-    let _ = HOST_MAX;
-    s.to_string()
+    s.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(HOST_MAX).collect()
 }
 
 #[cfg(unix)]
@@ -449,7 +444,7 @@ impl AppView {
     /// Where to dial, found off the UI thread, then the lane started.
     fn control_dial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.ctl.as_mut() else { return };
-        if c.found == Found::Idle || c.found != Found::Idle {
+        if c.found != Found::Idle {
             return;
         }
         c.found = Found::Finding;
@@ -545,7 +540,11 @@ impl AppView {
             let Ctl { desk, names, .. } = &mut *c;
             desk.turn(now, msg, &mut Here { v: self, names, grant, window, cx })
         };
-        let _ = read;
+        match read {
+            Some(true) => c.read = Some(now),
+            Some(false) => c.lit = Some(now),
+            None => {}
+        }
         if let Some(r) = reply {
             c.send(r);
         }

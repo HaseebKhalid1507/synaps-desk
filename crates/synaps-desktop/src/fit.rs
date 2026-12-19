@@ -531,7 +531,11 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
             f.brand = f.brand_content(w);
         },
         |f, _, _| f.label = 0.,
-        |_, _, _| {},
+        |f, w, _| {
+            if f.chip > 0. {
+                f.chip = w.chip_short();
+            }
+        },
     ];
     // Each step taken: what it changed from.
     let mut taken: [Option<TopFit>; 12] = [None; 12];

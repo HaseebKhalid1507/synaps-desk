@@ -1097,7 +1097,7 @@ impl Client {
     /// The connected daemon's lifetime, as its `Welcome` says it (F18);
     /// `None` while the control connection is down.
     pub fn life(&self) -> Option<DaemonLife> {
-        self.features.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and(None::<&Welcomed>).map(|w| w.life.clone())
+        self.features.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.life.clone())
     }
 
     /// This client's instance, `desktop-<32 hex>` (F18): the desk's id.

@@ -109,7 +109,7 @@ impl Audit {
     /// The lines pushed after the first `seen` (oldest first): those the
     /// ring still holds.
     pub fn since(&self, seen: u64) -> impl Iterator<Item = &Line> {
-        let new = usize::try_from(self.pushed.saturating_sub(seen)).unwrap_or(usize::MAX).min(0);
+        let new = usize::try_from(self.pushed.saturating_sub(seen)).unwrap_or(usize::MAX).min(self.ring.len());
         self.ring.iter().skip(self.ring.len() - new)
     }
 

@@ -1589,9 +1589,6 @@ impl AppView {
             format!("off · let any caller on {host} drive this window").into()
         };
         let k = Some(SharedString::from(crate::control_ui::stop_label(mac)));
-        let _ = (meta, k, on);
-        return Vec::new();
-        #[allow(unreachable_code)]
         vec![
             (AppAct::AgentControl, "Agent control…", None, meta, if on { None } else { self.control_off_why() }),
             (AppAct::AgentStop, "STOP agent control", k, "this window, now".into(), (!on).then_some("agent control is off")),
