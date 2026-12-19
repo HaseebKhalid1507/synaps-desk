@@ -69,9 +69,9 @@ pub enum Known {
 /// What a verb's plan and commit did (D2b's handlers say it).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ran {
-    /// Committed in this turn: the receipt the table keeps, and the
-    /// result this first answer carries.
-    Committed { receipt: Receipt, result: Value },
+    /// Committed in this turn: its receipt, which the table keeps whole.
+    /// Its `rev` is the view's, computed right after the commit (§2.2).
+    Committed(Receipt),
     /// Refused after reservation (a gate, `stale`, `not_found`, …):
     /// nothing changed, and a retry is judged afresh.
     Refused(Failure),
@@ -81,17 +81,23 @@ pub enum Ran {
 /// from D2b, its verbs.
 pub trait Reads {
     fn known(&self, cmd: &str) -> Known;
-    /// The window's `rev` (§2.2), computed now.
-    fn rev(&self, window: WindowId) -> u64;
+    /// The window's `rev` (§2.2): its layout signature computed now, by the
+    /// view that owns it, which bumps `rev` if the signature moved since it
+    /// last looked. The desk asks for it when it builds a read's answer;
+    /// [`Reads::run`] takes it before admission and right after a commit.
+    fn rev(&mut self, window: WindowId) -> u64;
     /// `state`, built now (§3.4), its args checked.
     fn state(&self, window: WindowId, args: &Map<String, Value>) -> Result<Value, Failure>;
     /// `commands`: the registry, with `off` evaluated for the window.
     fn commands(&self, window: WindowId, all: bool) -> Value;
     /// `value` is one of `cmd`'s `arg`'s enum words: the audit shows it.
     fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool;
-    /// A reserved verb, planned, gated and committed in this UI turn under
-    /// `grant`, the window's live one (§4.4). D2a serves none: every verb
-    /// is refused `unsupported: phase` after reservation.
+    /// A verb whose attempt reached [`Arrival::Run`] (a new reservation, or
+    /// a Refused or Cancelled entry judged afresh under its live grant),
+    /// planned, gated and committed in this UI turn under `grant`, the
+    /// window's live one (§4.4). Never for a replay or a joined waiter.
+    /// D2a serves none: every verb is refused `unsupported: phase` after
+    /// reservation.
     fn run(&mut self, _window: WindowId, _grant: GrantId, call: &DeskCall) -> Ran {
         Ran::Refused(Failure::new(
             Fault::with(Code::Unsupported, Why::Phase),
@@ -332,9 +338,9 @@ impl Desk {
         let deadline = ms.saturating_add(call.deadline_ms);
         match self.table.arrive(ms, &call.request_id, call.call().op(), call.window, call.grant, live, deadline) {
             Arrival::Run => match reads.run(call.window, call.grant, call) {
-                Ran::Committed { receipt, result } => {
+                Ran::Committed(receipt) => {
                     self.table.settle(&call.request_id, Is::Committed(receipt));
-                    Ok((receipt, result, false))
+                    Ok((receipt, receipt.result(), false))
                 }
                 Ran::Refused(f) => {
                     self.table.settle(&call.request_id, Is::Refused(f.fault));

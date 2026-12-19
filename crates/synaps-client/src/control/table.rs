@@ -27,7 +27,7 @@ use cards_spec::control::{
     Code, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, Op, PaneId, RequestId, TabId, WAITERS_MAX, WAITING_PER_DESK, WAITING_PER_WINDOW, Why,
     WindowId,
 };
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use super::bucket::Bucket;
 
@@ -56,12 +56,56 @@ impl Key {
     }
 }
 
-/// What a commit left: the `rev` after it and the ids it created or used.
+/// A pane and a tab, either or neither: 16 B, 0 for none (ids count
+/// from 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ids {
+    pane: u64,
+    tab: u64,
+}
+
+impl Ids {
+    pub fn new(pane: Option<PaneId>, tab: Option<TabId>) -> Ids {
+        Ids { pane: pane.map_or(0, PaneId::get), tab: tab.map_or(0, TabId::get) }
+    }
+
+    pub fn pane(self) -> Option<PaneId> {
+        PaneId::new(self.pane)
+    }
+
+    pub fn tab(self) -> Option<TabId> {
+        TabId::new(self.tab)
+    }
+}
+
+/// What a commit left (§3.6's receipt), kept whole in its entry so a
+/// replay answers what the first answer did, from the same record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt {
+    /// The window's `rev` right after the commit: the view's layout
+    /// signature (§2.2), the calculation [`Reads::rev`] makes, taken in the
+    /// commit's turn. A replay answers it as it was.
+    ///
+    /// [`Reads::rev`]: super::desk::Reads::rev
     pub rev: u64,
-    pub pane: Option<PaneId>,
-    pub tab: Option<TabId>,
+    /// The target as the commit resolved it (the answer's `target`).
+    pub target: Ids,
+    /// The ids the result names, created or used (`pane.split`'s new pane).
+    pub ids: Ids,
+}
+
+impl Receipt {
+    /// The result, as the first answer and every replay carry it.
+    pub fn result(&self) -> Value {
+        let mut m = Map::new();
+        if let Some(p) = self.ids.pane() {
+            m.insert("pane".into(), json!(p));
+        }
+        if let Some(t) = self.ids.tab() {
+            m.insert("tab".into(), json!(t));
+        }
+        Value::Object(m)
+    }
 }
 
 /// An entry's state.

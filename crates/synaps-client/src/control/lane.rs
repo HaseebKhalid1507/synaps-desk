@@ -34,7 +34,7 @@ use serde_json::Value;
 
 use super::bucket::Bucket;
 use super::desk::{Reply, ToDesk};
-use super::fence::Fences;
+use super::fence::{Fences, Seal};
 use crate::peer::same_user;
 
 /// Every `desk.call` frame, before the UI sees it (§4.5).
@@ -96,6 +96,8 @@ struct Shared {
     /// The most a connection's output has held: never past
     /// `PENDING_DESK_MAX`.
     peak: AtomicUsize,
+    /// Replies the thread has taken into a connection's output.
+    taken: AtomicU64,
 }
 
 /// The UI's handle on the thread.
@@ -119,6 +121,7 @@ impl Lane {
             status: Mutex::new(Status::Dialing("dialing".into())),
             waits: AtomicU64::new(0),
             peak: AtomicUsize::new(0),
+            taken: AtomicU64::new(0),
         });
         let sh2 = sh.clone();
         std::thread::Builder::new().name("synaps-desk control".into()).spawn(move || run(&sh2, &cfg, &fences, &to_desk, &wake_r))?;
@@ -152,6 +155,13 @@ impl Lane {
     #[cfg(test)]
     pub(crate) fn peak(&self) -> usize {
         self.sh.peak.load(Ordering::SeqCst)
+    }
+
+    /// How many replies the thread has taken into its output (tests: a
+    /// reply is past the UI's queue, waiting for the socket).
+    #[cfg(test)]
+    pub(crate) fn taken(&self) -> u64 {
+        self.sh.taken.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> Status {
@@ -337,6 +347,48 @@ fn take_line(got: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(line)
 }
 
+/// A line waiting for the socket. A read's keeps its frame id and seal
+/// until its first byte is written.
+#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
+struct Line {
+    text: String,
+    read: Option<(u64, Seal)>,
+}
+
+/// A connection's output, in order: whole lines, the first perhaps partly
+/// written.
+#[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
+struct Out {
+    lines: VecDeque<Line>,
+    /// Bytes of the first line already written.
+    sent: usize,
+    /// Bytes held, not yet written.
+    len: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
+impl Out {
+    fn push(&mut self, _text: String, _read: Option<(u64, Seal)>) {
+        todo!()
+    }
+
+    fn len(&self) -> usize {
+        todo!()
+    }
+
+    fn write(&mut self, _w: &mut impl io::Write, _fences: &Fences) -> io::Result<()> {
+        todo!()
+    }
+}
+
+/// A read's refusal once its grant has ended: `not_allowed: stopped` or
+/// `grant_ended`, for its id.
+#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
+fn revoked(_id: u64, _why: Why) -> String {
+    todo!()
+}
+
 /// One connection through its handshake.
 struct Live {
     conn: u64,
@@ -442,6 +494,7 @@ fn queue_replies(sh: &Shared, fences: &Fences, c: &mut Live) -> bool {
     for r in replies.into_iter().filter(|r| r.conn == conn) {
         let (id, line) = written(r, fences);
         let queued = c.reply(id, line);
+        sh.taken.fetch_add(1, Ordering::SeqCst);
         sh.peak.fetch_max(c.out.len(), Ordering::SeqCst);
         if !queued {
             return false;

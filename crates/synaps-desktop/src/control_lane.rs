@@ -69,7 +69,7 @@ mod tests {
             super::known(cmd)
         }
 
-        fn rev(&self, _: WindowId) -> u64 {
+        fn rev(&mut self, _: WindowId) -> u64 {
             1
         }
 

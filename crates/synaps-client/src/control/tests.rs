@@ -10,20 +10,25 @@ use std::time::{Duration, Instant};
 use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall, DeskCancel, DeskSeen, EntryState, Failure, Held};
 use cards_spec::control::target::Chat;
 use cards_spec::control::{
-    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, LOG_LAST_MAX, Op, RelayBoot, RequestId, Target, WAITERS_MAX,
-    WAITING_PER_DESK, WAITING_PER_WINDOW, Why, WindowId,
+    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, LOG_LAST_MAX, Op, PaneId, RelayBoot, RequestId, Target,
+    WAITERS_MAX, WAITING_PER_DESK, WAITING_PER_WINDOW, Why, WindowId,
 };
 use serde_json::{Map, Value, json};
 
 use super::bucket::Bucket;
 use super::fence::Seal;
-use super::table::{Arrival, Is, Key, Receipt, Table};
+use super::table::{Arrival, Ids, Is, Key, Receipt, Table};
 use super::*;
 
 const BOOT: &str = "9c41d2e0";
 
 fn clock(ms: u64) -> Clock {
     Clock { boot: BootTag::parse(BOOT).unwrap(), ms }
+}
+
+/// A receipt naming no ids.
+fn receipt(rev: u64) -> Receipt {
+    Receipt { rev, target: Ids::default(), ids: Ids::default() }
 }
 
 fn rid(n: u16) -> RequestId {
@@ -184,7 +189,7 @@ fn made(is: Is) -> Table {
 #[test]
 fn the_lookup_table_row_by_row() {
     let busy = Fault::with(Code::Busy, Why::NeedsYou);
-    let receipt = Receipt { rev: 41, pane: None, tab: None };
+    let receipt = receipt(41);
     let states = [
         Is::Refused(busy),
         Is::Cancelled(Why::Deadline),
@@ -329,14 +334,14 @@ fn a_grant_ending_kills_its_waiting_and_refused_entries_alone() {
     };
     put(&mut t, 1, 1, None);
     put(&mut t, 2, 1, Some(Is::Refused(busy)));
-    put(&mut t, 3, 1, Some(Is::Committed(Receipt { rev: 3, pane: None, tab: None })));
+    put(&mut t, 3, 1, Some(Is::Committed(receipt(3))));
     put(&mut t, 4, 1, Some(Is::Cancelled(Why::Deadline)));
     put(&mut t, 5, 2, None);
     t.end(Some(g(1)), Why::GrantEnded);
     let is = |t: &Table, n| t.get(&rid(n)).unwrap().is;
     assert_eq!(is(&t, 1), Is::Dead(Why::GrantEnded, None));
     assert_eq!(is(&t, 2), Is::Dead(Why::GrantEnded, Some(busy)));
-    assert_eq!(is(&t, 3), Is::Committed(Receipt { rev: 3, pane: None, tab: None }), "committed stays committed");
+    assert_eq!(is(&t, 3), Is::Committed(receipt(3)), "committed stays committed");
     assert_eq!(is(&t, 4), Is::Cancelled(Why::Deadline), "dies at its next lookup");
     assert_eq!(is(&t, 5), Is::Waiting, "another grant's");
     assert_eq!(t.get(&rid(1)).unwrap().waiters, 0);
@@ -358,13 +363,10 @@ fn the_last_waiter_leaving_cancels_and_a_closed_desk_cancels_all() {
     assert!(!t.leave(&rid(9), Why::Disconnected));
     assert_eq!(reserve(&mut t, 500, 1, op(1), Some(g(1))), Arrival::Run, "retryable");
     assert_eq!(reserve(&mut t, 500, 2, op(1), Some(g(1))), Arrival::Run);
-    t.settle(&rid(2), Is::Committed(Receipt { rev: 1, pane: None, tab: None }));
+    t.settle(&rid(2), Is::Committed(receipt(1)));
     t.disconnected();
     assert_eq!(t.get(&rid(1)).unwrap().is, Is::Cancelled(Why::Disconnected));
-    assert_eq!(
-        (t.get(&rid(1)).unwrap().waiters, t.get(&rid(2)).unwrap().is),
-        (0, Is::Committed(Receipt { rev: 1, pane: None, tab: None }))
-    );
+    assert_eq!((t.get(&rid(1)).unwrap().waiters, t.get(&rid(2)).unwrap().is), (0, Is::Committed(receipt(1))));
 }
 
 #[test]
@@ -376,7 +378,7 @@ fn settling_takes_only_a_plans_outcome_and_only_while_waiting() {
     assert_eq!(t.get(&rid(1)).unwrap().is, Is::Waiting);
     t.settle(&rid(1), Is::Refused(Fault::plain(Code::Stale)));
     assert_eq!((t.get(&rid(1)).unwrap().is, t.get(&rid(1)).unwrap().waiters), (Is::Refused(Fault::plain(Code::Stale)), 0));
-    t.settle(&rid(1), Is::Committed(Receipt { rev: 1, pane: None, tab: None }));
+    t.settle(&rid(1), Is::Committed(receipt(1)));
     assert_eq!(t.get(&rid(1)).unwrap().is, Is::Refused(Fault::plain(Code::Stale)), "an outcome is kept");
 }
 
@@ -388,7 +390,7 @@ fn seen_answers_with_the_entrys_state_window_and_grant() {
     let states = [
         (Is::Waiting, EntryState::Waiting),
         (Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)), EntryState::Refused),
-        (Is::Committed(Receipt { rev: 1, pane: None, tab: None }), EntryState::Committed),
+        (Is::Committed(receipt(1)), EntryState::Committed),
         (Is::Cancelled(Why::Deadline), EntryState::Cancelled),
         (Is::Dead(Why::Stopped, None), EntryState::Dead),
     ];
@@ -435,7 +437,7 @@ impl Reads for Fake {
         }
     }
 
-    fn rev(&self, _: WindowId) -> u64 {
+    fn rev(&mut self, _: WindowId) -> u64 {
         7
     }
 
@@ -804,11 +806,14 @@ fn redaction_keeps_ids_numbers_and_enum_words_only() {
 
 /// D2b's seam: the app's `run` plans and commits a reserved verb in the
 /// turn; the table keeps what it said. A commit replays its receipt; a
-/// refusal is judged afresh, and runs again.
+/// refusal is judged afresh, and runs again. `rev` is the view's: it moves
+/// with the layout, here at each commit and once by the user's hand.
 struct Verbs {
     fake: Fake,
     ran: Vec<String>,
     commit: bool,
+    rev: u64,
+    revs: usize,
 }
 
 impl Reads for Verbs {
@@ -816,8 +821,9 @@ impl Reads for Verbs {
         self.fake.known(cmd)
     }
 
-    fn rev(&self, w: WindowId) -> u64 {
-        self.fake.rev(w)
+    fn rev(&mut self, _: WindowId) -> u64 {
+        self.revs += 1;
+        self.rev
     }
 
     fn state(&self, w: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
@@ -835,17 +841,31 @@ impl Reads for Verbs {
     fn run(&mut self, window: WindowId, grant: GrantId, call: &DeskCall) -> Ran {
         self.ran.push(format!("{} {window} {grant}", call.cmd.as_str()));
         match self.commit {
-            true => Ran::Committed { receipt: Receipt { rev: 8, pane: None, tab: None }, result: json!({ "split": "p2" }) },
+            true => {
+                // p1 split: p2 made; the signature after it is the view's.
+                self.rev += 1;
+                Ran::Committed(Receipt { rev: self.rev, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None) })
+            }
             false => Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way")),
         }
     }
+}
+
+/// What a committed answer says, apart from `replayed` and `life`: those
+/// two describe this attempt and the transport it came on.
+fn answered(v: &Value) -> Value {
+    let mut v = v.clone();
+    let o = v.as_object_mut().unwrap();
+    o.remove("replayed");
+    assert!(o.remove("life").is_some(), "{v}");
+    v
 }
 
 #[test]
 fn a_reserved_verb_runs_once_through_the_apps_handler() {
     let mut d = D::new();
     let grant = d.d.enable(w(1), [1; 8]).unwrap();
-    let mut v = Verbs { fake: fake(), ran: Vec::new(), commit: false };
+    let mut v = Verbs { fake: fake(), ran: Vec::new(), commit: false, rev: 7, revs: 0 };
     let send = |d: &mut D, v: &mut Verbs, n: u16| {
         let call = DeskCall {
             request_id: rid(n),
@@ -865,14 +885,35 @@ fn a_reserved_verb_runs_once_through_the_apps_handler() {
     assert_eq!(err(&send(&mut d, &mut v, 1)), (Code::Busy, Some(Why::Gesture)));
     assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::Gesture)));
     v.commit = true;
-    let r = send(&mut d, &mut v, 1);
-    let ok = r.outcome.unwrap();
-    assert_eq!((ok["result"].clone(), ok["rev"].clone(), ok.get("replayed").cloned()), (json!({ "split": "p2" }), json!(8), None));
-    let r = send(&mut d, &mut v, 1);
-    let again = r.outcome.unwrap();
-    assert_eq!((again["replayed"].clone(), again["rev"].clone()), (json!(true), json!(8)), "the receipt, again");
-    assert_eq!(v.ran, vec![format!("pane.split w1 {grant}"); 2], "run twice: refused, then committed; never for the replay");
-    assert_eq!(d.d.audit().log(w(1), 10, None)["entries"][2]["replayed"], json!(true));
+    let first = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!(
+        (first["result"].clone(), first["target"].clone(), first["rev"].clone(), first.get("replayed").cloned()),
+        (json!({ "pane": "p2" }), json!({ "desk": me(), "window": "w1", "pane": "p1" }), json!(8), None),
+        "the new pane, the pane split, the rev after"
+    );
+    let kept = Receipt { rev: 8, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None) };
+    assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Committed(kept));
+    // The user moves the layout: the view's rev is past the commit's.
+    v.rev = 12;
+    let revs = v.revs;
+    let again = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!(again["replayed"], json!(true));
+    assert_eq!(answered(&again), answered(&first), "the same result, target and rev");
+    // Committed stays committed when the grant ends: Off, then STOP.
+    d.d.disable(w(1));
+    let off = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!((answered(&off), off["replayed"].clone()), (answered(&first), json!(true)), "after Off");
+    d.d.stop();
+    let stopped = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!((answered(&stopped), stopped["replayed"].clone()), (answered(&first), json!(true)), "after STOP");
+    assert_eq!(v.ran, vec![format!("pane.split w1 {grant}"); 2], "run twice: refused, then committed; never for a replay");
+    assert_eq!(v.revs, revs, "a replay computes no rev: it answers the commit's");
+    let log = d.d.audit().log(w(1), 10, None);
+    let lines = log["entries"].as_array().unwrap();
+    assert_eq!(lines.len(), 5);
+    for l in &lines[2..] {
+        assert_eq!((l["replayed"].clone(), l["rev"].clone()), (json!(true), json!(8)), "{l}");
+    }
 }
 
 /// The reads' args as the CLI sends them (`--all`, `--last 5`: text) and

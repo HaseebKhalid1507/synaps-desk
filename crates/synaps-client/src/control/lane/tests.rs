@@ -633,3 +633,227 @@ fn a_relay_that_never_reads_is_left_once_even_a_refusal_wont_fit() {
     assert!(got < n, "{got} of {n}, then the end");
     assert!(t.lane.peak() > PENDING_DESK_MAX - 2 * 1024 && t.lane.peak() <= PENDING_DESK_MAX, "{} B held at most", t.lane.peak());
 }
+
+// ---- the fence at the write (§4.5): output the socket hasn't taken ----
+
+/// A socket of the test's own: each write takes at most `room` bytes
+/// across the slices it is handed (0: `WouldBlock`, no progress), or fails
+/// with `fail`.
+#[derive(Default)]
+struct Sock {
+    took: Vec<u8>,
+    room: usize,
+    fail: Option<io::ErrorKind>,
+}
+
+impl io::Write for Sock {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[io::IoSlice::new(b)])
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        if let Some(k) = self.fail {
+            return Err(k.into());
+        }
+        if self.room == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut n = 0;
+        for b in bufs {
+            let take = (self.room - n).min(b.len());
+            self.took.extend_from_slice(&b[..take]);
+            n += take;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const SECRET: &str = "SENTINEL-read-7f3a";
+
+fn sealed_line(id: u64, secret: &str) -> String {
+    frame::reply(id, Ok(&json!({ "state": secret })))
+}
+
+/// Revoke as `stop` says: STOP, or the window switched Off.
+fn revoke(f: &Fences, w1: WindowId, stop: bool) -> Why {
+    if stop {
+        f.stop();
+        Why::Stopped
+    } else {
+        f.set(w1, None);
+        Why::GrantEnded
+    }
+}
+
+/// Write until the output is empty, the socket taking all it is handed.
+fn drained(o: &mut Out, s: &mut Sock, f: &Fences) -> Vec<Value> {
+    s.room = usize::MAX;
+    for _ in 0..4 {
+        o.write(s, f).unwrap();
+    }
+    assert_eq!(o.len(), 0);
+    let text = String::from_utf8(std::mem::take(&mut s.took)).unwrap();
+    assert!(text.ends_with('\n'));
+    text.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect()
+}
+
+/// A read waiting behind output the socket hasn't taken is checked when
+/// its own write would begin, not when it was queued: Off or STOP while it
+/// waits, through writes that make no progress and one that takes only
+/// part of the line before it, and its payload never goes; its refusal
+/// goes in its place, for its id, and the line before it whole.
+#[test]
+fn a_read_behind_unwritten_output_is_checked_when_its_write_begins() {
+    let w1 = WindowId::new(1).unwrap();
+    for stop in [false, true] {
+        let f = Fences::new();
+        f.set(w1, Some(5));
+        let seal = Seal { window: w1, grant: 5, epoch: f.epoch() };
+        let before = frame::reply(1, Ok(&json!({ "pad": "x".repeat(1_000) })));
+        let read = sealed_line(2, SECRET);
+        let mut o = Out::default();
+        o.push(before.clone(), None);
+        o.push(read.clone(), Some((2, seal)));
+        assert_eq!(o.len(), before.len() + read.len());
+        let mut s = Sock::default();
+        o.write(&mut s, &f).unwrap();
+        assert_eq!((s.took.len(), o.len()), (0, before.len() + read.len()), "no progress");
+        s.room = 100;
+        o.write(&mut s, &f).unwrap();
+        assert_eq!((s.took.len(), o.len()), (100, before.len() + read.len() - 100), "part of the line before it");
+        let why = revoke(&f, w1, stop);
+        s.room = 0;
+        o.write(&mut s, &f).unwrap();
+        assert_eq!(o.len(), before.len() - 100 + revoked(2, why).len(), "the read's line is its refusal now");
+        let got = drained(&mut o, &mut s, &f);
+        assert!(!Value::from(got.clone()).to_string().contains(SECRET), "{stop}: the payload never goes");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], serde_json::from_str::<Value>(&before).unwrap(), "the line before it, whole");
+        assert_eq!(got[1], serde_json::from_str::<Value>(&revoked(2, why)).unwrap());
+        assert_eq!(
+            (got[1]["id"].clone(), got[1]["error"]["code"].clone(), got[1]["error"]["why"].clone()),
+            (json!(2), json!("not_allowed"), json!(why.as_str()))
+        );
+    }
+}
+
+/// A read whose first byte went before the revoke is finished whole: its
+/// check came before the store, so it is ordered before STOP or Off (§4.5),
+/// and a refusal spliced into it would break the frame. The read behind
+/// it, not begun, is refused; and a read that is first in line but not
+/// begun is refused too.
+#[test]
+fn a_read_begun_before_the_revoke_is_finished_whole() {
+    let w1 = WindowId::new(1).unwrap();
+    for stop in [false, true] {
+        let f = Fences::new();
+        f.set(w1, Some(5));
+        let seal = Seal { window: w1, grant: 5, epoch: f.epoch() };
+        let (a, b) = (sealed_line(2, SECRET), sealed_line(3, "SENTINEL-second"));
+        let mut o = Out::default();
+        o.push(a.clone(), Some((2, seal)));
+        o.push(b.clone(), Some((3, seal)));
+        let mut s = Sock { room: 10, ..Sock::default() };
+        o.write(&mut s, &f).unwrap();
+        assert_eq!(s.took, a.as_bytes()[..10].to_vec(), "begun");
+        let why = revoke(&f, w1, stop);
+        let got = drained(&mut o, &mut s, &f);
+        assert_eq!(got.len(), 2, "{stop}");
+        assert_eq!(got[0], serde_json::from_str::<Value>(&a).unwrap(), "the begun read, whole");
+        assert_eq!(got[1]["error"]["why"], json!(why.as_str()), "the one behind it, refused");
+        // First in line and not begun: refused.
+        let f = Fences::new();
+        f.set(w1, Some(5));
+        let mut o = Out::default();
+        o.push(a.clone(), Some((2, Seal { window: w1, grant: 5, epoch: f.epoch() })));
+        let why = revoke(&f, w1, stop);
+        let got = drained(&mut o, &mut s, &f);
+        assert_eq!((got.len(), got[0]["id"].clone(), got[0]["error"]["why"].clone()), (1, json!(2), json!(why.as_str())));
+    }
+}
+
+/// A write that takes exactly the first line leaves the next one unbegun,
+/// and so checked at its own write.
+#[test]
+fn a_line_written_exactly_leaves_the_next_unbegun() {
+    let w1 = WindowId::new(1).unwrap();
+    let f = Fences::new();
+    f.set(w1, Some(5));
+    let a = frame::reply(1, Ok(&json!({ "done": true })));
+    let b = sealed_line(2, SECRET);
+    let mut o = Out::default();
+    o.push(a.clone(), None);
+    o.push(b.clone(), Some((2, Seal { window: w1, grant: 5, epoch: f.epoch() })));
+    let mut s = Sock { room: a.len(), ..Sock::default() };
+    o.write(&mut s, &f).unwrap();
+    assert_eq!((s.took.clone(), o.lines.len(), o.sent, o.len()), (a.clone().into_bytes(), 1, 0, b.len()));
+    s.took.clear();
+    f.set(w1, None);
+    let got = drained(&mut o, &mut s, &f);
+    assert_eq!((got.len(), got[0]["error"]["why"].clone()), (1, json!("grant_ended")));
+}
+
+/// `WouldBlock` and `Interrupted` write nothing and hold everything; any
+/// other error is the connection's, passed up as it is.
+#[test]
+fn a_hard_write_error_is_the_connections_end() {
+    for (k, soft) in [
+        (io::ErrorKind::WouldBlock, true),
+        (io::ErrorKind::Interrupted, true),
+        (io::ErrorKind::BrokenPipe, false),
+        (io::ErrorKind::ConnectionReset, false),
+    ] {
+        let f = Fences::new();
+        let mut o = Out::default();
+        o.push("{}\n".into(), None);
+        let mut s = Sock { room: 64, fail: Some(k), ..Sock::default() };
+        match o.write(&mut s, &f) {
+            Ok(()) => assert!(soft, "{k:?} is the end"),
+            Err(e) => assert_eq!((soft, e.kind()), (false, k)),
+        }
+        assert_eq!(o.len(), 3, "{k:?}: nothing written");
+    }
+}
+
+/// Through a real socket the relay isn't reading: a read the thread has
+/// taken into its output, behind more than the socket holds, then Off or
+/// STOP. When the relay reads, everything before it arrives whole and the
+/// read is refused; its payload never goes.
+#[test]
+fn a_read_queued_behind_backpressure_is_refused_after_the_revoke() {
+    let w1 = WindowId::new(1).unwrap();
+    for stop in [false, true] {
+        let t = start();
+        let mut p = t.connected();
+        t.fences.set(w1, Some(5));
+        let seal = Seal { window: w1, grant: 5, epoch: t.fences.epoch() };
+        let pad = "x".repeat(60_000);
+        let n = 20u64;
+        for id in 0..n {
+            t.lane.reply(Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None });
+        }
+        t.lane.reply(Reply { conn: 1, id: n, outcome: Ok(json!({ "state": SECRET })), seal: Some(seal) });
+        let end = Instant::now() + Duration::from_secs(5);
+        while t.lane.taken() < n + 1 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(t.lane.taken(), n + 1, "the read is in the thread's output");
+        let why = revoke(&t.fences, w1, stop);
+        for id in 0..n {
+            let r = p.read();
+            assert_eq!((r["id"].clone(), r["result"]["pad"].as_str().map(str::len)), (json!(id), Some(pad.len())), "{stop}");
+        }
+        let mut line = String::new();
+        p.r.read_line(&mut line).unwrap();
+        assert!(!line.contains(SECRET), "{stop}: the payload never goes");
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (r["id"].clone(), r["error"]["code"].clone(), r["error"]["why"].clone()),
+            (json!(n), json!("not_allowed"), json!(why.as_str()))
+        );
+    }
+}
