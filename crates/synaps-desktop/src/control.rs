@@ -481,7 +481,7 @@ impl AppView {
     /// superseded: ignored (false), no store waits on it any more, and its
     /// attachment is released. Every other event, and an answer with no
     /// record, is handled as ever (true).
-    pub(crate) fn lands(&mut self, ev: &Event) -> bool {
+    pub(crate) fn agent_landing(&mut self, ev: &Event) -> bool {
         let Event::Attached { attach_seq, attached, .. } = ev else { return true };
         let Some((seq, pane, tab)) = self.lane.take_sent(*attach_seq) else { return true };
         let holds = self
