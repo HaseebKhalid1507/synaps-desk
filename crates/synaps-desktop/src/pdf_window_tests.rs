@@ -178,7 +178,10 @@ impl W {
     fn settle(&mut self) {
         self.frame();
         let pdfs = self.o.pdf_tabs();
-        loop {
+        // A frame sends at most the table's: every view on screen is asked
+        // for once in at most this many.
+        let rounds = 2 + pdfs.len().div_ceil(J);
+        for _ in 0..rounds {
             self.p.frame(&pdfs, &mut self.o.wire.store, &self.o.wire.work);
             if self.p.unanswered() == 0 && self.p.outstanding() == 0 {
                 return;
@@ -186,6 +189,7 @@ impl W {
             assert!(self.p.outstanding() > 0, "{} unanswered, nothing asked", self.p.unanswered());
             self.drain();
         }
+        panic!("not settled in {rounds} frames: {} unanswered, {} outstanding", self.p.unanswered(), self.p.outstanding());
     }
 
     /// Answers taken until no job is outstanding (no new demand sent).
@@ -216,13 +220,14 @@ fn one_reach_a_live_pdf_its_close_with_its_last_view() {
         assert_eq!(w.p.doc(t).expect("answered").as_ref().expect("opened").sizes, [(612.0, 792.0)]);
     }
     assert_eq!((w.svc().reaches(ta), w.svc().reaches(tb)), (1, 1), "two views of one source, one Reach");
-    assert_eq!(w.p.views(), 3);
+    assert_eq!((w.p.views(), w.p.viewed()), (3, 2));
     let go = hold(w.svc());
     w.close(1);
     assert_eq!(w.svc().posted(ta), None, "its other view still open");
     w.close(2);
     assert_eq!(w.svc().posted(ta), Some(Retire { close: true, ..Retire::default() }), "its last view: its Close");
     assert_eq!(w.svc().posted(tb), None);
+    assert_eq!(w.p.viewed(), 1, "a's count gone with its last view");
     assert!(w.o.wire.store.contains(a), "kept: its row");
     go.send(()).unwrap();
     status(w.svc());
@@ -353,12 +358,18 @@ fn a_hidden_views_open_is_superseded_and_asked_again_when_shown() {
     assert_eq!(w.p.view(2), Some((id, seq + 1)), "the same view, bumped");
     w.frame();
     assert_eq!(w.p.outstanding(), 1, "hidden: nothing more sent");
-    go.send(()).unwrap();
-    w.drain();
-    assert!(w.p.doc(2).is_none(), "its Open superseded: discarded");
+    // Shown again while its old Open waits: asked again at once, never
+    // behind what it no longer wants.
     w.show(2, true);
-    assert_eq!(w.p.outstanding(), 1, "shown: asked again");
+    assert_eq!(w.p.outstanding(), 2);
+    assert_eq!(w.p.view(2), Some((id, seq + 1)));
+    go.send(()).unwrap();
     w.settle();
+    assert!(w.p.doc(2).unwrap().is_ok());
+    // Hidden with nothing asked: nothing sent; its answer kept.
+    w.show(2, false);
+    w.show(2, true);
+    assert_eq!(w.p.outstanding(), 0);
     assert!(w.p.doc(2).unwrap().is_ok());
     let s = status(w.svc());
     assert_eq!(s.failed, 0);

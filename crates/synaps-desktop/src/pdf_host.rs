@@ -1448,11 +1448,7 @@ impl Supervisor {
             {
                 m.in_channel -= usize::from(control);
                 m.batch_peak = m.batch_peak.max(batch.len());
-                m.detached = batch.len();
-                // No entry for a token after its Gone was taken.
-                let after = batch.keys().filter(|k| m.retired.contains(*k)).count();
-                m.resurrected += after;
-                m.retired.extend(batch.iter().filter(|(_, r)| r.gone).map(|(k, _)| *k));
+                m.took(&batch);
             }
             batch
         };
@@ -1847,6 +1843,29 @@ pub(crate) struct Mail {
     pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
+#[cfg(test)]
+impl Mail {
+    /// A batch taken: held detached, and any entry in it for a token
+    /// whose Gone was taken before counted.
+    fn took(&mut self, batch: &HashMap<(u32, u32), Retire>) {
+        self.detached = batch.len();
+        let after = batch.keys().filter(|k| self.retired.contains(*k)).count();
+        self.resurrected += after;
+        self.retired.extend(batch.iter().filter(|(_, r)| r.gone).map(|(k, _)| *k));
+    }
+
+    /// A post: the map's most, and its and the batch's most together.
+    fn posted(&mut self) {
+        self.map_peak = self.map_peak.max(self.map.len());
+        self.both_peak = self.both_peak.max(self.map.len() + self.detached);
+    }
+
+    /// A `Reach` made for `key`.
+    fn reached(&mut self, key: (u32, u32)) {
+        *self.reaches.entry(key).or_default() += 1;
+    }
+}
+
 /// A window's end of the mailbox: it posts and pokes. Its [`Service`]
 /// holds the one `Arc`; each [`Reach`] a `Weak`, so the sender goes with
 /// the window.
@@ -1864,10 +1883,7 @@ impl Post {
         let mut m = self.mail.lock().expect("the mailbox");
         m.map.entry(key).or_default().merge(r);
         #[cfg(test)]
-        {
-            m.map_peak = m.map_peak.max(m.map.len());
-            m.both_peak = m.both_peak.max(m.map.len() + m.detached);
-        }
+        m.posted();
         if !m.poked {
             m.poked = true;
             #[cfg(test)]
@@ -1884,6 +1900,7 @@ impl Post {
 /// Gone consumes it, so nothing is posted for a token after its Gone (no
 /// resurrection). Not `Clone`. Its window's ledger keeps it on its source
 /// ([`crate::wirefiles::SourceStore::reach`]), one a live source.
+#[derive(Debug)]
 pub(crate) struct Reach {
     key: (u32, u32),
     post: std::sync::Weak<Post>,
@@ -1920,12 +1937,6 @@ impl Reach {
     /// the source go.
     pub(crate) fn gone(self) {
         self.post(Retire { gone: true, ..Retire::default() });
-    }
-}
-
-impl std::fmt::Debug for Reach {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Reach").field("key", &self.key).field("sent", &self.sent).finish()
     }
 }
 
@@ -1967,8 +1978,8 @@ impl Supervisor {
 pub(crate) struct Service {
     post: Option<Arc<Post>>,
     wake: Arc<Wake>,
-    /// Woken once a view's job has ended (answered, or dropped unrun):
-    /// one wake pending at most.
+    /// Woken once each job it dequeued has ended (a view's answered, or
+    /// dropped unrun): one wake pending at most.
     answered: async_channel::Receiver<()>,
 }
 
@@ -2016,13 +2027,11 @@ impl Service {
                         // (`note_failure`), never from a reply: a
                         // remembered failure is an answer, not a new one.
                         let stale = sup.wake.stale(epoch);
-                        let view = matches!(job, Job::For { .. });
                         sup.run(job, stale);
-                        // Its reply sent or its sender dropped, then the
-                        // window woken to take it (a pending wake is enough).
-                        if view {
-                            let _ = done.try_send(());
-                        }
+                        // A view's reply sent or its sender dropped, then
+                        // the window woken to take what was answered (a
+                        // pending wake is enough).
+                        let _ = done.try_send(());
                     }
                     // Idle: retire the helper, even with a PDF on screen.
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -2050,7 +2059,7 @@ impl Service {
     pub(crate) fn reach(&self, key: (u32, u32)) -> Reach {
         #[cfg(test)]
         if let Some(p) = &self.post {
-            *p.mail.lock().expect("the mailbox").reaches.entry(key).or_default() += 1;
+            p.mail.lock().expect("the mailbox").reached(key);
         }
         Reach { key, post: self.post.as_ref().map_or_else(std::sync::Weak::new, Arc::downgrade), sent: false }
     }

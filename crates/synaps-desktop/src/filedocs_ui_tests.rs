@@ -261,6 +261,8 @@ fn a_replaced_pdfs_copy_is_checked_off_the_ui_thread(cx: &mut TestAppContext) {
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 #[gpui_kit::test]
 fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppContext) {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -269,20 +271,23 @@ fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppCo
     let (w, view, _e) = open(cx, IMAGES, 2400.);
     // Its supervisor answers from a thread of its own.
     cx.executor().allow_parking();
+    // Its service, held in a job from its start until the test says go.
+    let gate: Rc<RefCell<Option<mpsc::Sender<()>>>> = Rc::default();
+    let g = gate.clone();
     view.update(cx, |v, _| {
         // Orphans aren't kept: a source whose row and tabs go, goes.
         v.model.open_files.wire.store = SourceStore::with_caps(FILE_SOURCE_BYTES, 0, FILE_PAYLOAD_MAX);
         v.file_views.releases = false;
-        v.file_views.pdfs = crate::pdf_window::Pdfs::with_start(|work| {
+        v.file_views.pdfs = crate::pdf_window::Pdfs::with_start(move |work| {
             let cfg = crate::pdf_test_roles::config("fake:ok");
-            Service::start_with(
-                cfg,
-                Duration::from_secs(60),
-                Reaper::new(Duration::from_secs(2)),
-                Budget::new(1 << 40),
-                Budget::new(1 << 40),
-                work,
-            )
+            let budget = || Budget::new(1 << 40);
+            let svc = Service::start_with(cfg, Duration::from_secs(60), Reaper::new(Duration::from_secs(2)), budget(), budget(), work)?;
+            let (go, wait) = mpsc::channel();
+            let (held, there) = mpsc::channel();
+            svc.send(Job::Hold { held, go: wait });
+            there.recv_timeout(Duration::from_secs(10)).expect("held");
+            *g.borrow_mut() = Some(go);
+            Ok(svc)
         });
     });
     let (seq, sid) = attachment(cx, &view);
@@ -292,15 +297,38 @@ fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     settle(cx, w, 8);
+    // The window's notifications, counted.
+    let told = Rc::new(Cell::new(0));
+    let t2 = told.clone();
+    cx.update(|cx| cx.observe(&view, move |_, _| t2.set(t2.get() + 1)).detach());
+    // The chip pressed, and one frame: the tab drawn asks at once.
     let user = chip_rows(cx, &view)[0].0;
-    press(cx, w, &format!("doc-chip {user} 1"), MouseButton::Left, Modifiers::none());
+    let position = bounds(cx, w, format!("doc-chip {user} 1").into()).expect("its chip").center();
+    {
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        let modifiers = Modifiers::none();
+        vcx.simulate_event(MouseMoveEvent { position, pressed_button: None, modifiers });
+        vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false });
+        vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 });
+    }
+    cx.run_until_parked();
+    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap());
+    assert!(view.read_with(cx, |v, _| v.file_views.pdfs.view(tab).is_some()), "its viewer, from the frame that drew it");
+    assert_eq!(view.read_with(cx, |v, _| v.file_views.pdfs.outstanding()), 1, "its Open sent");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).is_none()), "held: not yet answered");
+    // Answered: taken on the service's wake, and the window told.
+    let before = told.get();
+    gate.borrow_mut().take().expect("started").send(()).unwrap();
     let until = Instant::now() + Duration::from_secs(30);
     while view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).is_none()) {
         assert!(Instant::now() < until, "never answered");
         std::thread::sleep(Duration::from_millis(5));
         cx.run_until_parked();
     }
+    assert!(told.get() > before, "its answer drew the window again");
+    settle(cx, w, 8);
     let sizes = view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).unwrap().as_ref().map(|d| d.sizes.clone()).ok());
     assert_eq!(sizes, Some(vec![(612.0, 792.0)]));
     let (id, t) = view.read_with(cx, |v, _| {
@@ -327,10 +355,6 @@ fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppCo
     settle(cx, w, 8);
     assert_eq!(posted(cx), Some(Retire { close: true, ..Retire::default() }));
     go.send(()).unwrap();
-    // The window's notifications, counted.
-    let told = std::rc::Rc::new(std::cell::Cell::new(0));
-    let t2 = told.clone();
-    cx.update(|cx| cx.observe(&view, move |_, _| t2.set(t2.get() + 1)).detach());
     // Its row gone while lent: kept, and nothing said.
     let lend = view.update(cx, |v, _| {
         let store = &mut v.model.open_files.wire.store;

@@ -463,3 +463,22 @@ fn a_take_before_another_job_leaves_the_poke_while_its_control_is_queued() {
     status(&svc);
     assert_eq!((svc.mail_len(), svc.pokes()), (0, 0));
 }
+
+/// The tests' resurrection count (`Service::resurrected`) sees what the
+/// ledger's one `Reach` a live source rules out: an entry taken for a
+/// token after its Gone was (here posted by a second `Reach` of it,
+/// which only a test makes: `Service::reach` doesn't refuse one).
+#[test]
+fn an_entry_taken_after_its_tokens_gone_is_counted() {
+    let svc = service("fake:ok");
+    let first = svc.reach((1, 1));
+    let mut again = svc.reach((1, 1));
+    first.gone();
+    status(&svc);
+    assert_eq!((svc.resurrected(), svc.mail_len()), (0, 0), "its Gone taken");
+    again.sent();
+    again.close();
+    status(&svc);
+    assert_eq!(svc.resurrected(), 1);
+    assert_eq!(svc.reaches((1, 1)), 2);
+}

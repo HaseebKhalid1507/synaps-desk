@@ -193,6 +193,12 @@ impl Pdfs {
         self.viewers.len()
     }
 
+    /// Tests: the sources with a view.
+    #[cfg(test)]
+    pub(crate) fn viewed(&self) -> usize {
+        self.views.len()
+    }
+
     /// Tests: views on screen with no answer yet.
     #[cfg(test)]
     pub(crate) fn unanswered(&self) -> usize {
