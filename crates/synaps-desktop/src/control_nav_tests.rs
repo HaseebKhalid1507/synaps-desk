@@ -14,7 +14,7 @@ use serde_json::json;
 use synaps_client::Event;
 use synaps_client::protocol::SessionMeta;
 
-use super::ui_tests::{Harness, P0, P1, a_and_b_with, agent, poll};
+use super::ui_tests::{Harness, P0, P1, a_and_b_with, agent, poll, user};
 use super::*;
 use crate::split_motion_tests::{A, B, Conn, attached, frame};
 use crate::tabs::{Kind, Place};
@@ -221,4 +221,135 @@ fn the_agents_view_open_covers_an_unfocused_pane_once(cx: &mut TestAppContext) {
     assert_eq!((r.already_open, r.pane, r.effects), (true, Some(P1), Effects::NONE), "open already: that pane");
     assert_eq!(agent(cx, w, &view, &Verb::ViewOpen { kind: Kind::Usage, pane: P0 }), Err(policy::FOCUSED_PANE));
     assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach");
+}
+
+/// Pane `pane`'s store's wanted seq: the attach it waits on.
+fn wanted(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Option<u64> {
+    view.read_with(cx, |v, _| v.panes.get(pane).and_then(|p| v.model.lives[p.live].wanted))
+}
+
+/// §5.5: an agent's landing is bound to its record (pane, tab, seq). C's
+/// attach, superseded by the agent's own tab.show of B before it lands,
+/// is ignored when it does; B's, bound, lands. A record whose tab is no
+/// longer current (P1's tab of C closed and opened again, on the store
+/// that still waits on it) is superseded too: its answer never fills the
+/// tab that took its place, and nothing waits on it after.
+#[gpui_kit::test]
+fn an_agents_landing_fills_only_the_tab_it_was_for(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-landing");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    let b_tab = tab_of(cx, &view, P1, B);
+    agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: b_tab }).expect("admitted");
+    let b_seq = wanted(cx, &view, P1).expect("P1 waits on B");
+    assert_ne!(b_seq, c_seq);
+    let mut b = attaches.recv_timeout(Duration::from_secs(5)).expect("B's attach");
+    c.send(attached(C, None));
+    b.send(attached(B, None));
+    test_waits::feed(cx, w, &view, &events, "B landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(B)));
+    frame(cx, w);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.lane.landing_of(c_seq), Some(Landing::Superseded), "C's: P1 had moved on");
+        assert_eq!(v.lane.landing_of(b_seq), Some(Landing::Landed), "B's: its record held");
+        assert!(!v.model.lives.ids().iter().any(|&l| v.model.lives[l].is_active(C)), "C filled nothing");
+    });
+    // The tab it was for gone, another in its place on the same store.
+    agent(cx, w, &view, &Verb::SessionOpen { session: D.into(), pane: P1 }).expect("admitted");
+    let d_seq = wanted(cx, &view, P1).expect("P1 waits on D");
+    let mut d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+    view.update(cx, |v, cx| {
+        v.in_pane(P1, |v| {
+            let ix = v.model.tabs.find(D).expect("D's tab");
+            v.model.tabs.close(ix);
+            v.model.tabs.open(D, "d", Place::New);
+            v.reconcile(None);
+        });
+        cx.notify();
+    });
+    assert_eq!(wanted(cx, &view, P1), Some(d_seq), "the store still waits on the agent's seq");
+    d.send(attached(D, None));
+    test_waits::feed(cx, w, &view, &events, "D's answer handled", |v| v.lane.landing_of(d_seq).is_some());
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.lane.landing_of(d_seq), Some(Landing::Superseded), "another tab of D is current now");
+        let p = v.panes.get(P1).expect("P1");
+        assert!(!v.model.lives[p.live].is_active(D), "its answer filled nothing");
+        assert_eq!(v.model.lives[p.live].wanted, None, "and nothing waits on it");
+    });
+}
+
+/// `agent_shown` (§4.4 step 3): a chat the agent brings on screen is
+/// judged as if off screen (its new messages are UNREAD at the next poll)
+/// until a human selects its pane. Then it is the user's again: its seq
+/// is no longer agent-origin, and its record goes.
+#[gpui_kit::test]
+fn an_agent_shown_chat_is_off_screen_to_the_read_book_until_its_pane_is_selected(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-agent-shown");
+    let _c = user_opens_c_in_p1(cx, w, &view, &attaches, &events);
+    let b_tab = tab_of(cx, &view, P1, B);
+    agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: b_tab }).expect("admitted");
+    let b_seq = wanted(cx, &view, P1).expect("P1 waits on B");
+    let mut b = attaches.recv_timeout(Duration::from_secs(5)).expect("B's attach");
+    b.send(attached(B, None));
+    test_waits::feed(cx, w, &view, &events, "B landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(B)));
+    frame(cx, w);
+    view.read_with(cx, |v, _| {
+        assert!(v.model.read.is_agent_shown(B), "brought in by the agent");
+        assert!(v.lane.seqs.contains(&b_seq), "its seq is agent-origin");
+    });
+    // B on screen in P1, by the agent's account: its news is UNREAD.
+    poll(cx, &view, &[(A, 4, 0), (B, 5, 0), (C, 2, 0), (D, 3, 0)]);
+    assert!(view.read_with(cx, |v, _| v.model.read.is_unread(B)), "judged as off screen");
+    // The user selects P1: B is theirs.
+    user(cx, w, &view, |v, _, cx| v.focus_pane(P1, crate::pane::KeysTo::Follow, cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.panes.focused, P1);
+        assert!(!v.model.read.is_agent_shown(B), "a human selected its pane");
+        assert!(!v.lane.seqs.contains(&b_seq), "no longer agent-origin");
+        assert!(!v.lane.sent.iter().any(|r| r.1 == P1), "its record went");
+    });
+}
+
+/// The change mark (D-C): each region an agent change touches is marked
+/// from the first frame that draws it, for a second of the window's
+/// clock, the same at every motion level. Another change restarts it; it
+/// ends as a cut; one timer, none once no mark is left; the rail's
+/// generation never moves for it.
+#[gpui_kit::test]
+fn each_agent_change_marks_its_regions_for_a_second_from_their_first_frame(cx: &mut TestAppContext) {
+    use crate::mark::{MARK_FOR, Region};
+    let (w, view, _client, _a, _b, _events) = super::ui_tests::a_and_b(cx, "d2b2-mark", None);
+    let shown = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.marks.shown().collect::<Vec<_>>());
+    for level in [crate::motion::Level::Off, crate::motion::Level::Full] {
+        crate::split_motion_tests::level(cx, level);
+        frame(cx, w);
+        assert!(shown(cx).is_empty(), "{level:?}: no mark before any change");
+        agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
+        assert!(shown(cx).is_empty(), "{level:?}: none before its first frame");
+        frame(cx, w);
+        let t0 = cx.executor().now();
+        assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: P1 marked, nothing else");
+        assert_eq!(view.read_with(cx, |v, _| v.marks.due()), Some(t0 + MARK_FOR), "{level:?}: one timer, for its end");
+        let rail = view.read_with(cx, |v, _| v.model.rail_gen);
+        cx.executor().advance_clock(MARK_FOR / 2);
+        agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Bottom }).expect("admitted");
+        frame(cx, w);
+        let t1 = cx.executor().now();
+        assert_eq!(view.read_with(cx, |v, _| v.marks.due()), Some(t1 + MARK_FOR), "{level:?}: restarted");
+        cx.executor().advance_clock(MARK_FOR - std::time::Duration::from_millis(1));
+        frame(cx, w);
+        assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: still drawn");
+        cx.executor().advance_clock(std::time::Duration::from_millis(1));
+        frame(cx, w);
+        assert!(shown(cx).is_empty(), "{level:?}: ended as a cut, a second after its first frame");
+        assert!(view.read_with(cx, |v, _| v.marks.due().is_none() && v.marks.is_empty()), "{level:?}: no timer left");
+        assert_eq!(view.read_with(cx, |v, _| v.model.rail_gen), rail, "{level:?}: no generation moved for it");
+    }
+    // A side: the rail closed marks the rail and every pane it moves.
+    crate::split_motion_tests::open_wide(cx, w, &view);
+    agent(cx, w, &view, &Verb::PanelSet { rail: Some(false), right: None }).expect("admitted");
+    frame(cx, w);
+    let marked = shown(cx);
+    assert!(marked.contains(&Region::Rail), "the rail: {marked:?}");
+    assert!(marked.contains(&Region::Pane(P0)) && marked.contains(&Region::Pane(P1)), "the panes it moved: {marked:?}");
 }

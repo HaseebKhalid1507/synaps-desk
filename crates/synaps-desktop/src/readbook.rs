@@ -30,6 +30,11 @@ pub(crate) struct ReadBook {
     seen: HashMap<String, (usize, bool)>,
     /// `saw` and `opened` do nothing (D2's agent-origin turns and seqs).
     held: bool,
+    /// Sessions an agent brought on screen (§4.4 step 3, `agent_shown`):
+    /// until a human selects their pane, `saw` skips them and the poll
+    /// judges them as if they were off screen.
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
+    agent_shown: HashSet<String>,
 }
 
 impl ReadBook {
@@ -111,6 +116,24 @@ impl ReadBook {
             return;
         }
         self.unread.retain(|k| listed(k));
+    }
+
+    /// An agent brought session `id` on screen.
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
+    pub(crate) fn agent_show(&mut self, id: &str) {
+        self.agent_shown.insert(id.to_string());
+    }
+
+    /// A human selected the pane showing session `id`: it is theirs again.
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
+    pub(crate) fn human_selected(&mut self, id: &str) {
+        self.agent_shown.remove(id);
+    }
+
+    /// Tests: session `id` is on screen by an agent's account only.
+    #[cfg(test)]
+    pub(crate) fn is_agent_shown(&self, id: &str) -> bool {
+        self.agent_shown.contains(id)
     }
 
     /// Tests: `id` marked UNREAD.
