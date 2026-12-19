@@ -18,8 +18,11 @@
 //! - **Inert.** Paint-only quads: no hitbox, id, cursor, tooltip or
 //!   listener. Showing or ending one bumps no generation and moves
 //!   nothing, so it is the same at every motion level (Full, Reduced, Off).
-//! - **Cost.** At most 11 (9 panes, 2 sides); nothing when no agent has
-//!   changed anything.
+//! - **Cost.** At most [`MOST`] (9 panes, 2 sides); nothing when no agent
+//!   has changed anything. A frame allocates nothing of its own: the
+//!   frame's layout is the one render computed, the marks change in
+//!   place in room kept when a region is marked, and the brackets are
+//!   drawn from a fixed array.
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +32,9 @@ use crate::app::AppView;
 use crate::control::policy::{self, RAIL, RIGHT};
 use crate::pane::PaneId;
 use crate::split::Rect;
+
+/// The most marks: one per pane, one per side.
+pub(crate) const MOST: usize = crate::pane::PANES_MAX + 2;
 
 /// How long a mark is drawn, from its first frame.
 pub(crate) const MARK_FOR: Duration = Duration::from_secs(1);
@@ -66,6 +72,8 @@ impl Marks {
         if !self.armed.contains(&r) {
             self.armed.push(r);
         }
+        // Room for each armed one to start: a frame never grows `live`.
+        self.live.reserve(self.armed.len());
     }
 
     /// A frame at `now`: the marks ended by then go, and those armed that
@@ -73,15 +81,15 @@ impl Marks {
     /// region gone go with it.
     pub(crate) fn frame(&mut self, now: Instant, drawn: impl Fn(Region) -> Option<bool>) {
         self.live.retain(|(r, end)| *end > now && drawn(*r).is_some());
-        let mut wait = Vec::new();
-        for r in std::mem::take(&mut self.armed) {
-            match drawn(r) {
-                Some(true) => self.live.push((r, now + MARK_FOR)),
-                Some(false) => wait.push(r),
-                None => {}
+        let live = &mut self.live;
+        self.armed.retain(|&r| match drawn(r) {
+            Some(true) => {
+                live.push((r, now + MARK_FOR));
+                false
             }
-        }
-        self.armed = wait;
+            Some(false) => true,
+            None => false,
+        });
     }
 
     /// What this frame draws marked.
@@ -101,18 +109,18 @@ impl Marks {
 }
 
 impl AppView {
-    /// This frame's change marks: those ended go, those armed whose
-    /// region this frame draws start, the timer follows the earliest end,
-    /// and what is left is drawn over the panes (`crate::beat::z::OVER`:
-    /// under the menus, the popups, the palette and the chip) as paint-only
-    /// quads. None, and nothing computed, when no mark exists.
-    pub(crate) fn marks_frame(&mut self, scale: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// This frame's change marks, on its layout `l`: those ended go, those
+    /// armed whose region this frame draws start, the timer follows the
+    /// earliest end, and what is left is drawn over the panes
+    /// (`crate::beat::z::OVER`: under the menus, the popups, the palette
+    /// and the chip) as paint-only quads. None, and nothing computed, when
+    /// no mark exists.
+    pub(crate) fn marks_frame(&mut self, l: &crate::layout::Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.marks.is_empty() {
             return None;
         }
-        let l = crate::layout::effective(&self.layout_in(scale));
         let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
-        let at = |r: Region| region_at(&l, window, r);
+        let at = |r: Region| region_at(l, window, r);
         let now = cx.background_executor().now();
         self.marks.frame(now, |r| at(r).map(|a| a.1));
         let due = self.marks.due();
@@ -128,14 +136,19 @@ impl AppView {
                 )
             });
         }
-        let quads: Vec<_> = self.marks.shown().filter_map(at).flat_map(|(r, _)| brackets(r.x, r.y, r.w, r.h)).collect();
-        if quads.is_empty() {
+        let mut rects: [Option<Rect>; MOST] = [None; MOST];
+        for (slot, (r, _)) in rects.iter_mut().zip(self.marks.shown().filter_map(at)) {
+            *slot = Some(r);
+        }
+        if rects.iter().all(Option::is_none) {
             return None;
         }
         let ink = crate::theme::palette(cx).agent_mark;
         let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
-            for &(x, y, w, h) in &quads {
-                window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), ink));
+            for r in rects.iter().flatten() {
+                for (x, y, w, h) in brackets(r.x, r.y, r.w, r.h) {
+                    window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), ink));
+                }
             }
         };
         Some(crate::views::over_panes(canvas(|_, _, _| {}, paint).absolute().inset_0()))
@@ -173,6 +186,29 @@ pub(crate) fn brackets(x: f32, y: f32, w: f32, h: f32) -> [(f32, f32, f32, f32);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_grows_nothing_and_the_most_are_drawn() {
+        let t0 = Instant::now();
+        let mut m = Marks::default();
+        let all: Vec<Region> =
+            (0..crate::pane::PANES_MAX as u8).map(|i| Region::Pane(PaneId::nth(i))).chain([Region::Rail, Region::Right]).collect();
+        assert_eq!(all.len(), MOST);
+        for &r in &all {
+            m.mark(r);
+        }
+        let room = (m.armed.capacity(), m.live.capacity());
+        assert!(room.1 >= MOST, "room kept when marked: {room:?}");
+        // Half drawn, then the rest, then one marked again: in place.
+        m.frame(t0, |r| Some(matches!(r, Region::Pane(p) if p.index() % 2 == 0)));
+        m.frame(t0, |_| Some(true));
+        assert_eq!((m.armed.capacity(), m.live.capacity()), room, "no frame grew either");
+        assert_eq!(m.shown().count(), MOST, "every region drawn marked");
+        m.mark(Region::Rail);
+        m.frame(t0, |_| Some(true));
+        assert_eq!(m.shown().count(), MOST);
+        assert_eq!((m.armed.capacity(), m.live.capacity()), room, "marked again: in place");
+    }
 
     #[test]
     fn a_mark_lasts_a_second_from_its_first_frame_and_restarts() {

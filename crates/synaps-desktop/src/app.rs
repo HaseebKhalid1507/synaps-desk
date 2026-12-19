@@ -3680,9 +3680,13 @@ impl AppView {
         self.start_tabs();
         // A compaction's archive, captured off the frame (D7).
         self.archive_run(cx);
-        // An attach may have named or merged a pane's visible tab.
+        // An attach may have named or merged a pane's visible tab. One a
+        // superseded agent landing left with nothing on its way comes in
+        // by the user's path, now that the agent's hold is over.
+        let recover = std::mem::take(&mut self.lane.recover);
         for id in self.panes.ids() {
-            self.in_pane(id, |v| v.reconcile(None));
+            let stranded = recover.contains(&id);
+            self.in_pane(id, |v| if stranded { v.recover_tab() } else { v.reconcile(None) });
         }
         // The worker tab on screen: its handle may name another
         // worker now.
@@ -11119,8 +11123,6 @@ impl Render for AppView {
         self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.app_tick());
         // This frame's cut: what changes armed since the last ([`crate::cut`]).
         self.cuts.frame();
-        // And its change marks ([`crate::mark`]): none, nothing done.
-        let marks = self.marks_frame(window.scale_factor(), cx);
         self.fx.set_scale(window.scale_factor());
         // The rail lays its notes out as the window's text system does.
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {
@@ -11344,6 +11346,9 @@ impl Render for AppView {
         self.top_short = self.height - crate::chrome::TOP < crate::fit::short_below(&m);
         let yielded = self.pane_yield;
         let layout = crate::layout::effective(&self.layout_in(window.scale_factor()));
+        // Its change marks ([`crate::mark`]), on this layout: none, nothing
+        // done.
+        let marks = self.marks_frame(&layout, cx);
         let (rail, right) = self.apply_layout(layout);
         // Settings or Usage came on screen or went (a focus, a tab or pane
         // closed, a fold or an unfold: this frame's layout, its fold just

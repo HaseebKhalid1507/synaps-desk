@@ -212,6 +212,10 @@ pub(crate) struct Lane {
     /// What became of each agent-origin attach that landed (§5.5), for
     /// D2a's receipt.
     pub(crate) landed: Vec<(u64, Landing)>,
+    /// Panes a superseded landing left showing a store that waits on
+    /// nothing (Shady #225 B1): the batch brings their tab in by the
+    /// user's path once its events are handled ([`AppView::recover_tab`]).
+    pub(crate) recover: Vec<PaneId>,
     pub(crate) pointer: Option<Pointer>,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
@@ -559,22 +563,38 @@ impl AppView {
             }
             None => self.lane.land(seq, Landing::Superseded),
         }
-        let mut unwanted = false;
+        let mut unwanted = Vec::new();
         for id in self.model.lives.ids() {
             let l = &mut self.model.lives[id];
             if l.wanted == Some(seq) {
                 (l.wanted, l.wanted_session, l.wanted_fact) = (None, None, None);
-                unwanted = true;
+                unwanted.push(id);
             }
             if l.held == Some(seq) {
                 l.held = None;
             }
         }
-        if unwanted {
+        if !unwanted.is_empty() {
             self.model.rail_gen += 1;
+        }
+        // Superseded on a store a pane shows: that pane's tab is another
+        // than the one it was for (the user's reconcile took the agent's
+        // attach as its own), and nothing brings it in now. Never after a
+        // moved or failed one: those keep their tab, and nothing resumes.
+        if own.is_none() {
+            self.lane.recover.extend(self.panes.iter().filter(|p| unwanted.contains(&p.live)).map(|p| p.id));
         }
         self.detach_seq(seq);
         false
+    }
+
+    /// The pane acted on's visible tab, left by a superseded agent landing
+    /// with nothing on its way (Shady #225 B1): brought in as the user's
+    /// opening it again would, by the user's path: its gate, its
+    /// fallback, outside any agent hold. Never an agent attach.
+    pub(crate) fn recover_tab(&mut self) {
+        let hint = self.model.tabs.current().and_then(|t| t.session.as_deref()).map(|s| (self.model.tab_fallback(s), false));
+        self.reconcile(hint);
     }
 
     /// A human selected pane `id` (§4.4 step 3): the chat it shows is
