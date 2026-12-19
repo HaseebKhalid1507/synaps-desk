@@ -87,8 +87,9 @@ impl AppView {
                 let (raster, broke) = (pdfs.raster(tab, i), pdfs.broke(tab, i));
                 let page = match (raster, broke) {
                     (Some(r), _) => {
-                        // Its raster, an older one too, kept. At its foot as
-                        // drawn (where the viewport cuts it, if it does), its
+                        // Its raster, an older one too, kept. At the foot of
+                        // its part in view (from its side or the viewport's
+                        // to the other's; its bottom, or the viewport's), its
                         // current ask's failure with Retry (R230-01) and what
                         // it can't show (R230-02).
                         let foot = broke.map(|b| {
@@ -116,13 +117,13 @@ impl AppView {
                         });
                         let page = page.overflow_hidden().child(img(r.image.clone()).object_fit(ObjectFit::Fill).size_full());
                         let page = if foot.is_some() || line.is_some() {
-                            let cut = (fr.port((l + pw, t + ph)).1 - port.1).max(0.);
+                            let ((x, _), (x2, y2)) = (fr.port((l, t)), fr.port((l + pw, t + ph)));
                             page.child(
                                 v_flex()
                                     .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom(px(cut))
+                                    .left(px((-x).max(0.)))
+                                    .right(px((x2 - port.0).max(0.)))
+                                    .bottom(px((y2 - port.1).max(0.)))
                                     .bg(p.code)
                                     .border_t_1()
                                     .border_color(p.hair)
