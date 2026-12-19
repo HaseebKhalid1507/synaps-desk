@@ -47,7 +47,7 @@ crates/synaps-desktop/src/app.rs
 -f
 crates/synaps-desktop/src/pane.rs
 --re
-\\bAppView::split_at\\b" "" \
+(?:^|[^A-Za-z0-9_])AppView::split_at(?:\$|[^A-Za-z0-9_])" "" \
   MUTANTS_PACKAGE=synaps-desktop \
   MUTANTS_FILES="crates/synaps-desktop/src/app.rs
   crates/synaps-desktop/src/pane.rs" \
@@ -68,7 +68,7 @@ replace '.*' with \"x\" in y"
 check a_function_is_literal 0 "-p
 p
 --re
-\\bweird\\.\\(x\\)\\[y\\]\\*\\+\\?\\{\\}\\|\\^\\\$\\b" "" \
+(?:^|[^A-Za-z0-9_])weird\\.\\(x\\)\\[y\\]\\*\\+\\?\\{\\}\\|\\^\\\$(?:\$|[^A-Za-z0-9_])" "" \
   MUTANTS_PACKAGE=p \
   MUTANTS_FUNCTIONS='weird.(x)[y]*+?{}|^$'
 
