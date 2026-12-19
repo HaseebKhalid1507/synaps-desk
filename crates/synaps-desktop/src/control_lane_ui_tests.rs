@@ -806,6 +806,39 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
     assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
 }
 
+/// §2.1: `state`'s split tree, as it said it when it was a JSON value
+/// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
+/// its way (`row`, `column`), each kid's share in whole percent, and its
+/// kids, in order.
+#[gpui_kit::test]
+fn the_split_tree_says_each_splits_way_shares_and_kids(cx: &mut TestAppContext) {
+    use crate::split::Side;
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    // Each split splits the focused pane; the new one is focused.
+    let split = |cx: &mut TestAppContext, side: Side| {
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(side), window, cx))).unwrap();
+        wait(cx, w, &view, 1_000);
+    };
+    let n = std::cell::Cell::new(0u8);
+    let tree = |cx: &mut TestAppContext| {
+        n.set(n.get() + 1);
+        turn(cx, w, &view, call("state", json!({}), g, n.get())).unwrap().outcome.expect("state")["result"]["window"]["split"].clone()
+    };
+    split(cx, Side::Right);
+    let two = tree(cx);
+    assert_eq!(two, json!({ "split": "row", "shares": [50, 50], "kids": [{ "pane": "p1" }, { "pane": "p2" }] }), "{two}");
+    split(cx, Side::Down);
+    let three = tree(cx);
+    let column = json!({ "split": "column", "shares": [50, 50], "kids": [{ "pane": "p2" }, { "pane": "p3" }] });
+    assert_eq!(three, json!({ "split": "row", "shares": [50, 50], "kids": [{ "pane": "p1" }, column] }), "{three}");
+}
+
 /// §2.1, Shady #221 B1: the names are the process's, not one Any's. The
 /// control state freed at Off (nothing reserved) or once its last entry
 /// expired, the next Any names on from where it was: a pane or tab that
