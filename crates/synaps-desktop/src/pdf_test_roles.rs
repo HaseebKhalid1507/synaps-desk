@@ -198,7 +198,8 @@ fn sleep() -> ! {
 
 /// A fake's Doc reply's pages: `pages_N`, N of 612 × 792; `slivers_N`, N
 /// of 612 × 1 (a viewport holds hundreds); `notes`, three;
-/// `render_abort`, two; `marked_`, one 612 × 100 (a strip: zoomed in past
+/// `render_abort`, two; `marked_tall_`, two 612 × 792 (at Fit the first
+/// fills the viewport); `marked_`, one 612 × 100 (a strip: zoomed in past
 /// its sides, its rasters stay well within the viewers' bytes); else one
 /// 612 × 792. `full_` first: its Pixels fill the box asked
 /// (a real raster's bytes).
@@ -210,6 +211,7 @@ fn fake_pages(case: &str) -> Vec<(f32, f32)> {
         (_, Some(n)) => vec![(612., 1.); n],
         _ if case == "notes" => vec![(612., 792.); 3],
         _ if case == "render_abort" => vec![(612., 792.); 2],
+        _ if case.starts_with("marked_tall_") => vec![(612., 792.); 2],
         _ if case.starts_with("marked_") => vec![(612., 100.)],
         _ => vec![(612., 792.)],
     }
@@ -269,7 +271,8 @@ pub(crate) fn notes_page(page: u32, nth: u32) -> u32 {
 /// helper's own count: a Retry asks the same helper again);
 /// `render_abort` aborts on a Render; `notes` answers with [`NOTES_DOC`]
 /// and [`notes_page`]. R230-01: `marked_fail:PATH` answers a Render
-/// `EmptyRaster` while PATH exists, `marked_abort:PATH` aborts on one: a
+/// `EmptyRaster` while PATH exists, `marked_abort:PATH` aborts on one
+/// (`marked_tall_fail`, `marked_tall_abort` the same, its pages tall): a
 /// test says when a replacement fails, across respawns, and when it
 /// recovers.
 fn fake(case: &str) -> i32 {
@@ -488,11 +491,15 @@ fn fake(case: &str) -> i32 {
                 if case == "render_abort" {
                     std::process::abort();
                 }
-                let marked = |m: &str| case.strip_prefix(m).is_some_and(|path| std::path::Path::new(path).exists());
-                if marked("marked_abort:") {
+                let marked = |kind: &str| {
+                    let (k, path) = case.split_once(':').unwrap_or((case, ""));
+                    let k = k.strip_prefix("marked_").map(|k| k.strip_prefix("tall_").unwrap_or(k));
+                    k == Some(kind) && std::path::Path::new(path).exists()
+                };
+                if marked("abort") {
                     std::process::abort();
                 }
-                if marked("marked_fail:") {
+                if marked("fail") {
                     wr(w, &proto::error_reply(rq.req, rq.doc, rq.gen_, proto::OP_RENDER, proto::Code::EmptyRaster));
                     continue;
                 }
