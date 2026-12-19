@@ -9259,3 +9259,37 @@ fn the_palette_rows_of_registry_commands_are_the_registrys(cx: &mut TestAppConte
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
 }
+
+/// GO TO ranks sessions by state before list order (`state_rank`): a
+/// running session listed after one at rest ranks before it (the changed
+/// lines' mutants: `palette_entries`' rank, beside tab.show's label).
+#[gpui_kit::test]
+fn go_to_ranks_sessions_by_state_before_list_order(cx: &mut TestAppContext) {
+    use crate::named::RowAction;
+    use crate::palette::{Act, Group};
+    let (window, view, client, _a, _attaches, _events) = on_a(cx, "goto-rank", None);
+    let metas: Vec<synaps_client::protocol::SessionMeta> = serde_json::from_value(json!([
+        {"id": A, "model": "m", "lifecycle": "live", "created_at": "2026-11-21T01:00:00Z"},
+        {"id": "calm", "model": "m", "lifecycle": "live", "created_at": "2026-11-21T03:00:00Z"},
+        {"id": "busy", "model": "m", "lifecycle": "live", "busy": true, "created_at": "2026-11-21T02:00:00Z"},
+    ]))
+    .expect("sessions");
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(metas)], cx));
+    frame(cx, window);
+    let (order, ranks) = view.read_with(cx, |v, cx| {
+        let order: Vec<String> = v.model.sessions.iter().map(|s| s.id.clone()).collect();
+        let (goto, _) = v.palette_entries(cx);
+        let rank = |id: &str| {
+            goto.iter()
+                .find(|e| e.group == Group::Sessions && e.act == Act::Row(RowAction::Attach(id.into())))
+                .map(|e| e.rank)
+                .expect("a GO TO row")
+        };
+        (order, (rank("calm"), rank("busy")))
+    });
+    let at = |id: &str| order.iter().position(|o| o == id).expect("listed");
+    assert!(at("calm") < at("busy"), "the one at rest is listed first: {order:?}");
+    assert!(ranks.1 < ranks.0, "running ranks before at rest: {ranks:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
