@@ -1043,3 +1043,7 @@ mod oracle_tests;
 #[cfg(all(test, unix))]
 #[path = "control_r41_tests.rs"]
 mod r41_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_pointer_tests.rs"]
+mod pointer_tests;

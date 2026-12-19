@@ -621,7 +621,7 @@ fn each_agent_change_marks_its_regions_for_a_second_from_their_first_frame(cx: &
     cx.executor().advance_clock(MARK_FOR);
     frame(cx, w);
     assert!(view.read_with(cx, |v, _| v.marks.is_empty() && v.marks.due().is_none()), "ended, no timer left");
-    for level in [crate::motion::Level::Off, crate::motion::Level::Full] {
+    for level in [crate::motion::Level::Off, crate::motion::Level::Reduced, crate::motion::Level::Full] {
         crate::split_motion_tests::level(cx, level);
         frame(cx, w);
         assert!(shown(cx).is_empty(), "{level:?}: no mark before any change");
