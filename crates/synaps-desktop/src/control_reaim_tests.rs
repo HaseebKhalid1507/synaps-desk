@@ -273,3 +273,58 @@ fn a_press_on_a_divider_an_agent_moved_waits_for_the_re_aim_too(cx: &mut TestApp
     let (grabbed, said, aims) = down(cx);
     assert!(grabbed && !said, "re-aimed and 600 ms on: it grabs: {aims}");
 }
+
+/// A side an agent changed that the window stops drawing before any frame
+/// draws it (the user's P0 shows a view alone in the same frame's time:
+/// no right panel) is gone, its aim with it: where it was and would have
+/// been is a pane's now, and that pane's re-aim is all a press there
+/// waits for. Kept, it would refuse every press there for as long as it
+/// stays undrawn: nothing can re-aim what no frame draws.
+#[gpui_kit::test]
+fn a_side_left_undrawn_takes_its_aim_with_it(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, "d2b3-reaim-side-gone", attached(B, None), (1600., 900.));
+    view.update(cx, |v, _| v.lane.pointer = None);
+    agent(cx, w, &view, &Verb::PaneClose { pane: P1 }).expect("admitted");
+    frame(cx, w);
+    // The user's right panel closed.
+    view.update(cx, |v, cx| {
+        v.panels.right_collapsed = true;
+        cx.notify();
+    });
+    frame(cx, w);
+    // The agent opens it, and before a frame the user's P0 shows
+    // Settings: a view alone, so no right panel.
+    let right = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let r = v.agent(Verb::PanelSet { rail: None, right: Some(true) }, window, cx).expect("admitted");
+                assert!(r.effects.has(Effects::LAYOUT), "it opens: {:?}", r.effects.names());
+                assert!(v.aims.aim(Region::Right).is_some(), "the agent's open: the right panel unpointed");
+                let l = crate::layout::effective(&v.layout_in(v.fx.scale()));
+                let window = (v.width, v.height, crate::chrome::top_h(v.top_short));
+                let right = crate::mark::region_at(&l, window, Region::Right).expect("the panel open").0;
+                v.in_pane(P0, |v| {
+                    let _ = v.model.tabs.open_view(crate::tabs::Kind::Settings);
+                    v.reconcile(None);
+                });
+                cx.notify();
+                right
+            })
+        })
+        .expect("the window");
+    frame(cx, w);
+    let undrawn = view.read_with(cx, |v, _| {
+        let l = crate::layout::effective(&v.layout_in(v.fx.scale()));
+        crate::mark::region_at(&l, (v.width, v.height, crate::chrome::top_h(v.top_short)), Region::Right).is_none()
+    });
+    assert!(undrawn, "no right panel beside a view alone");
+    // P0 as the frames draw it, still: a move there re-aims it.
+    view.update(cx, |_, cx| cx.notify());
+    frame(cx, w);
+    let at = point(px(right.x + right.w / 2.), px(right.y + right.h / 2.));
+    hover(cx, w, at);
+    cx.executor().advance_clock(JUST_MOVED);
+    frame(cx, w);
+    acts(cx, w, &view, at, "where the right panel would have been, P0's, re-aimed");
+    assert!(view.read_with(cx, |v, _| v.aims.aim(Region::Right).is_none()), "its aim went with it");
+}
