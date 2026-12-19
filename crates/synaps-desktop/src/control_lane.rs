@@ -761,8 +761,9 @@ mod tests {
             grant,
             peer_pid: None,
         };
-        let msg = ToDesk::Call { conn: u64::MAX, id: u64::MAX, call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]) };
-        let r = desk.turn(base + Duration::from_millis(1), msg, &mut AtRoom).unwrap();
+        let at = base + Duration::from_millis(1);
+        let msg = ToDesk::Call { conn: u64::MAX, id: u64::MAX, call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]), at };
+        let r = desk.turn(at, msg, &mut AtRoom).unwrap();
         let out = r.outcome.unwrap();
         assert_eq!(serde_json::to_string(&out["result"]).unwrap().len(), ROOM);
         let line = reply(r.id, Ok(&out));
@@ -988,8 +989,9 @@ mod tests {
             grant,
             peer_pid: None,
         };
-        let msg = ToDesk::Call { conn: 1, id: 1, call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]) };
-        let r = desk.turn(base + Duration::from_millis(1), msg, &mut Registry).unwrap();
+        let at = base + Duration::from_millis(1);
+        let msg = ToDesk::Call { conn: 1, id: 1, call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]), at };
+        let r = desk.turn(at, msg, &mut Registry).unwrap();
         assert_eq!(r.outcome.unwrap()["result"], golden);
         assert!(r.seal.is_some(), "sealed: dropped at the write if the grant ends first");
     }

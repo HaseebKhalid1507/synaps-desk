@@ -288,7 +288,7 @@ fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     let mut ids = Vec::new();
     for _ in 0..4 {
         match t.next() {
-            ToDesk::Call { conn, id, call, relay_boot } => {
+            ToDesk::Call { conn, id, call, relay_boot, .. } => {
                 assert_eq!((conn, relay_boot, call.peer_pid), (1, RelayBoot::mint([1; 16]), Some(77)));
                 ids.push(format!("call {id} {}", call.cmd.as_str()));
             }

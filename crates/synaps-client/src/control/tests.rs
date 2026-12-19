@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::bucket::Bucket;
 use super::fence::Seal;
-use super::table::{Arrival, Ids, Is, Key, Receipt, Table};
+use super::table::{Arrival, Ids, Is, Key, RESERVE_BURST, RESERVE_PER_S, Receipt, Table};
 use super::*;
 
 const BOOT: &str = "9c41d2e0";
@@ -253,6 +253,69 @@ fn the_cap_refuses_a_new_id_with_no_entry() {
     assert_eq!(code(&reserve(&mut t, 0, 3, op(1), None)), (Code::Overloaded, None), "not even a Dead one");
     assert_eq!(t.len(), ENTRIES_MAX);
     assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Joined, "a held id is still found");
+}
+
+/// Family 1 (§6), the table at its maximum rate: new ids arrive faster than
+/// the bucket's 2 a second, for longer than an entry lives (seeded: gaps of
+/// 1 to 99 ms, a retry of a held id now and then, outcomes of every kind).
+/// The table holds at most 20 + 2 × 1,020 = 2,060 entries at once (§3.6),
+/// comes within 2 % of that, and never reaches its cap: no new id is ever
+/// `overloaded`.
+#[test]
+fn the_table_at_its_maximum_rate_never_fills() {
+    let mut seed: u64 = 0x5eed_f1f1;
+    let mut next = move |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    let id = |n: u32| {
+        let mut r = [0u8; 16];
+        r[..4].copy_from_slice(&n.to_be_bytes());
+        r[15] = 1;
+        RequestId::mint(clock(1_000), r)
+    };
+    let bound = RESERVE_BURST as usize + RESERVE_PER_S as usize * (ENTRY_MS / 1_000) as usize;
+    assert_eq!(bound, 2_060);
+    assert!(bound < ENTRIES_MAX);
+    let mut t = Table::new();
+    let (mut at, mut n, mut most, mut limited) = (0u64, 0u32, 0usize, 0u32);
+    // The ids holding entries, newest last: a retry is of one of the last
+    // hundred, reserved within the last minute or so, so still held.
+    let mut held: Vec<u32> = Vec::new();
+    while at < ENTRY_MS + 3 * 60_000 {
+        at += 1 + next(99);
+        let fresh = held.is_empty() || next(10) != 0;
+        let k = if fresh {
+            n += 1;
+            n
+        } else {
+            held[held.len() - 1 - next(held.len().min(100) as u64) as usize]
+        };
+        match t.arrive(at, &id(k), op(1), w(1), g(1), Some(g(1)), at + 5_000) {
+            Arrival::Run => {
+                if fresh {
+                    held.push(k);
+                }
+                let is = match next(3) {
+                    0 => Is::Committed(receipt(1)),
+                    1 => Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)),
+                    _ => Is::Cancelled(Why::Deadline),
+                };
+                t.settle(&id(k), is);
+            }
+            Arrival::Refuse(f) => {
+                assert_eq!(f.fault, Fault::plain(Code::RateLimited), "at {at} ms, id {k}: {}", f.message);
+                assert!(fresh, "a held id is found, never charged");
+                limited += 1;
+            }
+            Arrival::Replay(_) => assert!(!fresh),
+            Arrival::Joined => panic!("nothing waits past its turn here"),
+        }
+        most = most.max(t.len());
+    }
+    assert!(most <= bound, "{most} entries at once: over §3.6's {bound}");
+    assert!(most >= bound * 98 / 100, "{most}: not driven at the bucket's rate");
+    assert!(limited > 0, "faster than the bucket: some new ids wait their turn");
 }
 
 #[test]
@@ -507,7 +570,7 @@ impl D {
         };
         let now = self.now();
         self.d
-            .turn(now, ToDesk::Call { conn: 3, id: u64::from(n), call: Box::new(call), relay_boot: relay() }, &mut fake())
+            .turn(now, ToDesk::Call { conn: 3, id: u64::from(n), call: Box::new(call), relay_boot: relay(), at: now }, &mut fake())
             .expect("a call is answered")
     }
 }
@@ -749,7 +812,7 @@ fn every_call_is_audited_and_log_reads_the_windows_lines() {
         peer_pid: None,
     };
     let now = d.now();
-    let r = d.d.turn(now, ToDesk::Call { conn: 3, id: 10, call: Box::new(call), relay_boot: relay() }, &mut fake()).unwrap();
+    let r = d.d.turn(now, ToDesk::Call { conn: 3, id: 10, call: Box::new(call), relay_boot: relay(), at: now }, &mut fake()).unwrap();
     assert_eq!(r.outcome.unwrap()["result"], json!({ "entries": [] }));
 }
 
@@ -906,7 +969,7 @@ fn a_reserved_verb_runs_once_through_the_apps_handler() {
             peer_pid: None,
         };
         let now = d.now();
-        d.d.turn(now, ToDesk::Call { conn: 3, id: 1, call: Box::new(call), relay_boot: relay() }, v).unwrap()
+        d.d.turn(now, ToDesk::Call { conn: 3, id: 1, call: Box::new(call), relay_boot: relay(), at: now }, v).unwrap()
     };
     assert_eq!(err(&send(&mut d, &mut v, 1)), (Code::Busy, Some(Why::Gesture)));
     assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::Gesture)));
@@ -940,6 +1003,49 @@ fn a_reserved_verb_runs_once_through_the_apps_handler() {
     for l in &lines[2..] {
         assert_eq!((l["replayed"].clone(), l["rev"].clone()), (json!(true), json!(8)), "{l}");
     }
+}
+
+/// §3.5: "a call not admitted by its deadline answers `cancelled: deadline`:
+/// it did not run". Its deadline runs from when the control thread queued
+/// it, not from the UI's turn: a call the UI reaches after its deadline is
+/// cancelled and never run, its entry Cancelled; the same id resent in time
+/// runs once; a commit is replayed however late. Family 1's trace through
+/// the relay found a call queued past its deadline run all the same.
+#[test]
+fn a_call_the_ui_reaches_past_its_deadline_never_runs() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let mut v = Verbs { fake: fake(), ran: Vec::new(), commit: true, rev: 7, revs: 0 };
+    let msg = |n: u16, at: Instant| {
+        let call = DeskCall {
+            request_id: rid(n),
+            target: None,
+            cmd: Cmd::parse("pane.split").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 300,
+            window: w(1),
+            grant,
+            peer_pid: None,
+        };
+        ToDesk::Call { conn: 3, id: u64::from(n), call: Box::new(call), relay_boot: relay(), at }
+    };
+    let ms = |n: u64| Duration::from_millis(n);
+    let t0 = d.base + ms(1_000);
+    let on_time = d.d.turn(t0 + ms(300), msg(1, t0), &mut v).unwrap();
+    assert!(on_time.outcome.is_ok(), "reached at its deadline: run");
+    let late = d.d.turn(t0 + ms(301), msg(2, t0), &mut v).unwrap();
+    assert_eq!(err(&late), (Code::Cancelled, Some(Why::Deadline)), "{:?}", late.outcome);
+    assert_eq!(d.d.table().get(&rid(2)).unwrap().is, Is::Cancelled(Why::Deadline));
+    assert_eq!(v.ran.len(), 1, "the late one never ran");
+    let t1 = t0 + ms(2_000);
+    let resent = d.d.turn(t1 + ms(10), msg(2, t1), &mut v).unwrap().outcome.unwrap();
+    assert_eq!((resent["result"].clone(), resent.get("replayed").cloned()), (json!({ "pane": "p2" }), None), "resent in time: run");
+    assert_eq!(v.ran.len(), 2);
+    let replay = d.d.turn(t1 + ms(60_000), msg(2, t1), &mut v).unwrap().outcome.unwrap();
+    assert_eq!(replay["replayed"], json!(true), "a commit is the receipt, however late");
+    assert_eq!(v.ran.len(), 2, "and never runs again");
 }
 
 /// The reads' args as the CLI sends them (`--all`, `--last 5`: text) and
