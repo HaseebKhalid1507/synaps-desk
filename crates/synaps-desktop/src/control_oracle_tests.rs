@@ -1,0 +1,132 @@
+//! app-control family 2's oracle (DESIGN v4.1 §6 "Effects and input,
+//! segmented differential": the oracle): every mutating verb an agent
+//! has is admitted and refused at least once through `AppView::agent`,
+//! and that coverage is asserted against the Spec table. Each admitted
+//! step is checked as the oracle says:
+//! - the plan within the Spec, and the observed strips and layout within
+//!   the plan (`AppView::agent`'s own test-build oracle);
+//! - the observed hit-region bounds within the plan: the first frame
+//!   after finds nothing moved that the plan didn't list
+//!   (`reaim::Aims::unplanned`, §4.4 "checked by observation");
+//! - every daemon attach within the plan: one new attach at the daemon
+//!   exactly when the plan has ATTACH, none otherwise.
+//! Each refused step changes nothing: no attach, the same `rev`.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+
+use super::nav_tests::{C, a_and_b_and_more, tab_of};
+use super::policy::{FOCUSED_PANE, Refusal};
+use super::ui_tests::{P0, P1, agent};
+use super::*;
+use crate::commands::{Effects, SPECS};
+use crate::split_motion_tests::{B, Conn, attached, frame};
+use crate::test_waits;
+
+/// What the test saw of each verb: admitted, refused.
+#[derive(Default)]
+struct Coverage(Vec<(&'static str, bool)>);
+
+impl Coverage {
+    /// Every Spec with an agent variant that changes the window, both ways.
+    fn assert_whole(&self) {
+        let verbs: Vec<&str> =
+            SPECS.iter().filter(|s| s.agent.as_ref().is_some_and(|a| a.effects != Effects::READ)).map(|s| s.id).collect();
+        assert_eq!(verbs.len(), 8, "the D2 verbs: {verbs:?}");
+        for v in verbs {
+            for admitted in [true, false] {
+                assert!(self.0.contains(&(v, admitted)), "{v} never {}", if admitted { "admitted" } else { "refused" });
+            }
+        }
+    }
+}
+
+/// The oracle's world for one step: the window, the daemon's attaches,
+/// the events, and what was covered.
+struct Step<'a> {
+    cx: &'a mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &'a Entity<AppView>,
+    attaches: &'a mpsc::Receiver<Conn>,
+    events: &'a async_channel::Receiver<synaps_client::Event>,
+    seen: Coverage,
+    /// The daemon's ends of the attaches the steps made, kept open.
+    conns: Vec<Conn>,
+}
+
+impl Step<'_> {
+    /// `verb` admitted: its plan's attach and only it at the daemon (a
+    /// chat it attaches lands as `answer`), and nothing moved unplanned.
+    fn admits(&mut self, verb: Verb, answer: Option<&str>) -> Receipt {
+        let r = agent(self.cx, self.w, self.view, &verb).unwrap_or_else(|e| panic!("{verb:?} refused: {e:?}"));
+        self.seen.0.push((r.cmd, true));
+        if r.effects.has(Effects::ATTACH) {
+            let mut c = self.attaches.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{verb:?}: its attach"));
+            if let Some(chat) = answer {
+                c.send(attached(chat, None));
+                let (view, chat) = (self.view.clone(), chat.to_string());
+                test_waits::feed(self.cx, self.w, &view, self.events, "the landing", move |v| {
+                    v.panes.iter().any(|p| v.model.lives[p.live].is_active(&chat))
+                });
+            }
+            self.conns.push(c);
+        }
+        frame(self.cx, self.w);
+        assert!(self.attaches.recv_timeout(Duration::from_millis(200)).is_err(), "{verb:?}: an attach the plan didn't have");
+        let unplanned = self.view.read_with(self.cx, |v, _| v.aims.unplanned.clone());
+        assert_eq!(unplanned, vec![], "{verb:?}: moved what the plan didn't list");
+        // The next step's own: the pointer gone, every flight landed.
+        self.view.update(self.cx, |v, _| v.lane.pointer = None);
+        frame(self.cx, self.w);
+        r
+    }
+
+    /// `verb` refused as `why`, and nothing changed.
+    fn refuses(&mut self, verb: Verb, why: Refusal) {
+        let rev = self.view.read_with(self.cx, |v, _| v.rev());
+        let e = agent(self.cx, self.w, self.view, &verb).expect_err("refused");
+        assert_eq!(e, why, "{verb:?}");
+        self.seen.0.push((verb.id(), false));
+        assert_eq!(self.view.read_with(self.cx, |v, _| v.rev()), rev, "{verb:?}: refused, and nothing changed");
+        assert!(self.attaches.recv_timeout(Duration::from_millis(100)).is_err(), "{verb:?}: refused, and no attach");
+    }
+}
+
+#[gpui_kit::test]
+fn every_verb_is_admitted_and_refused_and_each_admitted_step_is_within_its_plan(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "f2-oracle");
+    let mut s = Step { cx, w, view: &view, attaches: &attaches, events: &events, seen: Coverage::default(), conns: Vec::new() };
+    // pane.split: admitted beside the user; refused while split panes are off.
+    let p2 = s.admits(Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) }, None).pane.expect("its new pane");
+    s.view.update(s.cx, |v, _| v.app_settings.split = false);
+    s.refuses(Verb::PaneSplit { pane: P1, side: None }, SPLIT_OFF);
+    s.view.update(s.cx, |v, _| v.app_settings.split = true);
+    // pane.close: the agent's pane, yes; the user's focused one, no.
+    s.refuses(Verb::PaneClose { pane: P0 }, FOCUSED_PANE);
+    s.admits(Verb::PaneClose { pane: p2 }, None);
+    // panel.set: a side, yes; neither side named, no.
+    let rail = s.view.read_with(s.cx, |v, _| v.panels.rail_collapsed);
+    s.admits(Verb::PanelSet { rail: Some(rail), right: None }, None);
+    s.refuses(Verb::PanelSet { rail: None, right: None }, NO_SIDE);
+    // scroll.to: P1, yes; the focused pane, no.
+    s.admits(Verb::ScrollTo { pane: P1, to: To::Top }, None);
+    s.refuses(Verb::ScrollTo { pane: P0, to: To::Bottom }, FOCUSED_PANE);
+    // session.open: a live chat into P1 (its attach, its landing); one
+    // not in the daemon's list, no.
+    s.admits(Verb::SessionOpen { session: C.into(), pane: P1 }, Some(C));
+    s.refuses(Verb::SessionOpen { session: "20261121-020000-eeee".into(), pane: P1 }, NOT_LIVE);
+    // tab.show: B's tab back in P1 (B's attach, its landing); P0's, no.
+    let (b_tab, a_tab) = (tab_of(s.cx, s.view, P1, B), tab_of(s.cx, s.view, P0, crate::split_motion_tests::A));
+    s.admits(Verb::TabShow { pane: P1, tab: b_tab }, Some(B));
+    s.refuses(Verb::TabShow { pane: P0, tab: a_tab }, FOCUSED_PANE);
+    // tab.close: C's tab in P1, not shown; one that isn't there, no.
+    let c_tab = tab_of(s.cx, s.view, P1, C);
+    s.admits(Verb::TabClose { pane: P1, tab: c_tab }, None);
+    s.refuses(Verb::TabClose { pane: P1, tab: c_tab }, NO_TAB);
+    // view.open: Usage in P1; in the focused pane, no.
+    s.admits(Verb::ViewOpen { kind: crate::tabs::Kind::Usage, pane: P1 }, None);
+    s.refuses(Verb::ViewOpen { kind: crate::tabs::Kind::Usage, pane: P0 }, FOCUSED_PANE);
+    s.seen.assert_whole();
+}

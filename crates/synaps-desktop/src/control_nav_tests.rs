@@ -20,12 +20,12 @@ use crate::split_motion_tests::{A, B, Conn, attached, frame};
 use crate::tabs::{Kind, Place};
 use crate::test_waits;
 
-const C: &str = "20261121-020000-cccc";
+pub(super) const C: &str = "20261121-020000-cccc";
 const D: &str = "20261121-020000-dddd";
 
 /// [`super::ui_tests::a_and_b`] (A in the focused P0, B in P1), with C and
 /// D live in the list too, and the daemon's later attaches.
-fn a_and_b_and_more(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>) {
+pub(super) fn a_and_b_and_more(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>) {
     let (h, attaches) = a_and_b_with(cx, name, attached(B, None), (1600., 900.));
     poll(cx, &h.1, &[(A, 4, 0), (B, 1, 0), (C, 2, 0), (D, 3, 0)]);
     (h, attaches)
@@ -53,7 +53,7 @@ fn tabs(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Strip 
 }
 
 /// Pane `pane`'s tab of `session`.
-fn tab_of(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId, session: &str) -> u64 {
+pub(super) fn tab_of(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId, session: &str) -> u64 {
     tabs(cx, view, pane).0.into_iter().find(|t| t.1.as_deref() == Some(session)).map(|t| t.0).expect("its tab")
 }
 
