@@ -1887,13 +1887,24 @@ impl Files {
         if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
             old.seen = true;
             // Proven (§7): the same document, nothing taken. One evicted,
-            // refused or invalid stays so (ruling 2). Else its copy is
-            // checked against what it holds. (Its length is the one held:
-            // the print has it, so its max held too.)
+            // refused or invalid stays so (ruling 2). Else its copy, the
+            // replace's chip, is checked against what it holds: held to a
+            // PDF's max by its own length, as a new one is (§4 step 1; a
+            // key is a lookup, not its length, Shady R211-03). Past it:
+            // terminal, never taken, its old row hold gone.
             let held = old.pdf.and_then(PdfState::source).is_some() || matches!(old.pdf, Some(PdfState::Checking { .. }));
-            if key.message >= self.proven && held {
+            if key.message < self.proven || !held {
+                return;
+            }
+            if d.chip.len > PDF_WIRE_MAX {
+                if let Some(id) = old.pdf.and_then(PdfState::source) {
+                    store.drop_row(id);
+                }
+                (old.pdf, old.sum) = (Some(PdfState::Refused(PdfRefused::OverMax)), None);
+            } else {
                 self.want_check.push(key);
             }
+            old.chip = d.chip;
             return;
         }
         if self.pdf_floor.is_some_and(|f| (key.message, key.block) <= f) && !self.docs.contains_key(&key) {
@@ -1939,13 +1950,24 @@ impl Files {
     /// terminal, and its document's old source's row hold goes.
     fn check_copy(&mut self, key: DocKey, src: String, store: &mut SourceStore, jobs: &mut DocJobs, work: &mut Work<FileJob>) {
         let Some(d) = self.docs.get_mut(&key) else { return };
+        // What it supersedes leaves the count first (Shady R211-01): a
+        // waiting copy (its charge with it) and a waiting initial check
+        // free their slots now; a running check keeps its slot till its
+        // worker ends, only where it would land goes.
         let (old, sum) = match d.pdf {
             Some(PdfState::Checking { job, old }) => {
                 jobs.copies.remove(&job);
                 (old, d.sum)
             }
             Some(PdfState::Valid(id)) => (Some(id), d.sum),
-            Some(PdfState::Pending(id) | PdfState::Running(id)) => (Some(id), None),
+            Some(PdfState::Pending(id)) => {
+                jobs.pdfs.remove(&id);
+                (Some(id), None)
+            }
+            Some(PdfState::Running(id)) => {
+                jobs.pdf_runs.remove(&id);
+                (Some(id), None)
+            }
             _ => return,
         };
         let refused = if jobs.busy() >= DOC_JOBS_MAX { Some(PdfRefused::TooMany) } else { None };
