@@ -537,6 +537,9 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
         if sh.stop.load(Ordering::SeqCst) {
             return "closed: no window lets agents drive it".into();
         }
+        if sh.sever.swap(false, Ordering::SeqCst) {
+            return "severed".into();
+        }
         let mut p = [pollfd(&c.s, if c.out.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT }), pollfd(wake, libc::POLLIN)];
         wait(sh, &mut p, timeout);
         if p[1].revents != 0 {
