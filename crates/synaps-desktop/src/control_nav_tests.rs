@@ -280,6 +280,83 @@ fn an_agents_landing_fills_only_the_tab_it_was_for(cx: &mut TestAppContext) {
     });
 }
 
+/// The session commands `c`'s connection got, by name, until EOF or
+/// `wait` of silence (`split_tests`' `names`).
+fn cmds_on(c: &mut Conn, wait: Duration) -> Vec<String> {
+    use std::io::BufRead;
+    let _ = c.r.get_ref().set_read_timeout(Some(wait));
+    let (mut out, mut line) = (Vec::new(), String::new());
+    while c.r.read_line(&mut line).is_ok_and(|n| n > 0) {
+        let f: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        line.clear();
+        if f["type"] == "cmd"
+            && let Some(name) = f["cmd"]["cmd"].as_str()
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// §5.5 `failed: moved`: the daemon hands back another chat (a new id)
+/// for the agent's attach. The tab it was for stays as it was: never
+/// renamed, merged or removed (the user's path would: `Tabs::attached`).
+/// Nothing fills it; the store says why and waits on nothing; the
+/// attachment is detached at the daemon; the receipt says `failed: moved`.
+#[gpui_kit::test]
+fn an_agents_attach_answered_with_another_chat_failed_moved(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-moved");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let strip = tabs(cx, &view, P1);
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    c.send(attached(D, None));
+    test_waits::feed(cx, w, &view, &events, "C's answer handled", |v| v.lane.landing_of(c_seq).is_some());
+    frame(cx, w);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.lane.landing_of(c_seq), Some(Landing::Failed(MOVED.into())), "failed: moved");
+        let l = &v.model.lives[v.panes.get(P1).expect("P1").live];
+        assert!(l.active.is_none(), "nothing fills the tab");
+        assert_eq!((l.wanted, l.held), (None, None), "nothing waits on it or holds it");
+        assert!(l.last_error.as_deref().is_some_and(|e| e.contains(MOVED)), "the store says why: {:?}", l.last_error);
+        assert!(!v.model.lives.ids().iter().any(|&l| v.model.lives[l].is_active(D)), "D is in no store");
+        assert!(!v.model.read.is_agent_shown(D), "nothing agent-shown");
+        assert!(v.lane.sent.is_empty(), "no record left");
+    });
+    assert_eq!(tabs(cx, &view, P1), strip, "the tab stays as it was");
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
+    assert!(cmds_on(&mut c, Duration::from_secs(1)).iter().any(|n| n == "detach"), "detached at the daemon");
+}
+
+/// §5.5 "A failure keeps the tab": the agent's attach fails (the daemon
+/// has no such session). The tab stays and the store says why. With no
+/// fallback in the slot nothing resumes, where the user's path would
+/// resume that journal: no attach, no resume, no trip. The receipt says
+/// `failed: <why>`, the daemon's reason.
+#[gpui_kit::test]
+fn an_agents_attach_that_fails_keeps_its_tab_and_nothing_resumes(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-failed");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let strip = tabs(cx, &view, P1);
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    c.send(json!({"type": "error", "session_id": null, "message": "unknown session"}));
+    let said = |v: &AppView| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].last_error.is_some());
+    test_waits::feed(cx, w, &view, &events, "C's failure handled", said);
+    frame(cx, w);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.lane.landing_of(c_seq), Some(Landing::Failed("unknown session".into())), "failed: <the daemon's why>");
+        let l = &v.model.lives[v.panes.get(P1).expect("P1").live];
+        assert!(l.active.is_none(), "nothing fills the tab");
+        assert_eq!(l.last_error.as_deref(), Some("detached: unknown session"), "the store says why");
+        assert!(v.model.named.resuming.is_none(), "no resume");
+        assert!(v.lane.sent.is_empty(), "no record left");
+    });
+    assert_eq!(tabs(cx, &view, P1), strip, "the tab stays");
+    assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach after it");
+}
+
 /// `agent_shown` (§4.4 step 3): a chat the agent brings on screen is
 /// judged as if off screen (its new messages are UNREAD at the next poll)
 /// until a human selects its pane. Then it is the user's again: its seq
