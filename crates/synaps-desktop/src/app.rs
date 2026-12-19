@@ -2716,6 +2716,13 @@ pub struct AppView {
     /// first names them.
     #[cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
     pub(crate) ctl_names: crate::control_state::Names,
+    /// Agent verbs from the lane run (D2a-3's routing,
+    /// `crate::control_route`). Off as the app builds a window: until
+    /// D2b-3's presented-generation re-aim and change marks land, every
+    /// verb is refused `unsupported: phase`, as before D2a-3 (Shady #229
+    /// B1). Tests turn it on; D2b-3 flips the default.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
+    pub(crate) verbs_live: bool,
     /// app-control's cuts: armed by a change, drawn by the next frame
     /// ([`crate::cut`]).
     pub(crate) cuts: crate::cut::Cuts,
@@ -3529,6 +3536,7 @@ impl AppView {
             fx: Rc::default(),
             ctl: None,
             ctl_names: Default::default(),
+            verbs_live: false,
             cuts: Default::default(),
             lane: Default::default(),
             receipts: HashMap::new(),

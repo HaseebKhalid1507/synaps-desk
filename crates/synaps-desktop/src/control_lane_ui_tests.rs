@@ -4,8 +4,8 @@
 //! Any shows the chip, and STOP (its key, at the root) ends the grant in
 //! one turn, after which a sealed read can't be written; the lane is
 //! dialed only while Any is on; `state` is an export (no draft or secret
-//! goes); `rev` moves with the layout only; verbs are refused until D2b's
-//! land, and light the chip.
+//! goes); `rev` moves with the layout only; a verb lights the chip, run or
+//! refused (D2a-3's `control_route_ui_tests` run them).
 
 use cards_spec::control::frame::{Cmd, DeskCall};
 use cards_spec::control::{BootTag, Clock, Code, ENTRY_MS, Fault, GrantId, RelayBoot, RequestId, Why};
@@ -21,23 +21,25 @@ use crate::palette::{Act, AppAct, Mode};
 
 const SECRET: &str = "sentinel-7f3a91";
 
-/// The demo's window, Motion off.
-fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+/// The demo's window, Motion off, its verbs live (D2a-3's routing, off as
+/// the app builds a window: `control_route_ui_tests`' production test).
+pub(super) fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view, _events) = open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
+    view.update(cx, |v, _| v.verbs_live = true);
     motion_level(cx, &view, Level::Off);
     settle(cx, w, 8);
     (w, view)
 }
 
 /// This window's Any, switched on.
-fn any(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> GrantId {
+pub(super) fn any(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> GrantId {
     let g = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap().expect("Any");
     settle(cx, w, 8);
     g
 }
 
 /// A `desk.call` the relay routed under `grant`.
-fn call(cmd: &str, args: Value, grant: GrantId, n: u8) -> ToDesk {
+pub(super) fn call(cmd: &str, args: Value, grant: GrantId, n: u8) -> ToDesk {
     let call = DeskCall {
         request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 5 + u64::from(n) }, [n; 16]),
         target: None,
@@ -53,9 +55,15 @@ fn call(cmd: &str, args: Value, grant: GrantId, n: u8) -> ToDesk {
     ToDesk::Call { conn: 1, id: u64::from(n), call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]) }
 }
 
+/// A verb the desk refuses whatever the window and its settings
+/// (`not_found`: no pane is ever named `p99` here): a refused entry.
+pub(super) fn refused_verb(grant: GrantId, n: u8) -> ToDesk {
+    call("pane.close", json!({ "_": ["p99"] }), grant, n)
+}
+
 /// `msg` through the window's turn, as the lane's thread hands it over:
 /// the reply.
-fn turn(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, msg: ToDesk) -> Option<Reply> {
+pub(super) fn turn(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, msg: ToDesk) -> Option<Reply> {
     let tx = view.update(cx, |v, _| v.control_inject());
     tx.send(msg).unwrap();
     let took = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();
@@ -76,7 +84,7 @@ fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &'static str) -> bool
     VisualTestContext::from_window(w, cx).debug_bounds(sel).is_some()
 }
 
-fn stop_key(cx: &mut TestAppContext, w: AnyWindowHandle) {
+pub(super) fn stop_key(cx: &mut TestAppContext, w: AnyWindowHandle) {
     VisualTestContext::from_window(w, cx).simulate_keystrokes(crate::control_ui::stop_key(cfg!(target_os = "macos")));
     settle(cx, w, 8);
 }
@@ -202,9 +210,8 @@ fn any_shows_the_chip_and_stop_ends_it_in_one_turn(cx: &mut TestAppContext) {
         assert_eq!(c.desk.fences().check(&seal), Ok(()));
     });
     assert!(drawn(cx, w, "control-dot") && !drawn(cx, w, "control-lit"));
-    // A verb, refused for now: its entry outlives the grant, to answer a
-    // retry.
-    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2)).expect("answered");
+    // A verb, refused: its entry outlives the grant, to answer a retry.
+    turn(cx, w, &view, refused_verb(g, 2)).expect("answered");
     stop_key(cx, w);
     view.read_with(cx, |v, _| {
         assert!(!v.control_on(), "STOP ended the grant");
@@ -294,22 +301,21 @@ fn rev_moves_with_the_layout_only(cx: &mut TestAppContext) {
     assert_eq!(rev(cx), r0 + 2, "back as it was: another change");
 }
 
-/// Verbs wait for D2b: a known one is reserved and refused `unsupported:
-/// phase`, and changes nothing; it is audited, and it lights the chip for
-/// 20 s.
+/// A known verb refused is reserved, changes nothing, is audited, and
+/// lights the chip for 20 s.
 #[gpui_kit::test]
-fn a_verb_is_refused_for_now_and_lights_the_chip(cx: &mut TestAppContext) {
+fn a_refused_verb_changes_nothing_and_lights_the_chip(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     let g = any(cx, w, &view);
     let panes = view.read_with(cx, |v, _| v.panes.iter().count());
-    let r = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)).unwrap();
-    assert_eq!(r.outcome.unwrap_err().fault, Fault::with(Code::Unsupported, Why::Phase));
+    let r = turn(cx, w, &view, refused_verb(g, 1)).unwrap();
+    assert_eq!(r.outcome.unwrap_err().fault, Fault::plain(Code::NotFound));
     assert!(drawn(cx, w, "control-lit"), "the diamond, filled");
     view.read_with(cx, |v, cx| {
         let c = v.ctl.as_ref().unwrap();
         assert!(c.lit_at(cx.background_executor().now()), "lit");
         assert_eq!(c.desk.audit().len(), 1, "audited");
-        assert_eq!(v.panes.iter().count(), panes, "nothing split");
+        assert_eq!(v.panes.iter().count(), panes, "nothing closed");
     });
     // An unknown cmd is `bad_params`, before anything is reserved.
     let r = turn(cx, w, &view, call("chat.send", json!({}), g, 2)).unwrap();
@@ -340,7 +346,7 @@ fn the_chips_light_keeps_to_the_motion_setting(cx: &mut TestAppContext) {
         };
         let (ink, peak, rest) = look(cx);
         assert_eq!(ink, rest, "{level:?}: at rest before a call");
-        turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1));
+        turn(cx, w, &view, refused_verb(g, 1));
         assert!(drawn(cx, w, "control-lit"), "{level:?}: the diamond, filled");
         let lit = if level == Level::Off { rest } else { peak };
         assert_eq!(look(cx).0, lit, "{level:?}: just lit");
@@ -507,6 +513,8 @@ fn the_row_says_where_the_lane_is_and_the_last_calls(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_turn_reads_the_window(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
+    // Split panes off, in every lane: the splits below are refused.
+    view.update(cx, |v, _| v.app_settings.split = false);
     let g = any(cx, w, &view);
     let r0 = view.read_with(cx, |v, _| v.rev());
     let toggle = |cx: &mut TestAppContext| {
@@ -583,7 +591,7 @@ fn no_daemon_no_any(cx: &mut TestAppContext) {
 fn another_daemon_starts_afresh(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     let g = any(cx, w, &view);
-    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1));
+    turn(cx, w, &view, refused_verb(g, 1));
     let off = |cx: &mut TestAppContext| view.update(cx, |v, cx| v.control_off(cx));
     let pushed = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.ctl.as_ref().map(|c| c.desk.audit().pushed()));
     off(cx);
@@ -869,7 +877,7 @@ fn the_names_outlive_the_control_state(cx: &mut TestAppContext) {
     assert!(new2.contains("p2") && new2.contains(&reopened), "{two:?}");
     // A verb's refused entry keeps the control state past Off, until it
     // expires; meanwhile p2 closes and another pane splits off.
-    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 99)).expect("answered");
+    turn(cx, w, &view, refused_verb(g, 99)).expect("answered");
     off(cx);
     assert!(view.read_with(cx, |v, _| v.ctl.is_some()), "the entry keeps it");
     view.update(cx, |v, cx| {
@@ -1029,7 +1037,7 @@ fn the_timer_fires_once_a_deadline(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     let g = any(cx, w, &view);
     turn(cx, w, &view, call("state", json!({}), g, 1));
-    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2));
+    turn(cx, w, &view, refused_verb(g, 2));
     let woke = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().woke);
     let at = woke(cx);
     wait(cx, w, &view, READ_DOT.as_millis() as u64 + 5);
