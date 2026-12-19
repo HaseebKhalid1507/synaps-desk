@@ -188,6 +188,33 @@ fn a_pdf_checked_is_valid_or_invalid_and_one_over_its_max_is_never_admitted() {
     assert!(w.store.contains(good));
 }
 
+/// §4 step 1: [`PDF_WIRE_MAX`] is the most kept: a PDF of exactly that
+/// many bytes is taken and admitted, one byte more is refused at its chip.
+#[test]
+fn a_pdf_at_its_max_is_kept_and_one_byte_more_is_not() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    // The magic, then zeros: `quads` groups, the last `AA==` (one byte).
+    let b64_of = |bytes: usize| {
+        let quads = bytes.div_ceil(3);
+        let mut s = String::from("JVBERi0x");
+        s.extend(std::iter::repeat_n('A', 4 * quads - s.len()));
+        s.truncate(4 * quads - (3 * quads - bytes));
+        s.extend(std::iter::repeat_n('=', 3 * quads - bytes));
+        s
+    };
+    let (at, over) = (b64_of(PDF_WIRE_MAX), b64_of(PDF_WIRE_MAX + 1));
+    let mut h = vec![msg(&[&at]), msg(&[&over])];
+    let chips: Vec<usize> = h.iter().enumerate().map(|(i, m)| docs::chips(m["content"].as_array().unwrap(), i as u64)[0].len).collect();
+    assert_eq!(chips, [PDF_WIRE_MAX, PDF_WIRE_MAX + 1]);
+    let ks = [keys(&h[0], 0)[0], keys(&h[1], 1)[0]];
+    w.fold(&l, CWD, &mut h, None);
+    let id = pending(&w, &l, &ks[0]);
+    assert_eq!(held(&w), HashSet::from([id]));
+    assert_eq!(state(&w, &l, &ks[1]), Some(PdfState::Refused(PdfRefused::OverMax)));
+    assert_eq!(h[1]["content"][0]["source"]["data"].as_str().map(str::len), Some(over.len()), "never taken");
+}
+
 /// §4 step 3: past [`DOC_JOBS_MAX`] documents being read, a PDF is
 /// refused before its source is admitted.
 #[test]
