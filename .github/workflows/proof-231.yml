@@ -1,0 +1,25 @@
+# Throwaway (mutants/issue-231*, never merged): issue #231's proof. The
+# strict workflow on D2a-3's 41 (#229's selection, the default 16
+# shards) and on one mutant.
+name: proof 231
+on:
+  push:
+    branches: ["mutants/issue-231-red", "mutants/issue-231"]
+jobs:
+  many:
+    uses: ./.github/workflows/mutants.yml
+    with:
+      name: many
+      files: crates/synaps-desktop/src/control_route.rs crates/synaps-desktop/src/control_lane.rs crates/synaps-desktop/src/control_state.rs
+      test_args: |
+        -E
+        test(/control/)
+  one:
+    uses: ./.github/workflows/mutants.yml
+    with:
+      name: one
+      files: crates/synaps-desktop/src/control_route.rs
+      functions: AppView::control_names
+      test_args: |
+        -E
+        test(/control/)
