@@ -1,0 +1,70 @@
+# Throwaway (wip/smoke-run only, never merged): the control smoke job alone.
+name: wip smoke run
+on:
+  push:
+    branches: ["wip/smoke-run"]
+jobs:
+  control-smoke:
+    name: control smoke (ubuntu, Xvfb, lavapipe, the pinned relay)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      # The test lanes' cache, read only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages, X and software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
+            xvfb xauth xdotool mesa-vulkan-drivers libgl1-mesa-dri
+      - name: The pin
+        id: pin
+        shell: bash
+        run: |
+          rev=$(sed -n 's/^cards-spec = .*synaps-cards", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)
+          test -n "$rev" || { echo "::error::no cards-spec pin in Cargo.toml"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: cards
+        with:
+          path: ~/cards-pinned
+          key: cards-pinned-${{ runner.os }}-${{ steps.pin.outputs.rev }}
+      - name: The pinned relay and CLI
+        if: steps.cards.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --git https://github.com/HaseebKhalid1507/synaps-cards \
+            --rev ${{ steps.pin.outputs.rev }} cards-ext --root ~/cards-pinned
+      - name: Clippy (the smoke's preset)
+        run: cargo clippy -p synaps-desktop --bin synaps-desktop --locked --features control-smoke -- -D warnings
+      - name: Build the desk with the smoke's preset (debug)
+        run: cargo build -p synaps-desktop --locked --features control-smoke
+      # The release job's check, shown to see the preset where it is built.
+      - name: The preset's variable is in this build
+        run: grep -aq SYNAPS_DESK_CONTROL_SMOKE target/debug/synaps-desktop
+      - name: The smoke
+        run: |
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin
+      # Its own control (Shady #235 B1): the relay killed just before STOP,
+      # the refusals after it are the relay's absence, not STOP's, and the
+      # smoke must fail on them, saying so.
+      - name: The smoke fails when the relay is gone at STOP
+        shell: bash
+        run: |
+          set +e
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin \
+            --self-test relay-gone > relay-gone.log 2>&1
+          rc=$?
+          cat relay-gone.log
+          if [ $rc -eq 0 ]; then echo "::error::the smoke passed with its relay gone at STOP"; exit 1; fi
+          grep -q 'not no_desk (exit 3)' relay-gone.log || { echo "::error::the smoke failed, but not on the relay's refusal"; exit 1; }
+
