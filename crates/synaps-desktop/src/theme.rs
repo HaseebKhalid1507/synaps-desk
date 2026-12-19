@@ -911,7 +911,7 @@ roles! {
     // Marks (3:1): the user's bar (on the canvas and user, and on a run:
     // the watched tray row), bullets, state glyphs and borders, focus, the
     // table rule, the two filled buttons.
-    you_mark, you_mark_t, bullet, warn_mark, run_mark, focus, tb2, btn_fill, warn_fill,
+    you_mark, you_mark_t, bullet, warn_mark, run_mark, agent_mark, focus, tb2, btn_fill, warn_fill,
     // The filled buttons' hover (a step toward the ink); a scrollbar's
     // thumb at rest on the canvas, the chrome, the user surface and the
     // card (the palette's list).
@@ -1253,6 +1253,8 @@ pub fn resolve(t: &Raw, accent: Option<u32>) -> (Roles, Vec<Check>) {
     r.warn_mark = f.mark("warn_mark", t.warning_color, &[canvas, tool, tool_out, user, card, card_hi]);
     r.run_mark = f.mark("run_mark", t.status_streaming, &[canvas, tool, tool_out, user]);
     r.focus = f.mark("focus", focus, &[canvas, chrome]);
+    // app-control D2b-2's red: not resolved yet.
+    r.agent_mark = r.focus;
     r.tb2 = f.mark("tb2", t.table_border_color, &[canvas]);
     // A filled button's label is `bg`: the fill is lifted until it reads.
     let btn = f.mark("btn_fill", you, &[user, card, card_d]);
