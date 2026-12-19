@@ -2707,6 +2707,9 @@ pub struct AppView {
     pub(crate) cuts: crate::cut::Cuts,
     /// app-control's agent-origin state ([`crate::control::Lane`]).
     pub(crate) lane: crate::control::Lane,
+    /// app-control's change marks ([`crate::mark`]).
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red"))]
+    pub(crate) marks: crate::mark::Marks,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
     /// The answer this window sent to the card, until its prompt resolves.
@@ -3511,6 +3514,7 @@ impl AppView {
             fx: Rc::default(),
             cuts: Default::default(),
             lane: Default::default(),
+            marks: Default::default(),
             receipts: HashMap::new(),
             sent: None,
             halted: None,

@@ -151,6 +151,16 @@ pub(crate) const NO_SIDE: Refusal = Refusal::new(Code::BadParams, Why::RailOrRig
 /// The tripwire went off: the desk broke its own rule.
 pub(crate) const INTERNAL: Refusal = Refusal::new(Code::Internal, Why::Tripwire);
 
+/// An agent-origin attach's landing (§5.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Landing {
+    /// It filled the tab it was for.
+    Landed,
+    /// Its record no longer held (the pane gone, another tab current, the
+    /// store wanting another seq): ignored, its attachment released.
+    Superseded,
+}
+
 /// Where the pointer is, as the root saw it last (G5).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Pointer {
@@ -181,6 +191,9 @@ pub(crate) struct Lane {
     pub(crate) navigating: bool,
     /// Each agent-origin attach: its seq, and the pane and tab it is for.
     pub(crate) sent: Vec<(u64, PaneId, Option<u64>)>,
+    /// What became of each agent-origin attach that landed (§5.5), for
+    /// D2a's receipt.
+    pub(crate) landed: Vec<(u64, Landing)>,
     pub(crate) pointer: Option<Pointer>,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
@@ -235,6 +248,11 @@ impl Lane {
             self.seqs.push(seq);
         }
         self.sent.push((seq, pane, tab));
+    }
+
+    /// What became of agent-origin attach `seq`, once it landed.
+    pub(crate) fn landing_of(&self, seq: u64) -> Option<Landing> {
+        self.landed.iter().rev().find(|l| l.0 == seq).map(|l| l.1)
     }
 
     /// `seq` was released: in an agent-origin turn or event, remembered.
