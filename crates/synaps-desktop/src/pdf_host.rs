@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use synaps_client::transcript::docs;
+
 use crate::pdf_proto::{self as proto, Code, Decoder, Expect, HelloReply, RenderReq, Reply, Violation};
 use crate::pdf_sandbox;
 use crate::wirefiles::Lend;
@@ -114,7 +116,9 @@ pub(crate) enum Failure {
     /// Hello failed the acceptance matrix, or a control didn't verify.
     Rejected(String),
     Cancelled,
-    /// Red stub (P3b-1b slice 3a): never made.
+    /// A wire PDF's base64 didn't stream as exactly its checked length
+    /// (`p3b-source.md` §5): a desk bug, since its check read it whole.
+    /// The helper holds half an Open, so it's ended.
     Mismatch,
 }
 
@@ -138,7 +142,8 @@ pub(crate) enum PdfError {
     Stranded,
     /// The app-wide helper or raster budget is spent.
     NoBudget,
-    /// Red stub (P3b-1b slice 3a): never returned.
+    /// The window's work budget has no room for an Open's stream buffer
+    /// (§5): refused before anything is written.
     NoWork,
 }
 
@@ -878,12 +883,15 @@ impl Helper {
     /// `deadline`, interruptible by `wake`. Reads exactly what the reply's
     /// stages accept: nothing past it.
     fn exchange(&mut self, out: &[&[u8]], expect: Expect, deadline: Instant, wake: &Wake) -> Result<Reply, Failure> {
+        self.send(&mut Parts::new(out), expect, deadline, wake)
+    }
+
+    /// One request, its parts written as `out` makes them (an Open's
+    /// stream pulls its next chunk only once the one before is written),
+    /// and its reply, all under the one deadline.
+    fn send(&mut self, out: &mut dyn Outgoing, expect: Expect, deadline: Instant, wake: &Wake) -> Result<Reply, Failure> {
         // Nothing may be waiting before a request: that would be unsolicited.
         self.check_quiet()?;
-        let (mut seg, mut off) = (0, 0);
-        while seg < out.len() && out[seg].is_empty() {
-            seg += 1;
-        }
         let mut dec = Decoder::new(expect);
         // Looked at every turn, every write and read, and before a reply is
         // accepted (R199-01).
@@ -894,7 +902,7 @@ impl Helper {
             (Instant::now() >= deadline).then_some(Failure::Deadline(if writing { Phase::Write } else { Phase::Read }))
         };
         loop {
-            let writing = seg < out.len();
+            let writing = !out.part().is_empty();
             let now = Instant::now();
             if now >= deadline {
                 return Err(Failure::Deadline(if writing { Phase::Write } else { Phase::Read }));
@@ -926,11 +934,15 @@ impl Helper {
                 self.drain_stderr();
             }
             if writing && fds[3].revents != 0 {
-                while seg < out.len() {
+                loop {
+                    let part = out.part();
+                    if part.is_empty() {
+                        break;
+                    }
+                    // Before each write, and so after each pull.
                     if let Some(f) = stop(true) {
                         return Err(f);
                     }
-                    let part = &out[seg][off..];
                     // SAFETY: writing an initialised slice to our pipe.
                     let n = unsafe { libc::write(self.stdin.as_raw_fd(), part.as_ptr().cast(), part.len()) };
                     if n < 0 {
@@ -941,16 +953,13 @@ impl Helper {
                             _ => return Err(Failure::Gone(Phase::Write)),
                         }
                     }
-                    off += n as usize;
-                    if off == out[seg].len() {
-                        seg += 1;
-                        off = 0;
-                    }
+                    // A short write keeps its place in the part.
+                    out.wrote(n as usize)?;
                 }
             }
             if fds[2].revents != 0 {
                 loop {
-                    if let Some(f) = stop(seg < out.len()) {
+                    if let Some(f) = stop(!out.part().is_empty()) {
                         return Err(f);
                     }
                     let buf = dec.want();
@@ -968,7 +977,7 @@ impl Helper {
                         }
                     }
                     if let Some(reply) = dec.filled(n as usize)? {
-                        if seg < out.len() {
+                        if !out.part().is_empty() {
                             return Err(Failure::Violation("a reply before the request was written".into()));
                         }
                         if let Some(f) = stop(false) {
@@ -1099,6 +1108,135 @@ fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
     libc::pollfd { fd, events, revents: 0 }
 }
 
+// ---- what a request writes -----------------------------------------------------------------
+
+/// What a request writes, a part at a time, each made only once the one
+/// before it is written.
+trait Outgoing {
+    /// What's left to write of the part being written; empty: all of it.
+    fn part(&self) -> &[u8];
+    /// `n` more bytes of it written; at its end, the next part is made.
+    fn wrote(&mut self, n: usize) -> Result<(), Failure>;
+}
+
+/// Parts already in memory, written in order.
+struct Parts<'a> {
+    parts: &'a [&'a [u8]],
+    seg: usize,
+    off: usize,
+}
+
+impl<'a> Parts<'a> {
+    fn new(parts: &'a [&'a [u8]]) -> Self {
+        let mut p = Parts { parts, seg: 0, off: 0 };
+        p.skip();
+        p
+    }
+
+    fn skip(&mut self) {
+        while self.seg < self.parts.len() && self.off == self.parts[self.seg].len() {
+            self.seg += 1;
+            self.off = 0;
+        }
+    }
+}
+
+impl Outgoing for Parts<'_> {
+    fn part(&self) -> &[u8] {
+        self.parts.get(self.seg).map_or(&[][..], |p| &p[self.off..])
+    }
+
+    fn wrote(&mut self, n: usize) -> Result<(), Failure> {
+        self.off += n;
+        self.skip();
+        Ok(())
+    }
+}
+
+/// Where an [`OpenStream`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Request,
+    Head,
+    Body,
+    End,
+}
+
+/// A wire PDF's Open (`p3b-source.md` §5): `O{len}`, then `chunks(len)`
+/// frames, chunk *k* decoded from the base64 into the one buffer only once
+/// chunk *k − 1* is written. Exactly `len` bytes: a short pull, a decode
+/// error, or bytes past the last frame is [`Failure::Mismatch`]. The
+/// parent holds the shared base64 and one decoded chunk, never more.
+struct OpenStream<'a> {
+    request: Vec<u8>,
+    head: [u8; proto::HEADER],
+    buf: Vec<u8>,
+    dec: docs::Decoder<'a>,
+    len: u32,
+    /// The chunk the buffer holds.
+    k: usize,
+    at: At,
+    off: usize,
+    filled: usize,
+}
+
+impl<'a> OpenStream<'a> {
+    /// Its buffer, at most one chunk, allocated here: its guard is taken
+    /// before ([`Supervisor::ensure_open`]).
+    fn new(request: Vec<u8>, src: &'a str, len: u32) -> Result<Self, Failure> {
+        let dec = docs::Decoder::new(src).map_err(|_| Failure::Mismatch)?;
+        let buf = vec![0; (len as usize).min(proto::CHUNK)];
+        Ok(OpenStream { request, head: [0; proto::HEADER], buf, dec, len, k: 0, at: At::Request, off: 0, filled: 0 })
+    }
+
+    /// Chunk `k` pulled into the buffer, its header made; past the last,
+    /// the source must be at its end.
+    fn pull(&mut self) -> Result<(), Failure> {
+        if self.k == proto::chunks(self.len) {
+            self.at = At::End;
+            return if self.dec.done() { Ok(()) } else { Err(Failure::Mismatch) };
+        }
+        let want = proto::chunk_len(self.len, self.k);
+        let got = self.dec.pull(&mut self.buf[..want]).map_err(|_| Failure::Mismatch)?;
+        if got != want {
+            return Err(Failure::Mismatch);
+        }
+        (self.head, self.filled, self.at) = (proto::header(proto::K_CHUNK, want), want, At::Head);
+        Ok(())
+    }
+}
+
+impl Outgoing for OpenStream<'_> {
+    fn part(&self) -> &[u8] {
+        match self.at {
+            At::Request => &self.request[self.off..],
+            At::Head => &self.head[self.off..],
+            At::Body => &self.buf[self.off..self.filled],
+            At::End => &[],
+        }
+    }
+
+    fn wrote(&mut self, n: usize) -> Result<(), Failure> {
+        self.off += n;
+        if !self.part().is_empty() {
+            return Ok(());
+        }
+        self.off = 0;
+        match self.at {
+            At::Request => self.pull(),
+            At::Head => {
+                self.at = At::Body;
+                Ok(())
+            }
+            At::Body => {
+                self.k += 1;
+                self.pull()
+            }
+            At::End => Ok(()),
+        }
+    }
+}
+
 // ---- the supervisor: one window's helper ---------------------------------------------------
 
 /// A document, as its source the parent holds (P3b reads local files from
@@ -1191,7 +1329,8 @@ pub(crate) struct Supervisor {
     recycles: u64,
     /// The last helper ended, for attribution.
     last_ended: Option<u64>,
-    /// Red stub: held, never reserved from.
+    /// Where an Open's stream buffer is reserved (§5): its window's work
+    /// budget, or one of its own.
     work: Reserve,
 }
 
@@ -1226,13 +1365,14 @@ impl Supervisor {
         self.helper.as_ref()
     }
 
-    /// Red stub.
+    /// Its window's work budget, for its Opens' stream buffers.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_work(&mut self, work: Reserve) {
         self.work = work;
     }
 
-    /// Tests: the documents it holds a `DocInfo` for, in order.
+    /// Tests: the documents it holds a `DocInfo` for, in order: the
+    /// helper-open set's (§6).
     #[cfg(test)]
     pub(crate) fn doc_infos(&self) -> Vec<(u32, u32)> {
         let mut k: Vec<_> = self.docs.keys().copied().collect();
@@ -1296,6 +1436,7 @@ impl Supervisor {
     /// deadline. An overrun is a helper failure.
     pub(crate) fn retire(&mut self) {
         if let Some(h) = self.helper.take() {
+            self.docs.clear();
             self.last_ended = Some(h.id);
             if let Err(e) = h.quit(&self.cfg, &self.wake, &self.reaper, &self.slot) {
                 self.note_failure(e);
@@ -1306,6 +1447,7 @@ impl Supervisor {
     /// The window is going: the Failed path, now, with nothing counted.
     pub(crate) fn shutdown(&mut self) {
         if let Some(h) = self.helper.take() {
+            self.docs.clear();
             self.last_ended = Some(h.id);
             h.kill(&self.reaper, &self.slot, Vec::new());
         }
@@ -1341,6 +1483,7 @@ impl Supervisor {
     /// The helper failed: everyone is told now, the process goes to the reaper.
     fn fail(&mut self, failure: Failure, charges: Vec<Charge>) -> PdfError {
         let Some(h) = self.helper.take() else { return PdfError::Helper { failure, allocator: false } };
+        self.docs.clear();
         self.last_ended = Some(h.id);
         let allocator = h.kill(&self.reaper, &self.slot, charges);
         self.note_failure(PdfError::Helper { failure, allocator })
@@ -1415,16 +1558,19 @@ impl Supervisor {
     }
 
     fn ensure_open(&mut self, d: &DocBytes) -> Result<DocInfo, PdfError> {
-        let n = d.bytes.len();
-        if n == 0 {
+        let len = d.bytes.len();
+        if len == 0 {
             return Err(PdfError::Doc(Code::Invalid));
         }
-        if n > proto::DOC_MAX as usize {
+        if len > proto::DOC_MAX as usize {
             return Err(PdfError::TooLarge);
         }
-        // Red stub: a wire PDF isn't streamed.
-        let DocSource::Bytes(bytes) = &d.bytes else { return Err(PdfError::Doc(Code::Invalid)) };
-        let _ = &self.work;
+        // A wire PDF's stream buffer, reserved before anything else (§5):
+        // refused, nothing is spawned or written.
+        let guard = match &d.bytes {
+            DocSource::Bytes(_) => None,
+            DocSource::Wire { .. } => Some(self.work.guard(len.min(proto::CHUNK)).ok_or(PdfError::NoWork)?),
+        };
         self.ensure_helper()?;
         let h = self.helper.as_mut().expect("a helper");
         if let Some(i) = h.open.iter().position(|&o| o == (d.doc, d.gen_)) {
@@ -1436,24 +1582,37 @@ impl Supervisor {
         }
         // Another generation of this id is replaced by the helper itself.
         h.open.retain(|o| o.0 != d.doc);
+        self.docs.retain(|k, _| k.0 != d.doc);
         if h.open.len() >= proto::DOCS_OPEN {
             let (doc, gen_) = h.open[0];
             self.close_in_helper(doc, gen_)?;
         }
         let h = self.helper.as_mut().expect("a helper");
         let req = h.next_req();
-        let len = d.bytes.len() as u32;
-        let open = proto::open_req(req, d.doc, d.gen_, len);
-        let heads: Vec<[u8; proto::HEADER]> =
-            (0..proto::chunks(len)).map(|k| proto::header(proto::K_CHUNK, proto::chunk_len(len, k))).collect();
-        let mut out: Vec<&[u8]> = Vec::with_capacity(1 + 2 * heads.len());
-        out.push(&open);
-        for (k, head) in heads.iter().enumerate() {
-            out.push(head);
-            out.push(&bytes[k * proto::CHUNK..k * proto::CHUNK + proto::chunk_len(len, k)]);
-        }
+        let open = proto::open_req(req, d.doc, d.gen_, len as u32);
+        let expect = Expect::Open { req, doc: d.doc, gen_: d.gen_ };
         let deadline = Instant::now() + self.cfg.open_time;
-        let r = h.exchange(&out, Expect::Open { req, doc: d.doc, gen_: d.gen_ }, deadline, &self.wake);
+        let r = match &d.bytes {
+            DocSource::Bytes(bytes) => {
+                let len = len as u32;
+                let heads: Vec<[u8; proto::HEADER]> =
+                    (0..proto::chunks(len)).map(|k| proto::header(proto::K_CHUNK, proto::chunk_len(len, k))).collect();
+                let mut out: Vec<&[u8]> = Vec::with_capacity(1 + 2 * heads.len());
+                out.push(&open);
+                for (k, head) in heads.iter().enumerate() {
+                    out.push(head);
+                    out.push(&bytes[k * proto::CHUNK..k * proto::CHUNK + proto::chunk_len(len, k)]);
+                }
+                h.exchange(&out, expect, deadline, &self.wake)
+            }
+            // The one buffer, allocated only now, dropped with its stream
+            // before its guard.
+            DocSource::Wire { src, len } => match OpenStream::new(open, src.text(), *len) {
+                Ok(mut stream) => h.send(&mut stream, expect, deadline, &self.wake),
+                Err(f) => Err(f),
+            },
+        };
+        drop(guard);
         match r {
             Ok(Reply::Doc { flags, sizes, refused }) => {
                 h.open.push((d.doc, d.gen_));
@@ -1478,6 +1637,7 @@ impl Supervisor {
             return Ok(());
         }
         h.open.retain(|&o| o != (doc, gen_));
+        self.docs.remove(&(doc, gen_));
         let req = h.next_req();
         let deadline = Instant::now() + self.cfg.close_time;
         match h.exchange(&[&proto::close_req(req, doc, gen_)], Expect::Close { req }, deadline, &self.wake) {
