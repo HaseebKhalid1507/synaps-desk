@@ -13,8 +13,16 @@ CLI, both from synaps-cards at the desk's `cards-spec` pin.
     grant; `pane split --side right`: a committed receipt with its `rev`;
     `state`: two panes, at that `rev`;
   * STOP, as the user presses it: Ctrl+Alt+Q through the X server (XTEST,
-    `xdotool`), to the focused window; the next verb is refused, and
-    nothing ran.
+    `xdotool`), to the focused window; then `state`, and the next verb,
+    each answered exactly `no_desk` (exit 3) by the relay, which is still
+    running. Any other answer fails the smoke: a refusal STOP didn't make
+    is no evidence that STOP worked.
+
+Every wait is bounded (Shady #235 B2): each step has its own deadline, so
+does the smoke as a whole ([`SMOKE_S`]), and so does each operation inside
+a step (a CLI call at most [`CALL_S`], the relay's `initialize` answer
+read against the step's deadline). An answer that comes after its step's
+deadline fails the step, even a good one.
 
 usage: control-smoke.py --desk BIN --cards-bin DIR [--self-test relay-gone]
        (under X: DISPLAY set)
@@ -27,6 +35,8 @@ STOP's. The smoke must fail.
 import argparse
 import json
 import os
+import re
+import select
 import shutil
 import socket
 import subprocess
@@ -39,17 +49,39 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WELCOME = ROOT / "crates/synaps-client/tests/fixtures/pages/welcome.json"
 STOP_KEY = "ctrl+alt+q"  # control_ui::stop_key(false), as X names it
+# The whole smoke, from the relay's start to STOP's refusals (the build is
+# CI's own budget).
+SMOKE_S = 180
+# One `synaps-desk` call, at most.
+CALL_S = 10
+# STOP's answer on the wire, as the pinned CLI gives it.
+STOPPED = ("no_desk", 3)
+
+SMOKE_BY = None
+
+
+def fail(what):
+    raise SystemExit(f"control-smoke: {what}")
+
+
+def by_in(secs):
+    """The deadline `secs` from now, never past the smoke's own."""
+    return min(time.monotonic() + secs, SMOKE_BY)
 
 
 def within(secs, what, f):
-    """`f()` until it gives something, at most `secs`; else fail with `what`."""
-    by = time.monotonic() + secs
+    """`f(by)` until it gives something, `by` being `secs` from now (or the
+    smoke's own deadline, if sooner): `f` bounds what it does by `by`. A
+    value given after `by` fails, as nothing by then does."""
+    by = by_in(secs)
     while True:
-        v = f()
+        if time.monotonic() >= by:
+            fail(f"{what}: not within {secs} s")
+        v = f(by)
+        if time.monotonic() > by:
+            fail(f"{what}: answered after its {secs} s")
         if v is not None:
             return v
-        if time.monotonic() >= by:
-            sys.exit(f"control-smoke: {what}: not within {secs} s")
         time.sleep(0.05)
 
 
@@ -105,54 +137,103 @@ def daemon(home):
 
 
 class Ext:
-    """`cards-ext` in a cleared environment with the host's variables,
-    `initialize`d with `control` on; its control socket bound."""
+    """`cards-ext` in a cleared environment with the host's variables. Its
+    process is held from the start, so a failed `initialize` still ends it."""
 
     def __init__(self, home, exe):
         env = {"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "TERM": "dumb", "HOME": str(home.dir), "XDG_RUNTIME_DIR": str(home.dir / "xdg")}
-        self.p = subprocess.Popen([exe], cwd=home.dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        r = self.request("initialize", {
-            "synaps_version": "0.13.0", "extension_protocol_version": 1, "plugin_id": "cards",
-            "plugin_root": str(home.dir / ".synaps-cli/plugins/cards"), "config": {"control": True}, "features": [],
-        })
-        assert "result" in r, f"initialize: {r}"
-        within(15, "the control socket bound", lambda: True if home.sock.exists() else None)
+        self.home = home
+        self.p = subprocess.Popen([exe], cwd=home.dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self.buf = b""
 
-    def request(self, method, params):
+    def initialize(self):
+        """`initialize`d with `control` on, its answer read within 15 s;
+        then its control socket bound, within 15 s more."""
+        params = {
+            "synaps_version": "0.13.0", "extension_protocol_version": 1, "plugin_id": "cards",
+            "plugin_root": str(self.home.dir / ".synaps-cli/plugins/cards"), "config": {"control": True}, "features": [],
+        }
+        r = self.request("initialize", params, by_in(15))
+        if "result" not in r:
+            fail(f"initialize: {r}")
+        within(15, "the control socket bound", lambda by: True if self.home.sock.exists() else None)
+
+    def request(self, method, params, by):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
         self.p.stdin.flush()
-        n = 0
         while True:
-            line = self.p.stdout.readline()
-            assert line, "cards-ext closed its output"
-            line = line.strip()
-            if not line:
-                break
-            if line.startswith(b"Content-Length: "):
-                n = int(line.split(b": ")[1])
-        return json.loads(self.p.stdout.read(n))
+            m = self.message(by)
+            if m.get("id") == 1:
+                return m
+
+    def message(self, by):
+        """Its next message, read by `by` (a pipe read waits on nothing
+        past it)."""
+        fd = self.p.stdout.fileno()
+        while True:
+            head = re.search(rb"\r?\n\r?\n", self.buf)
+            if head:
+                n = re.search(rb"Content-Length: *(\d+)", self.buf[: head.start()])
+                if not n:
+                    fail(f"cards-ext: a message with no length: {self.buf[:200]!r}")
+                end = head.end() + int(n.group(1))
+                if len(self.buf) >= end:
+                    m, self.buf = self.buf[head.end() : end], self.buf[end:]
+                    return json.loads(m)
+            left = by - time.monotonic()
+            if left <= 0:
+                fail("cards-ext: no answer to initialize in time")
+            ready, _, _ = select.select([fd], [], [], left)
+            if ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    fail("cards-ext closed its output")
+                self.buf += chunk
+
+    def alive(self):
+        return self.p.poll() is None
 
     def stop(self):
-        self.p.stdin.close()
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
         try:
             self.p.wait(10)
         except subprocess.TimeoutExpired:
             self.p.kill()
+            self.p.wait(10)
 
 
 class Cli:
     def __init__(self, exe, home):
         self.exe, self.env = exe, {"PATH": os.environ.get("PATH", ""), "HOME": str(home.dir), "SYNAPS_DESK_CONTROL_SOCKET": str(home.sock)}
 
-    def __call__(self, *args):
-        """One `synaps-desk` process: its exit and its JSON."""
-        p = subprocess.run([self.exe, *args], env=self.env, capture_output=True, text=True, timeout=60)
+    def __call__(self, *args, by=None, poll=False):
+        """One `synaps-desk` process, given at most [`CALL_S`] and never past
+        `by` (default: [`CALL_S`] from now): its exit and its JSON. Not done
+        in time: `None` if `poll` (the caller tries again while it may),
+        else the smoke fails. An answer after `by` fails it either way."""
+        what = f"synaps-desk {' '.join(args)}"
+        by = by_in(CALL_S) if by is None else by
+        left = min(CALL_S, by - time.monotonic())
+        if left <= 0:
+            fail(f"{what}: no time left")
+        try:
+            p = subprocess.run([self.exe, *args], env=self.env, capture_output=True, text=True, timeout=left)
+        except subprocess.TimeoutExpired:
+            if poll:
+                print(f"  {what} -> no answer in {left:.1f} s")
+                return None
+            fail(f"{what}: no answer in {left:.1f} s")
+        if time.monotonic() > by:
+            fail(f"{what}: answered after its deadline")
         try:
             out = json.loads(p.stdout)
         except json.JSONDecodeError:
-            sys.exit(f"control-smoke: synaps-desk {' '.join(args)}: not JSON (exit {p.returncode}): {p.stdout!r} {p.stderr!r}")
-        print(f"  synaps-desk {' '.join(args)} -> exit {p.returncode}: {json.dumps(out)[:300]}")
+            fail(f"{what}: not JSON (exit {p.returncode}): {p.stdout!r} {p.stderr!r}")
+        print(f"  {what} -> exit {p.returncode}: {json.dumps(out)[:300]}")
         return p.returncode, out
 
 
@@ -165,11 +246,26 @@ def said(out):
     return f"{e.get('code')}: {why}" if why else str(e.get("code"))
 
 
+def code_of(code, out):
+    """An answer as (its error code, its exit); `ok` for a success."""
+    return ("ok", code) if out.get("ok") is True else (out.get("error", {}).get("code"), code)
+
+
+def x(args, by):
+    """An `xdotool` command, done by `by`."""
+    left = min(10, by - time.monotonic())
+    if left <= 0:
+        fail(f"xdotool {' '.join(args)}: no time left")
+    try:
+        return subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=left)
+    except subprocess.TimeoutExpired:
+        fail(f"xdotool {' '.join(args)}: not done in {left:.1f} s")
+
+
 def window_of(pid):
-    """The desk's X window (`xdotool search --pid`)."""
-    def find():
-        r = subprocess.run(["xdotool", "search", "--pid", str(pid)], capture_output=True, text=True)
-        ids = r.stdout.split()
+    """The desk's X window (`xdotool search --pid`), within 60 s."""
+    def find(by):
+        ids = x(["search", "--pid", str(pid)], by).stdout.split()
         return ids[-1] if ids else None
     return within(60, f"a window for pid {pid}", find)
 
@@ -189,6 +285,8 @@ def main():
             again += ["--self-test", a.self_test]
         os.execv(sys.executable, again + ["daemon"])
     assert os.environ.get("DISPLAY"), "run under X (xvfb-run)"
+    global SMOKE_BY
+    SMOKE_BY = time.monotonic() + SMOKE_S
     bins = Path(a.cards_bin)
     home = Home()
     desk = None
@@ -197,6 +295,7 @@ def main():
     try:
         daemon(home)
         ext = Ext(home, str(bins / "cards-ext"))
+        ext.initialize()
         cli = Cli(str(bins / "synaps-desk"), home)
         env = dict(os.environ)
         env.update({
@@ -211,9 +310,9 @@ def main():
         print(f"control-smoke: the desk's window {wid}")
 
         # Any on, and the relay routes under its grant.
-        def routed():
-            _, out = cli("state")
-            return out if out.get("ok") is True and out.get("grant") else None
+        def routed(by):
+            r = cli("state", by=by, poll=True)
+            return r[1] if r and r[1].get("ok") is True and r[1].get("grant") else None
         st = within(60, "the relay routing state under the window's grant", routed)
         grant, r0 = st["grant"], st["result"]["window"]["rev"]
         assert st["result"]["window"]["grant"] == grant, st
@@ -237,18 +336,29 @@ def main():
             ext.p.kill()
             ext.p.wait(10)
         # STOP, as the user presses it.
-        subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=True, timeout=10)
-        subprocess.run(["xdotool", "key", "--clearmodifiers", STOP_KEY], check=True, timeout=10)
+        by = by_in(20)
+        for keys in (["windowfocus", "--sync", wid], ["key", "--clearmodifiers", STOP_KEY]):
+            r = x(keys, by)
+            if r.returncode != 0:
+                fail(f"xdotool {' '.join(keys)}: exit {r.returncode}: {r.stderr.strip()}")
 
-        def refused():
-            c, out = cli("state")
-            return (c, out) if out.get("ok") is not True else None
-        c, out = within(10, "STOP ending the window's grant", refused)
-        print(f"control-smoke: after STOP, state is {said(out)} (exit {c})")
-        code, out = cli("pane", "split", "--side", "right")
-        assert code != 0 and out.get("ok") is not True, f"a verb ran after STOP: {out}"
-        print(f"control-smoke: after STOP, a verb is {said(out)} (exit {code})")
-        assert desk.poll() is None, "the desk is still running"
+        # `state` until it is refused (an answer that's still `ok` is STOP
+        # not yet seen); that refusal, exactly STOP's.
+        def refused(by):
+            r = cli("state", by=by, poll=True)
+            return r if r and r[1].get("ok") is not True else None
+        got = code_of(*within(10, "STOP ending the window's grant", refused))
+        if got != STOPPED:
+            fail(f"after STOP: state answered {got[0]} (exit {got[1]}), not no_desk (exit 3)")
+        print("control-smoke: after STOP, state is no_desk (exit 3)")
+        got = code_of(*cli("pane", "split", "--side", "right"))
+        if got != STOPPED:
+            fail(f"after STOP: a verb answered {got[0]} (exit {got[1]}), not no_desk (exit 3)")
+        print("control-smoke: after STOP, a verb is no_desk (exit 3)")
+        if not ext.alive():
+            fail("after STOP: the relay is gone, so its refusals prove nothing")
+        if desk.poll() is not None:
+            fail(f"after STOP: the desk exited ({desk.returncode})")
         ok = True
     finally:
         if desk is not None:

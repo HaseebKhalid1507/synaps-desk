@@ -280,7 +280,10 @@ jobs:
       # The release job's check, shown to see the preset where it is built.
       - name: The preset's variable is in this build
         run: grep -aq SYNAPS_DESK_CONTROL_SMOKE target/debug/synaps-desktop
+      # Its own watchdog, apart from the build's budget; the driver bounds
+      # every step within it (scripts/control-smoke.py, SMOKE_S).
       - name: The smoke
+        timeout-minutes: 6
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24" \
             python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin
@@ -288,6 +291,7 @@ jobs:
       # the refusals after it are the relay's absence, not STOP's, and the
       # smoke must fail on them, saying so.
       - name: The smoke fails when the relay is gone at STOP
+        timeout-minutes: 6
         shell: bash
         run: |
           set +e
@@ -335,8 +339,13 @@ jobs:
         run: |
           bin=target/release/synaps-desktop
           [ -f "$bin" ] || bin="$bin.exe"
-          if grep -aq SYNAPS_DESK_CONTROL_SMOKE "$bin"; then
-            echo "::error::$bin holds the control smoke's preset"; exit 1
+          # 1 is "not there"; 0 (found) and 2 (unread) both fail.
+          set +e
+          grep -aq SYNAPS_DESK_CONTROL_SMOKE "$bin"
+          rc=$?
+          set -e
+          if [ $rc -ne 1 ]; then
+            echo "::error::$bin holds the control smoke's preset, or couldn't be read (grep exit $rc)"; exit 1
           fi
       # The B5 eval's desk seam end to end (scripts/b5-desk-e2e.py): synaps-cards'
       # own harness code (B5a's eval/b5/desk.py, pinned) driving this build's
