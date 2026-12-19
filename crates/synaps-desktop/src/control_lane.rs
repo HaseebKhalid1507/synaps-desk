@@ -582,6 +582,17 @@ impl AppView {
         true
     }
 
+    /// Tests: the lane's wake-ups go unheard (its pump dropped), and its
+    /// messages wait for `control_turn` to be called by hand. The test
+    /// scheduler takes no wake from another thread, and the lane's thread
+    /// wakes the pump with each call.
+    #[cfg(test)]
+    pub(crate) fn control_by_hand(&mut self) {
+        if let Some(c) = self.ctl.as_mut() {
+            c._pump = None;
+        }
+    }
+
     /// Tests: a channel standing in for the lane's thread.
     #[cfg(test)]
     pub(crate) fn control_inject(&mut self) -> SyncSender<ToDesk> {

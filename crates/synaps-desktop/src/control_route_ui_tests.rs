@@ -277,6 +277,9 @@ fn a_verb_over_the_lane_commits_once_and_stop_ends_it(cx: &mut TestAppContext) {
         }
     };
     s.set_nonblocking(false).unwrap();
+    // The window's turns are taken by hand ([`Relay::reply`]): the test
+    // scheduler takes no wake from the lane's thread.
+    view.update(cx, |v, _| v.control_by_hand());
     let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new() };
     assert_eq!(relay.next(5_000).unwrap()["method"], "hello");
     let daemon = crate::control_lane::test_daemon::life("b-test");
