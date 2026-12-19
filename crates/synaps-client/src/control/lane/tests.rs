@@ -118,7 +118,7 @@ struct T {
 }
 
 /// The UI's wake with this number (from 1), held in the lane's thread,
-/// after its message was sent, until let go.
+/// after its message was sent, until let go ([`Hold::at`]'s guard goes).
 #[derive(Default)]
 struct Hold {
     at: std::sync::Mutex<Option<usize>>,
@@ -133,9 +133,27 @@ impl Hold {
         }
     }
 
+    /// Holds wake `n` until the guard goes, a test's panic included, so the
+    /// lane's thread is never left parked.
+    fn at(&self, n: usize) -> Held<'_> {
+        self.set(Some(n));
+        Held(self)
+    }
+
     fn set(&self, at: Option<usize>) {
-        *self.at.lock().unwrap() = at;
+        // A test's panic while holding the lock mustn't keep the thread
+        // parked: the value is still ours to set.
+        *self.at.lock().unwrap_or_else(|e| e.into_inner()) = at;
         self.go.notify_all();
+    }
+}
+
+/// A wake held ([`Hold::at`]); let go when this goes.
+struct Held<'a>(&'a Hold);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
     }
 }
 
@@ -310,7 +328,7 @@ fn the_ui_is_woken_once_its_message_is_there() {
     let t = start();
     let mut p = t.connected();
     let base = t.woke.load(Ordering::SeqCst);
-    t.hold.set(Some(base + 4));
+    let held = t.hold.at(base + 4);
     p.line(&call(5, "state"));
     p.line(&call(6, "pane.split"));
     p.line(&json!({ "id": 7, "method": "desk.seen", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef" } }));
@@ -319,12 +337,31 @@ fn the_ui_is_woken_once_its_message_is_there() {
         t.next();
     }
     assert_eq!(t.woke.load(Ordering::SeqCst), base + 3, "the fourth message is there, its wake not yet made");
-    t.hold.set(None);
+    drop(held);
     let by = Instant::now() + Duration::from_secs(5);
     while t.woke.load(Ordering::SeqCst) < base + 4 {
         t.wakes.recv_timeout(by.saturating_duration_since(Instant::now())).expect("the fourth wake, once let go");
     }
     assert_eq!(t.woke.load(Ordering::SeqCst), base + 4);
+}
+
+/// A test that panics while a wake is held lets it go as it unwinds: the
+/// lane's thread isn't left parked.
+#[test]
+fn a_held_wake_is_let_go_by_a_panic() {
+    let t = start();
+    let mut p = t.connected();
+    while t.wakes.try_recv().is_ok() {}
+    let base = t.woke.load(Ordering::SeqCst);
+    let hold = t.hold.clone();
+    let r = std::panic::catch_unwind(move || {
+        let _held = hold.at(base + 1);
+        panic!("a test's assertion");
+    });
+    assert!(r.is_err());
+    p.line(&call(5, "state"));
+    t.next();
+    t.wakes.recv_timeout(Duration::from_secs(5)).expect("the wake, not parked");
 }
 
 impl Peer {
