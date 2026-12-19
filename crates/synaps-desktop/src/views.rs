@@ -1151,13 +1151,17 @@ pub(crate) fn bars_glyph(color: Hsla) -> Div {
 /// The view keys: Ctrl+, Settings, Ctrl+Shift+U Usage (Cmd on macOS), and
 /// Ctrl+Alt+U for Usage on Linux: IBus takes Ctrl+Shift+U for Unicode
 /// entry while a text field has the focus. Never on Windows, where
-/// Ctrl+Alt is AltGr and types a character on some layouts.
+/// Ctrl+Alt is AltGr and types a character on some layouts. view.open's
+/// rows in the registry ([`crate::commands::SETTINGS`], `USAGE`).
 pub(crate) const fn view_keys(mac: bool, linux: bool) -> (&'static str, &'static str, Option<&'static str>) {
-    match (mac, linux) {
-        (true, _) => ("cmd-,", "cmd-shift-u", None),
-        (false, true) => ("ctrl-,", "ctrl-shift-u", Some("ctrl-alt-u")),
-        (false, false) => ("ctrl-,", "ctrl-shift-u", None),
-    }
+    use crate::commands::{Os, SETTINGS, USAGE};
+    let os = match (mac, linux) {
+        (true, _) => Os::Mac,
+        (false, true) => Os::Linux,
+        (false, false) => Os::Windows,
+    };
+    let usage = USAGE.keys.on(os);
+    (SETTINGS.keys.on(os)[0], usage[0], if usage.len() > 1 { Some(usage[1]) } else { None })
 }
 
 /// How the menu writes them (both of Usage's on Linux).

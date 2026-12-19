@@ -9221,3 +9221,81 @@ fn a_restores_clamp_is_dropped_when_the_user_changes_the_layout(cx: &mut TestApp
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
 }
+
+/// app-control D1b (DESIGN v4.1 §3.1, the drift tests): each palette row
+/// of a registry command is its row, with the registry's title and key
+/// label: one in Commands each, and Settings and Usage in Views too. An
+/// open tab's row in GO TO shows tab.show's label for its place.
+#[gpui_kit::test]
+fn the_palette_rows_of_registry_commands_are_the_registrys(cx: &mut TestAppContext) {
+    use crate::commands::{SETTINGS, SPECS, TAB_NTH, USAGE};
+    use crate::palette::Act;
+    let (_window, view, client, _a, _attaches, _events) = on_a(cx, "registry-palette", None);
+    let (goto, cmds) = view.read_with(cx, |v, cx| {
+        let (g, c) = v.palette_entries(cx);
+        let rows = |es: &[crate::palette::Entry]| -> Vec<(Act, String, Option<String>)> {
+            es.iter().map(|e| (e.act.clone(), e.title.to_string(), e.key.as_ref().map(|k| k.to_string()))).collect()
+        };
+        (rows(&g), rows(&c))
+    });
+    let one = |es: &[(Act, String, Option<String>)], r: &crate::commands::Row, group: &str| {
+        let act = Act::App(r.app.expect("a palette row"));
+        let found: Vec<_> = es.iter().filter(|e| e.0 == act).collect();
+        assert_eq!(found.len(), 1, "{}: one row in {group}: {es:?}", r.title);
+        let want = (r.title.to_string(), r.label_here().map(|k| k.to_string()));
+        assert_eq!((found[0].1.clone(), found[0].2.clone()), want, "{} in {group}", r.title);
+    };
+    let mut rows = 0;
+    for r in SPECS.iter().flat_map(|s| s.rows).filter(|r| r.app.is_some()) {
+        one(&cmds, r, "Commands");
+        rows += 1;
+    }
+    assert_eq!(rows, 8, "the splits, close pane, the panels, the views, close tab");
+    for r in [&SETTINGS, &USAGE] {
+        one(&goto, r, "Views");
+    }
+    let tab1 = TAB_NTH[0].label_here().map(|k| k.to_string());
+    assert!(tab1.is_some() && goto.iter().any(|e| e.2 == tab1), "A's tab shows {tab1:?}: {goto:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// GO TO ranks sessions by state before list order (`state_rank`): a
+/// running session listed after one at rest ranks before it (the changed
+/// lines' mutants: `palette_entries`' rank, beside tab.show's label).
+#[gpui_kit::test]
+fn go_to_ranks_sessions_by_state_before_list_order(cx: &mut TestAppContext) {
+    use crate::named::RowAction;
+    use crate::palette::{Act, Group};
+    let (window, view, client, _a, _attaches, _events) = on_a(cx, "goto-rank", None);
+    // Newest first: calm, six more at rest, busy, A. The six put busy's
+    // place further from calm's than their states are apart (Idle 6,
+    // Running 1), so no mix of the two weighs place over state.
+    let mut metas = vec![
+        json!({"id": A, "model": "m", "lifecycle": "live", "created_at": "2026-11-21T01:00:00Z"}),
+        json!({"id": "calm", "model": "m", "lifecycle": "live", "created_at": "2026-11-21T03:00:00Z"}),
+        json!({"id": "busy", "model": "m", "lifecycle": "live", "busy": true, "created_at": "2026-11-21T02:00:00Z"}),
+    ];
+    metas.extend((1..=6).map(
+        |n| json!({"id": format!("rest{n}"), "model": "m", "lifecycle": "live", "created_at": format!("2026-11-21T02:{:02}:00Z", n * 5)}),
+    ));
+    let metas: Vec<synaps_client::protocol::SessionMeta> = serde_json::from_value(Value::Array(metas)).expect("sessions");
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(metas)], cx));
+    frame(cx, window);
+    let (order, ranks) = view.read_with(cx, |v, cx| {
+        let order: Vec<String> = v.model.sessions.iter().map(|s| s.id.clone()).collect();
+        let (goto, _) = v.palette_entries(cx);
+        let rank = |id: &str| {
+            goto.iter()
+                .find(|e| e.group == Group::Sessions && e.act == Act::Row(RowAction::Attach(id.into())))
+                .map(|e| e.rank)
+                .expect("a GO TO row")
+        };
+        (order, (rank("calm"), rank("busy")))
+    });
+    let at = |id: &str| order.iter().position(|o| o == id).expect("listed");
+    assert!(at("busy") > at("calm") + 5, "the one at rest is listed first, six places before: {order:?}");
+    assert!(ranks.1 < ranks.0, "running ranks before at rest: {ranks:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}

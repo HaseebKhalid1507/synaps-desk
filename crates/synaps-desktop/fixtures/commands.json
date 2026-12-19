@@ -1,0 +1,963 @@
+[
+  {
+    "id": "session.open",
+    "title": "Open a chat",
+    "summary": "Open a live chat in a pane that isn't focused, as a new tab, or in a new split",
+    "args": [
+      {
+        "name": "chat",
+        "kind": "id:chat",
+        "required": true,
+        "positional": true
+      },
+      {
+        "name": "pane",
+        "kind": "id:pane",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "split",
+        "kind": "enum:right|down",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "SHOW",
+      "ADD",
+      "LAYOUT",
+      "DAEMON(attach)",
+      "DAEMON(detach)",
+      "PERSIST"
+    ],
+    "agent": {
+      "effects": [
+        "SHOW",
+        "ADD",
+        "LAYOUT",
+        "DAEMON(attach)",
+        "DAEMON(detach)",
+        "PERSIST"
+      ],
+      "how": "a new tab in a pane that isn't focused, through the navigation path; live chats only; already open: its tab, nothing changes"
+    },
+    "palette": false,
+    "rows": []
+  },
+  {
+    "id": "tab.show",
+    "title": "Show a tab",
+    "summary": "Show a tab in its pane",
+    "args": [
+      {
+        "name": "tab",
+        "kind": "id:tab",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "nth",
+        "kind": "int:1..=8",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "next",
+        "kind": "flag",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "prev",
+        "kind": "flag",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "last",
+        "kind": "flag",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "pane",
+        "kind": "id:pane",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "SHOW",
+      "DAEMON(attach)",
+      "DAEMON(detach)",
+      "PERSIST"
+    ],
+    "agent": {
+      "effects": [
+        "SHOW",
+        "DAEMON(attach)",
+        "DAEMON(detach)",
+        "PERSIST"
+      ],
+      "how": "tabs.focus on a pane that isn't focused, then the navigation path; never reconcile(None)"
+    },
+    "palette": false,
+    "rows": [
+      {
+        "title": "Next tab",
+        "args": {
+          "next": ""
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-tab",
+              "label": "Ctrl+Tab"
+            },
+            {
+              "chord": "ctrl-pagedown",
+              "label": "Ctrl+PageDown"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-tab",
+              "label": "Ctrl+Tab"
+            },
+            {
+              "chord": "ctrl-pagedown",
+              "label": "Ctrl+PageDown"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "ctrl-tab",
+              "label": "⌃Tab"
+            },
+            {
+              "chord": "cmd-shift-]",
+              "label": "⌘⇧]"
+            },
+            {
+              "chord": "cmd-}",
+              "label": "⌘}"
+            },
+            {
+              "chord": "cmd-pagedown",
+              "label": "⌘PageDown"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Previous tab",
+        "args": {
+          "prev": ""
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-shift-tab",
+              "label": "Ctrl+Shift+Tab"
+            },
+            {
+              "chord": "ctrl-pageup",
+              "label": "Ctrl+PageUp"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-shift-tab",
+              "label": "Ctrl+Shift+Tab"
+            },
+            {
+              "chord": "ctrl-pageup",
+              "label": "Ctrl+PageUp"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "ctrl-shift-tab",
+              "label": "⌃⇧Tab"
+            },
+            {
+              "chord": "cmd-shift-[",
+              "label": "⌘⇧["
+            },
+            {
+              "chord": "cmd-{",
+              "label": "⌘{"
+            },
+            {
+              "chord": "cmd-pageup",
+              "label": "⌘PageUp"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 1",
+        "args": {
+          "nth": "1"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-1",
+              "label": "Ctrl+1"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-1",
+              "label": "Ctrl+1"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-1",
+              "label": "⌘1"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 2",
+        "args": {
+          "nth": "2"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-2",
+              "label": "Ctrl+2"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-2",
+              "label": "Ctrl+2"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-2",
+              "label": "⌘2"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 3",
+        "args": {
+          "nth": "3"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-3",
+              "label": "Ctrl+3"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-3",
+              "label": "Ctrl+3"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-3",
+              "label": "⌘3"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 4",
+        "args": {
+          "nth": "4"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-4",
+              "label": "Ctrl+4"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-4",
+              "label": "Ctrl+4"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-4",
+              "label": "⌘4"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 5",
+        "args": {
+          "nth": "5"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-5",
+              "label": "Ctrl+5"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-5",
+              "label": "Ctrl+5"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-5",
+              "label": "⌘5"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 6",
+        "args": {
+          "nth": "6"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-6",
+              "label": "Ctrl+6"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-6",
+              "label": "Ctrl+6"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-6",
+              "label": "⌘6"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 7",
+        "args": {
+          "nth": "7"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-7",
+              "label": "Ctrl+7"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-7",
+              "label": "Ctrl+7"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-7",
+              "label": "⌘7"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Tab 8",
+        "args": {
+          "nth": "8"
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-8",
+              "label": "Ctrl+8"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-8",
+              "label": "Ctrl+8"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-8",
+              "label": "⌘8"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Last tab",
+        "args": {
+          "last": ""
+        },
+        "palette": false,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-9",
+              "label": "Ctrl+9"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-9",
+              "label": "Ctrl+9"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-9",
+              "label": "⌘9"
+            }
+          ]
+        },
+        "context": null
+      }
+    ]
+  },
+  {
+    "id": "tab.close",
+    "title": "Close a tab",
+    "summary": "Close a tab; its chat keeps running. A pane's last tab closes the pane",
+    "args": [
+      {
+        "name": "tab",
+        "kind": "id:tab",
+        "required": true,
+        "positional": true
+      }
+    ],
+    "effects": [
+      "SHOW",
+      "REMOVE",
+      "LAYOUT",
+      "DAEMON(attach)",
+      "DAEMON(detach)",
+      "PERSIST"
+    ],
+    "agent": {
+      "effects": [
+        "SHOW",
+        "REMOVE",
+        "LAYOUT",
+        "DAEMON(attach)",
+        "DAEMON(detach)",
+        "PERSIST"
+      ],
+      "how": "tabs.close, then the navigation path; refused whole if the reveal would show a chat that isn't live; detach only"
+    },
+    "palette": true,
+    "rows": [
+      {
+        "title": "Detach (close tab)",
+        "args": {
+          "tab": "visible"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-w",
+              "label": "Ctrl+W"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-w",
+              "label": "Ctrl+W"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-w",
+              "label": "⌘W"
+            }
+          ]
+        },
+        "context": null
+      }
+    ]
+  },
+  {
+    "id": "pane.split",
+    "title": "Split a pane",
+    "summary": "Split a pane right or down; the new pane is empty",
+    "args": [
+      {
+        "name": "pane",
+        "kind": "id:pane",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "side",
+        "kind": "enum:right|down",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "ADD",
+      "LAYOUT",
+      "PERSIST"
+    ],
+    "agent": {
+      "effects": [
+        "ADD",
+        "LAYOUT",
+        "PERSIST"
+      ],
+      "how": "split_at without focus_pane, the session tab or focus_composer, as a cut; focus stays where it is"
+    },
+    "palette": true,
+    "rows": [
+      {
+        "title": "Split right",
+        "args": {
+          "side": "right"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-\\",
+              "label": "Ctrl+\\"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-\\",
+              "label": "Ctrl+\\"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-\\",
+              "label": "⌘\\"
+            }
+          ]
+        },
+        "context": "Panes"
+      },
+      {
+        "title": "Split down",
+        "args": {
+          "side": "down"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-shift-\\",
+              "label": "Ctrl+Shift+\\"
+            },
+            {
+              "chord": "ctrl-|",
+              "label": "Ctrl+|"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-shift-\\",
+              "label": "Ctrl+Shift+\\"
+            },
+            {
+              "chord": "ctrl-|",
+              "label": "Ctrl+|"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-shift-\\",
+              "label": "⌘⇧\\"
+            },
+            {
+              "chord": "cmd-|",
+              "label": "⌘|"
+            }
+          ]
+        },
+        "context": "Panes"
+      }
+    ]
+  },
+  {
+    "id": "pane.close",
+    "title": "Close a pane",
+    "summary": "Close a pane and its tabs; their chats keep running",
+    "args": [
+      {
+        "name": "pane",
+        "kind": "id:pane",
+        "required": true,
+        "positional": true
+      }
+    ],
+    "effects": [
+      "REMOVE",
+      "LAYOUT",
+      "DAEMON(detach)",
+      "PERSIST"
+    ],
+    "agent": {
+      "effects": [
+        "REMOVE",
+        "LAYOUT",
+        "DAEMON(detach)",
+        "PERSIST"
+      ],
+      "how": "close_pane through in_pane, as a cut, under the read hold; never the focused pane"
+    },
+    "palette": true,
+    "rows": [
+      {
+        "title": "Close pane",
+        "args": {
+          "pane": "focused"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [],
+          "windows": [],
+          "macos": []
+        },
+        "context": null
+      }
+    ]
+  },
+  {
+    "id": "panel.set",
+    "title": "Open or close a side panel",
+    "summary": "Open or close the sessions rail or the right panel",
+    "args": [
+      {
+        "name": "rail",
+        "kind": "enum:open|closed",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "right",
+        "kind": "enum:open|closed",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "LAYOUT",
+      "PERSIST"
+    ],
+    "agent": {
+      "effects": [
+        "LAYOUT",
+        "PERSIST"
+      ],
+      "how": "toggled without its fold of the other side, as a cut; a side that can't open alone is busy: no_room"
+    },
+    "palette": true,
+    "rows": [
+      {
+        "title": "Toggle sessions rail",
+        "args": {
+          "rail": "toggle"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-b",
+              "label": "Ctrl+B"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-b",
+              "label": "Ctrl+B"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-b",
+              "label": "⌘B"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Toggle right panel",
+        "args": {
+          "right": "toggle"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-alt-b",
+              "label": "Ctrl+Alt+B"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-alt-b",
+              "label": "Ctrl+Alt+B"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-alt-b",
+              "label": "⌘⌥B"
+            }
+          ]
+        },
+        "context": null
+      }
+    ]
+  },
+  {
+    "id": "view.open",
+    "title": "Open Settings or Usage",
+    "summary": "Open Settings or Usage in a pane",
+    "args": [
+      {
+        "name": "view",
+        "kind": "enum:settings|usage",
+        "required": true,
+        "positional": true
+      },
+      {
+        "name": "pane",
+        "kind": "id:pane",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "SHOW",
+      "DAEMON(detach)"
+    ],
+    "agent": {
+      "effects": [
+        "SHOW",
+        "DAEMON(detach)"
+      ],
+      "how": "open_view into a pane that isn't focused, without its focus of another pane; open elsewhere: that pane, nothing changes"
+    },
+    "palette": true,
+    "rows": [
+      {
+        "title": "Settings",
+        "args": {
+          "view": "settings"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-,",
+              "label": "Ctrl+,"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-,",
+              "label": "Ctrl+,"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-,",
+              "label": "⌘,"
+            }
+          ]
+        },
+        "context": null
+      },
+      {
+        "title": "Usage",
+        "args": {
+          "view": "usage"
+        },
+        "palette": true,
+        "keys": {
+          "linux": [
+            {
+              "chord": "ctrl-shift-u",
+              "label": "Ctrl+Shift+U"
+            },
+            {
+              "chord": "ctrl-alt-u",
+              "label": "Ctrl+Alt+U"
+            }
+          ],
+          "windows": [
+            {
+              "chord": "ctrl-shift-u",
+              "label": "Ctrl+Shift+U"
+            }
+          ],
+          "macos": [
+            {
+              "chord": "cmd-shift-u",
+              "label": "⌘⇧U"
+            }
+          ]
+        },
+        "context": null
+      }
+    ]
+  },
+  {
+    "id": "scroll.to",
+    "title": "Scroll a pane",
+    "summary": "Scroll a pane's list to its top, its bottom or an item",
+    "args": [
+      {
+        "name": "to",
+        "kind": "enum:top|bottom|item:<id>",
+        "required": true,
+        "positional": true
+      },
+      {
+        "name": "pane",
+        "kind": "id:pane",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "SCROLL"
+    ],
+    "agent": {
+      "effects": [
+        "SCROLL"
+      ],
+      "how": "the pane's ListState, on a pane that isn't focused, with no glide; bottom follows the tail"
+    },
+    "palette": false,
+    "rows": []
+  },
+  {
+    "id": "state",
+    "title": "The window's state",
+    "summary": "Each window: its sides, fold, split tree and focused pane; each pane: its tabs, frozen, focused, Find and scroll",
+    "args": [
+      {
+        "name": "sessions",
+        "kind": "flag",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "cursor",
+        "kind": "text:256",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "READ"
+    ],
+    "agent": {
+      "effects": [
+        "READ"
+      ],
+      "how": "built in one UI turn when asked; strings capped, 64 KiB at most"
+    },
+    "palette": false,
+    "rows": []
+  },
+  {
+    "id": "commands",
+    "title": "The commands",
+    "summary": "This table, with what's unavailable now for the target",
+    "args": [
+      {
+        "name": "all",
+        "kind": "flag",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "READ"
+    ],
+    "agent": {
+      "effects": [
+        "READ"
+      ],
+      "how": "the registry, with off evaluated for the target; --all adds the user's only"
+    },
+    "palette": false,
+    "rows": []
+  },
+  {
+    "id": "log",
+    "title": "The control log",
+    "summary": "The lane's audit log, newest last",
+    "args": [
+      {
+        "name": "last",
+        "kind": "int:1..=200",
+        "required": false,
+        "positional": false
+      },
+      {
+        "name": "request-id",
+        "kind": "text:128",
+        "required": false,
+        "positional": false
+      }
+    ],
+    "effects": [
+      "READ"
+    ],
+    "agent": {
+      "effects": [
+        "READ"
+      ],
+      "how": "the window's audit entries; by request id, that call's"
+    },
+    "palette": false,
+    "rows": []
+  }
+]
