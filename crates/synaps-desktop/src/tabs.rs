@@ -1438,6 +1438,7 @@ impl Drafts {
     }
 
     /// Session `s`'s kept draft holds text (app-control G3).
+    #[cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
     pub fn holds_text(&self, s: &str) -> bool {
         self.map.get(s).is_some_and(|d| !d.text.is_empty())
     }
@@ -1613,6 +1614,15 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept draft holds text; none kept, none held.
+    #[test]
+    fn a_kept_draft_holds_text() {
+        let mut d = Drafts::default();
+        d.put("s1", Draft { text: "hi".into(), cursor: 2, note: None });
+        assert!(d.holds_text("s1"));
+        assert!(!d.holds_text("s2"));
+    }
 
     /// A view's tab says what it is (a file's and an image's say their
     /// names instead: `tabstrip`'s `tab_label`).

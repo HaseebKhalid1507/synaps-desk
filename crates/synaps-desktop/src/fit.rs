@@ -366,6 +366,37 @@ pub(crate) struct TopWords {
     pub(crate) cell: f32,
     pub(crate) cell_conn: f32,
     pub(crate) cell_badge: f32,
+    /// App control's chip (§4.5): ANY CALLER and STOP (display, 12 px).
+    pub(crate) any: f32,
+    pub(crate) stop: f32,
+}
+
+/// The chip's insets, the gap between its parts, its diamond, the read's
+/// dot (its room is kept, dot or not: nothing in the chip moves), and its
+/// space after the brand block.
+pub(crate) const CHIP_PAD: f32 = 10.;
+pub(crate) const CHIP_GAP: f32 = 8.;
+pub(crate) const CHIP_MARK: f32 = 10.;
+pub(crate) const CHIP_DOT: f32 = 4.;
+pub(crate) const CHIP_SPACE: f32 = 14.;
+/// The short chip's square.
+pub(crate) const CHIP_SQUARE: f32 = 8.;
+
+impl TopWords {
+    /// STOP's block: its insets and the word.
+    pub(crate) fn stop_block(&self) -> f32 {
+        2. * CHIP_PAD + self.stop
+    }
+
+    /// The whole chip: `◇ ANY CALLER · STOP`, the dot's room kept.
+    pub(crate) fn chip_full(&self) -> f32 {
+        CHIP_PAD + CHIP_MARK + CHIP_GAP + self.any + CHIP_GAP + CHIP_DOT + CHIP_GAP + self.cell + CHIP_PAD + self.stop_block()
+    }
+
+    /// A narrow window's: `■ STOP`, STOP's block with its square.
+    pub(crate) fn chip_short(&self) -> f32 {
+        CHIP_SQUARE + CHIP_GAP + self.stop_block()
+    }
 }
 
 /// What the top bar has to show this frame: the window's width, the brand
@@ -386,6 +417,8 @@ pub(crate) struct TopIn {
     pub(crate) badge: usize,
     /// The clock's characters (0: off, [`crate::clock::Mode::chars`]).
     pub(crate) clock: usize,
+    /// App control's chip is up (this window has Any).
+    pub(crate) chip: bool,
 }
 
 /// What the top bar draws ([`fit_top`]): each text's width (0: not drawn),
@@ -401,6 +434,10 @@ pub(crate) struct TopFit {
     pub(crate) systems: bool,
     /// The clock, at the bar's right end (when it is on).
     pub(crate) clock: bool,
+    /// App control's chip, its width (0: none): whole, or short in a
+    /// window too narrow for it once everything else has given way. It
+    /// never goes.
+    pub(crate) chip: f32,
 }
 
 /// The bar's padding (22 left, 24 right) and some slack, and the least
@@ -435,7 +472,7 @@ impl TopFit {
         let badge = (10. + i.badge as f32 * w.cell_badge).max(18.);
         let clock = on(self.clock, 18. + i.clock as f32 * w.cell);
         let right = text(self.conn, 18.) + on(self.systems, w.systems + 10.) + badge + clock;
-        self.brand + TOP_SPACE + ticker + TOP_SPACE + right
+        self.brand + text(self.chip, CHIP_SPACE) + TOP_SPACE + ticker + TOP_SPACE + right
     }
 
     fn brand_content(&self, w: &TopWords) -> f32 {
@@ -451,7 +488,8 @@ impl TopFit {
 /// cut; the OS shows the time too, while the connection text and the
 /// label are the desk's own); the connection text goes (the disc keeps
 /// its colour); SYNAPS; the label. The count, NEED YOU, "+N", JUMP and
-/// the badge always show. Then a shortened text grows into what a
+/// the badge always show. Last, App control's chip shortens to `■ STOP`;
+/// it never goes. Then a shortened text grows into what a
 /// later step freed. Nothing else comes back: a narrower window never
 /// shows a word or a text a wider one did not. (THEME and its swatch, the
 /// theme picker's control, went to Settings with PR 11a.)
@@ -466,6 +504,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
         conn: (i.conn as f32 * w.cell_conn).min(CONN_MAX),
         systems: true,
         clock: i.clock > 0,
+        chip: if i.chip { w.chip_full() } else { 0. },
     };
     f.brand = f.brand.max(f.brand_content(w));
     type Step = fn(&mut TopFit, &TopWords, f32);
@@ -474,7 +513,7 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
             *v = (*v - over).max(min);
         }
     }
-    let steps: [Step; 11] = [
+    let steps: [Step; 12] = [
         |f, w, _| f.brand = f.brand_content(w),
         |f, w, _| {
             f.word2 = false;
@@ -492,9 +531,14 @@ pub(crate) fn fit_top(w: &TopWords, i: &TopIn) -> TopFit {
             f.brand = f.brand_content(w);
         },
         |f, _, _| f.label = 0.,
+        |f, w, _| {
+            if f.chip > 0. {
+                f.chip = w.chip_short();
+            }
+        },
     ];
     // Each step taken: what it changed from.
-    let mut taken: [Option<TopFit>; 11] = [None; 11];
+    let mut taken: [Option<TopFit>; 12] = [None; 12];
     for (k, step) in steps.iter().enumerate() {
         let over = f.width(w, i) - room;
         if over <= 0. {
@@ -735,8 +779,19 @@ mod tests {
 
     /// The words as the embedded faces draw them (measured on Linux at
     /// 12 px: `SYNAPS_DESKTOP_LOG=debug`'s `synaps_desktop::words` line).
-    pub(crate) const WORDS: TopWords =
-        TopWords { word: 58., word2: 66., need: 76., digit: 7., jump: 37., systems: 63., cell: 7.2, cell_conn: 7.2, cell_badge: 7.2 };
+    pub(crate) const WORDS: TopWords = TopWords {
+        word: 58.,
+        word2: 66.,
+        need: 76.,
+        digit: 7.,
+        jump: 37.,
+        systems: 63.,
+        cell: 7.2,
+        cell_conn: 7.2,
+        cell_badge: 7.2,
+        any: 110.,
+        stop: 50.,
+    };
 
     /// The right side's room is what `render_top` draws there: the
     /// connection text, 18 px, SYSTEMS, 10 px and the badge, then 18 px and
@@ -760,16 +815,65 @@ mod tests {
         }
     }
 
+    /// App control's chip (§4.5): with Any on it is always drawn, whole
+    /// or short; it shortens to `■ STOP` only once the label, SYNAPS and
+    /// the connection text have gone, and never goes. Off: no room kept.
+    #[test]
+    fn the_chip_never_goes_and_shortens_last() {
+        let busy = TopIn { brand: 260., need: 12, label: 24, gist: 60, more: 2, jump: true, conn: 60, badge: 2, ..TopIn::default() };
+        let mut wider: Option<TopFit> = None;
+        for width in (560..2000).rev() {
+            let off = fit_top(&WORDS, &TopIn { width: width as f32, ..busy });
+            assert_eq!(off.chip, 0., "{width}: no chip, no room");
+            let i = TopIn { width: width as f32, chip: true, ..busy };
+            let f = fit_top(&WORDS, &i);
+            assert!(f.chip == WORDS.chip_full() || f.chip == WORDS.chip_short(), "{width}: {f:?}");
+            if f.chip == WORDS.chip_short() {
+                assert!(f.label == 0. && !f.word && f.conn == 0., "{width}: shortened before the rest gave way: {f:?}");
+            }
+            if let Some(o) = wider {
+                assert!(f.chip <= o.chip, "{width}: the whole chip came back: {f:?} after {o:?}");
+            }
+            wider = Some(f);
+        }
+        assert_eq!(fit_top(&WORDS, &TopIn { width: 2560., chip: true, ..busy }).chip, WORDS.chip_full());
+        let f = fit_top(&WORDS, &TopIn { width: 560., chip: true, ..busy });
+        assert_eq!(f.chip, WORDS.chip_short(), "{f:?}");
+        // However narrow, no chip asked for, none drawn (its step taken).
+        assert_eq!(fit_top(&WORDS, &TopIn { width: 100., ..busy }).chip, 0.);
+        // The width counts the chip and its space after the brand block.
+        let i = TopIn { width: 2560., chip: true, ..busy };
+        let (with, without) = (fit_top(&WORDS, &i), fit_top(&WORDS, &TopIn { width: 2560., ..busy }));
+        assert!((with.width(&WORDS, &i) - without.width(&WORDS, &i) - (WORDS.chip_full() + CHIP_SPACE)).abs() < 0.01);
+        assert_eq!(WORDS.chip_short(), CHIP_SQUARE + CHIP_GAP + 2. * CHIP_PAD + WORDS.stop);
+        assert_eq!(
+            WORDS.chip_full(),
+            CHIP_PAD
+                + CHIP_MARK
+                + CHIP_GAP
+                + WORDS.any
+                + CHIP_GAP
+                + CHIP_DOT
+                + CHIP_GAP
+                + WORDS.cell
+                + CHIP_PAD
+                + 2. * CHIP_PAD
+                + WORDS.stop
+        );
+    }
+
     /// The top bar never overflows, from the smallest window up; what it
     /// drops goes in its order and never comes back as the window narrows;
     /// a shortened text grows into what a later drop frees. Every mix of
-    /// counts and text lengths, the clock off, HH:MM and HH:MM:SS. The
-    /// clock goes after SYSTEMS and before the connection text, whole.
+    /// counts and text lengths, the clock off, HH:MM and HH:MM:SS, App
+    /// control's chip up or not. The clock goes after SYSTEMS and before
+    /// the connection text, whole.
     #[test]
     fn the_top_bar_degrades_in_order() {
         let busy = TopIn { brand: 260., need: 12, label: 24, gist: 60, more: 2, jump: true, conn: 60, badge: 2, ..TopIn::default() };
         let mut mixes = Vec::new();
-        for b in 0..384u32 {
+        // The second half with App control's chip up.
+        for b in 0..768u32 {
             let bit = |n: u32| (b % 128) >> n & 1 != 0;
             let need = [0, 1, 12, 123][(b & 3) as usize];
             mixes.push(TopIn {
@@ -781,7 +885,8 @@ mod tests {
                 jump: need > 0,
                 conn: if bit(5) { 60 } else { 12 },
                 badge: if bit(6) { 3 } else { 1 },
-                clock: [0, 5, 8][(b / 128) as usize],
+                clock: [0, 5, 8][(b % 384 / 128) as usize],
+                chip: b >= 384,
                 ..TopIn::default()
             });
         }
@@ -792,6 +897,7 @@ mod tests {
                 let i = TopIn { width: width as f32, ..i };
                 let f = fit_top(&WORDS, &i);
                 assert!(f.width(&WORDS, &i) <= i.width - TOP_PAD + 0.01, "{width}: {f:?}");
+                assert_eq!(f.chip > 0., i.chip, "{width}: the chip is drawn exactly when it is up: {f:?}");
                 // L2 (re-review): narrower never shows more: the brand
                 // block, SYNAPS, DESKTOP, a text that went, SYSTEMS.
                 if let Some(o) = wider {

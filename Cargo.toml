@@ -28,9 +28,10 @@ anyhow = "1"
 # version is a new pin. The pages reader (`synaps_client::pages`, R2b of
 # agent pages) reads `cards_spec::page` from afc97b5 (cards #23, R2a.1b) on:
 # §7.2 names R2a.1b as its first reader's pin. App control's desk side
-# (`synaps_client::control`, D2a) reads `cards_spec::control` from d8a9544
-# (cards #25 and #26, C1): the relay it dials is that commit's `cards-ext`.
-cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "d8a95441f5721ba48f9c75f0115eb62bdc1e8055" }
+# (`synaps_client::control`, D2a) reads `cards_spec::control` from e764803
+# (cards #25, #26 and #27, C1): the relay it dials is that commit's
+# `cards-ext`, and #27's `unsupported: split_off` is the wire's.
+cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "e7648038a13cf356183a85d94d1d2ea5ba53af60" }
 
 # The Markdown parser the kit renders with (`markdown` 1.0.0, the newest
 # release; upstream has had no commit since), vendored with its panic fixes

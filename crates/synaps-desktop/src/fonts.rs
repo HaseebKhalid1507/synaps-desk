@@ -125,6 +125,10 @@ pub mod label {
     pub const READY: &str = "R E A D Y";
     pub const THEME: &str = "T H E M E";
     pub const HALT: &str = "H A L T";
+    /// App control's chip (§4.5) and the palette's row: `◇ ANY CALLER · STOP`.
+    pub const ANY_CALLER: &str = "A N Y   C A L L E R";
+    pub const STOP: &str = "S T O P";
+    pub const AGENT_CONTROL: &str = "A G E N T   C O N T R O L";
     pub const NAME: &str = "N A M E";
     pub const SEND: &str = "S E N D";
     pub const STEER: &str = "S T E E R";

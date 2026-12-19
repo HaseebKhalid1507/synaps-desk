@@ -388,18 +388,18 @@ impl AppView {
 
     /// Pane `p`'s tabs: the model's for the pane acted on, its parked ones
     /// otherwise.
-    fn tabs_of<'a>(&'a self, p: &'a Pane) -> &'a crate::tabs::Tabs {
+    pub(crate) fn tabs_of<'a>(&'a self, p: &'a Pane) -> &'a crate::tabs::Tabs {
         if p.id == self.panes.cur.id { &self.model.tabs } else { &p.parked.tabs }
     }
 
     /// Session `id` is NEEDS YOU or ASKED (`Model::fact`).
-    fn asks(&self, id: &str) -> bool {
+    pub(crate) fn asks(&self, id: &str) -> bool {
         self.model.sessions.iter().find(|s| s.id == id).is_some_and(|s| matches!(self.model.fact(s), State::NeedsYou | State::Asked))
     }
 
     /// Pane `p` is frozen (G2): any of its tabs needs you, or its store has
     /// a prompt waiting (a permission or a secret).
-    fn frozen(&self, p: &Pane) -> bool {
+    pub(crate) fn frozen(&self, p: &Pane) -> bool {
         !self.model.lives[p.live].transcript.pending_prompts().is_empty()
             || self.tabs_of(p).iter().filter_map(|t| t.session.as_deref()).any(|s| self.asks(s))
     }

@@ -60,6 +60,8 @@ pub struct Launch {
     pub dash_flag: Option<String>,
     /// `--telemetry-socket PATH`.
     pub telemetry_flag: Option<String>,
+    /// `--control-socket PATH`: app control's relay (§1.3).
+    pub control_flag: Option<String>,
 }
 
 /// Is the daemon on this machine? One rule for every launch (`--profile`,

@@ -1,17 +1,618 @@
-//! App control's lane, the registry glue (D2a): what the lane's desk side
-//! (`synaps_client::control`) asks of the registry ([`crate::commands`]):
-//! what a `cmd` is, the `commands` read, and which arg values are the
-//! registry's own words, shown verbatim in the audit (every other free text
-//! is its length only, §4.6). The window's `state` and `rev`, and the lane
-//! wired into the window, come with D2a-2; the verbs' `run` with D2b.
+//! App control's lane, the desk's side wired into the window (D2a-2):
+//! the registry glue (D2a-1), and the window's grant, its lane, its turns,
+//! STOP and the audit file.
+//!
+//! - **The grant** (§4.2): Off or Any for this window, switched by the
+//!   user alone, never saved. Switching it on mints a grant, shows the
+//!   chip and starts the lane; Off and STOP end it in one UI turn.
+//! - **Nothing until then** (§1.7): a window whose Any was never on holds
+//!   no [`Ctl`]: no thread, socket, timer, table or summary.
+//! - **The lane** runs while the window has Any: where to dial is found
+//!   off the UI thread ([`synaps_client::control::candidate`]), and the
+//!   control thread is started there. Its messages wake the window, which
+//!   takes one a turn ([`AppView::control_turn`]) through the desk side's
+//!   [`Desk::turn`], with the window as its [`Reads`].
+//! - **Ended:** the thread is told to close (never joined); the replay
+//!   table and its one timer linger until the newest entry expires, then
+//!   the whole [`Ctl`] is freed.
+//! - **The audit file** (§4.5): the ring's new lines, appended off the UI
+//!   thread to `control-audit.jsonl` beside the settings file, 1 MiB, two
+//!   generations.
+//!
+//! Verbs wait for D2b: until its `AppView::agent` lands, [`Reads::run`]'s
+//! default refuses each one `unsupported: phase` after reservation.
+#![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
-// D2a-2 wires these into the window's turn.
-#![cfg_attr(not(test), allow(dead_code, reason = "app-control D2a-2: the lane wired into the window reads these"))]
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
-use synaps_client::control::Known;
+use cards_spec::control::frame::{DaemonLife, Failure, Summary};
+use cards_spec::control::{DeskId, GrantId, HOST_MAX, WindowId};
+use gpui_kit::*;
+use serde_json::{Map, Value};
+use synaps_client::control::{Desk, Fences, Known, Reads, Reply, ToDesk};
 
+use crate::app::AppView;
 use crate::commands::{Effects, Kind, SPECS, Spec, listing};
+
+/// A call lights the chip while it runs and this long after (§4.5).
+pub(crate) const LIT: Duration = Duration::from_secs(20);
+/// A read's dot on the chip.
+pub(crate) const READ_DOT: Duration = Duration::from_secs(10);
+/// The timer's least wait: whatever it is armed for, it never fires at
+/// once (a timer for now would arm another, for ever).
+const WAKE_MIN: Duration = Duration::from_millis(1);
+/// The audit file, beside the settings file; at this size it becomes
+/// the previous generation (`.1`), and a new one starts.
+pub(crate) const AUDIT_FILE: &str = "control-audit.jsonl";
+pub(crate) const AUDIT_FILE_MAX: u64 = 1 << 20;
+/// Lines waiting for the audit file's thread; past it a line is dropped.
+const AUDIT_QUEUE: usize = 512;
+/// Why a window can't switch Any on here.
+pub(crate) const NO_LANE_OS: &str = "no control lane on this OS yet";
+pub(crate) const NO_DAEMON: &str = "not connected to a daemon";
+
+/// This process's one window (F1).
+pub(crate) fn w1() -> WindowId {
+    WindowId::new(1).expect("1 is a window")
+}
+
+/// Where the lane is, for the row and the chip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// No window has Any: nothing is looked for.
+    Idle,
+    /// Being looked for, off the UI thread.
+    Finding,
+    /// No proven daemon here, and no forward.
+    Nowhere,
+    /// The thread couldn't start.
+    Failed(String),
+    /// The thread runs.
+    Up,
+}
+
+/// The window's app control, from the first time Any is switched on until
+/// the last of it expires.
+pub(crate) struct Ctl {
+    pub(crate) desk: Desk,
+    me: DeskId,
+    daemon: DaemonLife,
+    /// The daemon's host, as the row and the chip name it.
+    pub(crate) host: SharedString,
+    pub(crate) found: Found,
+    #[cfg(unix)]
+    lane: Option<synaps_client::control::lane::Lane>,
+    rx: Option<Receiver<ToDesk>>,
+    _pump: Option<Task<()>>,
+    timer: Option<Task<()>>,
+    /// The last verb call (the chip brightens) and the last read (its dot).
+    pub(crate) lit: Option<Instant>,
+    pub(crate) read: Option<Instant>,
+    /// The summary last given the lane.
+    pub(crate) summary: Option<Summary>,
+    /// Audit lines handed to the file so far, and its thread's queue.
+    written: u64,
+    file: Option<SyncSender<String>>,
+    /// Tests: replies with no lane to take them.
+    #[cfg(test)]
+    pub(crate) kept: Vec<Reply>,
+    #[cfg(test)]
+    pub(crate) inject: Option<SyncSender<ToDesk>>,
+    /// Tests: how many times the timer has fired.
+    #[cfg(test)]
+    pub(crate) woke: u32,
+}
+
+impl Ctl {
+    fn new(me: DeskId, daemon: DaemonLife, now: Instant) -> Ctl {
+        Ctl {
+            desk: Desk::new(me, daemon.clone(), Arc::new(Fences::new()), now),
+            me,
+            daemon,
+            host: daemon_host(),
+            found: Found::Idle,
+            #[cfg(unix)]
+            lane: None,
+            rx: None,
+            _pump: None,
+            timer: None,
+            lit: None,
+            read: None,
+            summary: None,
+            written: 0,
+            file: None,
+            #[cfg(test)]
+            kept: Vec::new(),
+            #[cfg(test)]
+            inject: None,
+            #[cfg(test)]
+            woke: 0,
+        }
+    }
+
+    /// A reply, to the lane that brought its call.
+    fn send(&mut self, r: Reply) {
+        #[cfg(unix)]
+        if let Some(l) = &self.lane {
+            l.reply(r);
+            return;
+        }
+        #[cfg(test)]
+        self.kept.push(r);
+        #[cfg(not(test))]
+        drop(r);
+    }
+
+    /// The lane: told to close at its next wake, never joined. The pump
+    /// goes first, so the thread's last wake (its connection closed) wakes
+    /// nothing.
+    fn close(&mut self) {
+        self._pump = None;
+        self.rx = None;
+        #[cfg(unix)]
+        if let Some(l) = self.lane.take() {
+            l.close();
+        }
+        self.summary = None;
+        self.found = Found::Idle;
+    }
+
+    /// The ring's new lines, to the file's thread (started on the first).
+    fn audit_out(&mut self) {
+        let pushed = self.desk.audit().pushed();
+        if pushed == self.written {
+            return;
+        }
+        if self.file.is_none() {
+            self.file = audit_file(crate::theme::settings_path().map(|p| p.with_file_name(AUDIT_FILE)));
+        }
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        if let Some(tx) = &self.file {
+            for l in self.desk.audit().since(self.written) {
+                let mut v = l.to_json();
+                v["at"] = at.into();
+                v["desk"] = Value::String(self.me.to_string());
+                let _ = tx.try_send(v.to_string());
+            }
+        }
+        self.written = pushed;
+    }
+
+    /// The chip is lit (a call within [`LIT`]) / shows a read's dot.
+    pub(crate) fn lit_at(&self, now: Instant) -> bool {
+        self.lit.is_some_and(|t| now < t + LIT)
+    }
+
+    pub(crate) fn dot_at(&self, now: Instant) -> bool {
+        self.read.is_some_and(|t| now < t + READ_DOT)
+    }
+
+    /// The lane as the row says it.
+    pub(crate) fn words(&self) -> String {
+        let host = &self.host;
+        match &self.found {
+            Found::Idle => String::new(),
+            Found::Finding => format!("looking for the control lane on {host}"),
+            Found::Nowhere => format!("no control lane on {host}"),
+            Found::Failed(e) => format!("no control lane on {host}: {e}"),
+            #[cfg(unix)]
+            Found::Up => match self.lane.as_ref().map(synaps_client::control::lane::Lane::status) {
+                Some(synaps_client::control::lane::Status::Ready(_)) => format!("connected to the control lane on {host}"),
+                Some(synaps_client::control::lane::Status::Dialing(why)) if why != "dialing" => {
+                    format!("no control lane on {host}: {why}; trying again")
+                }
+                _ => format!("connecting to the control lane on {host}"),
+            },
+            #[cfg(not(unix))]
+            Found::Up => String::new(),
+        }
+    }
+}
+
+/// The audit file's thread: appends each line, and at [`AUDIT_FILE_MAX`]
+/// moves the file to `.1` (the previous generation, replaced) and starts
+/// another. It ends when the window's control state does. A file it
+/// can't open drops what it was given: the audit is a record, not
+/// forensics (§4.5), and the ring still holds it.
+fn audit_file(path: Option<PathBuf>) -> Option<SyncSender<String>> {
+    let path = path?;
+    let (tx, rx) = sync_channel::<String>(AUDIT_QUEUE);
+    std::thread::Builder::new()
+        .name("synaps-desk audit".into())
+        .spawn(move || {
+            use std::io::Write as _;
+            // The settings folder, made if the settings were never saved.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let open = || std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+            let mut f = open();
+            let mut size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            for line in rx {
+                let n = line.len() as u64 + 1;
+                if size > 0 && size + n > AUDIT_FILE_MAX {
+                    drop(f.take());
+                    let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+                    f = open();
+                    size = 0;
+                }
+                if let Some(file) = f.as_mut()
+                    && writeln!(file, "{line}").is_ok()
+                {
+                    size += n;
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+/// The daemon's host as the row names it (§4.2): the launcher's, for a
+/// daemon it forwards from another machine; else this machine's.
+pub(crate) fn daemon_host() -> SharedString {
+    daemon_host_in(std::env::var(crate::model_list::ENV_HOST).ok())
+}
+
+/// [`daemon_host`], the launcher's host being `remote`.
+fn daemon_host_in(remote: Option<String>) -> SharedString {
+    remote.map(|h| host_label(&h)).filter(|h| !h.is_empty()).unwrap_or_else(desk_host).into()
+}
+
+/// This machine's host label, in the wire's grammar (`desk.hello`'s
+/// `host`): letters, digits, `.`, `_` and `-`, at most 64 bytes.
+pub(crate) fn desk_host() -> String {
+    let h = host_label(&hostname().unwrap_or_default());
+    if h.is_empty() { "desk".into() } else { h }
+}
+
+pub(crate) fn host_label(s: &str) -> String {
+    s.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(HOST_MAX).collect()
+}
+
+fn hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is ours, and its length is what's passed.
+        let r = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        (r == 0).then(|| String::from_utf8(buf[..end].to_vec()).ok()).flatten()
+    }
+    #[cfg(not(unix))]
+    std::env::var("COMPUTERNAME").ok()
+}
+
+/// Eight bytes the OS's hasher keys make hard to guess: a grant (§4.2).
+fn random8() -> [u8; 8] {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u32(std::process::id());
+    h.finish().to_le_bytes()
+}
+
+/// The window, as the desk side reads it in a turn.
+struct Here<'a> {
+    v: &'a AppView,
+    grant: Option<GrantId>,
+    window: &'a Window,
+    cx: &'a App,
+}
+
+impl Reads for Here<'_> {
+    fn known(&self, cmd: &str) -> Known {
+        known(cmd)
+    }
+
+    fn rev(&mut self, _: WindowId) -> u64 {
+        self.v.rev()
+    }
+
+    fn state(&self, _: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+        self.v.control_state(&self.v.ctl_names, self.grant, args, self.window, self.cx)
+    }
+
+    fn commands(&self, _: WindowId, all: bool) -> Value {
+        commands(all)
+    }
+
+    fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+        verbatim(cmd, arg, value)
+    }
+}
+
+impl AppView {
+    /// This window has Any.
+    pub(crate) fn control_on(&self) -> bool {
+        self.ctl.as_ref().is_some_and(|c| c.desk.grant(w1()).is_some())
+    }
+
+    /// Who this desk is and its daemon's lifetime: the client's, once its
+    /// `Welcome` came.
+    fn control_identity(&self) -> Option<(DeskId, DaemonLife)> {
+        let found = self.client.as_ref().and_then(|c| {
+            let l = c.life()?;
+            Some((DeskId::parse(c.instance())?, DaemonLife { boot_id: l.boot_id, generation: l.generation, pid: l.pid }))
+        });
+        // Tests: the synthetic transport has no `Welcome`.
+        #[cfg(test)]
+        let found = found.or_else(|| test_daemon::DAEMON.with(|d| d.borrow().clone()));
+        found
+    }
+
+    /// Why this window can't have Any now, if it can't.
+    pub(crate) fn control_off_why(&self) -> Option<&'static str> {
+        if !cfg!(unix) {
+            Some(NO_LANE_OS)
+        } else if self.control_identity().is_none() {
+            Some(NO_DAEMON)
+        } else {
+            None
+        }
+    }
+
+    /// The user switched Any on for this window (§4.2): a grant, the chip,
+    /// and the lane looked for.
+    pub(crate) fn control_any(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<GrantId, &'static str> {
+        if let Some(why) = self.control_off_why() {
+            return Err(why);
+        }
+        let (me, daemon) = self.control_identity().ok_or(NO_DAEMON)?;
+        // A table left from another daemon's lifetime, its grants all
+        // ended: a fresh start.
+        if self.ctl.as_ref().is_some_and(|c| c.daemon != daemon && !c.desk.any()) {
+            self.ctl = None;
+        }
+        let now = cx.background_executor().now();
+        let ctl = self.ctl.get_or_insert_with(|| Box::new(Ctl::new(me, daemon, now)));
+        let g = ctl.desk.enable(w1(), random8()).ok_or(NO_DAEMON)?;
+        ctl.host = daemon_host();
+        self.control_dial(window, cx);
+        self.control_settle(cx);
+        Ok(g)
+    }
+
+    /// The user switched this window's Any off: its grant ends (§4.5).
+    pub(crate) fn control_off(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = self.ctl.as_mut() {
+            c.desk.disable(w1());
+        }
+        self.control_settle(cx);
+    }
+
+    /// STOP (§4.5), in this one UI turn: every grant ends and the epoch
+    /// moves; Waiting and Refused entries die; the lane is told to close.
+    pub(crate) fn control_stop(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.ctl.as_mut() else { return };
+        c.desk.stop();
+        self.control_settle(cx);
+    }
+
+    /// After a grant changed or a turn ran: the lane closed if no window
+    /// has Any, the summary given, the audit's new lines written, the
+    /// timer to the next expiry, and everything freed once nothing is
+    /// left to expire.
+    fn control_settle(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.ctl.as_mut() else { return };
+        if !c.desk.any() {
+            c.close();
+        }
+        self.control_publish();
+        let Some(c) = self.ctl.as_mut() else { return };
+        c.audit_out();
+        self.control_timer(cx);
+        cx.notify();
+    }
+
+    /// The summary given the lane again if it changed (§1.6): after a
+    /// control turn, and after any update of the window while the lane is
+    /// up (the user's tabs, panes and chats too: `AppView::new` observes
+    /// it). Nothing while there's no lane: it never starts one, or a
+    /// timer. The lane sends the latest at most 4 times a second.
+    pub(crate) fn control_publish(&mut self) {
+        #[cfg(unix)]
+        {
+            use cards_spec::control::target::Chat;
+            if self.ctl.as_ref().is_none_or(|c| c.lane.is_none()) {
+                return;
+            }
+            let showing: Vec<Chat> = if self.control_on() {
+                self.panes.iter().filter_map(|p| self.tabs_of(p).current()?.session.as_deref().and_then(Chat::parse)).collect()
+            } else {
+                Vec::new()
+            };
+            let Some(c) = self.ctl.as_mut() else { return };
+            let Some(l) = &c.lane else { return };
+            let s = c.desk.summary(&[(w1(), showing)]);
+            if c.summary.as_ref() != Some(&s) {
+                l.summary(s.clone());
+                c.summary = Some(s);
+            }
+        }
+    }
+
+    /// The one timer: the table's next expiry, or (while the chip is up)
+    /// its light or dot going out. None due and no grant: the control
+    /// state is freed.
+    fn control_timer(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(c) = self.ctl.as_mut() else { return };
+        let chip = c.desk.any();
+        let light = [c.lit.map(|t| t + LIT), c.read.map(|t| t + READ_DOT)].into_iter().flatten().filter(|_| chip);
+        let next = c.desk.tick(now).into_iter().chain(light).filter(|t| *t > now).min();
+        match next {
+            Some(at) => {
+                c.timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(at.saturating_duration_since(now).max(WAKE_MIN)).await;
+                    let _ = this.update(cx, |v, cx| {
+                        #[cfg(test)]
+                        if let Some(c) = v.ctl.as_mut() {
+                            c.woke += 1;
+                        }
+                        v.control_timer(cx);
+                        cx.notify();
+                    });
+                }));
+            }
+            None if !c.desk.any() && c.desk.table().is_empty() => {
+                // The last of it is gone (§1.7, Stopped): nothing lingers.
+                c.audit_out();
+                self.ctl = None;
+            }
+            None => c.timer = None,
+        }
+    }
+
+    /// Where to dial, found off the UI thread, then the lane started.
+    fn control_dial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.ctl.as_mut() else { return };
+        if c.found != Found::Idle {
+            return;
+        }
+        c.found = Found::Finding;
+        let launch = self.dash.launch.clone();
+        let daemon = self.model.daemon.clone();
+        let env = std::env::var(synaps_client::control::ENV_SOCKET).ok();
+        cx.spawn_in(window, async move |this, cx| {
+            let at = cx
+                .background_spawn(async move {
+                    let local = daemon.as_ref().is_some_and(|d| crate::views::daemon_here(&launch, d).is_ok());
+                    let profile = daemon.as_ref().and_then(|d| d.profile.clone());
+                    let run = synaps_client::discovery::run_dir();
+                    synaps_client::control::candidate(local, &run, profile.as_deref(), launch.control_flag.as_deref(), env.as_deref())
+                })
+                .await;
+            let _ = this.update_in(cx, |v, window, cx| v.control_found(at.map(|(p, _)| p), window, cx));
+        })
+        .detach();
+    }
+
+    /// The lane's socket is `at` (none: nowhere): the thread started, its
+    /// messages waking this window's turns.
+    fn control_found(&mut self, at: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.ctl.as_mut() else { return };
+        if c.found != Found::Finding {
+            return;
+        }
+        if !c.desk.any() {
+            c.found = Found::Idle;
+            return;
+        }
+        let Some(path) = at else {
+            c.found = Found::Nowhere;
+            cx.notify();
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
+            let (tx, rx) = sync_channel(TO_DESK_MAX);
+            let (wake, woken) = async_channel::bounded::<()>(1);
+            let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = wake.try_send(());
+            });
+            let hello = cards_spec::control::frame::DeskHello {
+                instance: c.me,
+                host: desk_host(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                daemon: c.daemon.clone(),
+            };
+            let cfg = Config::new(path, synaps_client::peer::uid(), hello, notify);
+            match Lane::start(cfg, c.desk.fences().clone(), c.desk.summary(&[]), tx) {
+                Ok(lane) => {
+                    c.lane = Some(lane);
+                    c.rx = Some(rx);
+                    c.found = Found::Up;
+                    c._pump = Some(cx.spawn_in(window, async move |this, cx| {
+                        while woken.recv().await.is_ok() {
+                            // One message a turn; the next after a yield.
+                            while let Ok(true) = this.update_in(cx, |v, window, cx| v.control_turn(window, cx)) {
+                                cx.background_executor().timer(Duration::ZERO).await;
+                            }
+                        }
+                    }));
+                }
+                Err(e) => c.found = Found::Failed(e.to_string()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, window);
+            c.found = Found::Failed(NO_LANE_OS.into());
+        }
+        self.control_settle(cx);
+    }
+
+    /// One message from the lane, in this UI turn (§5.3). Whether there
+    /// was one.
+    pub(crate) fn control_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(mut c) = self.ctl.take() else { return false };
+        let Some(msg) = c.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            self.ctl = Some(c);
+            return false;
+        };
+        let now = cx.background_executor().now();
+        let read = match &msg {
+            ToDesk::Call { call, .. } => Some(call.cmd.is_read()),
+            _ => None,
+        };
+        let mut names = std::mem::take(&mut self.ctl_names);
+        names.settle(self);
+        self.ctl_names = names;
+        let grant = c.desk.grant(w1());
+        let reply = c.desk.turn(now, msg, &mut Here { v: self, grant, window, cx });
+        match read {
+            Some(true) => c.read = Some(now),
+            Some(false) => c.lit = Some(now),
+            None => {}
+        }
+        if let Some(r) = reply {
+            c.send(r);
+        }
+        self.ctl = Some(c);
+        self.control_settle(cx);
+        true
+    }
+
+    /// Tests: a channel standing in for the lane's thread.
+    #[cfg(test)]
+    pub(crate) fn control_inject(&mut self) -> SyncSender<ToDesk> {
+        let c = self.ctl.as_mut().expect("Any is on");
+        if let Some(tx) = &c.inject {
+            return tx.clone();
+        }
+        let (tx, rx) = sync_channel(64);
+        c.rx = Some(rx);
+        c.inject = Some(tx.clone());
+        tx
+    }
+}
+
+/// Tests: the daemon a window's synthetic client stands for (`None`: not
+/// connected), this thread's.
+#[cfg(test)]
+pub(crate) mod test_daemon {
+    use std::cell::RefCell;
+
+    use cards_spec::control::DeskId;
+    use cards_spec::control::frame::DaemonLife;
+
+    thread_local! {
+        pub(crate) static DAEMON: RefCell<Option<(DeskId, DaemonLife)>> =
+            RefCell::new(Some((DeskId::mint([7; 16]), life("b-test"))));
+    }
+
+    pub(crate) fn life(boot: &str) -> DaemonLife {
+        DaemonLife { boot_id: boot.into(), generation: 1, pid: 1 }
+    }
+
+    pub(crate) fn set(d: Option<(DeskId, DaemonLife)>) {
+        DAEMON.with(|x| *x.borrow_mut() = d);
+    }
+}
 
 /// What the registry says `cmd` is: a read, an agent verb, the user's
 /// alone, or nothing it knows.
@@ -55,12 +656,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall, Failure};
-    use cards_spec::control::{BootTag, Clock, Code, DeskId, Fault, GrantId, RelayBoot, RequestId, Why, WindowId};
+    use cards_spec::control::frame::{BOOT_ID_MAX, Cmd, DaemonLife, DeskCall, Failure, WINDOWS_MAX, reply};
+    use cards_spec::control::{BootTag, Clock, Code, DeskId, Fault, GrantId, RelayBoot, RequestId, STATE_MAX, Why, WindowId};
     use serde_json::{Map, Value, json};
     use synaps_client::control::{Desk, Fences, Known, Reads, ToDesk};
 
     use crate::commands::{AgentVariant, Effects, Spec};
+    use crate::control_state::ROOM;
 
     struct Registry;
 
@@ -84,6 +686,220 @@ mod tests {
         fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
             super::verbatim(cmd, arg, value)
         }
+    }
+
+    /// A window whose `state` is a string exactly [`ROOM`] long, its
+    /// `rev` the largest there is.
+    struct AtRoom;
+
+    impl Reads for AtRoom {
+        fn known(&self, cmd: &str) -> Known {
+            super::known(cmd)
+        }
+
+        fn rev(&mut self, _: WindowId) -> u64 {
+            u64::MAX
+        }
+
+        fn state(&self, _: WindowId, _: &Map<String, Value>) -> Result<Value, Failure> {
+            Ok(Value::String("x".repeat(ROOM - 2)))
+        }
+
+        fn commands(&self, _: WindowId, all: bool) -> Value {
+            super::commands(all)
+        }
+
+        fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+            super::verbatim(cmd, arg, value)
+        }
+    }
+
+    /// A state at its room, in the widest frame the desk puts round it
+    /// (every id, count and the daemon's boot id at their longest, the
+    /// last window the desk takes), is a
+    /// reply line within `STATE_MAX`, its newline included.
+    #[test]
+    fn a_state_at_its_room_is_a_reply_within_state_max() {
+        let base = Instant::now();
+        let life = DaemonLife { boot_id: "b".repeat(BOOT_ID_MAX), generation: u64::MAX, pid: u32::MAX };
+        let mut desk = Desk::new(DeskId::mint([7; 16]), life, Arc::new(Fences::new()), base);
+        let w = WindowId::new(WINDOWS_MAX as u64).unwrap();
+        let grant: GrantId = desk.enable(w, [3; 8]).unwrap();
+        let call = DeskCall {
+            request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: u64::MAX }, [1; 16]),
+            target: None,
+            cmd: Cmd::parse("state").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 1_000,
+            window: w,
+            grant,
+            peer_pid: None,
+        };
+        let msg = ToDesk::Call { conn: u64::MAX, id: u64::MAX, call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]) };
+        let r = desk.turn(base + Duration::from_millis(1), msg, &mut AtRoom).unwrap();
+        let out = r.outcome.unwrap();
+        assert_eq!(serde_json::to_string(&out["result"]).unwrap().len(), ROOM);
+        let line = reply(r.id, Ok(&out));
+        assert!(line.len() <= STATE_MAX, "{} bytes", line.len());
+    }
+
+    /// A fresh directory of this test's own.
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("synaps-audit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The lines the audit file's thread has written, in the file and its
+    /// previous generation, once `want` of them are there (10 s at most).
+    fn written(path: &std::path::Path, want: usize) -> (usize, usize) {
+        let lines = |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |t| t.lines().count());
+        let old = path.with_extension("jsonl.1");
+        let by = Instant::now() + Duration::from_secs(10);
+        while lines(path) + lines(&old) < want && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // What's still on its way would show in another 100 ms.
+        std::thread::sleep(Duration::from_millis(100));
+        (lines(&old), lines(path))
+    }
+
+    /// The roll is exact: lines filling 1 MiB to the byte stay in the
+    /// file; the next one starts a new file. A first line past 1 MiB is
+    /// written to the fresh file, with no previous generation made.
+    #[test]
+    fn the_audit_file_rolls_exactly_at_1_mib() {
+        let d = dir("exact");
+        let path = d.join(super::AUDIT_FILE);
+        let tx = super::audit_file(Some(path.clone())).unwrap();
+        let line = "y".repeat(1023);
+        for _ in 0..1_024 {
+            tx.send(line.clone()).unwrap();
+        }
+        assert_eq!(written(&path, 1_024), (0, 1_024), "1,024 lines of 1,024 B: exactly 1 MiB, kept");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), super::AUDIT_FILE_MAX);
+        tx.send(line).unwrap();
+        assert_eq!(written(&path, 1_025), (1_024, 1));
+        drop(tx);
+        let d = dir("big");
+        // Its folder not made yet (the settings never saved): made.
+        let path = d.join("synaps-desktop").join(super::AUDIT_FILE);
+        let tx = super::audit_file(Some(path.clone())).unwrap();
+        tx.send("z".repeat(super::AUDIT_FILE_MAX as usize + 10)).unwrap();
+        assert_eq!(written(&path, 1), (0, 1));
+        assert!(!path.with_extension("jsonl.1").exists(), "nothing to roll");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The chip's light and dot: on from the call for exactly 20 s and
+    /// 10 s; the lane in words as the row says it.
+    #[test]
+    fn the_chips_light_and_the_lanes_words() {
+        let t = Instant::now();
+        let mut c = super::Ctl::new(DeskId::mint([3; 16]), super::test_daemon::life("b"), t);
+        assert!(!c.lit_at(t) && !c.dot_at(t), "nothing yet");
+        (c.lit, c.read) = (Some(t), Some(t));
+        let ns = Duration::from_nanos(1);
+        assert!(c.lit_at(t) && c.lit_at(t + super::LIT - ns) && !c.lit_at(t + super::LIT));
+        assert!(c.dot_at(t) && c.dot_at(t + super::READ_DOT - ns) && !c.dot_at(t + super::READ_DOT));
+        c.host = "bella".into();
+        let mut said = Vec::new();
+        for f in [super::Found::Idle, super::Found::Finding, super::Found::Nowhere, super::Found::Failed("no room".into())] {
+            c.found = f;
+            said.push(c.words());
+        }
+        assert_eq!(said, ["", "looking for the control lane on bella", "no control lane on bella", "no control lane on bella: no room"]);
+    }
+
+    /// The host a row names: the launcher's for a daemon it forwards (in
+    /// the wire's grammar), else this machine's, which is the OS's name.
+    #[test]
+    fn the_daemons_host_is_the_launchers_else_this_machines() {
+        let here = super::desk_host();
+        assert_eq!(super::daemon_host_in(Some(" bella\n".into())).as_ref(), "bella");
+        assert_eq!(super::daemon_host_in(Some(" \n".into())).as_ref(), here);
+        assert_eq!(super::daemon_host_in(None).as_ref(), here);
+        let os = super::hostname().expect("the OS names this machine");
+        assert!(!os.is_empty() && !os.contains('\0'), "{os:?}");
+        assert_eq!(here, super::host_label(&os));
+        #[cfg(target_os = "linux")]
+        assert_eq!(os, std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap().trim());
+    }
+
+    /// A lane that can't be reached: the row says why, and that it keeps
+    /// trying.
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_out_of_reach_says_why() {
+        use cards_spec::control::frame::DeskHello;
+        use synaps_client::control::lane::{Config, Lane};
+        let d = dir("gone");
+        let me = DeskId::mint([3; 16]);
+        let life = super::test_daemon::life("b");
+        let mut c = super::Ctl::new(me, life.clone(), Instant::now());
+        let hello = DeskHello { instance: me, host: "desk".into(), version: "0".into(), daemon: life };
+        let cfg = Config::new(d.join("none.sock"), synaps_client::peer::uid(), hello, Arc::new(|| {}));
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        c.lane = Some(Lane::start(cfg, c.desk.fences().clone(), c.desk.summary(&[]), tx).unwrap());
+        (c.found, c.host) = (super::Found::Up, "bella".into());
+        let by = Instant::now() + Duration::from_secs(5);
+        while !c.words().ends_with("; trying again") && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let said = c.words();
+        assert!(said.starts_with("no control lane on bella: ") && said.ends_with("; trying again"), "{said}");
+        c.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A grant's eight bytes are fresh each time.
+    #[test]
+    fn grants_are_fresh() {
+        let (a, b) = (super::random8(), super::random8());
+        assert_ne!(a, b);
+        assert!(a != [0; 8] && a != [1; 8]);
+    }
+
+    /// §4.5: the audit file's thread appends each line; at 1 MiB the file
+    /// becomes the previous generation (one kept) and a new one starts;
+    /// neither is ever past 1 MiB.
+    #[test]
+    fn the_audit_file_rolls_at_1_mib_and_keeps_two() {
+        let dir = dir("roll");
+        let path = dir.join(super::AUDIT_FILE);
+        let tx = super::audit_file(Some(path.clone())).expect("a thread");
+        let line = "x".repeat(999);
+        for _ in 0..1_100 {
+            tx.send(line.clone()).unwrap();
+        }
+        drop(tx);
+        let old = path.with_extension("jsonl.1");
+        let lines = |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |t| t.lines().count());
+        let by = Instant::now() + Duration::from_secs(10);
+        while lines(&path) + lines(&old) < 1_100 && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 1,000 B a line: 1,048 fill the first MiB.
+        assert_eq!((lines(&old), lines(&path)), (1_048, 52));
+        for p in [&path, &old] {
+            assert!(std::fs::metadata(p).unwrap().len() <= super::AUDIT_FILE_MAX, "{p:?}");
+        }
+        // No settings path: no file, nothing started.
+        assert!(super::audit_file(None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host a row names and `desk.hello` says: the wire's grammar.
+    #[test]
+    fn a_host_label_is_the_wires() {
+        assert_eq!(super::host_label(" avante\n"), "avante");
+        assert_eq!(super::host_label("bella.local"), "bella.local");
+        assert_eq!(super::host_label("a b/c;d"), "abcd");
+        assert_eq!(super::host_label(&"h".repeat(100)).len(), cards_spec::control::HOST_MAX);
+        assert!(!super::desk_host().is_empty());
     }
 
     /// Every kind, on Specs of the test's own (today's registry has no

@@ -32,6 +32,10 @@ mod caret_rest_ui_tests;
 mod change_tests;
 #[path = "clock_ui_tests.rs"]
 pub(crate) mod clock_ui_tests;
+// Unix only, as the lane and STOP's key are (D6 brings Windows').
+#[cfg(unix)]
+#[path = "control_lane_ui_tests.rs"]
+mod control_lane_ui_tests;
 #[path = "drafts_edge_ui_tests.rs"]
 mod drafts_edge_ui_tests;
 #[path = "drafts_ui_tests.rs"]
