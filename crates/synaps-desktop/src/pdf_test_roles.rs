@@ -13,7 +13,7 @@ use std::os::fd::FromRawFd;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::pdf_host::Config;
+use crate::pdf_host::{Config, Faces};
 use crate::pdf_proto::{self as proto, HelloReply};
 
 pub(crate) const ROLE: &str = "SYNAPS_PDF_TEST_ROLE";
@@ -38,8 +38,9 @@ extern "C" fn entry() {
 }
 
 /// The helper's settings for a role: this test binary, the role in its
-/// environment, shorter deadlines. The fakes install nothing, so nothing
-/// is mandatory for them unless a test says so.
+/// environment, shorter deadlines, no faces (a test that wants some says
+/// which). The fakes install nothing, so nothing is mandatory for them
+/// unless a test says so.
 pub(crate) fn config(role: &str) -> Config {
     let mut c = Config::linux();
     c.program = crate::test_exe::this_binary();
@@ -52,6 +53,7 @@ pub(crate) fn config(role: &str) -> Config {
     c.page_time = Duration::from_millis(1500);
     c.close_time = Duration::from_millis(1500);
     c.strand_after = Duration::from_millis(300);
+    c.faces = Faces::None;
     if role != "helper" {
         c.ask = 0;
         c.mandatory = 0;

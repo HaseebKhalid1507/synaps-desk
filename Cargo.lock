@@ -7273,6 +7273,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
+ "read-fonts 0.47.0",
  "regex",
  "serde",
  "serde_json",
@@ -7284,6 +7285,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "windows-sys 0.61.2",
+ "yeslogic-fontconfig-sys",
  "zbus 6.2.1",
 ]
 

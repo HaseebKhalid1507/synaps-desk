@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use synaps_client::transcript::docs;
 
-use crate::pdf_proto::{self as proto, Code, Decoder, Expect, HelloReply, RenderReq, Reply, Violation};
+use crate::pdf_fonts::{self, Fonts};
+use crate::pdf_proto::{self as proto, Code, Decoder, Expect, FontEntry, HelloReply, RenderReq, Reply, Violation};
 use crate::pdf_sandbox;
 use crate::wirefiles::Lend;
 use crate::work::{FILE_WORK_BYTES, Reserve};
@@ -61,6 +62,33 @@ pub(crate) struct Config {
     /// What Hello asks the helper to install, and which caps it must report.
     pub ask: u16,
     pub mandatory: u32,
+    /// The CJK faces passed at each spawn (§6.2).
+    pub faces: Faces,
+}
+
+/// Which CJK faces a helper is passed (§6.1, §6.2).
+#[derive(Clone, Debug)]
+pub(crate) enum Faces {
+    /// None: every collection is reported missing (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    None,
+    /// This process's, chosen once ([`pdf_fonts::system`]).
+    System,
+    /// These (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Given(Arc<Fonts>),
+}
+
+impl Faces {
+    fn get(&self) -> Option<Arc<Fonts>> {
+        #[cfg(test)]
+        return None; // RED
+        match self {
+            Faces::None => None,
+            Faces::System => Some(pdf_fonts::system()),
+            Faces::Given(f) => Some(f.clone()),
+        }
+    }
 }
 
 impl Config {
@@ -86,6 +114,10 @@ impl Config {
             respawn_window: Duration::from_secs(60),
             ask: proto::ASK_SECCOMP | proto::ASK_NPROC,
             mandatory: proto::CAP_NO_NEW_PRIVS | proto::CAP_SECCOMP | proto::CAP_NPROC,
+            #[cfg(not(test))] // RED
+            faces: Faces::System,
+            #[cfg(test)] // RED
+            faces: Faces::None, // RED
         }
     }
 
@@ -690,7 +722,9 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_child(cfg: &Config) -> io::Result<Child> {
+/// The helper, spawned: the three pipes, and `fonts` (descriptors the
+/// parent holds, [`proto::FONTS_MAX`] at most) inherited for its Hello.
+fn spawn_child(cfg: &Config, fonts: &[RawFd]) -> io::Result<Child> {
     let mut c = Command::new(&cfg.program);
     c.args(&cfg.args)
         .env_clear()
@@ -707,10 +741,13 @@ fn spawn_child(cfg: &Config) -> io::Result<Child> {
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_NOFILE, NOFILE),
     ];
+    let mut keep = [-1; proto::FONTS_MAX];
+    let n = fonts.len().min(proto::FONTS_MAX);
+    keep[..n].copy_from_slice(&fonts[..n]);
     // SAFETY: getpid before the fork.
     let parent = unsafe { libc::getpid() };
     // SAFETY: after fork in a threaded parent: only async-signal-safe calls
-    // (setrlimit, prctl, getppid), on values computed before the fork, and
+    // (setrlimit, prctl, getppid, fcntl), on values computed before the fork, and
     // no allocation (`last_os_error` doesn't allocate).
     unsafe {
         c.pre_exec(move || {
@@ -736,6 +773,13 @@ fn spawn_child(cfg: &Config) -> io::Result<Child> {
                     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
             }
+            // And the faces, at the numbers Hello names (§6.2): the helper
+            // maps and closes them before its lockdown.
+            for &fd in &keep[..n] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             Ok(())
         });
     }
@@ -744,10 +788,14 @@ fn spawn_child(cfg: &Config) -> io::Result<Child> {
 
 impl Helper {
     /// Spawn, Hello, the acceptance matrix, `/proc`, then `RLIMIT_AS` to
-    /// VmSize + bytes + headroom, read back. Any failure kills it.
+    /// VmSize + bytes + headroom, read back. Any failure kills it. The
+    /// faces are found first (the process's first spawn chooses them),
+    /// outside Hello's deadline.
     fn start(cfg: &Config, id: u64, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot, charge: Charge) -> Result<Helper, Failure> {
+        let faces = cfg.faces.get();
+        let (fds, fonts) = faces.as_deref().map(Fonts::for_spawn).unwrap_or_default();
         let born = Instant::now();
-        let mut child = spawn_child(cfg).map_err(|e| Failure::Spawn(e.to_string()))?;
+        let mut child = spawn_child(cfg, &fds).map_err(|e| Failure::Spawn(e.to_string()))?;
         let pid = child.id();
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
@@ -770,7 +818,7 @@ impl Helper {
             as_limit: cfg.as_backstop,
         };
         slot.set(SlotPhase::Live);
-        match h.hello(cfg, wake, born + cfg.hello_time) {
+        match h.hello(cfg, &fonts, wake, born + cfg.hello_time) {
             Ok(()) => Ok(h),
             Err(f) => {
                 h.kill(reaper, slot, Vec::new());
@@ -779,18 +827,18 @@ impl Helper {
         }
     }
 
-    fn hello(&mut self, cfg: &Config, wake: &Wake, deadline: Instant) -> Result<(), Failure> {
+    fn hello(&mut self, cfg: &Config, fonts: &[FontEntry], wake: &Wake, deadline: Instant) -> Result<(), Failure> {
         for fd in [self.stdin.as_raw_fd(), self.stdout.as_raw_fd()].into_iter().chain(self.stderr.as_ref().map(|e| e.as_raw_fd())) {
             set_nonblocking(fd).map_err(|e| Failure::Spawn(e.to_string()))?;
         }
-        let frame = proto::hello_req(cfg.ask, cfg.helper_bytes, &[]);
+        let frame = proto::hello_req(cfg.ask, cfg.helper_bytes, fonts);
         let reply = self.exchange(&[&frame], Expect::Hello, deadline, wake).map_err(|f| match f {
             Failure::Deadline(_) => Failure::Deadline(Phase::Hello),
             Failure::Gone(_) => Failure::Gone(Phase::Hello),
             f => f,
         })?;
         let Reply::Hello(h) = reply else { return Err(Failure::Violation("not a Hello".into())) };
-        let accept = Accept { mandatory: cfg.mandatory, fonts: 0, filter: pdf_sandbox::program_hash(self.pid) };
+        let accept = Accept { mandatory: cfg.mandatory, fonts: fonts.len(), filter: pdf_sandbox::program_hash(self.pid) };
         accept_hello(&h, &accept).map_err(Failure::Rejected)?;
         // A helper that exits after its Hello takes its /proc with it: that
         // is a helper gone, not a control that didn't verify.
