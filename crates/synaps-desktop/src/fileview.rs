@@ -227,6 +227,10 @@ pub(crate) struct FileViews {
     pub(crate) started: u64,
     /// The window listens for its PDFs' releases ([`AppView::listen_for_releases`]).
     pub(crate) releases: bool,
+    /// The window's PDF viewers, its table of their jobs and its service
+    /// (P3b-1c).
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    pub(crate) pdfs: crate::pdf_window::Pdfs,
     /// Changes' and marks' state ([`crate::filechanges`]).
     pub(crate) changes: crate::filechanges::ChangesViews,
     /// Markdown file tabs' rendered views, and their jobs.
@@ -1058,6 +1062,12 @@ impl AppView {
         // PDFs let go of since the last frame: their documents say so
         // (bounded: each died once since the last look).
         of.wire.settle_pdfs();
+        // Their viewers follow their tabs (P3b-1c).
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        {
+            let tabs = of.pdf_tabs();
+            fv.pdfs.frame(&tabs, &mut of.wire.store, &of.wire.work);
+        }
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
         fv.reveal.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
@@ -1089,6 +1099,41 @@ impl AppView {
             stop.store(true, Ordering::Relaxed);
         }
         self.md_frame(&tabs, cx);
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        self.listen_for_pdfs(cx);
+    }
+
+    /// Tab `tab`'s PDF drawn: its viewer asks for what it lacks
+    /// ([`crate::pdf_window::Pdfs::show`]).
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    fn pdf_shown(&mut self, tab: u64, cx: &Context<Self>) {
+        let of = &mut self.model.open_files;
+        if let Some(id) = of.pdf_source(tab) {
+            self.file_views.pdfs.show(tab, id, &mut of.wire.store, &of.wire.work);
+        }
+        self.listen_for_pdfs(cx);
+    }
+
+    /// Its PDF service started: the window takes each view's answer as
+    /// its job ends, and draws again if one was taken (a slot back, a
+    /// document answered) or a view on screen waits for the room a job's
+    /// end gave back ([`crate::pdf_window::Pdfs::answers`], R222-01).
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    fn listen_for_pdfs(&mut self, cx: &Context<Self>) {
+        let Some(answered) = self.file_views.pdfs.take_answered() else { return };
+        cx.spawn(async move |this, cx| {
+            while answered.recv().await.is_ok() {
+                let taken = this.update(cx, |v, cx| {
+                    if v.file_views.pdfs.answers() {
+                        cx.notify();
+                    }
+                });
+                if taken.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// A text document's one read (R187-01), off the UI thread: its source
@@ -1130,7 +1175,13 @@ impl AppView {
         let woken = self.model.open_files.wire.store.woken();
         cx.spawn(async move |this, cx| {
             while woken.recv().await.is_ok() {
-                if this.update(cx, |v, _| v.model.open_files.wire.released()).is_err() {
+                // A PDF died: its tab says so, its viewer closes.
+                let swept = this.update(cx, |v, cx| {
+                    if v.model.open_files.wire.released() {
+                        cx.notify();
+                    }
+                });
+                if swept.is_err() {
                     break;
                 }
             }
@@ -1531,6 +1582,8 @@ impl AppView {
         if matches!(f.target, Target::Doc(_)) {
             let look = self.model.open_files.look(tab, &f, true);
             if let Some(d) = look.doc.as_ref().filter(|d| d.chip.kind != DocKind::Text) {
+                #[cfg(all(feature = "pdf", target_os = "linux"))]
+                self.pdf_shown(tab, cx);
                 return self.render_doc_card(&f, d, p, m);
             }
         }

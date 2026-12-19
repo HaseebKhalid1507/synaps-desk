@@ -170,6 +170,8 @@ mod pdf_test_roles;
 // P3b: the viewer's pages, as numbers.
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_view;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_window;
 mod phosphor;
 mod plain;
 mod presence;
@@ -553,6 +555,12 @@ fn main() {
         let (_, view) = beat::open_window(options, cx, beat::layered_by_env(), |window, cx| {
             cx.new(|cx| {
                 let mut v = app::AppView::new(client, synthetic, window, cx);
+                // Its PDFs through the real helper; every other window's
+                // (the stills', the tests') through none or their own.
+                #[cfg(all(feature = "pdf", target_os = "linux"))]
+                {
+                    v.file_views.pdfs = pdf_window::Pdfs::with_start(pdf_window::own_service);
+                }
                 v.start_session = start_session;
                 v.tabs_key = tabs_key;
                 v.restore_tabs = restore_tabs;

@@ -405,11 +405,12 @@ impl OpenFiles {
             v.content = Content::Gone;
         }
         // What it shows: its version's text, else a result not recognized
-        // (Raw shows it).
+        // (Raw shows it), else a valid PDF's source (`p3b-source.md` §3:
+        // its viewer's, never evicted while it's on screen).
         let source = match (look.version.as_ref().map(|v| v.content), &look.attempt) {
             (Some(Content::Kept(id)), _) => Some(id),
             (None, Some((_, Attempt::Unrecognized(Payload::Kept(id) | Payload::Excerpt(id, _))))) => Some(*id),
-            _ => None,
+            _ => look.doc.as_ref().and_then(|d| d.pdf?.source()).filter(|&id| self.wire.store.token(id).is_some()),
         };
         self.hold(tab, file, source, shown, look.version.clone().filter(|_| now == Now::Current));
         look.change = self.held.get(&tab).and_then(|h| h.change.clone()).filter(|_| now == Now::Current);
@@ -533,6 +534,21 @@ impl OpenFiles {
         let sessions = &self.sessions;
         self.looked.retain(|(l, _), _| sessions.get(&l.session).is_some_and(|s| s.lineage_gen == l.history_gen));
         closed || views > 0
+    }
+
+    /// The file tabs holding a valid PDF's source (its viewer's): each
+    /// tab, the source, and whether it's on screen.
+    #[cfg_attr(not(all(feature = "pdf", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn pdf_tabs(&self) -> Vec<(u64, SourceId, bool)> {
+        let mut t: Vec<_> = self.held.iter().filter_map(|(t, h)| Some((*t, self.pdf_source(*t)?, h.shown))).collect();
+        t.sort_unstable_by_key(|(t, ..)| *t);
+        t
+    }
+
+    /// Tab `tab`'s valid PDF's source, if it holds one.
+    #[cfg_attr(not(all(feature = "pdf", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn pdf_source(&self, tab: u64) -> Option<SourceId> {
+        self.held.get(&tab)?.source.filter(|&id| self.wire.store.token(id).is_some())
     }
 
     /// Paths' versions found and kept (tests).

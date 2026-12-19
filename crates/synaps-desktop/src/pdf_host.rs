@@ -1259,11 +1259,7 @@ pub(crate) struct DocBytes {
 #[derive(Debug)]
 pub(crate) enum DocSource {
     Bytes(Arc<[u8]>),
-    #[cfg_attr(not(test), allow(dead_code))]
-    Wire {
-        src: Lend,
-        len: u32,
-    },
+    Wire { src: Lend, len: u32 },
 }
 
 impl DocSource {
@@ -1452,9 +1448,12 @@ impl Supervisor {
             {
                 m.in_channel -= usize::from(control);
                 m.batch_peak = m.batch_peak.max(batch.len());
+                m.took(&batch);
             }
             batch
         };
+        #[cfg(test)]
+        self.pause_in_take(!batch.is_empty());
         for ((doc, gen_), r) in batch {
             if r.close || r.gone {
                 self.close(doc, gen_);
@@ -1464,6 +1463,20 @@ impl Supervisor {
             } else if r.retry {
                 self.retry(doc, gen_);
             }
+        }
+        #[cfg(test)]
+        {
+            self.mail.lock().expect("the mailbox").detached = 0;
+        }
+    }
+
+    /// Tests: a batch taken, held detached until the test says go.
+    #[cfg(test)]
+    fn pause_in_take(&self, taken: bool) {
+        let pause = if taken { self.mail.lock().expect("the mailbox").pause.take() } else { None };
+        if let Some((there, go)) = pause {
+            let _ = there.send(());
+            let _ = go.recv();
         }
     }
 
@@ -1808,6 +1821,49 @@ pub(crate) struct Mail {
     in_channel: usize,
     #[cfg(test)]
     batch_peak: usize,
+    /// Tests: the batch the supervisor holds detached, the most the map
+    /// held at a post, and the most it and the batch held together.
+    #[cfg(test)]
+    detached: usize,
+    #[cfg(test)]
+    map_peak: usize,
+    #[cfg(test)]
+    both_peak: usize,
+    /// Tests: tokens whose Gone was taken, and entries taken for one of
+    /// them after it.
+    #[cfg(test)]
+    retired: std::collections::HashSet<(u32, u32)>,
+    #[cfg(test)]
+    resurrected: usize,
+    /// Tests: `Reach`es made, a token.
+    #[cfg(test)]
+    reaches: HashMap<(u32, u32), usize>,
+    /// Tests: the next non-empty batch is held, taken, until told.
+    #[cfg(test)]
+    pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+
+#[cfg(test)]
+impl Mail {
+    /// A batch taken: held detached, and any entry in it for a token
+    /// whose Gone was taken before counted.
+    fn took(&mut self, batch: &HashMap<(u32, u32), Retire>) {
+        self.detached = batch.len();
+        let after = batch.keys().filter(|k| self.retired.contains(*k)).count();
+        self.resurrected += after;
+        self.retired.extend(batch.iter().filter(|(_, r)| r.gone).map(|(k, _)| *k));
+    }
+
+    /// A post: the map's most, and its and the batch's most together.
+    fn posted(&mut self) {
+        self.map_peak = self.map_peak.max(self.map.len());
+        self.both_peak = self.both_peak.max(self.map.len() + self.detached);
+    }
+
+    /// A `Reach` made for `key`.
+    fn reached(&mut self, key: (u32, u32)) {
+        *self.reaches.entry(key).or_default() += 1;
+    }
 }
 
 /// A window's end of the mailbox: it posts and pokes. Its [`Service`]
@@ -1826,6 +1882,8 @@ impl Post {
     fn post(&self, key: (u32, u32), r: Retire) {
         let mut m = self.mail.lock().expect("the mailbox");
         m.map.entry(key).or_default().merge(r);
+        #[cfg(test)]
+        m.posted();
         if !m.poked {
             m.poked = true;
             #[cfg(test)]
@@ -1840,7 +1898,9 @@ impl Post {
 /// A source token a job reached (§6): what may post its control. Made
 /// with its first sent job ([`Service::reach`]); Close and Retry are its;
 /// Gone consumes it, so nothing is posted for a token after its Gone (no
-/// resurrection). Not `Clone`.
+/// resurrection). Not `Clone`. Its window's ledger keeps it on its source
+/// ([`crate::wirefiles::SourceStore::reach`]), one a live source.
+#[derive(Debug)]
 pub(crate) struct Reach {
     key: (u32, u32),
     post: std::sync::Weak<Post>,
@@ -1873,9 +1933,8 @@ impl Reach {
         self.post(Retire { retry: true, ..Retire::default() });
     }
 
-    /// Its source died: its last control. (The ledger's sweep posts it in
-    /// P3b-1c; here, the tests.)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Its source died: its last control, posted by the ledger as it lets
+    /// the source go.
     pub(crate) fn gone(self) {
         self.post(Retire { gone: true, ..Retire::default() });
     }
@@ -1919,6 +1978,9 @@ impl Supervisor {
 pub(crate) struct Service {
     post: Option<Arc<Post>>,
     wake: Arc<Wake>,
+    /// Woken once each job it dequeued has ended (a view's answered, or
+    /// dropped unrun): one wake pending at most.
+    answered: async_channel::Receiver<()>,
 }
 
 impl Service {
@@ -1939,6 +2001,7 @@ impl Service {
         let wake = Wake::new()?;
         let (tx, rx) = mpsc::channel::<(u64, Job)>();
         let mail = Arc::new(Mutex::new(Mail::default()));
+        let (done, answered) = async_channel::bounded(1);
         let w = wake.clone();
         let m = mail.clone();
         std::thread::Builder::new().name("pdf-supervisor".into()).spawn(move || {
@@ -1965,6 +2028,10 @@ impl Service {
                         // remembered failure is an answer, not a new one.
                         let stale = sup.wake.stale(epoch);
                         sup.run(job, stale);
+                        // A view's reply sent or its sender dropped, then
+                        // the window woken to take what was answered (a
+                        // pending wake is enough).
+                        let _ = done.try_send(());
                     }
                     // Idle: retire the helper, even with a PDF on screen.
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1978,7 +2045,7 @@ impl Service {
                 }
             }
         })?;
-        Ok(Service { post: Some(Arc::new(Post { tx, wake: wake.clone(), mail })), wake })
+        Ok(Service { post: Some(Arc::new(Post { tx, wake: wake.clone(), mail })), wake, answered })
     }
 
     pub(crate) fn send(&self, job: Job) {
@@ -1987,9 +2054,61 @@ impl Service {
         }
     }
 
-    /// Token `key`'s [`Reach`], made with its first sent job (§6).
+    /// Token `key`'s [`Reach`], made with its first sent job (§6). Its
+    /// window's one caller is its ledger, which makes one a live source.
     pub(crate) fn reach(&self, key: (u32, u32)) -> Reach {
+        #[cfg(test)]
+        if let Some(p) = &self.post {
+            p.mail.lock().expect("the mailbox").reached(key);
+        }
         Reach { key, post: self.post.as_ref().map_or_else(std::sync::Weak::new, Arc::downgrade), sent: false }
+    }
+
+    /// What wakes its window when a view's job has ended.
+    pub(crate) fn answered(&self) -> async_channel::Receiver<()> {
+        self.answered.clone()
+    }
+
+    /// Tests: what's posted for `key` and not yet taken.
+    #[cfg(test)]
+    pub(crate) fn posted(&self, key: (u32, u32)) -> Option<Retire> {
+        self.post.as_ref().and_then(|p| p.mail.lock().expect("the mailbox").map.get(&key).copied())
+    }
+
+    /// Tests: `Reach`es made for `key`.
+    #[cfg(test)]
+    pub(crate) fn reaches(&self, key: (u32, u32)) -> usize {
+        self.mail(|m| m.reaches.get(&key).copied().unwrap_or(0))
+    }
+
+    /// Tests: the map's most entries at a post, its and the detached
+    /// batch's most together, and entries taken for a token after its
+    /// Gone was.
+    #[cfg(test)]
+    pub(crate) fn map_peak(&self) -> usize {
+        self.mail(|m| m.map_peak)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn both_peak(&self) -> usize {
+        self.mail(|m| m.both_peak)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resurrected(&self) -> usize {
+        self.mail(|m| m.resurrected)
+    }
+
+    /// Tests: the supervisor's next non-empty batch is held, taken, until
+    /// the returned sender says go; the receiver says it's there.
+    #[cfg(test)]
+    pub(crate) fn pause_next_take(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (there, at) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        if let Some(p) = &self.post {
+            p.mail.lock().expect("the mailbox").pause = Some((there, wait));
+        }
+        (at, go)
     }
 
     /// Tests: the mailbox's entries now, `Control`s in the channel, and

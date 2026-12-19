@@ -340,6 +340,13 @@ struct Source {
     /// A retained output (`retained-output.md` §7): `bytes` are its kept
     /// text and its `ENTRY_COST`, charged under `OUTPUT_BYTES` too.
     output: bool,
+    /// A wire PDF checked valid: its token's `doc` (`p3b-source.md` §6),
+    /// never another's, and its length as checked.
+    token: Option<(u32, u32)>,
+    /// Its token's [`crate::pdf_host::Reach`], made with the first job
+    /// sent of it and given up, as its Gone, as it's let go of (§6).
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    reach: Option<crate::pdf_host::Reach>,
 }
 
 /// A job's hold on a wire PDF's base64 (`p3b-source.md` §5): the source's
@@ -453,6 +460,8 @@ pub(crate) struct SourceStore {
     pdf_budget: usize,
     /// PDFs let go of since the window last asked ([`SourceStore::take_dead_pdfs`]).
     dead_pdfs: Vec<SourceId>,
+    /// The last PDF token's `doc` given (§6): never reused, never wrapped.
+    tokens: u32,
     /// A lend's release wakes the window ([`Lend`]): one wake pending at most.
     wake: async_channel::Sender<()>,
     woken: async_channel::Receiver<()>,
@@ -484,6 +493,7 @@ impl SourceStore {
             pdfs: 0,
             pdf_budget: PDF_SOURCE_BYTES,
             dead_pdfs: Vec::new(),
+            tokens: 0,
             wake,
             woken,
             budget,
@@ -633,11 +643,15 @@ impl SourceStore {
         if evictable < over {
             return false;
         }
-        while self.used() + need > self.budget {
+        // A turn a source at most, and one to see: each lets one go.
+        for _ in 0..=self.sources.len() {
+            if self.used() + need <= self.budget {
+                return true;
+            }
             let Some(id) = self.victim(|_| true) else { return false };
             self.evict(id);
         }
-        true
+        false
     }
 
     /// The next source to let go of among those `among` allows: orphans
@@ -672,6 +686,11 @@ impl SourceStore {
             self.pdfs -= s.bytes;
             self.dead_pdfs.push(id);
         }
+        // Its token's last control (§6): nothing can be posted for it after.
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        if let Some(r) = s.reach {
+            r.gone();
+        }
     }
 
     /// A wire PDF's base64, taken from its message (`p3b-source.md` §4):
@@ -682,25 +701,29 @@ impl SourceStore {
     /// Refused, nothing is evicted and `src` is dropped here.
     pub(crate) fn admit_pdf(&mut self, src: String, owner: &Lineage) -> Result<SourceId, Refused> {
         let need = src.capacity() + PDF_ENTRY_COST;
-        let mut evictable: Vec<(u64, SourceId, usize)> = self
-            .sources
-            .iter()
-            .filter(|(_, s)| s.is_pdf() && s.class(&self.shown_sessions).is_some())
-            .map(|(id, s)| (s.age, *id, s.bytes))
-            .collect();
-        evictable.sort_unstable();
         let fits = |pdfs: usize, used: usize| pdfs + need <= self.pdf_budget && used + need <= self.budget;
         let (mut pdfs, mut used) = (self.pdfs, self.used());
         let mut plan = Vec::new();
-        for (_, id, bytes) in evictable {
-            if fits(pdfs, used) {
-                break;
-            }
-            plan.push(id);
-            (pdfs, used) = (pdfs - bytes, used - bytes);
-        }
+        // What it could evict, looked for only when it doesn't fit (a
+        // fold of many is linear, not quadratic).
         if !fits(pdfs, used) {
-            return Err(Refused::NoRoom);
+            let mut evictable: Vec<(u64, SourceId, usize)> = self
+                .sources
+                .iter()
+                .filter(|(_, s)| s.is_pdf() && s.class(&self.shown_sessions).is_some())
+                .map(|(id, s)| (s.age, *id, s.bytes))
+                .collect();
+            evictable.sort_unstable();
+            for (_, id, bytes) in evictable {
+                if fits(pdfs, used) {
+                    break;
+                }
+                plan.push(id);
+                (pdfs, used) = (pdfs - bytes, used - bytes);
+            }
+            if !fits(pdfs, used) {
+                return Err(Refused::NoRoom);
+            }
         }
         for id in plan {
             self.evict(id);
@@ -718,6 +741,49 @@ impl SourceStore {
             Body::Pdf(src) => Some(Lend { src: Some(src.clone()), wake: self.wake.clone() }),
             Body::Text(_) => None,
         }
+    }
+
+    /// PDF `id` checked valid, `len` bytes decoded: its token taken
+    /// (`p3b-source.md` §6), by checked add, so never reused; `false`:
+    /// none left, or it isn't a kept PDF.
+    pub(crate) fn give_token(&mut self, id: SourceId, len: usize) -> bool {
+        let Some(s) = self.sources.get_mut(&id).filter(|s| s.is_pdf()) else { return false };
+        let (Some(t), Ok(len)) = (self.tokens.checked_add(1), u32::try_from(len)) else { return false };
+        (self.tokens, s.token) = (t, Some((t, len)));
+        true
+    }
+
+    /// PDF `id`'s token's `doc` and its length, once checked valid.
+    pub(crate) fn token(&self, id: SourceId) -> Option<(u32, u32)> {
+        self.sources.get(&id)?.token
+    }
+
+    /// Tests: the tokens given so far.
+    #[cfg(test)]
+    pub(crate) fn set_tokens(&mut self, n: u32) {
+        self.tokens = n;
+    }
+
+    /// Valid PDF `id`'s job: its source lent, its token's, and its
+    /// token's one [`crate::pdf_host::Reach`] (made by `svc` with its
+    /// first job). `None`: not a valid PDF the ledger keeps.
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    pub(crate) fn pdf_job(
+        &mut self,
+        id: SourceId,
+        svc: &crate::pdf_host::Service,
+    ) -> Option<(crate::pdf_host::DocBytes, &mut crate::pdf_host::Reach)> {
+        let (doc, len) = self.sources.get(&id)?.token?;
+        let lend = self.lend_pdf(id)?;
+        let reach = self.sources.get_mut(&id)?.reach.get_or_insert_with(|| svc.reach((doc, 1)));
+        let bytes = crate::pdf_host::DocSource::Wire { src: lend, len };
+        Some((crate::pdf_host::DocBytes { doc, gen_: 1, bytes }, reach))
+    }
+
+    /// Valid PDF `id`'s `Reach`, if a job of it was ever sent.
+    #[cfg(all(feature = "pdf", target_os = "linux"))]
+    pub(crate) fn reach(&mut self, id: SourceId) -> Option<&mut crate::pdf_host::Reach> {
+        self.sources.get_mut(&id)?.reach.as_mut()
     }
 
     /// What a lend's release wakes (the window waits on it).
@@ -831,7 +897,21 @@ impl SourceStore {
         self.reserved = self.reserved.saturating_sub(bytes);
         self.held += bytes;
         self.peak = self.peak.max(self.used());
-        let source = Source { body, bytes, owner: owner.clone(), rows: true, tabs: 0, shown: 0, jobs: 0, opened: false, age: id.0, output };
+        let source = Source {
+            body,
+            bytes,
+            owner: owner.clone(),
+            rows: true,
+            tabs: 0,
+            shown: 0,
+            jobs: 0,
+            opened: false,
+            age: id.0,
+            output,
+            token: None,
+            #[cfg(all(feature = "pdf", target_os = "linux"))]
+            reach: None,
+        };
         self.sources.insert(id, source);
         id
     }
@@ -865,7 +945,11 @@ impl SourceStore {
 
     /// Orphans within [`FILE_KEEP_BYTES`]: the evictable ones go, in order.
     fn trim_orphans(&mut self) {
-        while self.orphans() > self.keep {
+        // A turn a source at most: each lets one go.
+        for _ in 0..self.sources.len() {
+            if self.orphans() <= self.keep {
+                return;
+            }
             let Some(id) = self.victim(|s| !s.rows) else { return };
             self.evict(id);
         }
@@ -1437,6 +1521,8 @@ pub(crate) enum PdfRefused {
     TooMany,
     /// A replace's copy with no room in the work budget to be checked.
     NoCheckRoom,
+    /// Checked valid with no token left for it (`p3b-source.md` §6).
+    NoToken,
 }
 
 /// A replace's copy of a wire PDF (`p3b-source.md` §7), not proven the
@@ -3504,11 +3590,12 @@ impl Wire {
     /// path (`p3b-source.md` §5): each one's document `Evicted`, its check
     /// dropped. Asked after every fold and check, on a release's wake and
     /// every frame, so what the ledger lists is bounded by what died
-    /// between two looks. (Slice 3 posts each one's Gone here.)
-    pub(crate) fn settle_pdfs(&mut self) {
+    /// between two looks. (Each one's Gone was posted as it died.)
+    /// `true`: one had.
+    pub(crate) fn settle_pdfs(&mut self) -> bool {
         let dead = self.store.take_dead_pdfs();
         if dead.is_empty() {
-            return;
+            return false;
         }
         let dead: HashSet<SourceId> = dead.into_iter().collect();
         for d in self.files.values_mut().flat_map(|f| f.docs.values_mut()) {
@@ -3526,13 +3613,15 @@ impl Wire {
         self.doc_jobs.pdf_runs.retain(|id, _| !dead.contains(id));
         let pdfs = &self.doc_jobs.pdfs;
         self.work.cancel(|k| !matches!(k, FileJob::Pdf(id) if !pdfs.contains_key(id)));
+        true
     }
 
     /// A lend's release woke the window (§5): what nothing holds goes, the
-    /// orphans are trimmed, and what died is said.
-    pub(crate) fn released(&mut self) {
+    /// orphans are trimmed, and what died is said; `true`: a PDF died
+    /// (its tab draws again).
+    pub(crate) fn released(&mut self) -> bool {
         self.store.sweep();
-        self.settle_pdfs();
+        self.settle_pdfs()
     }
 
     /// The document whose PDF check `id` is, while its state is `state`
@@ -3581,20 +3670,24 @@ impl Wire {
     pub(crate) fn pdf_checked(&mut self, id: SourceId, r: Read) {
         self.doc_jobs.pdf_running = self.doc_jobs.pdf_running.saturating_sub(1);
         let held = self.store.contains(id);
-        let Some(d) = self.pdf_doc_mut(id, PdfState::Running(id)) else {
+        if self.pdf_doc_mut(id, PdfState::Running(id)).is_none() {
             self.doc_jobs.pdf_runs.remove(&id);
             return;
-        };
+        }
+        // Valid, its token taken as it lands (§4 step 5, §6).
+        let token = held && r.unread.is_none() && self.store.give_token(id, r.len);
+        let d = self.pdf_doc_mut(id, PdfState::Running(id)).expect("its document's check");
         d.pdf = Some(match r.unread {
             _ if !held => PdfState::Evicted,
-            None => {
+            None if token => {
                 d.sum = Some(r.sum);
                 PdfState::Valid(id)
             }
+            None => PdfState::Refused(PdfRefused::NoToken),
             Some(_) => PdfState::Invalid,
         });
         self.doc_jobs.pdf_runs.remove(&id);
-        if held && r.unread.is_some() {
+        if held && !token {
             self.store.drop_row(id);
         }
         self.settle_pdfs();
@@ -3658,7 +3751,11 @@ impl Wire {
             }
             let PdfInput { src, charge, lineage, .. } = i;
             (d.pdf, d.sum) = match self.store.admit_pdf(src, &lineage) {
-                Ok(id) => (Some(PdfState::Valid(id)), Some(r.sum)),
+                Ok(id) if self.store.give_token(id, r.len) => (Some(PdfState::Valid(id)), Some(r.sum)),
+                Ok(id) => {
+                    self.store.drop_row(id);
+                    (Some(PdfState::Refused(PdfRefused::NoToken)), None)
+                }
                 Err(_) => (Some(PdfState::Refused(PdfRefused::NoRoom)), None),
             };
             drop(charge);
