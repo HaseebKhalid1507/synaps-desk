@@ -7,6 +7,13 @@
 //! relay on a real socket. No turn is taken by hand: every answer below is
 //! the lane's wake reaching the window's pump.
 //!
+//! The headless platform drives no frames, so a layout's flight never
+//! lands by itself and a gated verb after a split is `busy: gesture` for
+//! ever. The child pins the motion level Off (the static app: a flight
+//! lands in its first frame) and draws the frames the platform would when
+//! the parent asks (`frame`), until nothing is under way (G4), and says
+//! so. Motion isn't what this test is about.
+//!
 //! Then STOP with work queued (§4.5: at most 16 ms on the UI thread;
 //! family 4). A call of the flood's own kind commits first, through the
 //! pump: `scroll.to` of a real pane (p2, open and not focused). Then the
@@ -39,6 +46,8 @@ use crate::control_lane::{test_daemon, w1};
 
 /// The child's socket: set only for the child.
 const SOCK: &str = "SYNAPS_PUMP_SMOKE_SOCK";
+/// The most frames the child draws for a flight to land (`frame`).
+const FRAMES: usize = 8;
 /// STOP's budget on the UI thread (§4.5).
 const STOP_MS: u128 = 16;
 /// The flood: under the lane's arrival bucket (40 at once, less what came
@@ -56,15 +65,17 @@ const SENTINEL: u64 = 999;
 struct Kid(Child);
 
 impl Kid {
-    /// Its end within `within`, or a named failure (it killed and reaped).
-    fn end_within(&mut self, within: Duration) -> std::process::ExitStatus {
+    /// Its end within `within`: its stdout closed ([`lines`]' channel gone),
+    /// then reaped; else a named failure (it killed and reaped).
+    fn end_within(&mut self, out: &mpsc::Receiver<String>, within: Duration) -> std::process::ExitStatus {
         let by = Instant::now() + within;
         loop {
-            if let Some(s) = self.0.try_wait().unwrap() {
-                return s;
+            let left = by.checked_duration_since(Instant::now()).unwrap_or_default();
+            match out.recv_timeout(left) {
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return self.0.wait().unwrap(),
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("the child: no end within {within:?} (killed and reaped)"),
             }
-            assert!(Instant::now() < by, "the child: no end within {within:?} (killed and reaped)");
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -192,16 +203,11 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
     let out = lines(&mut child);
     let mut cmd = child.0.stdin.take().unwrap();
     said(&out, "any");
-    l.set_nonblocking(true).unwrap();
-    let by = Instant::now() + Duration::from_secs(30);
-    let s = loop {
-        match l.accept() {
-            Ok((s, _)) => break s,
-            Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => panic!("the child's lane never dialed: {e}"),
-        }
-    };
-    s.set_nonblocking(false).unwrap();
+    let (dialed, dial) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = dialed.send(l.accept());
+    });
+    let (s, _) = dial.recv_timeout(Duration::from_secs(30)).expect("the child's lane never dialed").expect("accept");
     // A desk that stops reading fails the write, not the test's wait.
     s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut relay = Relay { r: BufReader::new(s.try_clone().unwrap()), w: s };
@@ -226,6 +232,12 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
     relay.send(&json!({ "id": 12, "method": "desk.call", "params": split }));
     let again = relay.reply(12);
     assert_eq!(again["result"]["replayed"], json!(true), "{again}");
+
+    // The split's flight lands in the child's drawn frame: nothing under
+    // way, so the next verb is admissible.
+    writeln!(cmd, "frame").unwrap();
+    let drawn = said(&out, "drawn");
+    assert!(drawn.ends_with("under way None"), "the split's flight landed, nothing under way: {drawn}");
 
     // The flood's kind, `scroll.to` of p2, commits through the pump before
     // STOP.
@@ -284,7 +296,7 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
         assert_eq!(v["method"], "desk.summary", "nothing more from the desk: {v}");
     }
     writeln!(cmd, "quit").unwrap();
-    let status = child.end_within(Duration::from_secs(30));
+    let status = child.end_within(&out, Duration::from_secs(30));
     assert!(status.success(), "the child: {status}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -300,7 +312,10 @@ fn account(v: &crate::app::AppView) -> (String, usize) {
 }
 
 /// The desk, on gpui's real headless platform: a window as the app builds
-/// it, verbs live, Any on, dialing the parent's socket. Its stdin's lines:
+/// it, motion Off, verbs live, Any on, dialing the parent's socket. Its
+/// stdin's lines:
+/// - `frame`: frames drawn, as the platform would, until nothing is under
+///   way (G4), at most [`FRAMES`]; how many, and what's left, said;
 /// - `hold`: its UI thread held in one turn until the next line, `stop`,
 ///   then STOP pressed in that turn (timed) and the window's account read
 ///   in it;
@@ -346,6 +361,8 @@ fn pump_child() {
         let text = crate::theme::Panels::default().text_size;
         crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
         crate::app::bind_keys(cx);
+        cx.set_global(crate::motion::Setting { level: Some(crate::motion::Level::Off), lock: None });
+        crate::motion::Level::apply(cx);
         let bounds = Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         let (w, view) =
@@ -363,6 +380,20 @@ fn pump_child() {
             let mut grant = None;
             while let Ok(l) = rx.recv().await {
                 match l.as_str() {
+                    "frame" => {
+                        let _ = cx.update_window(w, |_, window, cx| {
+                            let mut n = 0;
+                            let left = loop {
+                                let left = view.update(cx, |v, cx| v.world(window, cx).under_way);
+                                if left.is_none() || n == FRAMES {
+                                    break left;
+                                }
+                                window.draw(cx).clear(cx);
+                                n += 1;
+                            };
+                            println!("pump: drawn {n} under way {left:?}");
+                        });
+                    }
                     "hold" => {
                         let _ = cx.update_window(w, |_, _, cx| {
                             view.update(cx, |v, cx| {
