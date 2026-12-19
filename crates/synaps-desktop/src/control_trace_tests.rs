@@ -178,3 +178,62 @@ fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_2(cx: &mut TestA
 fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_3(cx: &mut TestAppContext) {
     trace(cx, 0x2545_f491_4f6c_dd1d, 40);
 }
+
+/// The store waiting on attach `seq` and the chat its own tab is for, if
+/// that attach is an agent's still at the daemon (`Lane::sent`).
+fn sent(v: &AppView, seq: u64) -> Option<(crate::live::LiveId, String)> {
+    let &(_, pane, tab) = v.lane.sent.iter().find(|r| r.0 == seq)?;
+    let p = v.panes.get(pane)?;
+    let chat = v.tabs_of(p).iter().find(|t| Some(t.id) == tab)?.session.clone()?;
+    Some((p.live, chat))
+}
+
+/// What store `store` holds now: its chat and the attach it came by.
+fn holds(cx: &mut TestAppContext, view: &gpui_kit::Entity<AppView>, store: crate::live::LiveId) -> Option<(String, u64)> {
+    view.read_with(cx, |v, _| v.model.lives[store].active.as_ref().map(|a| (a.session_id.clone(), a.attach_seq)))
+}
+
+/// Shady #238 B1: A is active in P0 already (its store keeps wanting A
+/// after it landed) when the agent opens C in P1. The harness answers C's
+/// attach as C, and it lands as the agent's own: `Landed` for its seq,
+/// P1's store holding C at that seq. An answer of A, or a wait that any
+/// store on A ends, is done before anything lands.
+#[gpui_kit::test]
+fn the_harness_lands_the_chat_an_attach_asked_for_never_one_active_already(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "f2-lands-c");
+    let store = view.read_with(cx, |v, _| v.panes.get(super::ui_tests::P1).expect("P1").live);
+    assert!(view.read_with(cx, |v, _| v.model.lives.on(crate::split_motion_tests::A).is_some()), "A is active already");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: super::ui_tests::P1 }).expect("admitted");
+    let seq = view.read_with(cx, |v, _| v.model.lives[store].wanted).expect("P1's store waits on an attach");
+    assert_eq!(view.read_with(cx, |v, _| sent(v, seq)), Some((store, C.to_string())), "the agent's, for C in P1");
+    let mut kept = Vec::new();
+    land_all(cx, w, &view, &attaches, &events, &mut kept);
+    assert_eq!(view.read_with(cx, |v, _| v.lane.landing_of(seq)), Some(Landing::Landed), "C's attach landed as the agent's");
+    assert_eq!(holds(cx, &view, store), Some((C.to_string(), seq)), "P1's store holds C, at C's attach");
+}
+
+/// Shady #238 B1: two agent attaches at the daemon at once (C in P1, D in
+/// the agent's new P2), both while A is active: each is answered as the
+/// chat it asked for, and each lands in its own store at its own seq.
+#[gpui_kit::test]
+fn the_harness_lands_each_of_two_pending_attaches_as_its_own(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "f2-lands-two");
+    let split = Verb::PaneSplit { pane: super::ui_tests::P1, side: Some(crate::split::Side::Right) };
+    let p2 = agent(cx, w, &view, &split).expect("admitted").pane.expect("its new pane");
+    frame(cx, w);
+    let mut asked = Vec::new();
+    for (pane, chat) in [(super::ui_tests::P1, C), (p2, D_)] {
+        agent(cx, w, &view, &Verb::SessionOpen { session: chat.into(), pane }).expect("admitted");
+        let store = view.read_with(cx, |v, _| v.panes.get(pane).expect("its pane").live);
+        let seq = view.read_with(cx, |v, _| v.model.lives[store].wanted).expect("its store waits on an attach");
+        assert_eq!(view.read_with(cx, |v, _| sent(v, seq)), Some((store, chat.to_string())), "the agent's, for {chat}");
+        asked.push((store, seq, chat));
+    }
+    assert_ne!(asked[0].0, asked[1].0, "two stores");
+    let mut kept = Vec::new();
+    land_all(cx, w, &view, &attaches, &events, &mut kept);
+    for (store, seq, chat) in asked {
+        assert_eq!(view.read_with(cx, |v, _| v.lane.landing_of(seq)), Some(Landing::Landed), "{chat}'s attach landed as the agent's");
+        assert_eq!(holds(cx, &view, store), Some((chat.to_string(), seq)), "its store holds {chat}, at its attach");
+    }
+}
