@@ -228,6 +228,54 @@ fn landscape(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>
     out.join(" | ")
 }
 
+/// What a refused call must leave as it was: the panes, `rev`, the
+/// panels asked for, the sides as drawn (open or a strip) and the fold.
+fn look(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, u64, (bool, bool), (bool, bool), bool) {
+    let n = panes(cx, view);
+    view.update(cx, |v, _| {
+        let l = crate::layout::effective(&v.layout_in(1.));
+        let open = |s: crate::app::Side| matches!(s, crate::app::Side::Open(_));
+        (n, v.rev(), (v.panels.rail_collapsed, v.panels.right_collapsed), (open(l.rail), open(l.right)), l.folded)
+    })
+}
+
+/// Shady's split ruling (#236): where two panes don't fit, a split is
+/// `busy: no_room`, exactly, and changes nothing (panes, `rev`, panels,
+/// sides, fold): it never folds or yields a side to make room. Widened,
+/// the same split is admitted. Both horizontal sides, beside both panels
+/// shut and beside the rail open, at the narrowest width where its plan
+/// says no room.
+#[gpui_kit::test]
+fn a_narrow_split_is_no_room_and_changes_nothing(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let mut n = 0u8;
+    for (rail, side, wire) in
+        [(false, Side::Right, "right"), (false, Side::Left, "left"), (true, Side::Right, "right"), (true, Side::Left, "left")]
+    {
+        user(cx, w, &view, |v, _| (v.panels.rail_collapsed, v.panels.right_collapsed) = (!rail, true));
+        let split = Verb::PaneSplit { pane: P0, side: Some(side) };
+        let at = resize_where(cx, w, &view, (400..2600).step_by(10).map(|x| x as f32), |v| {
+            v.plan(&split, 1.).err() == Some(crate::control::NO_ROOM)
+        })
+        .unwrap_or_else(|| panic!("rail open {rail}, {wire}: no width without room: {}", landscape(cx, w, &view)));
+        let before = look(cx, &view);
+        assert_eq!(before.0, 1, "one pane");
+        n += 1;
+        let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": wire }), g, n)));
+        assert_eq!(f.fault, Fault::with(Code::Busy, Why::NoRoom), "rail open {rail}, {wire} at {at}: {f:?}");
+        assert_eq!(look(cx, &view), before, "rail open {rail}, {wire} at {at}: nothing changed");
+        resize(cx, w, 2600.);
+        n += 1;
+        let r = ok(turn(cx, w, &view, call("pane.split", json!({ "side": wire }), g, n)));
+        let made = r["result"]["pane"].as_str().expect("a pane").to_string();
+        n += 1;
+        ok(turn(cx, w, &view, call("pane.close", json!({ "_": [made] }), g, n)));
+        assert_eq!(panes(cx, &view), 1);
+    }
+}
+
 /// R3-3's traces (§4.4, §6 family 4), through the lane: the right panel
 /// opened where only one side fits is `busy: no_room`; a split that would
 /// close a side whose NOW names a prompt is `busy: needs_you`; at the
