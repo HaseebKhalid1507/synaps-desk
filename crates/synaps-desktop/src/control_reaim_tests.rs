@@ -103,6 +103,8 @@ fn a_press_where_an_agent_moved_things_waits_for_a_move_after_its_frame_and_600_
     refused(cx, w, &view, at, "a parked pointer's press");
     assert_eq!(view.read_with(cx, |v, _| v.panes.focused), P0, "it reached no target: the focus stays");
     assert!(noted(cx, w), "and says so where it was pressed");
+    let note = VisualTestContext::from_window(w, cx).debug_bounds("reaim-note").expect("the note");
+    assert_eq!((note.origin.x, note.origin.y), (at.x + px(10.), at.y + px(12.)), "just below and right of the press");
     // A move after its frame re-aims it, at that frame.
     hover(cx, w, at);
     assert!(!noted(cx, w), "a move is input: the note goes");
@@ -327,4 +329,22 @@ fn a_side_left_undrawn_takes_its_aim_with_it(cx: &mut TestAppContext) {
     frame(cx, w);
     acts(cx, w, &view, at, "where the right panel would have been, P0's, re-aimed");
     assert!(view.read_with(cx, |v, _| v.aims.aim(Region::Right).is_none()), "its aim went with it");
+}
+
+/// What the first frame after a commit compares (`Aims::observe`): every
+/// region the window draws, each where re-aim fences it.
+#[gpui_kit::test]
+fn the_fences_are_every_region_the_window_draws(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, "d2b3-reaim-fences", attached(B, None), (1600., 900.));
+    agent_splits_p1(cx, w, &view);
+    view.read_with(cx, |v, _| {
+        let l = crate::layout::effective(&v.layout_in(v.fx.scale()));
+        let window = (v.width, v.height, crate::chrome::top_h(v.top_short));
+        let got: Vec<(Region, crate::split::Rect)> = v.fences(&l).iter().flatten().copied().collect();
+        let regions: Vec<Region> = got.iter().map(|g| g.0).collect();
+        assert_eq!(&regions[..4], &[Region::Pane(P0), Region::Pane(P1), Region::Pane(P2), Region::Rail], "{regions:?}");
+        for (r, rect) in &got {
+            assert_eq!(crate::reaim::fence(&l, window, *r), Some((*rect, true)), "{r:?}");
+        }
+    });
 }

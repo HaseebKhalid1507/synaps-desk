@@ -87,6 +87,14 @@ fn reach(rect: Rect, panes: &[crate::layout::Placed]) -> Rect {
     Rect { x: x0, y: y0, w: (x1 - x0).max(0.), h: (y1 - y0).max(0.) }
 }
 
+/// The pointer watch's phase: capture, which runs ahead of every
+/// element's listeners, so none can stop a move, a press or a release
+/// before re-aim and G5 see it (a block's hover action stops its release
+/// in the bubble phase: `blocks.rs`).
+fn ours(phase: DispatchPhase) -> bool {
+    phase == DispatchPhase::Capture
+}
+
 /// Region `r` as layout `l` is about to draw it: drawn still (a frame
 /// moving it is told by its paint, [`record`]); in the layout and not
 /// drawn (a pane the fold hides: its aim waits for it); or not there at
@@ -379,7 +387,7 @@ impl AppView {
         let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
             let at = me.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
+                if ours(phase) {
                     let _ = at.update(cx, |v, cx| {
                         v.lane.pointer_at(ev.position, ev.pressed_button.is_some());
                         v.aim_moved(ev.position, cx);
@@ -388,7 +396,7 @@ impl AppView {
             });
             let down = me.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture {
+                if ours(phase) {
                     let _ = down.update(cx, |v, cx| {
                         v.lane.pointer_at(ev.position, true);
                         v.aim_press(ev.position, window, cx);
@@ -397,7 +405,7 @@ impl AppView {
             });
             let up = me.clone();
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
+                if ours(phase) {
                     let _ = up.update(cx, |v, cx| {
                         v.lane.pointer_at(ev.position, false);
                         if v.aims.refuses_up() {
@@ -669,5 +677,76 @@ mod tests {
         let shown = a.frame(t0, |r| if r == P { Seen::Drawn(R, false) } else { Seen::Hidden });
         let shown: Vec<_> = shown.iter().flatten().copied().collect();
         assert_eq!(shown, vec![(P, a.aim(P).expect("P").generation, R, false)], "what it draws, at its generation");
+    }
+
+    /// Half open: a region's right and bottom edges are its neighbour's.
+    #[test]
+    fn a_region_holds_its_left_and_top_edges_only() {
+        let r = Rect { x: 100., y: 40., w: 10., h: 20. };
+        assert!(inside(&r, (100., 40.)) && inside(&r, (109.5, 59.5)));
+        assert!(!inside(&r, (110., 50.)) && !inside(&r, (105., 60.)), "the edges past it");
+        assert!(!inside(&r, (99.9, 50.)) && !inside(&r, (105., 39.9)));
+        assert!(!inside(&r, (105., 70.)), "below it, however far its top is from the origin");
+    }
+
+    /// A pane's region reaches over the divider beside it, one
+    /// `split::DIVIDER` each side, within the panes' extent.
+    #[test]
+    fn a_panes_fence_reaches_over_its_dividers_within_the_panes() {
+        use crate::layout::Placed;
+        let top = Rect { x: 300., y: 50., w: 500., h: 400. };
+        let bottom = Rect { x: 300., y: 451., w: 500., h: 449. };
+        let panes = [Placed { id: PaneId::nth(1), rect: top, drawn: true }, Placed { id: PaneId::nth(2), rect: bottom, drawn: true }];
+        let d = crate::split::DIVIDER;
+        assert_eq!(reach(top, &panes), Rect { h: top.h + d, ..top }, "over the line below it, not past the panes");
+        assert_eq!(reach(bottom, &panes), Rect { y: bottom.y - d, h: bottom.h + d, ..bottom }, "over the line above it");
+        assert_eq!(reach(top, &[]), top, "no panes drawn: as it is");
+    }
+
+    /// Changed again before a frame: where the last change put it is kept
+    /// too, once each, at most `RECTS_MAX`; another region's draws stay.
+    #[test]
+    fn a_change_again_keeps_where_the_last_put_it_once_and_others_draws() {
+        let t0 = Instant::now();
+        let q = Region::Rail;
+        let at = |n: u8| Rect { x: f32::from(n) * 10., ..R };
+        let mut a = Aims::default();
+        a.unpoint(q, vec![R]);
+        painted(&mut a, t0, &[(q, Seen::Drawn(R, false))]);
+        a.unpoint(P, vec![at(1)]);
+        a.unpoint(P, vec![at(2)]);
+        assert_eq!(a.aim(P).map(|x| x.rects.clone()), Some(vec![at(2), at(1)]), "where it is and was");
+        a.unpoint(P, vec![at(1)]);
+        assert_eq!(a.aim(P).map(|x| x.rects.clone()), Some(vec![at(1), at(2)]), "each once");
+        for n in 3..3 + RECTS_MAX as u8 {
+            a.unpoint(P, vec![at(n)]);
+        }
+        assert_eq!(a.aim(P).map(|x| x.rects.len()), Some(RECTS_MAX), "at most RECTS_MAX");
+        assert_eq!(a.recorder().borrow().iter().map(|d| d.region).collect::<Vec<_>>(), vec![q], "the rail's draw stays");
+    }
+
+    /// Nothing unpointed, nothing said, no check waiting: nothing to do.
+    #[test]
+    fn empty_is_nothing_unpointed_said_or_waiting() {
+        let mut a = Aims::default();
+        assert!(a.is_empty());
+        a.unpoint(P, vec![R]);
+        assert!(!a.is_empty(), "unpointed");
+        painted(&mut a, Instant::now(), &[(P, Seen::Gone)]);
+        assert!(a.is_empty(), "gone with its region");
+        assert!(!a.refuses(IN, Instant::now()) && a.is_empty(), "a press, refused or not, leaves nothing");
+        a.note = Some(IN);
+        assert!(!a.is_empty(), "a note said");
+        a.note = None;
+        a.expect([None; MOST]);
+        assert!(!a.is_empty(), "a check waiting for its frame");
+        a.observe(&[None; MOST]);
+        assert!(a.is_empty(), "checked");
+    }
+
+    /// The window's pointer watch runs in the capture phase only.
+    #[test]
+    fn the_pointer_watch_listens_as_events_go_down() {
+        assert!(ours(DispatchPhase::Capture) && !ours(DispatchPhase::Bubble));
     }
 }
