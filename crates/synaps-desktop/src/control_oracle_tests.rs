@@ -197,8 +197,9 @@ fn every_verb_is_admitted_and_refused_and_each_admitted_step_is_within_its_plan(
     let c_tab = tab_of(s.cx, s.view, P1, C);
     s.admits(Verb::TabClose { pane: P1, tab: c_tab }, None);
     s.refuses(Verb::TabClose { pane: P1, tab: c_tab }, NO_TAB);
-    // view.open: Usage in P1; in the focused pane, no.
+    // view.open: Usage in P1; Settings, open nowhere, in the focused pane,
+    // no (Usage there would be answered as open already, in P1).
     s.admits(Verb::ViewOpen { kind: crate::tabs::Kind::Usage, pane: P1 }, None);
-    s.refuses(Verb::ViewOpen { kind: crate::tabs::Kind::Usage, pane: P0 }, FOCUSED_PANE);
+    s.refuses(Verb::ViewOpen { kind: crate::tabs::Kind::Settings, pane: P0 }, FOCUSED_PANE);
     s.seen.assert_whole();
 }
