@@ -87,6 +87,20 @@ fn reach(rect: Rect, panes: &[crate::layout::Placed]) -> Rect {
     Rect { x: x0, y: y0, w: (x1 - x0).max(0.), h: (y1 - y0).max(0.) }
 }
 
+/// Region `r` as layout `l` is about to draw it: drawn still (a frame
+/// moving it is told by its paint, [`record`]); in the layout and not
+/// drawn (a pane the fold hides: its aim waits for it); or not there at
+/// all, a pane closed or a side the window doesn't draw (its aim goes:
+/// where it was is another region's now, and nothing can re-aim what
+/// isn't drawn).
+fn seen(l: &crate::layout::Layout, window: (f32, f32, f32), r: Region) -> Seen {
+    match fence(l, window, r) {
+        Some((rect, true)) => Seen::Drawn(rect, false),
+        Some((_, false)) => Seen::Hidden,
+        None => Seen::Gone,
+    }
+}
+
 /// A region an agent changed, not pointed again yet.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Aim {
@@ -324,12 +338,7 @@ impl AppView {
         // The first frame after an agent commit: what moved unlisted.
         let all = self.fences(l);
         self.aims.observe(&all);
-        let shown = self.aims.frame(now, |r| match fence(l, window, r) {
-            Some((rect, true)) => Seen::Drawn(rect, false),
-            Some((_, false)) => Seen::Hidden,
-            None if matches!(r, Region::Pane(_)) => Seen::Gone,
-            None => Seen::Hidden,
-        });
+        let shown = self.aims.frame(now, |r| seen(l, window, r));
         let drawn = self.aims.recorder();
         let paint = move |_: Bounds<Pixels>, _: (), _: &mut Window, cx: &mut App| {
             record(&mut drawn.borrow_mut(), cx.background_executor().now(), &shown);
