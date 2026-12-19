@@ -4715,6 +4715,11 @@ impl AppView {
     /// gate says: a burst of switches, or a held tab key, attaches once,
     /// after the last ([`crate::tabs::AttachGate`]).
     fn attach_tab(&mut self, session: String, hint: Option<(Option<ResumeRequest>, bool)>) {
+        // The agent's navigation path (app-control §4.4 R3-2): its own
+        // attach, never the gate's, a fallback's or an open by name.
+        if self.lane.navigating {
+            return self.attach_agent(session);
+        }
         let (fallback, open) = hint.unwrap_or_else(|| (self.model.tab_fallback(&session), false));
         self.panes.cur.attach_wait = None;
         let restoring = self.model.tabs.current().is_some_and(|t| self.model.tabs.restoring(t.id));
@@ -4750,6 +4755,30 @@ impl AppView {
     fn detach_held(&mut self) {
         if let Some(seq) = self.model.lives[self.panes.cur.live].held.take() {
             self.detach_seq(seq);
+        }
+    }
+
+    /// app-control's `attach_agent` (DESIGN v4.1 §4.4 R3-2, step 2): the
+    /// pane's visible tab's session attached in this turn, in `Mirror`,
+    /// beside the other stores' attachments. No [`crate::tabs::AttachGate`]
+    /// (no deferred continuation exists for it), no fallback and no open by
+    /// name (the `named.attaching` slot holds nothing that could resume).
+    /// Its seq is agent-origin: its events, its landing first, run under
+    /// the read hold and the tripwire ([`crate::control::Lane::sent`]).
+    pub(crate) fn attach_agent(&mut self, session: String) {
+        self.panes.cur.attach_wait = None;
+        if self.client.is_some() {
+            self.detach_held();
+        }
+        let seq = self.client.as_ref().and_then(|c| c.attach_more(session.clone(), AttachMode::Mirror).ok());
+        match seq {
+            Some(seq) => {
+                self.model.attaching(self.panes.cur.live, seq, None, false);
+                self.model.asked_for(self.panes.cur.live, &session);
+                let tab = self.model.tabs.current().map(|t| t.id);
+                self.lane.sent(seq, self.panes.cur.id, tab);
+            }
+            None => self.model.showing(self.panes.cur.live, &session),
         }
     }
 
