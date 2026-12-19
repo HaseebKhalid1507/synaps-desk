@@ -3127,6 +3127,20 @@ mod tests {
         assert!(!m.read.is_unread("s"), "let go, opened: read");
     }
 
+    /// The prune keeps the UNREAD mark of a session the saved list holds
+    /// (app-control D1d's changed line: `prune_unread` now asks the book),
+    /// and drops one in no list.
+    #[test]
+    fn the_prune_keeps_a_saved_sessions_mark() {
+        let mut m = Model::new(ConnState::Connecting);
+        m.apply(connected(&["saved_sessions"]));
+        m.mark_unread_for_test("j");
+        m.mark_unread_for_test("gone");
+        m.apply(saved_list(json!([{"id": "j", "name": "kept", "live": false}])));
+        assert!(m.read.is_unread("j"), "in the saved list: kept");
+        assert!(!m.read.is_unread("gone"), "in no list: pruned");
+    }
+
     /// L10: a resume is a held session's OPENING by id or journal, and by
     /// name only when it was asked by name.
     #[test]
