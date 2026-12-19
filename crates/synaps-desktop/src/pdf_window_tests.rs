@@ -16,8 +16,9 @@ use synaps_client::transcript::docs::{self, DocKey};
 
 use super::*;
 use crate::openfiles::OpenFiles;
-use crate::pdf_host::{Budget, Job, Retire, Status};
+use crate::pdf_host::{Budget, Job, Raster, Retire, Status};
 use crate::pdf_test_roles::config;
+use crate::pdf_view::{Ask, Column, Spot};
 use crate::tabs::{FileMode, FileTab, Target};
 use crate::wirefiles::{FILE_PAYLOAD_MAX, FILE_SOURCE_BYTES, PDF_ENTRY_COST, PDF_SOURCE_BYTES, PdfState};
 
@@ -205,6 +206,47 @@ impl W {
             self.drain();
         }
         panic!("not settled in {rounds} frames: {} unanswered, {} outstanding", self.p.unanswered(), self.p.outstanding());
+    }
+
+    /// Its answers taken and landed, as the window's wake does (the work
+    /// off the UI thread here at once). `true`: it would draw again.
+    fn land(&mut self) -> bool {
+        let mut any = self.p.answers();
+        for l in self.p.take_landing() {
+            any |= self.p.landed(land(l));
+        }
+        any
+    }
+
+    /// Answers taken and landed until no job is outstanding.
+    fn land_all(&mut self) {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.land();
+            if self.p.outstanding() == 0 {
+                return;
+            }
+            assert!(Instant::now() < until, "{} outstanding", self.p.outstanding());
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Tab `tab` drawn in `port` (logical px, one device px each) with
+    /// `share`, as the window's drawing does (`render_pdf`): its plan.
+    fn draw(&mut self, tab: u64, port: (f32, f32), share: u64) -> Vec<Ask> {
+        self.drawn(tab);
+        let pl = self.p.place(tab, port).expect("its column");
+        let (c, at) = (&pl.column, pl.spot);
+        let fr = c.frame(port, at);
+        let plan = c.rasters(c.visible(fr, port), c.scale(port, at), 1., share);
+        self.p.want(tab, plan.clone(), share, &mut self.o.wire.store);
+        plan
+    }
+
+    /// Tab `tab`'s place moved by `to`.
+    fn moved(&mut self, tab: u64, to: impl FnOnce(&Place) -> Spot) {
+        let pl = self.p.place_mut(tab).expect("its place");
+        pl.spot = to(pl);
     }
 
     /// Answers taken until no job is outstanding (no new demand sent).
@@ -439,6 +481,271 @@ fn slots_back_from_hidden_and_closed_work_draw_the_waiting_view() {
     // On screen, every view answered; the hidden ones wait unasked.
     assert_eq!((w.p.unanswered(), w.p.views()), (0, J / 2 + 2));
     assert!(!w.p.answers(), "nothing on screen waits: no frame");
+}
+
+/// A tall viewport: at Fit, a letter page's 965 px and more.
+const PORT: (f32, f32) = (800., 2400.);
+/// The viewers' bytes, one viewer on screen.
+const SHARE: u64 = crate::images::VIEWER_BYTES as u64;
+
+/// Tab 1, shown, of a fake's document (its pages `role`'s), opened, its
+/// column landed.
+fn paged(role: &'static str) -> W {
+    let mut w = W::new(start(role));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.settle();
+    assert!(w.p.place(1, PORT).is_none(), "no column till its sizes land");
+    w.land_all();
+    w
+}
+
+/// P3b-1c-2: an answered document's sizes are its column, landed off the
+/// UI thread; it opens at Fit, its top at the viewport's top. A frame's
+/// plan is sent once each, its rasters held as asked, and asked for no
+/// more once held.
+#[test]
+fn a_documents_column_lands_and_its_plans_rasters_are_held() {
+    let mut w = paged("fake:pages_3");
+    let pl = w.p.place(1, PORT).expect("its column");
+    assert_eq!(pl.column.pages(), 3);
+    assert_eq!((pl.spot, pl.port, pl.pinch), (pl.column.opened(PORT), PORT, None));
+    let plan = w.draw(1, PORT, SHARE);
+    assert_eq!(plan.iter().map(|a| a.page).collect::<Vec<_>>(), [0, 1, 2], "every page in view");
+    assert_eq!((w.p.outstanding(), w.p.sent(1)), (3, 3));
+    assert_eq!(w.draw(1, PORT, SHARE), plan);
+    assert_eq!(w.p.outstanding(), 3, "in flight: not asked again");
+    w.land_all();
+    assert_eq!(w.p.held(1), plan, "each held as asked");
+    assert!(w.p.raster(1, 0).is_some() && w.p.raster(1, 3).is_none());
+    assert_eq!(w.draw(1, PORT, SHARE), plan);
+    assert_eq!(w.p.outstanding(), 0, "held: not asked again");
+    assert!(!w.land(), "nothing to draw again for");
+    assert_eq!(w.p.share(1), SHARE);
+    assert_eq!(w.p.gone_len(), 0);
+    // Moved, at another port: the place where input put it, its port the
+    // frame's.
+    w.moved(1, |pl| pl.column.pan(pl.port, pl.spot, (0., -500.)));
+    let moved = w.p.place(1, PORT).unwrap().spot;
+    assert_ne!(moved, pl.spot);
+    let other = w.p.place(1, (700., 900.)).unwrap();
+    assert_eq!((other.spot, other.port), (moved, (700., 900.)));
+}
+
+/// P3b-1c-2: at a new scale a page keeps its old raster (drawn stretched)
+/// till its new one lands; a page no longer in view lets its go. Renders
+/// in flight that the plan asks for otherwise are superseded: its view
+/// bumped, they're answered unrun, and only the latest plan's are held.
+#[test]
+fn a_new_scale_keeps_old_rasters_till_its_own_land_and_supersedes_what_it_sent() {
+    let mut w = paged("fake:pages_3");
+    let fit = w.draw(1, PORT, SHARE);
+    w.land_all();
+    let (_, seq) = w.p.view(1).unwrap();
+    let go = hold(w.svc());
+    // 300% about the top's middle: page 0 alone in view.
+    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(3.), (400., 0.)));
+    let two = w.draw(1, PORT, SHARE);
+    assert_eq!(two.iter().map(|a| a.page).collect::<Vec<_>>(), [0]);
+    assert_ne!(two[0], fit[0]);
+    assert_eq!(w.p.held(1), [fit[0]], "page 0's old raster kept till its own lands; the rest let go of");
+    assert_eq!((w.p.gone_len(), w.p.sent(1), w.p.view(1).unwrap().1), (2, 1, seq));
+    // 400% before it lands: what it sent is superseded.
+    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(4.), (400., 0.)));
+    let three = w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.view(1).unwrap().1, seq + 1, "bumped");
+    assert_eq!((w.p.sent(1), w.p.outstanding()), (1, 2), "the new one sent; the old one's slot held till it ends");
+    assert_eq!(w.p.held(1), [fit[0]]);
+    go.send(()).unwrap();
+    w.land_all();
+    assert_eq!(w.p.held(1), three, "only the latest plan's");
+    assert_eq!(w.p.gone_len(), 3, "the old one let go of as the new landed");
+    assert_eq!(w.p.take_gone().len(), 3);
+    assert_eq!(w.p.gone_len(), 0);
+}
+
+/// P3b-1c-2: what a view holds never passes its share. At exactly its
+/// share, old rasters stay till theirs land; drawn with a smaller one
+/// (another viewer came on screen), it lets go of rasters its plan no
+/// longer asks for until it's within it, and its new plan's land within it.
+#[test]
+fn what_a_view_holds_stays_within_its_share() {
+    let mut w = paged("fake:pages_3");
+    let big = w.draw(1, PORT, SHARE);
+    w.land_all();
+    let bytes = |a: &[Ask]| a.iter().map(Ask::bytes).sum::<u64>();
+    let all = bytes(&big);
+    let go = hold(w.svc());
+    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(pl.column.scale(pl.port, pl.spot) * 0.5), (400., 0.)));
+    let smaller = w.draw(1, PORT, all);
+    assert!(smaller.len() == 3 && smaller.iter().zip(&big).all(|(s, b)| s.bytes() < b.bytes()));
+    assert_eq!(w.p.held(1), big, "exactly its share: all kept till theirs land");
+    // Half: each asked for smaller, and old ones let go of till it's within.
+    let half = all / 2;
+    let small = w.draw(1, PORT, half);
+    assert!(bytes(&small) <= half);
+    assert!(bytes(&w.p.held(1)) <= half, "within its share before the new land: {:?}", w.p.held(1));
+    assert_eq!(w.p.held(1), [big[2]], "only as many let go of as it takes, first pages first");
+    go.send(()).unwrap();
+    w.land_all();
+    assert_eq!(w.p.held(1), small);
+    assert_eq!(w.p.share(1), half);
+}
+
+/// P3b-1c-2: a page whose render failed isn't asked for again as asked
+/// (the service's failure cache would answer at once, every frame); asked
+/// for otherwise (a new scale), it's sent.
+#[test]
+fn a_broken_page_is_not_asked_for_again_as_asked() {
+    let mut w = paged("fake:pixels_wide");
+    let plan = w.draw(1, PORT, SHARE);
+    assert_eq!(plan.len(), 1);
+    w.land_all();
+    assert_eq!((w.p.held(1).len(), w.p.broken(1)), (0, 1));
+    w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.outstanding(), 0, "not again as asked");
+    assert!(!w.land(), "nothing waits: no frame");
+    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(2.), (400., 0.)));
+    w.draw(1, PORT, SHARE);
+    assert_eq!((w.p.outstanding(), w.p.broken(1)), (1, 0), "asked otherwise: sent, the old break forgotten");
+    w.land_all();
+    assert_eq!(w.p.broken(1), 1);
+}
+
+/// P3b-1c-2: hidden, a view lets go of its rasters (only viewers on
+/// screen have a share) and what it sent; shown again, it asks again.
+/// Closed, its rasters go too.
+#[test]
+fn a_hidden_or_closed_view_lets_its_rasters_go() {
+    let mut w = paged("fake:pages_3");
+    let plan = w.draw(1, PORT, SHARE);
+    w.land_all();
+    w.show(1, false);
+    assert_eq!((w.p.held(1).len(), w.p.gone_len(), w.p.sent(1)), (0, 3, 0));
+    assert!(!w.land(), "hidden: nothing to draw for");
+    assert!(w.p.place(1, PORT).is_some(), "its column and place kept");
+    w.show(1, true);
+    assert_eq!(w.draw(1, PORT, SHARE), plan);
+    assert_eq!(w.p.sent(1), 3, "asked again");
+    // Hidden while they're in flight: superseded, nothing held.
+    w.show(1, false);
+    w.land_all();
+    assert_eq!(w.p.held(1).len(), 0);
+    w.show(1, true);
+    w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.take_gone().len(), 3);
+    w.close(1);
+    assert_eq!((w.p.views(), w.p.gone_len()), (0, 3));
+}
+
+/// P3b-1c-2: a raster landing for what its view no longer asks for is
+/// dropped, and leaves the mark of what it does ask for, landing too:
+/// that one isn't sent again.
+#[test]
+fn a_raster_landing_after_its_view_moved_on_is_dropped() {
+    let mut w = paged("fake:ok");
+    let fit = w.draw(1, PORT, SHARE);
+    w.drain();
+    let old: Vec<Landing> = w.p.take_landing();
+    assert_eq!(old.len(), 1, "taken, not landed yet");
+    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(2.), (400., 0.)));
+    let two = w.draw(1, PORT, SHARE);
+    assert_ne!(two, fit);
+    assert_eq!(w.p.sent(1), 1, "landing as the old plan asked: the new sent");
+    w.drain();
+    let new = w.p.take_landing();
+    for l in old {
+        assert!(!w.p.landed(land(l)), "the old plan's: dropped");
+    }
+    assert_eq!(w.p.held(1).len(), 0);
+    w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.outstanding(), 0, "the new one's landing: not sent again");
+    for l in new {
+        assert!(w.p.landed(land(l)));
+    }
+    assert_eq!(w.p.held(1), two);
+    // A landing for a view of the tab that has gone is dropped.
+    let (id, _) = w.p.view(1).unwrap();
+    assert!(!w.p.landed(Landed::Doc { tab: 1, view: id + 1, column: Column::new(&[(1., 1.)]) }));
+    assert!(!w.p.landed(Landed::Doc { tab: 2, view: id, column: Column::new(&[(1., 1.)]) }));
+}
+
+/// P3b-1c-2: off the UI thread, a raster's RGBA is made BGRA, as GPUI
+/// draws it, its charge kept with it; pixels that aren't its size make
+/// none, and its page is broken. Sizes the column refuses make none:
+/// no column, its card stays.
+#[test]
+fn a_landing_makes_bgra_and_refuses_what_isnt_its_size() {
+    let budget = Budget::new(1 << 20);
+    let raster = |w: u16, rgba: Vec<u8>| Raster { w, h: 1, flags: 0, charge: budget.take(rgba.len() as u64).unwrap(), rgba };
+    let ask = Ask { page: 0, scale: 1., box_w: 2, box_h: 1 };
+    let Landed::Page { image: Some((image, _charge)), .. } =
+        land(Landing::Page { tab: 1, view: 1, ask, raster: raster(2, vec![1, 2, 3, 4, 5, 6, 7, 8]) })
+    else {
+        panic!("made")
+    };
+    assert_eq!(image.as_bytes(0), Some(&[3, 2, 1, 4, 7, 6, 5, 8][..]));
+    let Landed::Page { image: None, .. } = land(Landing::Page { tab: 1, view: 1, ask, raster: raster(2, vec![1, 2, 3, 4]) }) else {
+        panic!("not its size: none")
+    };
+    let Landed::Doc { column: None, .. } = land(Landing::Doc { tab: 1, view: 1, sizes: vec![(f32::NAN, 1.)] }) else {
+        panic!("refused: none")
+    };
+    // Through a view: its page broken; its column none.
+    let mut w = paged("fake:ok");
+    let plan = w.draw(1, PORT, SHARE);
+    w.drain();
+    w.p.take_landing();
+    let (id, _) = w.p.view(1).unwrap();
+    assert!(w.p.landed(Landed::Page { tab: 1, view: id, ask: plan[0], image: None }));
+    assert_eq!((w.p.broken(1), w.p.held(1).len()), (1, 0));
+    let mut w = W::new(start("fake:ok"));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.settle();
+    w.p.answers();
+    w.p.take_landing();
+    let (id, _) = w.p.view(1).unwrap();
+    assert!(!w.p.landed(Landed::Doc { tab: 1, view: id, column: None }), "refused: nothing to draw");
+    assert!(w.p.place(1, PORT).is_none());
+}
+
+/// P3b-1c-2, R222-01's for rasters: a view on screen whose plan the table
+/// had no room for is drawn again when a slot comes back, though no
+/// answer is left to take; never while the table is full.
+#[test]
+fn a_plan_waiting_on_a_full_table_draws_again_when_a_slot_comes_back() {
+    let mut w = W::new(start("fake:ok"));
+    let ks = w.session("s", (0..=J).map(|i| pdf(3000, i as u32 + 1)).collect());
+    w.open(0, "s", ks[0], true);
+    w.settle();
+    w.land_all();
+    w.draw(0, PORT, SHARE);
+    w.land_all();
+    let woken = w.p.take_answered().expect("started");
+    let go = hold(w.svc());
+    while woken.try_recv().is_ok() {}
+    for t in 1..=J as u64 {
+        w.open(t, "s", ks[t as usize], true);
+    }
+    assert_eq!(w.p.outstanding(), J);
+    for t in 1..=J as u64 {
+        w.show(t, false);
+    }
+    w.moved(0, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(2.), (400., 0.)));
+    w.draw(0, PORT, SHARE);
+    assert_eq!((w.p.outstanding(), w.p.sent(0)), (J, 0), "full: its plan waits");
+    assert!(!w.p.answers(), "full: no frame would send it");
+    go.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    while w.p.outstanding() > 0 || woken.try_recv().is_err() {
+        assert!(Instant::now() < until, "{} outstanding, or not woken", w.p.outstanding());
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(w.p.answers(), "no answer to take, but its plan waits and the table has room: draw again");
+    w.draw(0, PORT, SHARE);
+    assert_eq!(w.p.sent(0), 1);
 }
 
 /// A window whose service can't start asks for nothing, reaches nothing,

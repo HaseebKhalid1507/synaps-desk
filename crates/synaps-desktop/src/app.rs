@@ -11096,6 +11096,9 @@ impl Render for AppView {
         // The file tabs this frame has, and the sessions on screen: what
         // the window's open files hold follows them.
         self.files_frame(cx);
+        // PDF rasters its tabs let go of leave the atlas (P3b-1c-2).
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        self.pdf_gone(Some(&mut *window), cx);
         // The LIVE section's place is this frame's panel's, if it draws one;
         // its folded line fitted beside NOW's title as drawn.
         self.stats_slot.clear();
