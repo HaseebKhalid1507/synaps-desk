@@ -85,7 +85,6 @@ impl AppView {
                 let page = rect((l, t), (l + pw, t + ph));
                 let pdfs = &self.file_views.pdfs;
                 let (raster, broke) = (pdfs.raster(tab, i), pdfs.broke(tab, i));
-                let broke = if cfg!(test) && raster.is_some() { None } else { broke }; // RED
                 let page = match (raster, broke) {
                     (Some(r), _) => {
                         // Its raster, an older one too, kept. At its foot as

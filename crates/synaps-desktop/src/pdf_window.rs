@@ -640,9 +640,6 @@ impl Pdfs {
     /// raster of it has said. A page's own go with its raster, replaced
     /// with it; 0 while it holds none.
     pub(crate) fn page_notes(&self, tab: u64, page: usize) -> u32 {
-        if cfg!(test) {
-            return 0; // RED
-        }
         let Some(v) = self.viewers.get(&tab) else { return 0 };
         v.rasters.get(&page).map_or(0, |h| h.flags | v.fonts)
     }
