@@ -3341,6 +3341,10 @@ impl AppView {
         // ([`crate::motion::watch_window`]).
         let watched = crate::motion::watch_window(&v.fx, window, cx);
         v._subs.extend(watched);
+        // App control's summary: what this window shows, given the lane
+        // again on any change while it's up (§1.6).
+        #[cfg(unix)]
+        v._subs.push(cx.observe_self(|v, _| v.control_publish()));
         v
     }
 

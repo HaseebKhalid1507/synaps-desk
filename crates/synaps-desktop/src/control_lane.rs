@@ -29,7 +29,6 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{DaemonLife, Failure, Summary};
-use cards_spec::control::target::Chat;
 use cards_spec::control::{DeskId, GrantId, HOST_MAX, WindowId};
 use gpui_kit::*;
 use serde_json::{Map, Value};
@@ -37,7 +36,6 @@ use synaps_client::control::{Desk, Fences, Known, Reads, Reply, ToDesk};
 
 use crate::app::AppView;
 use crate::commands::{Effects, Kind, SPECS, Spec, listing};
-use crate::control_state::Names;
 
 /// A call lights the chip while it runs and this long after (§4.5).
 pub(crate) const LIT: Duration = Duration::from_secs(20);
@@ -90,7 +88,6 @@ pub(crate) struct Ctl {
     rx: Option<Receiver<ToDesk>>,
     _pump: Option<Task<()>>,
     timer: Option<Task<()>>,
-    pub(crate) names: Names,
     /// The last verb call (the chip brightens) and the last read (its dot).
     pub(crate) lit: Option<Instant>,
     pub(crate) read: Option<Instant>,
@@ -122,7 +119,6 @@ impl Ctl {
             rx: None,
             _pump: None,
             timer: None,
-            names: Names::default(),
             lit: None,
             read: None,
             summary: None,
@@ -301,7 +297,6 @@ fn random8() -> [u8; 8] {
 /// The window, as the desk side reads it in a turn.
 struct Here<'a> {
     v: &'a AppView,
-    names: &'a Names,
     grant: Option<GrantId>,
     window: &'a Window,
     cx: &'a App,
@@ -317,7 +312,7 @@ impl Reads for Here<'_> {
     }
 
     fn state(&self, _: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
-        self.v.control_state(self.names, self.grant, args, self.window, self.cx)
+        self.v.control_state(&self.v.ctl_names, self.grant, args, self.window, self.cx)
     }
 
     fn commands(&self, _: WindowId, all: bool) -> Value {
@@ -401,28 +396,42 @@ impl AppView {
     /// timer to the next expiry, and everything freed once nothing is
     /// left to expire.
     fn control_settle(&mut self, cx: &mut Context<Self>) {
-        let showing: Vec<Chat> = if self.control_on() {
-            self.panes.iter().filter_map(|p| self.tabs_of(p).current()?.session.as_deref().and_then(Chat::parse)).collect()
-        } else {
-            Vec::new()
-        };
         let Some(c) = self.ctl.as_mut() else { return };
         if !c.desk.any() {
             c.close();
         }
+        self.control_publish();
+        let Some(c) = self.ctl.as_mut() else { return };
+        c.audit_out();
+        self.control_timer(cx);
+        cx.notify();
+    }
+
+    /// The summary given the lane again if it changed (§1.6): after a
+    /// control turn, and after any update of the window while the lane is
+    /// up (the user's tabs, panes and chats too: `AppView::new` observes
+    /// it). Nothing while there's no lane: it never starts one, or a
+    /// timer. The lane sends the latest at most 4 times a second.
+    pub(crate) fn control_publish(&mut self) {
         #[cfg(unix)]
-        if let Some(l) = &c.lane {
+        {
+            use cards_spec::control::target::Chat;
+            if self.ctl.as_ref().is_none_or(|c| c.lane.is_none()) {
+                return;
+            }
+            let showing: Vec<Chat> = if self.control_on() {
+                self.panes.iter().filter_map(|p| self.tabs_of(p).current()?.session.as_deref().and_then(Chat::parse)).collect()
+            } else {
+                Vec::new()
+            };
+            let Some(c) = self.ctl.as_mut() else { return };
+            let Some(l) = &c.lane else { return };
             let s = c.desk.summary(&[(w1(), showing)]);
             if c.summary.as_ref() != Some(&s) {
                 l.summary(s.clone());
                 c.summary = Some(s);
             }
         }
-        #[cfg(not(unix))]
-        drop(showing);
-        c.audit_out();
-        self.control_timer(cx);
-        cx.notify();
     }
 
     /// The one timer: the table's next expiry, or (while the chip is up)
@@ -550,12 +559,11 @@ impl AppView {
             ToDesk::Call { call, .. } => Some(call.cmd.is_read()),
             _ => None,
         };
-        c.names.settle(self);
+        let mut names = std::mem::take(&mut self.ctl_names);
+        names.settle(self);
+        self.ctl_names = names;
         let grant = c.desk.grant(w1());
-        let reply = {
-            let Ctl { desk, names, .. } = &mut *c;
-            desk.turn(now, msg, &mut Here { v: self, names, grant, window, cx })
-        };
+        let reply = c.desk.turn(now, msg, &mut Here { v: self, grant, window, cx });
         match read {
             Some(true) => c.read = Some(now),
             Some(false) => c.lit = Some(now),
