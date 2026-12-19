@@ -172,15 +172,24 @@ fn widths(tree: &Node, panels: Panels) -> Vec<f32> {
     out
 }
 
+/// Window heights and the bar over them: tall, short, and under two panes.
+const HEIGHTS: [(f32, f32); 4] = [(800., crate::chrome::TOP), (560., 40.), (520., crate::chrome::TOP), (300., 40.)];
+
 /// Every input the old code and [`effective`] are compared on, with the
 /// old state it stands for.
-fn cases(mut each: impl FnMut(&LayoutIn, &Old)) {
+fn cases(each: impl FnMut(&LayoutIn, &Old)) {
+    cases_over(widths, &HEIGHTS, each)
+}
+
+/// [`cases`] over the widths `widths_of` gives each tree and panels, and
+/// `heights`.
+fn cases_over(widths_of: impl Fn(&Node, Panels) -> Vec<f32>, heights: &[(f32, f32)], mut each: impl FnMut(&LayoutIn, &Old)) {
     let other = Node::Leaf(p(5));
     for tree in trees() {
         let clamps = [None, Some(tree.clone()), Some(other.clone())];
         for panels in panelses() {
-            for width in widths(&tree, panels) {
-                for &(height, top) in &[(800., crate::chrome::TOP), (560., 40.), (520., crate::chrome::TOP), (300., 40.)] {
+            for width in widths_of(&tree, panels) {
+                for &(height, top) in heights {
                     for clamp in &clamps {
                         // Held: none, or each yield a moved divider can hold.
                         let mut helds: Vec<Option<Yields>> = vec![None];
@@ -235,37 +244,10 @@ fn cases(mut each: impl FnMut(&LayoutIn, &Old)) {
 fn effective_is_what_render_did_over_restores_folds_yields_rects_and_the_drag_hold() {
     let (mut n, mut adopted, mut dropped, mut folded, mut held, mut yielded) = (0, 0, 0, 0, 0, 0);
     cases(|i, old| {
-        let mut was = old.clone();
-        let (rail, right) = sides(i.width, i.panels, MARK);
-        let want = was.pane_sides(rail, right);
-        let got = effective(i);
-        let ctx = || format!("{i:?}");
-        assert_eq!((got.rail, got.right), want, "the panels: {}", ctx());
-        assert_eq!(got.folded, was.folded, "the fold: {}", ctx());
-        // `pane_yield`: none with one pane; kept while held (the old code
-        // returned before writing it); else as judged.
-        assert_eq!(got.yields, was.pane_yield, "pane_yield: {}", ctx());
-        // The clamp: what the old code left, and the tree it left.
-        let mut now = old.clone();
-        match &got.clamp {
-            Clamp::Keep => {}
-            Clamp::Drop => {
-                now.layout_clamp = None;
-                dropped += 1;
-            }
-            Clamp::Adopt(c) => {
-                now.layout_clamp = None;
-                now.tree = c.clone();
-                now.drawn = c.clone();
-                adopted += 1;
-            }
-        }
-        assert_eq!((&now.layout_clamp, &now.tree, &now.drawn), (&was.layout_clamp, &was.tree, &was.drawn), "the clamp: {}", ctx());
-        // The rectangles render drew at rest, from the tree it drew.
-        let drawn: Vec<(PaneId, Rect)> = got.panes.iter().filter(|p| p.drawn).map(|p| (p.id, p.rect)).collect();
-        assert_eq!(drawn, old_rects(i, want.0, want.1, was.folded, &was.tree), "the rectangles: {}", ctx());
-        assert_eq!(got.right_drawn, !i.view || i.split, "{}", ctx());
+        let got = same_as_render(i, old);
         n += 1;
+        adopted += usize::from(matches!(got.clamp, Clamp::Adopt(_)));
+        dropped += usize::from(got.clamp == Clamp::Drop);
         folded += usize::from(got.folded);
         held += usize::from(i.held.is_some());
         yielded += usize::from(got.yields.is_some_and(|y| y.0 || y.1));
@@ -274,6 +256,68 @@ fn effective_is_what_render_did_over_restores_folds_yields_rects_and_the_drag_ho
     for (what, k) in [("adopted", adopted), ("dropped", dropped), ("folded", folded), ("held", held), ("yielded", yielded)] {
         assert!(k > 100, "{what}: {k} of {n}");
     }
+}
+
+/// Gate 3 at the heights the panes' 240 px minimum turns on: every
+/// quarter pixel within 3 px of one, two, three and four panes' minimums
+/// down the centre, under either bar, at five widths (each scale). Panes
+/// stand exactly at the minimum, so a fit judged half a pixel off shows.
+#[test]
+fn effective_is_what_render_did_at_the_heights_a_panes_minimum_turns_on() {
+    use crate::split::PANE_MIN_H;
+    let mut heights = Vec::new();
+    for top in [crate::chrome::TOP, 40.] {
+        for m in 1..=4 {
+            for k in -12..=12 {
+                heights.push((m as f32 * PANE_MIN_H + k as f32 * 0.25 + top, top));
+            }
+        }
+    }
+    let (mut n, mut at, mut folded) = (0, 0, 0);
+    let five = |_: &Node, _: Panels| vec![700., 1001., 1282., 1603., 2000.];
+    cases_over(five, &heights, |i, old| {
+        let got = same_as_render(i, old);
+        n += 1;
+        at += usize::from(got.panes.iter().any(|q| q.rect.h == PANE_MIN_H));
+        folded += usize::from(got.folded);
+    });
+    for (what, k) in [("a pane at the minimum", at), ("folded", folded), ("not folded", n - folded)] {
+        assert!(k > 100, "{what}: {k} of {n}");
+    }
+}
+
+/// [`effective`] for `i` is what the old render did from `old`: the
+/// panels, the fold, the yields, the clamp (kept, dropped or adopted with
+/// the same tree, drawn too) and each drawn pane's rectangle in the
+/// window. What it gave.
+fn same_as_render(i: &LayoutIn, old: &Old) -> Layout {
+    let mut was = old.clone();
+    let (rail, right) = sides(i.width, i.panels, MARK);
+    let want = was.pane_sides(rail, right);
+    let got = effective(i);
+    let ctx = || format!("{i:?}");
+    assert_eq!((got.rail, got.right), want, "the panels: {}", ctx());
+    assert_eq!(got.folded, was.folded, "the fold: {}", ctx());
+    // `pane_yield`: none with one pane; kept while held (the old code
+    // returned before writing it); else as judged.
+    assert_eq!(got.yields, was.pane_yield, "pane_yield: {}", ctx());
+    // The clamp: what the old code left, and the tree it left.
+    let mut now = old.clone();
+    match &got.clamp {
+        Clamp::Keep => {}
+        Clamp::Drop => now.layout_clamp = None,
+        Clamp::Adopt(c) => {
+            now.layout_clamp = None;
+            now.tree = c.clone();
+            now.drawn = c.clone();
+        }
+    }
+    assert_eq!((&now.layout_clamp, &now.tree, &now.drawn), (&was.layout_clamp, &was.tree, &was.drawn), "the clamp: {}", ctx());
+    // The rectangles render drew at rest, from the tree it drew.
+    let drawn: Vec<(PaneId, Rect)> = got.panes.iter().filter(|p| p.drawn).map(|p| (p.id, p.rect)).collect();
+    assert_eq!(drawn, old_rects(i, want.0, want.1, was.folded, &was.tree), "the rectangles: {}", ctx());
+    assert_eq!(got.right_drawn, !i.view || i.split, "{}", ctx());
+    got
 }
 
 /// Gate 1: working it out changes nothing it reads (borrowed, so it
