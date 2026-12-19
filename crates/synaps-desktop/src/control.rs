@@ -131,6 +131,11 @@ pub(crate) struct Receipt {
 /// The cap on remembered seqs (§4.4 step 3(b)): two per attachment.
 pub(crate) const SEQS_MAX: usize = 2 * synaps_client::ATTACH_MAX;
 
+/// Tests: a pane's strip for the oracle: its id, its tabs' ids, the one it
+/// shows.
+#[cfg(test)]
+type Strip = (PaneId, Vec<u64>, Option<u64>);
+
 /// The landings remembered for D2a's receipt (§5.5): the latest, at most
 /// one per remembered seq.
 pub(crate) const LANDED_MAX: usize = SEQS_MAX;
@@ -342,11 +347,11 @@ impl AppView {
         let plan = self.plan(&verb, scale)?;
         policy::admit(&self.world(window, cx), &plan)?;
         #[cfg(test)]
-        let was: Vec<PaneId> = {
+        let was: Vec<Strip> = {
             let spec = crate::commands::SPECS.iter().find(|s| s.id == verb.id()).expect("a Spec");
             let bound = spec.agent.expect("an agent variant").effects;
             assert!(plan.effects.within(bound), "{}: {:?} past its Spec's {:?}", spec.id, plan.effects.names(), bound.names());
-            self.panes.iter().map(|p| p.id).collect()
+            self.panes.iter().map(|p| self.oracle_strip(p)).collect()
         };
         let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
@@ -365,22 +370,45 @@ impl AppView {
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
     }
 
-    /// Tests: the commit did what its plan says (§6's oracle): the
-    /// effective layout after it is the plan's `after`, every pane it
-    /// opened is one the plan adds to, and every pane it closed one the
-    /// plan removes from.
+    /// Tests: pane `p`'s strip: its id, its tabs' ids and the one it shows.
     #[cfg(test)]
-    fn oracle(&self, plan: &Plan, was: &[PaneId], scale: f32) {
+    fn oracle_strip(&self, p: &Pane) -> Strip {
+        let t = self.tabs_of(p);
+        (p.id, t.iter().map(|t| t.id).collect(), t.visible().map(|t| t.id))
+    }
+
+    /// Tests: the commit did what its plan says (§6's oracle): the
+    /// effective layout after it is the plan's `after`; every pane it
+    /// opened is one the plan adds to, and every pane it closed one the
+    /// plan removes from; of the others, every pane now showing another
+    /// tab is one the plan shows in, every pane that lost a tab one it
+    /// removes from, and every pane that gained a tab it doesn't show one
+    /// it adds to.
+    #[cfg(test)]
+    fn oracle(&self, plan: &Plan, was: &[Strip], scale: f32) {
         assert_eq!(crate::layout::effective(&self.layout_in(scale)), plan.after, "app-control oracle: the layout after the commit");
         let now: Vec<PaneId> = self.panes.iter().map(|p| p.id).collect();
-        let opened: Vec<PaneId> = now.iter().filter(|p| !was.contains(p)).copied().collect();
-        let closed: Vec<PaneId> = was.iter().filter(|p| !now.contains(p)).copied().collect();
+        let ids: Vec<PaneId> = was.iter().map(|w| w.0).collect();
+        let opened: Vec<PaneId> = now.iter().filter(|p| !ids.contains(p)).copied().collect();
+        let closed: Vec<PaneId> = ids.iter().filter(|p| !now.contains(p)).copied().collect();
         assert!(opened.iter().all(|p| plan.add.contains(p)), "app-control oracle: opened {opened:?}, the plan adds to {:?}", plan.add);
         assert!(
             closed.iter().all(|p| plan.remove.contains(p)),
             "app-control oracle: closed {closed:?}, the plan removes {:?}",
             plan.remove
         );
+        for (id, tabs, shown) in was {
+            let Some((_, now, showing)) = self.panes.get(*id).map(|p| self.oracle_strip(p)) else { continue };
+            if showing != *shown {
+                assert!(plan.show.contains(id), "app-control oracle: {id:?} shows another tab, the plan shows in {:?}", plan.show);
+            }
+            if tabs.iter().any(|t| !now.contains(t)) {
+                assert!(plan.remove.contains(id), "app-control oracle: {id:?} lost a tab, the plan removes from {:?}", plan.remove);
+            }
+            if now.iter().any(|t| !tabs.contains(t) && Some(*t) != showing) {
+                assert!(plan.add.contains(id), "app-control oracle: {id:?} gained a tab it doesn't show, the plan adds to {:?}", plan.add);
+            }
+        }
     }
 
     /// The window's `rev` (§2.2), computed now: D2a-2's `--if-rev` and
@@ -850,8 +878,7 @@ impl AppView {
                 let tab = self
                     .in_pane(pane, |v| {
                         v.model.tabs.open(&session, &label, crate::tabs::Place::New);
-                        v.model.rail_gen += 1;
-                        v.reconcile_agent();
+                        v.agent_tabs_changed();
                         v.model.tabs.current().map(|t| t.id)
                     })
                     .flatten();
@@ -863,8 +890,7 @@ impl AppView {
                     let ix = v.model.tabs.iter().position(|t| t.id == tab);
                     if let Some(ix) = ix {
                         v.model.tabs.focus(ix);
-                        v.model.rail_gen += 1;
-                        v.reconcile_agent();
+                        v.agent_tabs_changed();
                     }
                 });
                 self.cut(Cut { tabs: vec![pane], ..Cut::default() });
@@ -876,8 +902,7 @@ impl AppView {
                     let ix = v.model.tabs.iter().position(|t| t.id == tab);
                     if let Some(ix) = ix {
                         v.model.tabs.close(ix);
-                        v.model.rail_gen += 1;
-                        v.reconcile_agent();
+                        v.agent_tabs_changed();
                     }
                 });
                 self.cut(Cut { layout: last, panels, tabs: if last { vec![] } else { vec![pane] }, ..Cut::default() });
@@ -886,8 +911,7 @@ impl AppView {
             Verb::ViewOpen { kind, pane } => {
                 self.in_pane(pane, |v| {
                     if v.model.tabs.open_view(kind) {
-                        v.model.rail_gen += 1;
-                        v.reconcile_agent();
+                        v.agent_tabs_changed();
                     }
                 });
                 self.cut(Cut { tabs: vec![pane], ..Cut::default() });
@@ -900,6 +924,14 @@ impl AppView {
     }
 
     // ── The navigation path (§4.4 R3-2) ────────────────────────────────
+
+    /// The pane acted on's tabs changed by an agent verb: the rail is built
+    /// again (its rows mark the chats in a tab, `tabs.holds`), and the
+    /// pane comes to its visible tab by the navigation path.
+    fn agent_tabs_changed(&mut self) {
+        self.model.rail_gen += 1;
+        self.reconcile_agent();
+    }
 
     /// The pane acted on brought to its visible tab as `reconcile` does
     /// (the session shown goes to the cache, the visible one's comes in),
@@ -937,7 +969,9 @@ impl AppView {
             }
             fx = fx.and(Effects::ATTACH);
         }
-        if self.panes.showing_open(p.live) == 1 && (store.held.is_some() || store.wanted.is_some()) {
+        // What a release detaches is what the store holds (`Live::release`,
+        // `detach_held`): an attach it waits on is held too.
+        if self.panes.showing_open(p.live) == 1 && store.held.is_some() {
             fx = fx.and(Effects::DETACH);
         }
         if (fx.has(Effects::ATTACH) || fx.has(Effects::DETACH)) && self.lane.seqs.len() >= SEQS_MAX {

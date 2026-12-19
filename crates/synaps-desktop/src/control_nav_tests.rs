@@ -146,11 +146,21 @@ fn tab_show_is_refused_on_the_focused_pane_a_missing_tab_and_a_chat_not_live(cx:
 #[gpui_kit::test]
 fn the_agents_session_open_is_a_new_tab_or_the_one_open_already(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_and_more(cx, "d2b2-session-open");
+    // C named in the list: its tab takes that label.
+    let list: Vec<SessionMeta> = [(A, None, 4), (B, None, 1), (C, Some("cee"), 2), (D, None, 3)]
+        .into_iter()
+        .map(|(id, name, messages)| {
+            serde_json::from_value(json!({"id": id, "name": name, "lifecycle": "live", "messages": messages})).expect("a session")
+        })
+        .collect();
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(list)], cx));
     let r = agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
     assert_eq!((r.cmd, r.already_open), ("session.open", false));
     assert_eq!(r.effects, Effects::SHOW.and(Effects::ATTACH).and(Effects::DETACH).and(Effects::PERSIST), "B is left in no pane");
     let c_tab = tab_of(cx, &view, P1, C);
     assert_eq!(r.tab, Some(c_tab), "the tab it opened");
+    let label = view.read_with(cx, |v, _| v.tabs_of(v.panes.get(P1).expect("P1")).iter().find(|t| t.id == c_tab).map(|t| t.label.clone()));
+    assert_eq!(label.as_deref(), Some("cee"), "C's listed label");
     let (all, cur) = tabs(cx, &view, P1);
     assert_eq!((all.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), cur), (vec![Some(B.into()), Some(C.into())], Some(c_tab)));
     // Kept: a daemon end dropped closes its connection, and the client
@@ -223,6 +233,117 @@ fn the_agents_view_open_covers_an_unfocused_pane_once(cx: &mut TestAppContext) {
     assert_eq!((r.already_open, r.pane, r.effects), (true, Some(P1), Effects::NONE), "open already: that pane");
     assert_eq!(agent(cx, w, &view, &Verb::ViewOpen { kind: Kind::Usage, pane: P0 }), Err(policy::FOCUSED_PANE));
     assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach");
+}
+
+/// `tab.close` of the shown tab reveals its right neighbour, else its
+/// left (`Tabs::close`), and its plan judges that one: C between B and D,
+/// D not live, is refused though B is.
+#[gpui_kit::test]
+fn the_agents_tab_close_judges_the_right_neighbour_it_reveals(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "d2b2-reveal-right");
+    let _c = user_opens_c_in_p1(cx, w, &view, &attaches, &events);
+    // D's tab after C's, C still shown: the strip alone, nothing attaches.
+    view.update(cx, |v, _| {
+        v.in_pane(P1, |v| {
+            v.model.tabs.open(D, "d", Place::New);
+            let ix = v.model.tabs.find(C).expect("C's tab");
+            v.model.tabs.focus(ix);
+        });
+    });
+    let order: Vec<Option<String>> = tabs(cx, &view, P1).0.into_iter().map(|t| t.1).collect();
+    assert_eq!(order, vec![Some(B.into()), Some(C.into()), Some(D.into())]);
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(C));
+    listed(cx, &view, &[(A, "live"), (B, "live"), (C, "live"), (D, "parked")]);
+    let c_tab = tab_of(cx, &view, P1, C);
+    assert_eq!(agent(cx, w, &view, &Verb::TabClose { pane: P1, tab: c_tab }), Err(REVEALS_NOT_LIVE), "D is the reveal, not B");
+    assert_eq!(showing(cx, &view, P1).as_deref(), Some(C), "nothing closed");
+}
+
+/// What a show brings with it (§3.2), each part on its own: a tab whose
+/// chat is on its way to the pane's store brings nothing more; a pane
+/// holding nothing releases nothing; and a plan that only attaches is
+/// refused `full: attachments` while the seqs held are full.
+#[gpui_kit::test]
+fn each_part_of_a_shows_effects_is_its_own(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_and_more(cx, "d2b2-show-effects");
+    let c_tab = agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted").tab.expect("C's tab");
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    assert!(view.read_with(cx, |v, _| v.model.lives[v.panes.get(P1).expect("P1").live].is_wanted(C)), "C on its way to P1's store");
+    let r = agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: c_tab }).map(|r| r.effects);
+    assert_eq!(r, Ok(Effects::SHOW.and(Effects::PERSIST)), "its store waits on it: nothing more");
+    // An empty pane holds nothing.
+    let split = Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) };
+    let n = agent(cx, w, &view, &split).expect("admitted").pane.expect("the new pane");
+    frame(cx, w);
+    view.update(cx, |v, _| {
+        let mut s = 1 << 40;
+        while v.lane.seqs.len() < SEQS_MAX {
+            v.lane.seqs.push(s);
+            s += 1;
+        }
+    });
+    let open_d = Verb::SessionOpen { session: D.into(), pane: n };
+    assert_eq!(agent(cx, w, &view, &open_d).map(|r| r.effects), Err(FULL_ATTACHMENTS), "an attach alone, the seqs full");
+    view.update(cx, |v, _| v.lane.seqs.retain(|s| *s < 1 << 40));
+    let r = agent(cx, w, &view, &open_d).map(|r| r.effects);
+    assert_eq!(r, Ok(Effects::SHOW.and(Effects::ATTACH).and(Effects::PERSIST)), "nothing held there: nothing released");
+    let _d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+}
+
+/// Each navigation verb arms the cut of what it changes (§4.4): the
+/// pane's tab strip and column. Each also builds the rail again (its rows
+/// mark the chats in a tab), a tab closed behind the shown one too.
+#[gpui_kit::test]
+fn each_navigation_verb_arms_its_regions_and_builds_the_rail(cx: &mut TestAppContext) {
+    use crate::cut::Cut;
+    let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_and_more(cx, "d2b2-cuts");
+    let armed = |cx: &mut TestAppContext, verb: Verb| {
+        let got =
+            user(cx, w, &view, |v, window, cx| (v.agent(verb, window, cx).map(|r| r.effects), v.cuts.armed().clone(), v.model.rail_gen));
+        frame(cx, w);
+        got
+    };
+    let strip = Cut { tabs: vec![P1], ..Cut::default() };
+    let (r, cut, _) = armed(cx, Verb::SessionOpen { session: C.into(), pane: P1 });
+    assert_eq!((r.is_ok(), &cut), (true, &strip), "session.open");
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    let b_tab = tab_of(cx, &view, P1, B);
+    let (r, cut, _) = armed(cx, Verb::TabShow { pane: P1, tab: b_tab });
+    assert_eq!((r.is_ok(), &cut), (true, &strip), "tab.show");
+    let _b = attaches.recv_timeout(Duration::from_secs(5)).expect("B's attach");
+    let (r, cut, _) = armed(cx, Verb::ViewOpen { kind: Kind::Settings, pane: P1 });
+    assert_eq!((r.is_ok(), &cut), (true, &strip), "view.open");
+    // C's tab, behind the view and B's: closed unseen.
+    let c_tab = tab_of(cx, &view, P1, C);
+    let rail = view.read_with(cx, |v, _| v.model.rail_gen);
+    let (r, cut, after) = armed(cx, Verb::TabClose { pane: P1, tab: c_tab });
+    assert_eq!((r, &cut), (Ok(Effects::REMOVE.and(Effects::PERSIST)), &strip), "tab.close of a tab not shown");
+    assert!(after > rail, "the rail built again: C is in no tab now ({rail} -> {after})");
+}
+
+/// A pane's last tab closed by the agent closes the pane as `pane.close`
+/// does, and cuts the same: the layout, and the side that comes back (the
+/// split had made it yield); no strip of a pane gone.
+#[gpui_kit::test]
+fn the_agents_last_tab_close_cuts_as_pane_close(cx: &mut TestAppContext) {
+    use crate::cut::Cut;
+    let (w, view, _client, _a, _attaches, _events) = crate::split_motion_tests::on_a_listing(cx, "d2b2-last-cut", (1400., 900.), false);
+    view.update(cx, |v, cx| {
+        (v.panels.rail_collapsed, v.panels.right_collapsed) = (false, false);
+        cx.notify();
+    });
+    frame(cx, w);
+    let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
+    let new = agent(cx, w, &view, &split).expect("admitted").pane.expect("the new pane");
+    frame(cx, w);
+    agent(cx, w, &view, &Verb::ViewOpen { kind: Kind::Settings, pane: new }).expect("admitted");
+    frame(cx, w);
+    let strip = tabs(cx, &view, new).0;
+    assert_eq!(strip.len(), 1, "its one tab: {strip:?}");
+    let close = Verb::TabClose { pane: new, tab: strip[0].0 };
+    let (r, cut) = user(cx, w, &view, |v, window, cx| (v.agent(close, window, cx).map(|r| r.effects), v.cuts.armed().clone()));
+    assert_eq!(r, Ok(Effects::REMOVE.and(Effects::LAYOUT).and(Effects::PERSIST)), "pane.close's: it held nothing");
+    assert_eq!(cut, Cut { layout: true, panels: [false, true], ..Cut::default() }, "the layout and the right panel back");
 }
 
 /// Pane `pane`'s store's wanted seq: the attach it waits on.
@@ -447,6 +568,13 @@ fn each_agent_change_marks_its_regions_for_a_second_from_their_first_frame(cx: &
         agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
         let t0 = cx.executor().now();
         assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: P1 marked from its turn's frame, nothing else");
+        view.read_with(cx, |v, _| {
+            let l = crate::layout::effective(&v.layout_in(1.));
+            let rect = |id| l.panes.iter().find(|q| q.id == id).map(|q| q.rect);
+            let window = (v.width, v.height, crate::chrome::top_h(v.top_short));
+            assert_eq!(crate::mark::region_at(&l, window, Region::Pane(P1)).map(|a| a.0), rect(P1), "{level:?}: drawn at P1's own");
+            assert_ne!(rect(P1), rect(P0));
+        });
         frame(cx, w);
         assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: a later frame keeps it");
         assert_eq!(view.read_with(cx, |v, _| v.marks.due()), Some(t0 + MARK_FOR), "{level:?}: one timer, for its end");
