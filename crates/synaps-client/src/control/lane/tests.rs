@@ -111,6 +111,32 @@ struct T {
     l: UnixListener,
     path: PathBuf,
     woke: Arc<AtomicUsize>,
+    /// A wake held at its call (its count, from 1) until let go.
+    hold: Arc<Hold>,
+    /// One for each wake, once it's made.
+    wakes: Receiver<()>,
+}
+
+/// The UI's wake with this number (from 1), held in the lane's thread,
+/// after its message was sent, until let go.
+#[derive(Default)]
+struct Hold {
+    at: std::sync::Mutex<Option<usize>>,
+    go: std::sync::Condvar,
+}
+
+impl Hold {
+    fn pass(&self, n: usize) {
+        let mut at = self.at.lock().unwrap();
+        while *at == Some(n) {
+            at = self.go.wait(at).unwrap();
+        }
+    }
+
+    fn set(&self, at: Option<usize>) {
+        *self.at.lock().unwrap() = at;
+        self.go.notify_all();
+    }
 }
 
 fn start_with(uid: u32, queue: usize) -> T {
@@ -122,12 +148,17 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let l = UnixListener::bind(&path).unwrap();
     let woke = Arc::new(AtomicUsize::new(0));
     let w2 = woke.clone();
+    let hold = Arc::new(Hold::default());
+    let h2 = hold.clone();
+    let (wake_tx, wakes) = std::sync::mpsc::channel();
     let mut cfg = Config::new(
         path.clone(),
         uid,
         me(),
         Arc::new(move || {
+            h2.pass(w2.load(Ordering::SeqCst) + 1);
             w2.fetch_add(1, Ordering::SeqCst);
+            let _ = wake_tx.send(());
         }),
     );
     cfg.redial = (Duration::from_millis(100), Duration::from_millis(400));
@@ -135,7 +166,7 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let fences = Arc::new(Fences::new());
     let (tx, rx) = sync_channel(queue);
     let lane = Lane::start(cfg, fences.clone(), summary(true), tx).unwrap();
-    T { lane, rx, fences, l, path, woke }
+    T { lane, rx, fences, l, path, woke, hold, wakes }
 }
 
 fn start() -> T {
@@ -223,10 +254,15 @@ fn refusals_redial_on_a_doubling_backoff() {
     assert!(start.elapsed() < Duration::from_millis(300), "reset to 100 ms: {:?}", start.elapsed());
 }
 
+/// Each call, `desk.seen` and `desk.cancel` reaches the UI and wakes it;
+/// replies come back in the order the UI makes them. The wakes are waited
+/// for one by one: the thread makes each just after its message is sent
+/// ([`the_ui_is_woken_once_its_message_is_there`]).
 #[test]
 fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     let t = start();
     let mut p = t.connected();
+    while t.wakes.try_recv().is_ok() {}
     p.line(&call(5, "state"));
     p.line(&call(6, "pane.split"));
     p.line(&json!({ "id": 7, "method": "desk.seen", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef" } }));
@@ -244,7 +280,9 @@ fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
         }
     }
     assert_eq!(ids, ["call 5 state", "call 6 pane.split", "seen 1 7 r1-9c41d2e0-5000-0123456789abcdef", "cancel 1 6"]);
-    assert!(t.woke.load(Ordering::SeqCst) >= 4, "the UI was woken for each");
+    for n in 1..=4 {
+        t.wakes.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("the UI was woken for each: wake {n} never came"));
+    }
     t.lane.reply(Reply { conn: 1, id: 6, outcome: Err(Failure::new(Fault::with(Code::Busy, Why::NeedsYou), "later")), seal: None });
     t.lane.reply(Reply { conn: 1, id: 5, outcome: Ok(json!({ "ok": 5 })), seal: None });
     t.lane.reply(Reply { conn: 9, id: 8, outcome: Ok(json!({})), seal: None });
@@ -260,6 +298,33 @@ fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     p.raw(b"nope\n");
     assert_eq!(p.read()["error"]["code"], json!("bad_request"));
     assert!(t.rx.try_recv().is_err());
+}
+
+/// The UI is woken once its message is there, never before (a wake taken
+/// first would find nothing, and be lost). The interleaving behind
+/// [`calls_go_to_the_ui_and_replies_come_back_in_any_order`]'s flake (CI
+/// 50483916809), forced: the fourth message has reached the UI while its
+/// wake is held in the lane's thread; let go, it comes.
+#[test]
+fn the_ui_is_woken_once_its_message_is_there() {
+    let t = start();
+    let mut p = t.connected();
+    let base = t.woke.load(Ordering::SeqCst);
+    t.hold.set(Some(base + 4));
+    p.line(&call(5, "state"));
+    p.line(&call(6, "pane.split"));
+    p.line(&json!({ "id": 7, "method": "desk.seen", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef" } }));
+    p.line(&json!({ "method": "desk.cancel", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef", "call": 6 } }));
+    for _ in 0..4 {
+        t.next();
+    }
+    assert_eq!(t.woke.load(Ordering::SeqCst), base + 3, "the fourth message is there, its wake not yet made");
+    t.hold.set(None);
+    let by = Instant::now() + Duration::from_secs(5);
+    while t.woke.load(Ordering::SeqCst) < base + 4 {
+        t.wakes.recv_timeout(by.saturating_duration_since(Instant::now())).expect("the fourth wake, once let go");
+    }
+    assert_eq!(t.woke.load(Ordering::SeqCst), base + 4);
 }
 
 impl Peer {
@@ -576,30 +641,102 @@ fn a_line_is_read_to_a_frame_and_no_further() {
 
 /// A relay that doesn't read: replies queue to the desk's bound of 4 MiB,
 /// then each is `overloaded` for its own id instead; once it reads, every
-/// one arrives, in order.
+/// one arrives, in order. The replies all arrive between two of the
+/// thread's passes, so one pass judges them all, whatever the socket takes
+/// meanwhile: exactly those that fit in 4 MiB are whole.
 #[test]
 fn a_relay_not_reading_gets_its_replies_then_overloaded() {
     let t = start();
     let mut p = t.connected();
     let pad = "x".repeat(64 * 1024);
     let n = PENDING_DESK_MAX / pad.len() + 16;
-    for id in 0..n as u64 {
-        t.lane.reply(Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None });
+    burst(&t, 0..n as u64, &pad);
+    until("the pass taken", || t.lane.taken() == n as u64);
+    let fit = fitting(&pad, 0);
+    assert!(fit < n, "{fit} of {n}: some don't fit");
+    let whole = read_all(&mut p, n);
+    assert_eq!(whole, (0..fit).collect::<Vec<_>>(), "the {fit} that fit, whole; the rest overloaded");
+    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+}
+
+/// The interleaving behind that test's flake (CI attempt 1 of 50475536001
+/// and 50482231031): a pass refuses the last of its replies, its write
+/// moves lines into the socket, and a reply arriving after that finds the
+/// room and is whole. Each reply is judged by the room at its time; ids
+/// stay in order.
+#[test]
+fn a_reply_finding_room_the_socket_freed_is_whole() {
+    let t = start();
+    let mut p = t.connected();
+    let pad = "x".repeat(64 * 1024);
+    let n = PENDING_DESK_MAX / pad.len() + 16;
+    let first = PENDING_DESK_MAX / pad.len() + 4;
+    burst(&t, 0..first as u64, &pad);
+    until("the first pass taken and the socket holding a line", || t.lane.taken() == first as u64 && readable(&p) > pad.len() + 4096);
+    burst(&t, first as u64..n as u64, &pad);
+    until("the rest taken", || t.lane.taken() == n as u64);
+    let fit = fitting(&pad, 0);
+    let whole = read_all(&mut p, n);
+    assert_eq!(whole[..fit], (0..fit).collect::<Vec<_>>()[..], "the first pass: those that fit, whole");
+    assert_eq!(whole.get(fit).copied(), Some(first), "{fit}..{first} refused; then the room the socket freed: {whole:?}");
+    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+}
+
+/// How many of the replies from `from` on, each `pad` long, fit in an
+/// empty output's 4 MiB.
+fn fitting(pad: &str, from: u64) -> usize {
+    let v = json!({ "pad": pad });
+    let (mut held, mut id) = (0, from);
+    loop {
+        let line = frame::reply(id, Ok::<&Value, &Failure>(&v)).len();
+        if held + line > PENDING_DESK_MAX {
+            return (id - from) as usize;
+        }
+        held += line;
+        id += 1;
     }
-    std::thread::sleep(Duration::from_millis(500));
-    let mut full = 0;
-    for id in 0..n as u64 {
+}
+
+/// The relay reads `n` replies at last: each in id order, each whole or
+/// `overloaded`. The ids of the whole ones.
+fn read_all(p: &mut Peer, n: usize) -> Vec<usize> {
+    let mut whole = Vec::new();
+    for id in 0..n {
         let r = p.read();
         assert_eq!(r["id"], json!(id));
         if r.get("result").is_some() {
-            assert_eq!(full, id as usize, "the full ones first");
-            full += 1;
+            whole.push(id);
         } else {
             assert_eq!(r["error"]["code"], json!("overloaded"), "{id}");
         }
     }
-    assert!(full >= PENDING_DESK_MAX / pad.len() - 1 && full < n, "{full} of {n} whole");
-    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+    whole
+}
+
+/// Replies for `ids`, each `pad` long, put where the thread takes them in
+/// one go: they all arrive between two of its passes.
+fn burst(t: &T, ids: std::ops::Range<u64>, pad: &str) {
+    t.lane.sh.out.lock().unwrap().extend(ids.map(|id| Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None }));
+    t.lane.poke();
+}
+
+/// The bytes the desk's socket holds for the relay to read.
+fn readable(p: &Peer) -> usize {
+    use std::os::fd::AsRawFd as _;
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int, ours, for a socket we hold open.
+    let r = unsafe { libc::ioctl(p.w.as_raw_fd(), libc::FIONREAD, &mut n) };
+    assert_eq!(r, 0, "FIONREAD");
+    n as usize
+}
+
+/// Waits (3 s at most) until `f` holds.
+fn until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !f() {
+        assert!(Instant::now() < end, "{what}: not within 3 s");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// A relay that never reads: once even an `overloaded` line won't fit in
