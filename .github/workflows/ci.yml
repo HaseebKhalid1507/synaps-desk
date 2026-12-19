@@ -284,6 +284,20 @@ jobs:
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24" \
             python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin
+      # Its own control (Shady #235 B1): the relay killed just before STOP,
+      # the refusals after it are the relay's absence, not STOP's, and the
+      # smoke must fail on them, saying so.
+      - name: The smoke fails when the relay is gone at STOP
+        shell: bash
+        run: |
+          set +e
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin \
+            --self-test relay-gone > relay-gone.log 2>&1
+          rc=$?
+          cat relay-gone.log
+          if [ $rc -eq 0 ]; then echo "::error::the smoke passed with its relay gone at STOP"; exit 1; fi
+          grep -q 'not no_desk (exit 3)' relay-gone.log || { echo "::error::the smoke failed, but not on the relay's refusal"; exit 1; }
 
   release:
     name: release build (${{ matrix.os }})

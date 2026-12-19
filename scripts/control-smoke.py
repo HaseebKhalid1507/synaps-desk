@@ -16,7 +16,12 @@ CLI, both from synaps-cards at the desk's `cards-spec` pin.
     `xdotool`), to the focused window; the next verb is refused, and
     nothing ran.
 
-usage: control-smoke.py --desk BIN --cards-bin DIR   (under X: DISPLAY set)
+usage: control-smoke.py --desk BIN --cards-bin DIR [--self-test relay-gone]
+       (under X: DISPLAY set)
+
+`--self-test relay-gone` is the smoke's own control: the relay is killed
+just before STOP, so the refusals after it are the relay's absence, not
+STOP's. The smoke must fail.
 """
 
 import argparse
@@ -173,12 +178,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--desk", required=True, help="synaps-desktop built with --features control-smoke")
     ap.add_argument("--cards-bin", required=True, help="the folder with cards-ext and synaps-desk, at the pin")
+    ap.add_argument("--self-test", choices=["relay-gone"], default=None)
     ap.add_argument("mode", nargs="?", default="")
     a = ap.parse_args()
     # cards-ext's parent must be a daemon by its argv (Linux's courtesy
     # check, `page/roots.rs`): this script again, as `… daemon`.
     if a.mode != "daemon":
-        os.execv(sys.executable, [sys.executable, __file__, "--desk", a.desk, "--cards-bin", a.cards_bin, "daemon"])
+        again = [sys.executable, __file__, "--desk", a.desk, "--cards-bin", a.cards_bin]
+        if a.self_test:
+            again += ["--self-test", a.self_test]
+        os.execv(sys.executable, again + ["daemon"])
     assert os.environ.get("DISPLAY"), "run under X (xvfb-run)"
     bins = Path(a.cards_bin)
     home = Home()
@@ -223,6 +232,10 @@ def main():
         assert panes == ["p1", "p2"], st
         assert st["result"]["window"]["rev"] == rev, st
 
+        if a.self_test == "relay-gone":
+            print("control-smoke: self-test: the relay killed before STOP")
+            ext.p.kill()
+            ext.p.wait(10)
         # STOP, as the user presses it.
         subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=True, timeout=10)
         subprocess.run(["xdotool", "key", "--clearmodifiers", STOP_KEY], check=True, timeout=10)
