@@ -477,8 +477,7 @@ fn main() {
     let mut tabs_key = (offline && !bench).then(|| "offline".to_string());
     let mut legacy_key = None;
     // How Settings and Usage find the daemon's synaps-dash (`views::Launch`).
-    let mut launch = views::Launch { dash_flag, telemetry_flag, ..Default::default() };
-    launch.control_flag = control_flag;
+    let mut launch = views::Launch { dash_flag, telemetry_flag, control_flag, ..Default::default() };
     // No --profile: `$SYNAPS_PROFILE`, else the default daemon (as the TUI).
     let client = if connect {
         let endpoint = match socket {
