@@ -393,12 +393,42 @@ fn an_agents_landing_fills_only_the_tab_it_was_for(cx: &mut TestAppContext) {
     assert_eq!(wanted(cx, &view, P1), Some(d_seq), "the store still waits on the agent's seq");
     d.send(attached(D, None));
     test_waits::feed(cx, w, &view, &events, "D's answer handled", |v| v.lane.landing_of(d_seq).is_some());
+    let d_tab = tab_of(cx, &view, P1, D);
     view.read_with(cx, |v, _| {
         assert_eq!(v.lane.landing_of(d_seq), Some(Landing::Superseded), "another tab of D is current now");
         let p = v.panes.get(P1).expect("P1");
         assert!(!v.model.lives[p.live].is_active(D), "its answer filled nothing");
-        assert_eq!(v.model.lives[p.live].wanted, None, "and nothing waits on it");
+        assert_ne!(v.model.lives[p.live].wanted, Some(d_seq), "and nothing waits on it");
+        // Shady #225 B1: the new tab isn't stranded. Its own attach is on
+        // its way, by the user's path, after the batch.
+        assert!(p.attach_wait.is_some() || v.model.lives[p.live].wanted.is_some(), "the new tab's own attach on its way");
     });
+    // Its gate, on the test's clock; a fresh seq, the user's; it lands.
+    let mut d2 = test_waits::next_attach(cx, w, &attaches, "the new tab's own attach of D");
+    let d2_seq = wanted(cx, &view, P1).expect("P1 waits on its own attach");
+    assert_ne!(d2_seq, d_seq, "a fresh seq");
+    let agents = view.read_with(cx, |v, _| v.lane.seqs.contains(&d2_seq) || v.lane.sent.iter().any(|r| r.0 == d2_seq));
+    assert!(!agents, "the user's: no agent record or provenance");
+    d2.send(attached(D, None));
+    test_waits::feed(cx, w, &view, &events, "D landed in its new tab", |v| {
+        v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(D))
+    });
+    view.read_with(cx, |v, _| {
+        let p = v.panes.get(P1).expect("P1");
+        assert_eq!(v.model.lives[p.live].active.as_ref().map(|a| a.attach_seq), Some(d2_seq), "the fresh attach filled it");
+        assert_eq!(v.tabs_of(p).current().map(|t| t.id), Some(d_tab), "the new tab");
+        assert_eq!(v.lane.landing_of(d_seq), Some(Landing::Superseded), "the old one stays superseded");
+        assert_eq!(v.lane.landing_of(d2_seq), None, "no agent receipt for the user's attach");
+    });
+}
+
+/// No attach the user or the agent didn't ask for: none waits on the
+/// gate, and with the test's clock well past it, none reaches the daemon.
+fn no_attach_follows(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, attaches: &mpsc::Receiver<Conn>) {
+    assert!(view.read_with(cx, |v, _| v.panes.iter().all(|p| p.attach_wait.is_none())), "no attach waits on a gate");
+    cx.executor().advance_clock(Duration::from_secs(10));
+    frame(cx, w);
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach after it");
 }
 
 /// The session commands `c`'s connection got, by name, until EOF or
@@ -447,6 +477,7 @@ fn an_agents_attach_answered_with_another_chat_failed_moved(cx: &mut TestAppCont
     assert_eq!(tabs(cx, &view, P1), strip, "the tab stays as it was");
     assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
     assert!(cmds_on(&mut c, Duration::from_secs(1)).iter().any(|n| n == "detach"), "detached at the daemon");
+    no_attach_follows(cx, w, &view, &attaches);
 }
 
 /// §5.5 "A failure keeps the tab": the agent's attach fails (the daemon
@@ -475,7 +506,7 @@ fn an_agents_attach_that_fails_keeps_its_tab_and_nothing_resumes(cx: &mut TestAp
     });
     assert_eq!(tabs(cx, &view, P1), strip, "the tab stays");
     assert_eq!(the_users(cx, &view), (P0, P0, Some(A.into())), "the focus and P0's tab stay");
-    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach after it");
+    no_attach_follows(cx, w, &view, &attaches);
 }
 
 /// An answer whose record no longer holds releases what waited on it
