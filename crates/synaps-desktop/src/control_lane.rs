@@ -16,19 +16,26 @@ use crate::commands::{Effects, Kind, SPECS, listing};
 /// What the registry says `cmd` is: a read, an agent verb, the user's
 /// alone, or nothing it knows.
 pub(crate) fn known(cmd: &str) -> Known {
-    todo!("D2a-1: red")
+    match SPECS.iter().find(|s| s.id == cmd) {
+        None => Known::Unknown,
+        Some(s) if s.effects.has(Effects::USER_ONLY) || s.agent.is_none() => Known::UserOnly,
+        Some(s) if s.effects == Effects::READ => Known::Read,
+        Some(_) => Known::Agent,
+    }
 }
 
 /// The `commands` read: the registry as `fixtures/commands.json` gives it;
 /// without `--all`, the Specs an agent may run. D2b's plans add each one's
 /// `off` for the target.
 pub(crate) fn commands(all: bool) -> Value {
-    todo!("D2a-1: red")
+    let Value::Array(specs) = listing() else { unreachable!("the listing is an array") };
+    Value::Array(specs.into_iter().filter(|s| all || !s["agent"].is_null()).collect())
 }
 
 /// `value` is one of `cmd`'s `arg`'s enum words.
 pub(crate) fn verbatim(cmd: &str, arg: &str, value: &str) -> bool {
-    todo!("D2a-1: red")
+    let Some(spec) = SPECS.iter().find(|s| s.id == cmd) else { return false };
+    spec.args.iter().any(|a| a.name == arg && matches!(a.kind, Kind::OneOf(words) if words.contains(&value)))
 }
 
 #[cfg(test)]

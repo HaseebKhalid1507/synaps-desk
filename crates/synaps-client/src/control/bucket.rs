@@ -18,6 +18,13 @@ impl Bucket {
 
     /// Take one at `now_ms`; or, empty, how many ms until one is back.
     pub(crate) fn take(&mut self, now_ms: u64) -> Result<(), u64> {
-        todo!("D2a-1: red")
+        let dt = now_ms.saturating_sub(self.at);
+        self.at = self.at.max(now_ms);
+        self.milli = self.milli.saturating_add(dt.saturating_mul(self.per_s)).min(self.burst * 1_000);
+        if self.milli >= 1_000 {
+            self.milli -= 1_000;
+            return Ok(());
+        }
+        Err((1_000 - self.milli).div_ceil(self.per_s))
     }
 }

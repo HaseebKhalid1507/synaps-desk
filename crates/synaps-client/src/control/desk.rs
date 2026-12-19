@@ -162,38 +162,87 @@ impl Desk {
     /// `random`, stored for the control thread. Already on: its grant.
     /// `None`: no such window.
     pub fn enable(&mut self, w: WindowId, mut random: [u8; 8]) -> Option<GrantId> {
-        todo!("D2a-1: red")
+        let i = slot(w)?;
+        if let Some((g, _)) = self.grants[i] {
+            return Some(g);
+        }
+        if random == [0; 8] {
+            random[0] = 1;
+        }
+        let g = GrantId::mint(random);
+        let key = u64::from_le_bytes(random);
+        self.grants[i] = Some((g, key));
+        self.fences.set(w, Some(key));
+        Some(g)
     }
 
     /// The user switched `w` off: its grant ends, and its Waiting and
     /// Refused entries die (`grant_ended`).
     pub fn disable(&mut self, w: WindowId) {
-        todo!("D2a-1: red")
+        let Some(i) = slot(w) else { return };
+        let Some((g, _)) = self.grants[i].take() else { return };
+        self.fences.set(w, None);
+        self.table.end(Some(g), Why::GrantEnded);
     }
 
     /// STOP, in one UI turn (§4.5): every grant ends and the epoch moves,
     /// stored where the control thread reads them; every Waiting or
     /// Refused entry is Dead (`stopped`). Committed ones stay done.
     pub fn stop(&mut self) {
-        todo!("D2a-1: red")
+        self.grants = [None; WINDOWS_MAX];
+        self.fences.stop();
+        self.table.end(None, Why::Stopped);
     }
 
     /// The summary the relay is sent (§1.4): each window with Any, its
     /// grant and the chats it shows; each other window, Off and showing
     /// nothing.
     pub fn summary(&self, windows: &[(WindowId, Vec<Chat>)]) -> Summary {
-        todo!("D2a-1: red")
+        let windows = windows
+            .iter()
+            .take(WINDOWS_MAX)
+            .map(|(w, showing)| {
+                let grant = self.grant(*w);
+                let showing = if grant.is_some() {
+                    showing.iter().take(cards_spec::control::frame::SHOWING_MAX).cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                WindowSummary { id: *w, any: grant.is_some(), grant, showing }
+            })
+            .collect();
+        Summary { windows }
     }
 
     /// Entries whose time is up go; the next expiry, for the UI's one
     /// timer (none while the table is empty).
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        todo!("D2a-1: red")
+        let ms = self.ms(now);
+        self.table.expire(ms);
+        self.table.next_expiry().map(|at| self.base + std::time::Duration::from_millis(at))
     }
 
     /// One message, in this UI turn.
     pub fn turn(&mut self, now: Instant, msg: ToDesk, reads: &mut dyn Reads) -> Option<Reply> {
-        todo!("D2a-1: red")
+        let ms = self.ms(now);
+        match msg {
+            ToDesk::Call { conn, id, call, relay_boot } => Some(self.call(ms, conn, id, &call, relay_boot, reads)),
+            ToDesk::Cancel { cancel, .. } => {
+                // D2a holds no waiter past its turn: the call it names was
+                // answered then. An entry still Waiting loses this waiter.
+                self.table.leave(&cancel.request_id, Why::Disconnected);
+                None
+            }
+            ToDesk::Seen { conn, id, seen } => {
+                self.table.expire(ms);
+                let s = Seen { state: self.table.held(&seen.request_id) };
+                Some(Reply { conn, id, outcome: Ok(serde_json::to_value(s).expect("serializes")), seal: None })
+            }
+            ToDesk::Closed { .. } => {
+                self.table.disconnected();
+                None
+            }
+        }
     }
 
     fn call(&mut self, ms: u64, conn: u64, id: u64, call: &DeskCall, relay_boot: RelayBoot, reads: &mut dyn Reads) -> Reply {

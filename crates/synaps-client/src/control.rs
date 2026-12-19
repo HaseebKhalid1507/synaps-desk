@@ -58,7 +58,10 @@ pub enum Via {
 /// The socket a profile's daemon's `cards` serves in its run dir:
 /// `synaps-desk-control.sock`, or `synaps-desk-control-<profile>.sock`.
 pub fn socket_file(run_dir: &Path, profile: Option<&str>) -> PathBuf {
-    todo!("D2a-1: red")
+    run_dir.join(match profile.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{}-{p}.sock", spec::SOCKET),
+        None => format!("{}.sock", spec::SOCKET),
+    })
 }
 
 /// Where to look (§1.3), in pages' order and no other: `--control-socket`;
@@ -67,7 +70,17 @@ pub fn socket_file(run_dir: &Path, profile: Option<&str>) -> PathBuf {
 /// `$SYNAPS_DESK_CONTROL_SOCKET`. For a remote daemon the local run dir is
 /// never read. Unix only: Windows has no lane before D6.
 pub fn candidate(local: bool, run_dir: &Path, profile: Option<&str>, flag: Option<&str>, env: Option<&str>) -> Option<(PathBuf, Via)> {
-    todo!("D2a-1: red")
+    if !cfg!(unix) {
+        return None;
+    }
+    let given = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = given(flag) {
+        return Some((p, Via::Flag));
+    }
+    if local {
+        return Some((socket_file(run_dir, profile), Via::RunDir));
+    }
+    given(env).map(|p| (p, Via::Env))
 }
 
 #[cfg(test)]

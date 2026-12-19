@@ -105,7 +105,19 @@ impl Lane {
     /// Start the thread, with the summary to send first. Messages for the
     /// UI go to `to_desk`.
     pub fn start(cfg: Config, fences: Arc<Fences>, summary: Summary, to_desk: SyncSender<ToDesk>) -> io::Result<Lane> {
-        todo!("D2a-1: red")
+        let (wake, wake_r) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        wake_r.set_nonblocking(true)?;
+        let sh = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            out: Mutex::new(VecDeque::new()),
+            summary: Mutex::new(summary),
+            dirty: AtomicBool::new(false),
+            status: Mutex::new(Status::Dialing("dialing".into())),
+        });
+        let sh2 = sh.clone();
+        std::thread::Builder::new().name("synaps-desk control".into()).spawn(move || run(&sh2, &cfg, &fences, &to_desk, &wake_r))?;
+        Ok(Lane { sh, wake })
     }
 
     fn poke(&self) {

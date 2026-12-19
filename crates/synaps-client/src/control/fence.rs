@@ -46,22 +46,34 @@ impl Fences {
 
     /// The window's live grant, if it has Any.
     pub fn grant(&self, w: WindowId) -> Option<GrantKey> {
-        todo!("D2a-1: red")
+        let g = self.grants[slot(w)?].load(Ordering::SeqCst);
+        (g != 0).then_some(g)
     }
 
     /// The UI's store: the window's grant now (`None`: Off).
     pub(crate) fn set(&self, w: WindowId, g: Option<GrantKey>) {
-        todo!("D2a-1: red")
+        if let Some(i) = slot(w) {
+            self.grants[i].store(g.unwrap_or(0), Ordering::SeqCst);
+        }
     }
 
     /// STOP's store: every grant ends, then the epoch moves.
     pub(crate) fn stop(&self) {
-        todo!("D2a-1: red")
+        for g in &self.grants {
+            g.store(0, Ordering::SeqCst);
+        }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The control thread's check, immediately before writing: the seal
     /// still holds, or why not.
     pub fn check(&self, seal: &Seal) -> Result<(), Why> {
-        todo!("D2a-1: red")
+        if self.epoch() != seal.epoch {
+            return Err(Why::Stopped);
+        }
+        if self.grant(seal.window) != Some(seal.grant) {
+            return Err(Why::GrantEnded);
+        }
+        Ok(())
     }
 }

@@ -47,7 +47,12 @@ pub struct Key {
 
 impl Key {
     pub fn of(id: &RequestId) -> Key {
-        todo!("D2a-1: red")
+        // `r1-<8 hex>-<ms>-<16 to 32 hex>`, as the grammar holds it.
+        let mut parts = id.as_str().rsplitn(2, '-');
+        let hex = parts.next().unwrap_or("");
+        let boot = id.as_str().get(3..11).and_then(|b| u32::from_str_radix(b, 16).ok()).unwrap_or(0);
+        let rand = u128::from_str_radix(hex, 16).unwrap_or(0).to_be_bytes();
+        Key { ms: id.ms(), boot, len: hex.len() as u8, rand }
     }
 }
 
@@ -144,7 +149,17 @@ fn refuse(fault: Fault, message: impl Into<String>) -> Arrival {
 /// `cancelled` with its reason, and, for an entry that had an outcome
 /// before it died, that outcome as `detail.outcome`.
 pub fn dead(why: Why, before: Option<Fault>) -> Failure {
-    todo!("D2a-1: red")
+    let message = match why {
+        Why::Stopped => "STOP was pressed on this window: this id never ran and never will",
+        _ => {
+            "the grant this id was reserved under has ended: it never ran and never will; mint a new id once agents may drive the window again"
+        }
+    };
+    let mut f = Failure::new(Fault::with(Code::Cancelled, why), message);
+    if let Some(b) = before {
+        f.extra.insert("detail".into(), json!({ "outcome": b.to_string() }));
+    }
+    f
 }
 
 impl Table {
@@ -200,49 +215,131 @@ impl Table {
         live: Option<GrantId>,
         deadline_ms: u64,
     ) -> Arrival {
-        todo!("D2a-1: red")
+        self.expire(now_ms);
+        let key = Key::of(id);
+        let Some(e) = self.entries.get(&key).copied() else {
+            if self.entries.len() >= ENTRIES_MAX {
+                return refuse(Fault::plain(Code::Overloaded), format!("the desk holds {ENTRIES_MAX} request ids; try again later"));
+            }
+            let live = live == Some(grant);
+            if live && let Err(f) = self.room_to_wait(window) {
+                return Arrival::Refuse(f);
+            }
+            if let Err(ms) = self.bucket.take(now_ms) {
+                let mut f = Failure::new(
+                    Fault::plain(Code::RateLimited),
+                    format!("at most {RESERVE_BURST} new ids at once, then {RESERVE_PER_S} a second; retry after {ms} ms"),
+                );
+                f.extra.insert("retry_ms".into(), json!(ms));
+                return Arrival::Refuse(f);
+            }
+            let is = if live { Is::Waiting } else { Is::Dead(Why::GrantEnded, None) };
+            let entry = Entry { op, grant, window, is, waiters: u8::from(live), deadline_ms, expires_ms: now_ms.saturating_add(ENTRY_MS) };
+            self.entries.insert(key, entry);
+            return if live { Arrival::Run } else { Arrival::Refuse(dead(Why::GrantEnded, None)) };
+        };
+        if e.op != op {
+            return refuse(
+                Fault::plain(Code::Conflict),
+                "this id is bound to another call (command, args, --if-rev or target); read state and log --request-id before minting a new one",
+            );
+        }
+        match e.is {
+            Is::Waiting => {
+                if usize::from(e.waiters) >= WAITERS_MAX {
+                    return refuse(Fault::plain(Code::Overloaded), format!("at most {WAITERS_MAX} waiters on one id; resend later"));
+                }
+                let entry = self.entries.get_mut(&key).expect("found");
+                entry.waiters += 1;
+                entry.deadline_ms = e.deadline_ms.max(deadline_ms);
+                Arrival::Joined
+            }
+            Is::Refused(_) | Is::Cancelled(_) if live == Some(e.grant) => {
+                if let Err(f) = self.room_to_wait(e.window) {
+                    return Arrival::Refuse(f);
+                }
+                let entry = self.entries.get_mut(&key).expect("found");
+                entry.is = Is::Waiting;
+                entry.waiters = 1;
+                entry.deadline_ms = deadline_ms;
+                Arrival::Run
+            }
+            Is::Refused(_) | Is::Cancelled(_) => {
+                let before = e.is.outcome();
+                let entry = self.entries.get_mut(&key).expect("found");
+                entry.is = Is::Dead(Why::GrantEnded, before);
+                entry.waiters = 0;
+                Arrival::Refuse(dead(Why::GrantEnded, before))
+            }
+            Is::Committed(r) => Arrival::Replay(r),
+            Is::Dead(why, before) => Arrival::Refuse(dead(why, before)),
+        }
     }
 
     /// A Waiting entry's outcome: it answers every waiter, and the entry
     /// keeps it. `Is::Waiting` and `Is::Dead` aren't outcomes of a plan.
     pub fn settle(&mut self, id: &RequestId, is: Is) {
-        todo!("D2a-1: red")
+        if matches!(is, Is::Waiting | Is::Dead(..)) {
+            return;
+        }
+        if let Some(e) = self.entries.get_mut(&Key::of(id)).filter(|e| e.is == Is::Waiting) {
+            e.is = is;
+            e.waiters = 0;
+        }
     }
 
     /// One waiter leaves a Waiting entry (its connection closed, or its
     /// deadline passed). The last one's leaving cancels the entry with
     /// `why`. True if the entry is now Cancelled.
     pub fn leave(&mut self, id: &RequestId, why: Why) -> bool {
-        todo!("D2a-1: red")
+        let Some(e) = self.entries.get_mut(&Key::of(id)).filter(|e| e.is == Is::Waiting) else { return false };
+        e.waiters = e.waiters.saturating_sub(1);
+        if e.waiters > 0 {
+            return false;
+        }
+        e.is = Is::Cancelled(why);
+        true
     }
 
     /// The desk's connection to the relay ended: every Waiting entry is
     /// `cancelled: disconnected`, retryable.
     pub fn disconnected(&mut self) {
-        todo!("D2a-1: red")
+        for e in self.entries.values_mut().filter(|e| e.is == Is::Waiting) {
+            e.is = Is::Cancelled(Why::Disconnected);
+            e.waiters = 0;
+        }
     }
 
     /// A grant ended (`why`: `stopped` for STOP, `grant_ended` for Off):
     /// its Waiting and Refused entries die. Committed ones stay committed;
     /// Cancelled ones die at their next lookup. `None`: every grant (STOP).
     pub fn end(&mut self, grant: Option<GrantId>, why: Why) {
-        todo!("D2a-1: red")
+        for e in self.entries.values_mut().filter(|e| grant.is_none_or(|g| e.grant == g)) {
+            if matches!(e.is, Is::Waiting | Is::Refused(_)) {
+                e.is = Is::Dead(why, e.is.outcome());
+                e.waiters = 0;
+            }
+        }
     }
 
     /// `desk.seen`'s answer: the entry's state, window and grant.
     pub fn held(&self, id: &RequestId) -> Option<Held> {
-        todo!("D2a-1: red")
+        self.get(id).map(|e| Held { is: e.is.state(), window: e.window, grant: e.grant })
     }
 
     /// Entries whose time is up at `now_ms` go.
     pub fn expire(&mut self, now_ms: u64) {
-        todo!("D2a-1: red")
+        self.entries.retain(|_, e| e.expires_ms > now_ms);
+        if self.entries.is_empty() {
+            // An emptied map keeps its root node: let it go too.
+            self.entries = BTreeMap::new();
+        }
     }
 
     /// When the next entry expires, if any is held: the UI's one expiry
     /// timer, and none while the table is empty (§1.7).
     pub fn next_expiry(&self) -> Option<u64> {
-        todo!("D2a-1: red")
+        self.entries.values().map(|e| e.expires_ms).min()
     }
 
     /// Fill with `n` entries like `e`, past the reservation bucket (which

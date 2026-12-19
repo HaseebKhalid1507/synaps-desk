@@ -46,7 +46,29 @@ pub struct Line {
 
 impl Line {
     pub fn to_json(&self) -> Value {
-        todo!("D2a-1: red")
+        let caller = match self.pid {
+            Some(p) => format!("caller not authenticated; connection pid {p}"),
+            None => "caller not authenticated".into(),
+        };
+        let mut o = json!({
+            "at_ms": self.at_ms,
+            "window": self.window,
+            "grant": self.grant,
+            "epoch": self.epoch,
+            "request_id": self.request_id,
+            "subject": "any",
+            "caller": caller,
+            "cmd": self.cmd,
+            "args": self.args,
+            "outcome": self.outcome.map_or_else(|| "ok".to_string(), |f| f.to_string()),
+        });
+        if self.replayed {
+            o["replayed"] = json!(true);
+        }
+        if let Some(r) = self.rev {
+            o["rev"] = json!(r);
+        }
+        o
     }
 }
 
@@ -70,13 +92,18 @@ impl Audit {
     }
 
     pub fn push(&mut self, line: Line) {
-        todo!("D2a-1: red")
+        if self.ring.len() >= RING {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(line);
     }
 
     /// The `log` read: `window`'s lines, newest last, the last `last` of
     /// them; with `request_id`, that id's alone.
     pub fn log(&self, window: WindowId, last: usize, request_id: Option<&RequestId>) -> Value {
-        todo!("D2a-1: red")
+        let mine: Vec<&Line> = self.ring.iter().filter(|l| l.window == window && request_id.is_none_or(|r| l.request_id == *r)).collect();
+        let from = mine.len().saturating_sub(last);
+        json!({ "entries": mine[from..].iter().map(|l| l.to_json()).collect::<Vec<_>>() })
     }
 }
 
@@ -101,7 +128,7 @@ fn is_name(s: &str) -> bool {
 /// A call's args as the audit keeps them. `verbatim(arg, value)`: the
 /// registry says that value is one of the arg's enum words.
 pub fn redact(args: &Map<String, Value>, verbatim: &dyn Fn(&str, &str) -> bool) -> Value {
-    todo!("D2a-1: red")
+    map(args, None, 1, verbatim)
 }
 
 /// An object's fields, sorted: names kept, the first [`ARGS_MAX`] of
