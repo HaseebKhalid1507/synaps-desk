@@ -856,3 +856,58 @@ fn tool_results_read_from_either_end() {
     assert_eq!(back, forward);
     assert_eq!(forward, [(Pos { msg: 0, block: 0 }, "a"), (Pos { msg: 0, block: 2 }, "b"), (Pos { msg: 3, block: 0 }, "c")]);
 }
+
+/// [`Window::proven`] (P3b-1b, Shady R211-02), each conjunct on its own:
+/// a whole proof (its boundaries there) of exactly this history's length,
+/// onto a proven index whose folded prefix it proves. A query: it changes
+/// no index, and hashes nothing.
+#[test]
+fn proven_takes_a_whole_proof_of_this_length_onto_a_proven_index_of_its_prefix() {
+    let msgs: Vec<Value> = (0..6).map(|i| result(&call(i), &big(i))).collect();
+    let mut grown = msgs.clone();
+    grown.push(result(&call(6), &big(6)));
+    let other: Vec<Value> = (0..7).map(|i| result(&call(i + 100), &big(i))).collect();
+    let (whole, extended, elsewhere) = (Hashed::of(&msgs).proof(), Hashed::of(&grown).proof(), Hashed::of(&other).proof());
+    let mut w = Window::new(1);
+    w.first_fold(L, &msgs, std::iter::empty(), OUTPUT_BYTES, Some(&whole));
+    let kept = state(&w);
+    let onto = PrefixProof { onto: messages_hash(&msgs[..1]), ..extended.clone() };
+    let before = crate::history::hashed_here();
+    // Unchanged, and extended: the folded prefix.
+    assert_eq!(w.proven(L, 6, Some(&whole)), Some(6));
+    assert_eq!(w.proven(L, 7, Some(&extended)), Some(6));
+    // Whole and of this prefix, but of another length than the history's.
+    assert_eq!(w.proven(L, 8, Some(&extended)), None, "a longer history");
+    assert_eq!(w.proven(L, 6, Some(&extended)), None, "a shorter history");
+    // Of this length, but not whole: no boundaries, or fed onto another.
+    assert_eq!(w.proven(L, 7, Some(&PrefixProof { prefixes: None, ..extended.clone() })), None, "no boundaries");
+    assert_eq!(w.proven(L, 7, Some(&onto)), None, "onto another");
+    // Whole, of this length, onto a proven index: another prefix.
+    assert_eq!(w.proven(L, 7, Some(&elsewhere)), None, "another prefix");
+    // None, and no index.
+    assert_eq!(w.proven(L, 6, None), None);
+    assert_eq!(w.proven(L + 1, 6, Some(&whole)), None);
+    assert_eq!(state(&w), kept, "a query changes nothing");
+    assert_eq!(crate::history::hashed_here(), before, "nor hashes");
+    // An unproven index, whose (empty) prefix any whole proof matches.
+    let mut u = Window::new(1);
+    u.first_fold(L, &[], std::iter::empty(), OUTPUT_BYTES, None);
+    assert_eq!(u.index(L).map(|ix| (ix.folded(), ix.digest())), Some((0, None)), "unproven, empty");
+    assert_eq!(u.proven(L, 6, Some(&whole)), None, "unproven");
+    // Unproven, having folded these: still nothing.
+    let mut v = Window::new(1);
+    v.first_fold(L, &msgs, std::iter::empty(), OUTPUT_BYTES, None);
+    assert_eq!(v.proven(L, 7, Some(&extended)), None);
+    // `replace` asks the same: each case rebases, never extends; the valid
+    // one extends.
+    let fresh = || {
+        let mut w = Window::new(1);
+        w.first_fold(L, &msgs, std::iter::empty(), OUTPUT_BYTES, Some(&whole));
+        w
+    };
+    assert_eq!(fresh().replace(L, &grown, Some(&whole)), Proof::Rebased, "another length");
+    assert_eq!(fresh().replace(L, &other, Some(&elsewhere)), Proof::Rebased, "another prefix");
+    assert_eq!(fresh().replace(L, &grown, Some(&PrefixProof { prefixes: None, ..extended.clone() })), Proof::Rebased, "no boundaries");
+    assert_eq!(u.replace(L, &msgs, Some(&whole)), Proof::Rebased, "unproven");
+    assert_eq!(fresh().replace(L, &grown, Some(&extended)), Proof::Extension { from: 6 });
+}

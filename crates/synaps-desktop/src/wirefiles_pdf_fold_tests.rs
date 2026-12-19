@@ -722,19 +722,21 @@ fn a_proven_replace_keeps_its_pdfs_and_takes_nothing() {
     h2.push(msg(&[&pdf(3000, 2)]));
     let k2 = keys(&h2[1], 1)[0];
     let p2 = proof(&h2);
+    // Kept as the reader sent it: the fold below takes its suffix's data.
+    let intact = h2.clone();
     w.replace(&l, CWD, &mut h2, Some(&p2));
     assert_ne!(h2[0]["content"][0]["source"]["data"], "", "the proven one not taken");
     assert_eq!(valid(&w, &l, &k), id);
     pending(&w, &l, &k2);
     assert_eq!(w.work.held(), 0, "no copy charged");
     settled(&w);
-    // A proof of another history (one message short) proves nothing: its
-    // copy is taken and checked.
+    // The index's own proof, intact, of a history one message shorter
+    // than this one (Shady R211-02): its prefix would match, its length
+    // doesn't, so it proves nothing; the copy is taken and checked.
     w.run_doc_jobs();
-    let mut h3 = h2.clone();
+    let mut h3 = intact.clone();
     h3.push(msg(&[]));
-    let stale = proof(&h2);
-    w.replace(&l, CWD, &mut h3, Some(&stale));
+    w.replace(&l, CWD, &mut h3, Some(&p2));
     assert_eq!(h3[0]["content"][0]["source"]["data"], "", "taken: not proven");
     checking(&w, &l, &k);
     w.run_doc_jobs();
@@ -960,11 +962,12 @@ fn the_jobs_max_counts_copies_waiting_and_running() {
     drop(running);
 }
 
-/// §7 with §4 step 1: a key's print has its source's length, so a copy
-/// can't change size and keep its key. One grown past 10 MiB in its
-/// middle, its ends the same, is a new document: refused at its chip
-/// (`OverMax`), never taken or charged; the old one, no longer in the
-/// history, goes.
+/// §7 with §4 step 1: a copy grown past 10 MiB in its middle, its ends
+/// the same, gets another key here (its length is one of the print's
+/// inputs), so it's a new document: refused at its chip (`OverMax`),
+/// never taken or charged; the old one, no longer in the history, goes.
+/// A key is a lookup, not a length: a carried one is held to the max by
+/// its own length too (the next test).
 #[test]
 fn a_copy_grown_past_its_max_is_a_new_document_and_refused() {
     let mut w = Wire::default();
@@ -1007,4 +1010,99 @@ fn a_copy_refused_as_its_check_starts_is_terminal() {
     assert_eq!(w.work.held(), 0, "its charge back");
     w.pdf_copy_refused(job);
     assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::NoCheckRoom)), "again: nothing");
+}
+
+/// Shady R211-03: a carried PDF's copy is held to a PDF's max by the
+/// replace's own chip length, whatever its key says. The carried record's
+/// branch, its key equal and its length past 10 MiB (made here: no print
+/// collision needed): terminal `OverMax`, never taken, nothing charged or
+/// queued, its old source gone, the document the replace's chip. At its
+/// max exactly, it's checked.
+#[test]
+fn a_carried_pdf_past_its_max_is_refused_by_its_own_length() {
+    for (len, refused) in [(PDF_WIRE_MAX + 1, true), (PDF_WIRE_MAX, false)] {
+        let mut w = Wire::default();
+        let l = lineage("s1", 0);
+        let (k, id) = folded(&mut w, &l, &pdf(30_000, 1));
+        let mut chip = w.doc(&l, &k).unwrap().chip;
+        chip.len = len;
+        // As a replace sees it: carried, not yet folded again.
+        w.reopen(&l, CWD);
+        let f = w.files.get_mut(&l.session_key()).expect("its files");
+        f.pdf_doc(DocCapture { chip, at: None }, &mut w.store);
+        if !refused {
+            assert_eq!(f.want_check, [k], "at its max: checked");
+            continue;
+        }
+        assert!(f.want_check.is_empty(), "never taken");
+        w.drop_doc_inputs();
+        assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::OverMax)));
+        assert_eq!(w.doc(&l, &k).unwrap().chip.len, len, "the replace's chip");
+        assert!(!w.store.contains(id), "its old source gone");
+        assert_eq!((w.work.held(), w.work.queued()), (0, 0));
+        settled(&w);
+    }
+}
+
+/// Shady R211-01: a replace at the jobs max whose PDF's first check still
+/// waits: the copy supersedes that check, so it takes its slot (the check
+/// leaves the count before the copy is weighed), never `TooMany`. One job
+/// queued for it, the copy's; its old source kept for it till it lands.
+#[test]
+fn a_replace_at_the_max_takes_its_waiting_checks_slot() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let h = one(&data);
+    let k = keys(&h[0], 0)[0];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let a = pending(&w, &l, &k);
+    let (b, kb) = many(&mut w, "s2", DOC_JOBS_MAX - 1, 100);
+    assert_eq!(w.doc_jobs.busy(), DOC_JOBS_MAX, "full");
+    w.replace(&l, CWD, &mut one(&data), None);
+    let (_, old) = checking(&w, &l, &k);
+    assert_eq!(old, Some(a));
+    assert!(w.store.contains(a), "its source kept for the copy");
+    assert!(!w.doc_jobs.pdfs.contains_key(&a), "its check superseded");
+    assert_eq!(w.doc_jobs.busy(), DOC_JOBS_MAX, "the copy in the check's slot");
+    assert_eq!(w.work.queued(), DOC_JOBS_MAX, "the other session's checks and the copy, not the check");
+    assert_eq!(w.run_doc_jobs(), DOC_JOBS_MAX);
+    // Never checked, its source has no sum to keep it by: the copy, checked,
+    // is admitted for it, the old one's row hold gone first.
+    assert_ne!(valid(&w, &l, &k), a, "the copy's own");
+    assert!(!w.store.contains(a));
+    assert_eq!(count(&w, &b, &kb, |s| matches!(s, Some(PdfState::Valid(_)))), DOC_JOBS_MAX - 1);
+    assert_eq!((w.doc_jobs.busy(), w.work.held()), (0, 0));
+    settled(&w);
+}
+
+/// Shady R211-01, the contrast: the first check running, at the max. Its
+/// slot is its worker's till it ends, so the copy finds none: `TooMany`,
+/// terminal. Where the check would land goes; its slot comes back only
+/// as its worker ends, and its source with its lend.
+#[test]
+fn a_replace_at_the_max_with_its_check_running_is_too_many() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let h = one(&data);
+    let k = keys(&h[0], 0)[0];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let a = pending(&w, &l, &k);
+    let lend = w.pdf_lend(a).expect("running");
+    many(&mut w, "s2", DOC_JOBS_MAX - 1, 100);
+    assert_eq!(w.doc_jobs.busy(), DOC_JOBS_MAX, "full");
+    w.replace(&l, CWD, &mut one(&data), None);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::TooMany)));
+    assert_eq!((w.doc_jobs.pdf_running, w.doc_jobs.busy()), (1, DOC_JOBS_MAX), "its worker's slot kept");
+    assert!(w.doc_jobs.pdf_runs.is_empty(), "where it would land gone");
+    assert_eq!(w.work.held(), 0, "no copy charged");
+    assert!(w.store.contains(a), "pinned by its lend");
+    w.pdf_checked(a, check_pdf(lend));
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::TooMany)), "it lands on nothing");
+    assert_eq!(w.doc_jobs.busy(), DOC_JOBS_MAX - 1, "its slot back as its worker ends");
+    w.released();
+    assert!(!w.store.contains(a), "its source gone with its lend");
+    w.run_doc_jobs();
+    settled(&w);
 }
