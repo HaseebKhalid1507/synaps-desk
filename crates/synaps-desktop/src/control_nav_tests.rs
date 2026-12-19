@@ -353,6 +353,13 @@ fn each_agent_change_marks_its_regions_for_a_second_from_their_first_frame(cx: &
     use crate::mark::{MARK_FOR, Region};
     let (w, view, _client, _a, _b, _events) = super::ui_tests::a_and_b(cx, "d2b2-mark", None);
     let shown = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.marks.shown().collect::<Vec<_>>());
+    // The harness's own agent split marked its regions: their second runs
+    // out first (its timer draws the frame that ends them).
+    frame(cx, w);
+    assert!(!shown(cx).is_empty(), "the harness's split, marked");
+    cx.executor().advance_clock(MARK_FOR);
+    frame(cx, w);
+    assert!(view.read_with(cx, |v, _| v.marks.is_empty() && v.marks.due().is_none()), "ended, no timer left");
     for level in [crate::motion::Level::Off, crate::motion::Level::Full] {
         crate::split_motion_tests::level(cx, level);
         frame(cx, w);
