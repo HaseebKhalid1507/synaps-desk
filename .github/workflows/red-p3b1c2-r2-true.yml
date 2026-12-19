@@ -29,6 +29,6 @@ jobs:
       - name: The two tests, against the two mutants
         run: |
           set -o pipefail
-          cargo test -p synaps-desktop --locked --features pdf -- --exact --no-fail-fast \
+          cargo test -p synaps-desktop --locked --features pdf --no-fail-fast -- --exact \
             budget::tests::a_shrink_to_its_size_lets_nothing_go \
             images::tests::a_frame_asks_for_the_next_only_while_a_refusal_waits_on_what_it_let_go_of 2>&1 | tail -60
