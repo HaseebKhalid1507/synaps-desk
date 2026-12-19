@@ -682,6 +682,11 @@ impl SourceStore {
             self.pdfs -= s.bytes;
             self.dead_pdfs.push(id);
         }
+        // Its token's last control (§6): nothing can be posted for it after.
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        if let Some(r) = s.reach {
+            r.gone();
+        }
     }
 
     /// A wire PDF's base64, taken from its message (`p3b-source.md` §4):
@@ -738,7 +743,9 @@ impl SourceStore {
     /// (`p3b-source.md` §6), by checked add, so never reused; `false`:
     /// none left, or it isn't a kept PDF.
     pub(crate) fn give_token(&mut self, id: SourceId, len: usize) -> bool {
-        let _ = (id, len);
+        let Some(s) = self.sources.get_mut(&id).filter(|s| s.is_pdf()) else { return false };
+        let (Some(t), Ok(len)) = (self.tokens.checked_add(1), u32::try_from(len)) else { return false };
+        (self.tokens, s.token) = (t, Some((t, len)));
         true
     }
 

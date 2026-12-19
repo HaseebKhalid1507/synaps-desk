@@ -410,7 +410,7 @@ impl OpenFiles {
         let source = match (look.version.as_ref().map(|v| v.content), &look.attempt) {
             (Some(Content::Kept(id)), _) => Some(id),
             (None, Some((_, Attempt::Unrecognized(Payload::Kept(id) | Payload::Excerpt(id, _))))) => Some(*id),
-            _ => None,
+            _ => look.doc.as_ref().and_then(|d| d.pdf?.source()).filter(|&id| self.wire.store.token(id).is_some()),
         };
         self.hold(tab, file, source, shown, look.version.clone().filter(|_| now == Now::Current));
         look.change = self.held.get(&tab).and_then(|h| h.change.clone()).filter(|_| now == Now::Current);

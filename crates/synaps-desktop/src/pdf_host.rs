@@ -2016,8 +2016,13 @@ impl Service {
                         // (`note_failure`), never from a reply: a
                         // remembered failure is an answer, not a new one.
                         let stale = sup.wake.stale(epoch);
+                        let view = matches!(job, Job::For { .. });
                         sup.run(job, stale);
-                        let _ = &done;
+                        // Its reply sent or its sender dropped, then the
+                        // window woken to take it (a pending wake is enough).
+                        if view {
+                            let _ = done.try_send(());
+                        }
                     }
                     // Idle: retire the helper, even with a PDF on screen.
                     Err(mpsc::RecvTimeoutError::Timeout) => {
