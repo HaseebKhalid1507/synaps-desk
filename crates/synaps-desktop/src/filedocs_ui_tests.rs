@@ -303,7 +303,7 @@ fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppCo
     cx.update(|cx| cx.observe(&view, move |_, _| t2.set(t2.get() + 1)).detach());
     // The chip pressed, and one frame: the tab drawn asks at once.
     let user = chip_rows(cx, &view)[0].0;
-    let position = bounds(cx, w, format!("doc-chip {user} 1").into()).expect("its chip").center();
+    let position = bounds(cx, w, format!("doc-chip {user} 1")).expect("its chip").center();
     {
         let mut vcx = VisualTestContext::from_window(w, cx);
         let modifiers = Modifiers::none();
