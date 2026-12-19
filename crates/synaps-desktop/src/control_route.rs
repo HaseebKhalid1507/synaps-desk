@@ -36,7 +36,8 @@
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use cards_spec::control::frame::{DeskCall, Failure};
-use cards_spec::control::{Code as Wire, Fault, PaneId as Pid, Why as WireWhy};
+use cards_spec::control::target::TabSel;
+use cards_spec::control::{Code as Wire, Fault, PaneId as Pid, TabId as Tid, Why as WireWhy};
 use gpui_kit::{Context, Window};
 use serde_json::{Map, Value};
 use synaps_client::control::table::{Ids, Receipt};
@@ -52,10 +53,23 @@ use crate::split::Side;
 pub(crate) const SIDES: [(&str, Side); 2] = [("right", Side::Right), ("down", Side::Down)];
 /// `panel.set --rail` and `--right`'s words (`true`: open).
 pub(crate) const OPEN: [(&str, bool); 2] = [("open", true), ("closed", false)];
+/// `view.open`'s words.
+pub(crate) const VIEWS: [(&str, crate::tabs::Kind); 2] = [("settings", crate::tabs::Kind::Settings), ("usage", crate::tabs::Kind::Usage)];
+/// `tab.show --nth`'s most, as its Spec takes it (Ctrl+1–8).
+pub(crate) const NTH_MAX: u32 = 8;
+
+/// Red: no tab is found relatively yet.
+pub(crate) fn relative(_tabs: &crate::tabs::Tabs, _rel: TabSel) -> Option<u64> {
+    None
+}
 
 /// A verb call as its Spec reads it, its wire names not yet resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
+    SessionOpen { chat: String, pane: Option<Pid>, split: Option<Side> },
+    TabShow { pane: Option<Pid>, tab: TabSel },
+    TabClose { tab: Tid },
+    ViewOpen { view: crate::tabs::Kind, pane: Option<Pid> },
     PaneSplit { pane: Option<Pid>, side: Option<Side> },
     PaneClose { pane: Pid },
     PanelSet { rail: Option<bool>, right: Option<bool> },
@@ -248,7 +262,7 @@ impl AppView {
         let r = self.agent(verb, window, cx).map_err(|r| refused(r, target))?;
         self.control_names();
         let made = r.pane.and_then(|p| self.panes.get(p)).and_then(|p| self.ctl_names.pane(p));
-        Ok(Receipt { rev: r.rev, target: Ids::new(target, None), ids: Ids::new(made, None) })
+        Ok(Receipt { rev: r.rev, target: Ids::new(target, None), ids: Ids::new(made, None), ..Receipt::default() })
     }
 
     /// `asked`'s names resolved now: the verb, and the pane it acts on as
@@ -276,6 +290,10 @@ impl AppView {
             Asked::ScrollTo { pane: p, to } => {
                 let (id, n) = pane(p)?;
                 (Verb::ScrollTo { pane: id, to }, Some(n))
+            }
+            // Refused `unsupported: phase` as they're read (D2a-4 routes them).
+            Asked::SessionOpen { .. } | Asked::TabShow { .. } | Asked::TabClose { .. } | Asked::ViewOpen { .. } => {
+                return Err(Failure::new(Fault::plain(Wire::Internal), "not routed yet"));
             }
         })
     }

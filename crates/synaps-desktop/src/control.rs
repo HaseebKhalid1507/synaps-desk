@@ -1023,3 +1023,7 @@ mod ui_tests;
 #[cfg(all(test, unix))]
 #[path = "control_nav_tests.rs"]
 mod nav_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_route_nav_tests.rs"]
+mod route_nav_tests;

@@ -282,7 +282,12 @@ impl Reads for Win {
         }
         self.rev += 1;
         self.committed.push(id);
-        Ran::Committed(Receipt { rev: self.rev, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(self.rev + 1), None) })
+        Ran::Committed(Receipt {
+            rev: self.rev,
+            target: Ids::new(PaneId::new(1), None),
+            ids: Ids::new(PaneId::new(self.rev + 1), None),
+            ..Receipt::default()
+        })
     }
 }
 
