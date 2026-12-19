@@ -31,8 +31,6 @@
 //! - **Cost.** Nothing while no region is unpointed: no frame, no timer
 //!   (timestamps, compared when input comes).
 
-#![allow(dead_code, unused_imports, reason = "D2b-3's red: the core is the next commit")]
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -110,7 +108,20 @@ impl Aims {
     /// An agent change to `r`, which was and is at `rects`: unpointed, at
     /// the window's next generation.
     pub(crate) fn unpoint(&mut self, r: Region, mut rects: Vec<Rect>) {
-        let _ = (r, &mut rects, RECTS_MAX);
+        self.generation += 1;
+        if let Some(i) = self.unpointed.iter().position(|a| a.region == r) {
+            // Changed again: where the last one put it may be what the
+            // last frame drew.
+            for old in self.unpointed.remove(i).rects {
+                if rects.len() < RECTS_MAX && !rects.contains(&old) {
+                    rects.push(old);
+                }
+            }
+        }
+        self.unpointed.push(Aim { region: r, generation: self.generation, rects, aimed: None });
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.retain(|d| d.region != r);
+        drawn.reserve(self.unpointed.len());
     }
 
     /// The unpointed regions.
@@ -134,8 +145,26 @@ impl Aims {
     /// (`seen`): those pointed again and those gone go; what it draws is
     /// what its paint records ([`record`]).
     pub(crate) fn frame(&mut self, now: Instant, seen: impl Fn(Region) -> Seen) -> Shown {
-        let _ = (now, seen);
-        [None; MOST]
+        let mut shown: Shown = [None; MOST];
+        let mut slots = shown.iter_mut();
+        self.unpointed.retain(|a| {
+            if a.aimed.is_some_and(|t| now >= t + JUST_MOVED) {
+                return false;
+            }
+            match seen(a.region) {
+                Seen::Gone => false,
+                Seen::Drawn(rect, moving) => {
+                    if let Some(slot) = slots.next() {
+                        *slot = Some((a.region, a.generation, rect, moving));
+                    }
+                    true
+                }
+                Seen::Hidden => true,
+            }
+        });
+        let left = &self.unpointed;
+        self.drawn.borrow_mut().retain(|d| left.iter().any(|a| a.region == d.region));
+        shown
     }
 
     /// The record the frames' paint writes.
@@ -146,17 +175,40 @@ impl Aims {
     /// The pointer moved to `p`: the unpointed region under it re-aims if
     /// a frame showed it at its generation with nothing moving.
     pub(crate) fn moved(&mut self, p: (f32, f32)) {
-        let _ = p;
         self.note = None;
+        let drawn = self.drawn.borrow();
+        for a in &mut self.unpointed {
+            // Re-aimed at a still frame stays so; a frame since that drew
+            // it elsewhere is another still frame to re-aim at.
+            if let Some(d) = still(&drawn, a).filter(|d| inside(&d.rect, p) && a.aimed != Some(d.at)) {
+                a.aimed = Some(d.at);
+            }
+        }
     }
 
     /// A press at `p`, at `now`: refused (true, and said there until the
     /// next input) in a region not re-aimed, or re-aimed less than
     /// [`JUST_MOVED`] after its frame.
     pub(crate) fn refuses(&mut self, p: (f32, f32), now: Instant) -> bool {
-        let _ = (p, now, inside, still);
-        self.note = None;
-        false
+        let drawn = self.drawn.borrow();
+        let mut refused = false;
+        self.unpointed.retain(|a| {
+            let at = a.rects.iter().any(|r| inside(r, p)) || drawn.iter().any(|d| d.region == a.region && inside(&d.rect, p));
+            // Its aim holds while the frame it was re-aimed at is the still
+            // one: a frame drawing it elsewhere since takes it back.
+            match a.aimed.filter(|&t| still(&drawn, a).is_some_and(|d| d.at == t)) {
+                _ if !at => true,
+                // Re-aimed long enough ago: pointed again.
+                Some(t) if now >= t + JUST_MOVED => false,
+                _ => {
+                    refused = true;
+                    true
+                }
+            }
+        });
+        self.note = refused.then_some(p);
+        self.up = refused;
+        refused
     }
 
     /// A release: refused if its press was (once).
@@ -268,7 +320,18 @@ fn still<'a>(drawn: &'a [Drawn], a: &Aim) -> Option<&'a Drawn> {
 /// ([`Aims::frame`]). A generation's first still frame is kept; one that
 /// draws it at another rectangle moves it (its next still frame counts).
 pub(crate) fn record(drawn: &mut Vec<Drawn>, now: Instant, shown: &Shown) {
-    let _ = (drawn, now, shown);
+    for &(region, generation, rect, moving) in shown.iter().flatten() {
+        match drawn.iter_mut().find(|d| d.region == region && d.generation == generation) {
+            Some(d) if d.rect != rect => *d = Drawn { region, generation, rect, at: now, moving: true },
+            // Still since a frame: that frame is the one.
+            Some(d) if !d.moving => {}
+            Some(d) => *d = Drawn { region, generation, rect, at: now, moving },
+            None => {
+                drawn.retain(|d| d.region != region);
+                drawn.push(Drawn { region, generation, rect, at: now, moving });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
