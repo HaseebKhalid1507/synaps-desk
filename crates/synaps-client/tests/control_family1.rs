@@ -30,9 +30,15 @@
 //! **Every wait is bounded** (Shady #233 B2): each step has its deadline,
 //! and a child that outlives it is killed, reaped and named
 //! ([`Proc`]); its output is drained as it comes, so a full pipe never
-//! holds it. The run as a whole has [`FAMILY_S`]. `harness_bounds` checks
-//! the bounds themselves: a hung child and a truncated answer each fail
-//! at once, by name, and leave no process behind.
+//! holds it. The run as a whole has [`FAMILY_S`], under a [`supervise`]d
+//! process tree: the family runs in a process group of its own, this
+//! process its subreaper (Linux), and however it ends, on time or not,
+//! the whole group is killed and every process in it reaped, the relay
+//! and CLIs it left included. `harness_bounds` checks the step bounds (a
+//! hung child and a truncated answer each fail at once, by name, and
+//! leave no process behind); `supervisor_reaps_the_tree`, run first,
+//! checks the family's: a nested tree past its deadline is gone, every
+//! process and every pipe.
 //!
 //! **Older than H on this boot** needs a boot clock older than H. CI runs
 //! the family again in a time namespace with the boot clock 2 h on, and
@@ -45,6 +51,7 @@ mod unix {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
     use std::sync::Arc;
@@ -142,6 +149,63 @@ mod unix {
         fn drop(&mut self) {
             self.kill();
         }
+    }
+
+    /// What a [`supervise`]d tree came to.
+    struct Supervised {
+        /// Its root's end, if it came within its deadline.
+        status: Option<ExitStatus>,
+        /// The processes left in its group after its root's end, killed
+        /// and reaped here.
+        swept: usize,
+        /// Its group is empty: no process of the tree is left.
+        empty: bool,
+    }
+
+    /// `cmd` as the root of a process tree in a group of its own, with
+    /// `within` to end. However it ends, the whole group is killed and
+    /// every process in it reaped (on Linux this process is the tree's
+    /// subreaper: what its root left is reparented here, not to init), so
+    /// no relay or CLI it started outlives it, nor any pipe they held.
+    /// `started` gets the root's handles first (its pipes, if asked).
+    fn supervise(cmd: &mut Command, within: Duration, started: impl FnOnce(&mut Child)) -> Supervised {
+        #[cfg(target_os = "linux")]
+        {
+            let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+            // SAFETY: a process attribute, no memory involved.
+            unsafe {
+                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on, unused, unused, unused);
+            }
+        }
+        let mut root = cmd.process_group(0).spawn().unwrap_or_else(|e| panic!("the family's tree: didn't start: {e}"));
+        let group = root.id() as libc::pid_t;
+        started(&mut root);
+        let (tx, ended) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(root.wait());
+        });
+        let status = ended.recv_timeout(within).ok();
+        // The root alone, as before (red: what it started is left).
+        // SAFETY: a signal to the root.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+        let status = match status {
+            Some(s) => Some(s.expect("the root's status")),
+            None => {
+                let _ = ended.recv_timeout(Duration::from_secs(10)).expect("the killed root reaped");
+                None
+            }
+        };
+        let (swept, empty) = (0, group_gone(group));
+        Supervised { status, swept, empty }
+    }
+
+    /// No process in group `group`.
+    fn group_gone(group: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that a process exists.
+        let r = unsafe { libc::kill(-group, 0) };
+        r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     /// No process `pid` (it was reaped).
@@ -751,6 +815,69 @@ mod unix {
         let _ = fs::remove_file(&hung);
     }
 
+    /// `control_family1 hang`: a family stuck past its deadline, for
+    /// `supervisor_reaps_the_tree`. A stand-in relay and a stand-in CLI
+    /// (with a child of its own, which says its id on stderr) start as the
+    /// family starts them, holding this process's stderr; their ids go to
+    /// stdout; then it waits for nothing, for ever.
+    pub fn hang() {
+        let relay = Proc::spawn("a stand-in relay", Command::new("sleep").arg("300").stdin(Stdio::null()));
+        let cli = Proc::spawn(
+            "a stand-in synaps-desk",
+            Command::new("sh").args(["-c", "sleep 300 & echo \"grandchild $!\" >&2; wait"]).stdin(Stdio::null()),
+        );
+        println!("tree {} {} {}", std::process::id(), relay.id(), cli.id());
+        std::io::stdout().flush().unwrap();
+        let _held = (relay, cli);
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// The family's supervisor (Shady #233 B2, round 2): a tree stuck past
+    /// its deadline, a stand-in relay and CLI under its root and a process
+    /// under the CLI, is gone when [`supervise`] returns: each process
+    /// reaped, its group empty, nobody left holding its pipes.
+    fn supervisor_reaps_the_tree() {
+        let me = std::env::current_exe().unwrap();
+        let (said, ids) = channel();
+        let (closed, eof) = channel();
+        let deadline = Duration::from_secs(3);
+        let t = Instant::now();
+        let mut cmd = Command::new(me);
+        cmd.arg("hang").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let s = supervise(&mut cmd, deadline, |root| {
+            let out = root.stdout.take().unwrap();
+            let mut err = root.stderr.take().unwrap();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(out).read_line(&mut line);
+                let _ = said.send(line);
+            });
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = err.read_to_end(&mut all);
+                let _ = closed.send(all);
+            });
+        });
+        assert!(s.status.is_none(), "a stuck tree ends by its deadline: {:?}", s.status);
+        assert!(t.elapsed() < deadline + Duration::from_secs(5), "at its deadline: {:?}", t.elapsed());
+        let line = ids.recv_timeout(Duration::from_secs(2)).expect("its line");
+        let ids: Vec<u32> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+        assert_eq!(ids.len(), 3, "the root, the relay and the CLI started: {line:?}");
+        for (pid, who) in ids.iter().zip(["the root", "the stand-in relay", "the stand-in CLI"]) {
+            assert!(gone(*pid), "{who} ({pid}) reaped");
+        }
+        assert!(s.empty, "its group is empty: the CLI's own child too");
+        #[cfg(target_os = "linux")]
+        assert_eq!(s.swept, 3, "the relay, the CLI and the CLI's child, reaped here as the tree's subreaper");
+        let err = eof.recv_timeout(Duration::from_secs(2)).expect("its stderr at its end: no process left holding the pipe");
+        let err = String::from_utf8_lossy(&err);
+        let deep = err.lines().find_map(|l| l.strip_prefix("grandchild ")).and_then(|x| x.trim().parse::<u32>().ok());
+        let deep = deep.unwrap_or_else(|| panic!("the CLI's child started: {err:?}"));
+        assert!(gone(deep), "the CLI's child ({deep}) reaped");
+    }
+
     /// The split every case runs, `args` before it.
     fn split<'a>(args: &[&'a str]) -> Vec<&'a str> {
         let mut v = args.to_vec();
@@ -1068,24 +1195,26 @@ mod unix {
         // cards-ext's parent must be a daemon by its argv (as for E1): the
         // family runs in this binary again, as `control_family1 daemon`.
         if std::env::args().nth(1).as_deref() != Some("daemon") {
+            fn failed(why: String) -> ! {
+                println!("case family1 ... FAILED ({why})");
+                println!("control_family1: 0 passed, 0 skipped, 1 failed");
+                std::process::exit(1);
+            }
+            if let Some(why) = panics(supervisor_reaps_the_tree) {
+                failed(format!("supervisor_reaps_the_tree: {why}"));
+            }
+            println!("case supervisor_reaps_the_tree ... ok");
             let me = std::env::current_exe().unwrap();
-            let mut child = Command::new(me).arg("daemon").stdin(Stdio::null()).spawn().unwrap();
             let within = Duration::from_secs(FAMILY_S);
-            let by = Instant::now() + within;
-            let status = loop {
-                if let Some(s) = child.try_wait().unwrap() {
-                    break s;
-                }
-                if Instant::now() >= by {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    println!("case family1 ... FAILED (no end within {within:?}: killed and reaped)");
-                    println!("control_family1: 0 passed, 0 skipped, 1 failed");
-                    std::process::exit(1);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            std::process::exit(status.code().unwrap_or(1));
+            let s = supervise(Command::new(me).arg("daemon").stdin(Stdio::null()), within, |_| {});
+            if !s.empty {
+                failed(format!("its process group isn't empty {within:?} on"));
+            }
+            match s.status {
+                None => failed(format!("no end within {within:?}: its tree killed and reaped, {} besides its root", s.swept)),
+                Some(_) if s.swept > 0 => failed(format!("it left {} processes behind (killed and reaped)", s.swept)),
+                Some(status) => std::process::exit(status.code().unwrap_or(1)),
+            }
         }
         match std::panic::catch_unwind(|| family1(&ext, &cli)) {
             Ok(_) => {
@@ -1133,11 +1262,20 @@ fn args() -> Args {
 /// skipped and never counts it passed. Run by its name without the
 /// binaries, it fails.
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("daemon") {
+    match std::env::args().nth(1).as_deref() {
         // The family's own parent (see `unix::main`).
-        #[cfg(unix)]
-        unix::main(true);
-        return;
+        Some("daemon") => {
+            #[cfg(unix)]
+            unix::main(true);
+            return;
+        }
+        // A stuck tree, for the supervisor's self-test.
+        Some("hang") => {
+            #[cfg(unix)]
+            unix::hang();
+            return;
+        }
+        _ => {}
     }
     let a = args();
     let pinned = cfg!(unix) && std::env::var_os("DESK_PINNED_CARDS_BIN").is_some_and(|v| !v.is_empty());
