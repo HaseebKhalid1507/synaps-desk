@@ -682,25 +682,29 @@ impl SourceStore {
     /// Refused, nothing is evicted and `src` is dropped here.
     pub(crate) fn admit_pdf(&mut self, src: String, owner: &Lineage) -> Result<SourceId, Refused> {
         let need = src.capacity() + PDF_ENTRY_COST;
-        let mut evictable: Vec<(u64, SourceId, usize)> = self
-            .sources
-            .iter()
-            .filter(|(_, s)| s.is_pdf() && s.class(&self.shown_sessions).is_some())
-            .map(|(id, s)| (s.age, *id, s.bytes))
-            .collect();
-        evictable.sort_unstable();
         let fits = |pdfs: usize, used: usize| pdfs + need <= self.pdf_budget && used + need <= self.budget;
         let (mut pdfs, mut used) = (self.pdfs, self.used());
         let mut plan = Vec::new();
-        for (_, id, bytes) in evictable {
-            if fits(pdfs, used) {
-                break;
-            }
-            plan.push(id);
-            (pdfs, used) = (pdfs - bytes, used - bytes);
-        }
+        // What it could evict, looked for only when it doesn't fit (a
+        // fold of many is linear, not quadratic).
         if !fits(pdfs, used) {
-            return Err(Refused::NoRoom);
+            let mut evictable: Vec<(u64, SourceId, usize)> = self
+                .sources
+                .iter()
+                .filter(|(_, s)| s.is_pdf() && s.class(&self.shown_sessions).is_some())
+                .map(|(id, s)| (s.age, *id, s.bytes))
+                .collect();
+            evictable.sort_unstable();
+            for (_, id, bytes) in evictable {
+                if fits(pdfs, used) {
+                    break;
+                }
+                plan.push(id);
+                (pdfs, used) = (pdfs - bytes, used - bytes);
+            }
+            if !fits(pdfs, used) {
+                return Err(Refused::NoRoom);
+            }
         }
         for id in plan {
             self.evict(id);
