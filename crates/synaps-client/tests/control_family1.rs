@@ -185,19 +185,53 @@ mod unix {
             let _ = tx.send(root.wait());
         });
         let status = ended.recv_timeout(within).ok();
-        // The root alone, as before (red: what it started is left).
-        // SAFETY: a signal to the root.
+        // SAFETY: a signal to the tree's group, which only it is in.
         unsafe {
-            libc::kill(group, libc::SIGKILL);
+            libc::kill(-group, libc::SIGKILL);
         }
         let status = match status {
             Some(s) => Some(s.expect("the root's status")),
             None => {
+                // Past its deadline: its root, killed, is reaped before the
+                // rest, so the group's sweep can't take its status.
                 let _ = ended.recv_timeout(Duration::from_secs(10)).expect("the killed root reaped");
                 None
             }
         };
-        let (swept, empty) = (0, group_gone(group));
+        // What's left of the group, reaped as it dies (bounded: SIGKILL
+        // can't be refused, and a process's own children reach this one
+        // before its status does).
+        let (tx, reaped) = channel();
+        std::thread::spawn(move || {
+            let mut n = 0;
+            loop {
+                let mut st = 0;
+                // SAFETY: waits for a child in the group; `st` is ours.
+                let r = unsafe { libc::waitpid(-group, &mut st, 0) };
+                if r > 0 {
+                    n += 1;
+                    continue;
+                }
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                let _ = tx.send(n);
+                return;
+            }
+        });
+        let swept = reaped.recv_timeout(Duration::from_secs(10)).expect("the tree's group reaped within 10 s");
+        // Without a subreaper (macOS), what was reparented is init's to
+        // reap: its group is empty once it has.
+        let by = Instant::now() + Duration::from_secs(10);
+        let empty = loop {
+            if group_gone(group) {
+                break true;
+            }
+            if Instant::now() >= by {
+                break false;
+            }
+            std::thread::yield_now();
+        };
         Supervised { status, swept, empty }
     }
 
