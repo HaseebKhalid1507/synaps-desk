@@ -227,6 +227,9 @@ impl AppView {
     /// its names resolved, and handed to [`AppView::agent`]. What it
     /// committed, as the table keeps it, or why not.
     pub(crate) fn control_run(&mut self, call: &DeskCall, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Failure> {
+        if !self.verbs_live {
+            return Err(phase(call));
+        }
         let asked = asked(call)?;
         if let Some(want) = call.if_rev {
             let rev = self.rev();
