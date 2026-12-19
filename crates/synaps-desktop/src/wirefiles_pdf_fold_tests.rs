@@ -728,6 +728,18 @@ fn a_proven_replace_keeps_its_pdfs_and_takes_nothing() {
     pending(&w, &l, &k2);
     assert_eq!(w.work.held(), 0, "no copy charged");
     settled(&w);
+    // A proof of another history (one message short) proves nothing: its
+    // copy is taken and checked.
+    w.run_doc_jobs();
+    let mut h3 = h2.clone();
+    h3.push(msg(&[]));
+    let stale = proof(&h2);
+    w.replace(&l, CWD, &mut h3, Some(&stale));
+    assert_eq!(h3[0]["content"][0]["source"]["data"], "", "taken: not proven");
+    checking(&w, &l, &k);
+    w.run_doc_jobs();
+    assert_eq!(valid(&w, &l, &k), id);
+    settled(&w);
 }
 
 /// §7's table, the copy different and valid: the old source's row hold
@@ -974,4 +986,25 @@ fn a_copy_grown_past_its_max_is_a_new_document_and_refused() {
     assert_eq!((w.work.held(), w.work.queued()), (0, 0), "nothing charged or queued");
     assert!(!w.store.contains(id) && held(&w).is_empty());
     settled(&w);
+}
+
+/// §7: a copy refused by the work budget as its check would start:
+/// terminal, `Refused(NoCheckRoom)`, its old source's row hold gone, the
+/// copy and its charge dropped.
+#[test]
+fn a_copy_refused_as_its_check_starts_is_terminal() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, id) = folded(&mut w, &l, &data);
+    w.replace(&l, CWD, &mut one(&data), None);
+    let (job, _) = checking(&w, &l, &k);
+    assert!(w.work.held() > 0);
+    w.pdf_copy_refused(job);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::NoCheckRoom)));
+    assert!(!w.store.contains(id), "the old one let go of");
+    assert!(w.doc_jobs.copies.is_empty());
+    assert_eq!(w.work.held(), 0, "its charge back");
+    w.pdf_copy_refused(job);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::NoCheckRoom)), "again: nothing");
 }
