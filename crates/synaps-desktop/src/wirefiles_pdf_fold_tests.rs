@@ -415,3 +415,77 @@ fn a_release_after_its_row_went_is_swept_and_said() {
         assert!(w.store.dead_pdfs.len() <= 10);
     }
 }
+
+/// A user message with one text document per `text`.
+fn texts(text: &[&str]) -> Value {
+    let content: Vec<Value> = text
+        .iter()
+        .enumerate()
+        .map(|(i, t)| json!({"type": "document", "title": format!("t{i}.txt"), "source": {"type": "text", "media_type": "text/plain", "data": t}}))
+        .collect();
+    json!({"role": "user", "content": content})
+}
+
+/// §4 step 3: [`DOC_JOBS_MAX`] counts every document being read, text
+/// ones waiting and running too.
+#[test]
+fn the_jobs_max_counts_text_reads_waiting_and_running() {
+    let mut w = Wire::default();
+    w.fold(&lineage("s1", 0), CWD, &mut [texts(&["a"; 10])], None);
+    let Some(Ok((job, budget))) = w.work.next() else { panic!("a read") };
+    let FileJob::Doc(id) = job else { panic!("a text read") };
+    let running = w.doc_input(id).expect("its input");
+    assert_eq!((w.doc_jobs.inputs.len(), w.doc_jobs.running), (9, 1));
+    let data: Vec<String> = (0..1020).map(|i| pdf(12, i)).collect();
+    let refs: Vec<&str> = data.iter().map(String::as_str).collect();
+    let b = lineage("s2", 0);
+    let m = msg(&refs);
+    let ks = keys(&m, 0);
+    w.fold(&b, CWD, &mut [m], None);
+    let pending = ks.iter().filter(|k| matches!(state(&w, &b, k), Some(PdfState::Pending(_)))).count();
+    assert_eq!(pending, DOC_JOBS_MAX - 9 - 1);
+    drop(running);
+    w.work.done(&job, budget);
+}
+
+/// A replace whose history no longer carries a PDF lets its record and its
+/// source go.
+#[test]
+fn a_pdf_no_longer_in_a_replaced_history_goes() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let h = vec![msg(&[&pdf(3000, 1)]), msg(&[&pdf(3000, 2)])];
+    let ks = [keys(&h[0], 0)[0], keys(&h[1], 1)[0]];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    w.run_doc_jobs();
+    let Some(PdfState::Valid(gone)) = state(&w, &l, &ks[1]) else { panic!("valid") };
+    w.replace(&l, CWD, &mut h[..1].to_vec(), None);
+    assert!(state(&w, &l, &ks[1]).is_none(), "its record gone");
+    assert!(!w.store.contains(gone), "its source let go of");
+    assert!(matches!(state(&w, &l, &ks[0]), Some(PdfState::Valid(_))), "the other carried");
+    settled(&w);
+}
+
+/// A lineage replaced while its reads wait: their jobs leave the queue,
+/// a check's too when its source outlives its record (held by a stray
+/// lend here), so nothing queued is for a document no longer there.
+#[test]
+fn a_lineage_replaced_takes_its_waiting_reads_and_checks_off_the_queue() {
+    let mut w = Wire::default();
+    let mut m = texts(&["one\n"]);
+    m["content"].as_array_mut().unwrap().push(msg(&[&pdf(3000, 1)])["content"][0].clone());
+    let ks = keys(&m, 0);
+    let l = lineage("s1", 0);
+    w.fold(&l, CWD, &mut [m], None);
+    let id = pending(&w, &l, &ks[1]);
+    assert_eq!(w.work.queued(), 2, "its text's read and its PDF's check");
+    let stray = w.store.lend_pdf(id).expect("held");
+    w.fold(&lineage("s1", 1), CWD, &mut [], None);
+    assert!(w.store.contains(id), "pinned by the stray lend");
+    assert!(w.doc_jobs.pdfs.is_empty() && w.doc_jobs.inputs.is_empty());
+    assert_eq!(w.work.queued(), 0, "neither waits any more");
+    drop(stray);
+    w.released();
+    assert!(!w.store.contains(id));
+    settled(&w);
+}
