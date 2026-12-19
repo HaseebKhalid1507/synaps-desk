@@ -1731,3 +1731,265 @@ fn the_wake_drain_is_bounded() {
     });
     rx.recv_timeout(Duration::from_secs(2)).expect("the drain returned");
 }
+
+// ---- P3b-1b slice 3a: a wire PDF's Open, streamed (`p3b-source.md` §5) ----
+
+use std::sync::Weak;
+
+/// Standard padded base64.
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            out.push(if k <= c.len() { A[((v >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A wire PDF of `text`, its checked length `len`: lent, its source
+/// watched through a `Weak`.
+fn wire_as(id: u32, text: String, len: u32) -> (DocBytes, Weak<String>) {
+    let (src, weak) = Lend::detached(text);
+    (DocBytes { doc: id, gen_: 1, bytes: DocSource::Wire { src, len } }, weak)
+}
+
+fn wire(id: u32, bytes: &[u8]) -> (DocBytes, Weak<String>) {
+    wire_as(id, b64(bytes), bytes.len() as u32)
+}
+
+/// `sup_with(cfg)`, its stream buffers reserved from a budget of `cap`.
+fn sup_work(cfg: Config, cap: usize) -> (Supervisor, Reserve) {
+    let mut s = sup_with(cfg);
+    let work = Reserve::own(cap);
+    s.set_work(work.clone());
+    (s, work)
+}
+
+/// §5: the `pattern` fake sees exactly the decoded bytes, in order, in
+/// chunk frames of at most `CHUNK`, for lengths around the chunk edges.
+/// One buffer, at most a chunk, is reserved from the window's work budget
+/// and given back; the source goes with its job.
+#[test]
+fn a_wire_pdf_streams_its_decoded_bytes_in_order_through_one_buffer() {
+    for len in [1, 2, 3, 4, 5, proto::CHUNK - 1, proto::CHUNK, proto::CHUNK + 1, 2 * proto::CHUNK + 2] {
+        let (mut s, work) = sup_work(config("fake:pattern"), FILE_WORK_BYTES);
+        let w = work.witness();
+        let (d, weak) = wire(1, &roles::pattern(len));
+        let info = s.open(&d).unwrap_or_else(|e| panic!("{len}: {e:?}"));
+        assert_eq!(info.sizes.len(), 1, "{len}");
+        assert_eq!(w.peak(), len.min(proto::CHUNK), "{len}: one buffer, at most a chunk");
+        assert_eq!(w.held(), 0, "{len}: its guard back");
+        assert_eq!(s.doc_infos(), [(1, 1)]);
+        drop(d);
+        assert!(weak.upgrade().is_none(), "{len}: its source let go with its job");
+        s.shutdown();
+    }
+}
+
+/// §5: short writes and `EAGAIN` keep the frame's place in the one buffer.
+/// A one-page pipe read a byte at a time, across a chunk's edge.
+#[test]
+fn a_wire_pdf_streams_through_short_writes() {
+    let mut cfg = config("fake:pattern_slow");
+    cfg.open_time = Duration::from_secs(60);
+    let (mut s, work) = sup_work(cfg, FILE_WORK_BYTES);
+    for (id, len) in [(1, 3 * 4096 + 7), (2, proto::CHUNK + 4099)] {
+        let (d, _) = wire(id, &roles::pattern(len));
+        s.open(&d).unwrap_or_else(|e| panic!("{len}: {e:?}"));
+        assert_eq!(work.witness().held(), 0);
+    }
+    assert_eq!(s.spawns, 1);
+    s.shutdown();
+}
+
+/// §5: a source that doesn't stream as exactly its checked length (a
+/// claimed length one off either way, interior padding, a space) is a
+/// mismatch: the helper, holding half an Open, is ended; the failure is
+/// remembered; the guard and the source go.
+#[test]
+fn a_wire_pdf_that_doesnt_stream_as_its_length_is_a_mismatch() {
+    let p = roles::pattern(proto::CHUNK + 6);
+    let n = p.len() as u32;
+    let spaced = {
+        let mut t = b64(&p);
+        t.replace_range(40..41, " ");
+        t
+    };
+    let cases = [
+        ("one longer", b64(&p), n + 1),
+        ("one shorter", b64(&p), n - 1),
+        ("interior padding", [b64(&p[..3]), "QQ==".into(), b64(&p[..3])].concat(), 7),
+        ("a space", spaced, n),
+    ];
+    for (case, text, len) in cases {
+        let (mut s, work) = sup_work(config("fake:pattern"), FILE_WORK_BYTES);
+        let (d, weak) = wire_as(1, text, len);
+        assert_eq!(failure(s.open(&d)), Failure::Mismatch, "{case}");
+        assert!(s.helper().is_none(), "{case}: ended");
+        assert_eq!(s.spawns, 1, "{case}");
+        assert_eq!(failure(s.open(&d)), Failure::Mismatch, "{case}: remembered");
+        assert_eq!(s.spawns, 1, "{case}: not tried again");
+        assert_eq!(work.witness().held(), 0, "{case}: its guard back");
+        drop(d);
+        assert!(weak.upgrade().is_none(), "{case}");
+        s.shutdown();
+    }
+}
+
+/// §5: the stream buffer's guard is refused before anything is spawned or
+/// written (`NoWork`, not remembered); a document whose bytes are whole
+/// needs none; with room, the same Open goes.
+#[test]
+fn the_stream_buffer_is_refused_before_anything_is_written() {
+    let (mut s, work) = sup_work(config("fake:pattern"), 100);
+    let (d, _) = wire(1, &roles::pattern(1000));
+    assert_eq!(s.open(&d), Err(PdfError::NoWork));
+    assert_eq!((s.spawns, work.witness().held()), (0, 0), "nothing spawned or held");
+    s.open(&doc(2, roles::pattern(1000))).expect("bytes whole need no buffer");
+    let (small, _) = wire(3, &roles::pattern(100));
+    s.open(&small).expect("a buffer that fits");
+    s.set_work(Reserve::own(FILE_WORK_BYTES));
+    s.open(&d).expect("not remembered: with room, it goes");
+    s.shutdown();
+}
+
+/// Shady #214 (R214-01): a document the helper has open needs no stream
+/// buffer. With its window's work budget all taken, its Open and Render
+/// still answer from the helper, touching the LRU, streaming nothing. A
+/// new document, another generation, one the helper closed and one after
+/// the helper retired are each refused `NoWork` before the helper is
+/// touched: no request, no spawn, its open set as it was.
+#[test]
+fn a_document_the_helper_has_open_needs_no_stream_buffer() {
+    let (mut s, work) = sup_work(config("fake:ok"), FILE_WORK_BYTES);
+    let w = work.witness();
+    let (a, _) = wire(1, &roles::pattern(1000));
+    let (b, _) = wire(2, &roles::pattern(1000));
+    s.open(&a).unwrap();
+    s.open(&b).unwrap();
+    let open = |s: &Supervisor| s.helper().map(|h| h.open.clone()).unwrap_or_default();
+    let reqs = |s: &Supervisor| s.helper().map_or(0, |h| h.req);
+    assert_eq!((open(&s), w.held()), (vec![(1, 1), (2, 1)], 0));
+    let all = work.guard(FILE_WORK_BYTES).expect("the whole budget");
+    // Open needs no exchange; Render needs its own.
+    let r0 = reqs(&s);
+    assert_eq!(s.open(&a).map(|i| i.sizes.len()), Ok(1), "a cached Open");
+    assert_eq!((open(&s), reqs(&s)), (vec![(2, 1), (1, 1)], r0), "touched; nothing sent");
+    assert!(s.render(&b, 0, 1.0, 10, 10).is_ok(), "a cached Render");
+    assert_eq!((open(&s), reqs(&s)), (vec![(1, 1), (2, 1)], r0 + 1), "touched; the Render alone");
+    assert_eq!((w.held(), w.peak()), (FILE_WORK_BYTES, FILE_WORK_BYTES), "no buffer reserved");
+    let still = |s: &Supervisor, case: &str, set: Vec<(u32, u32)>, r: u32| {
+        assert_eq!((open(s), s.doc_infos(), reqs(s), s.spawns), (set.clone(), set, r, 1), "{case}: untouched");
+    };
+    let (c, _) = wire(3, &roles::pattern(1000));
+    assert_eq!(s.open(&c), Err(PdfError::NoWork), "a new document");
+    assert_eq!(s.render(&c, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "a new document's Render");
+    still(&s, "new", vec![(1, 1), (2, 1)], r0 + 1);
+    let (mut a2, _) = wire(1, &roles::pattern(1000));
+    a2.gen_ = 2;
+    assert_eq!(s.open(&a2), Err(PdfError::NoWork), "another generation");
+    assert_eq!(s.render(&a2, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "another generation's Render");
+    still(&s, "generation", vec![(1, 1), (2, 1)], r0 + 1);
+    s.close(2, 1);
+    let r1 = reqs(&s);
+    assert_eq!(s.open(&b), Err(PdfError::NoWork), "closed in the helper");
+    assert_eq!(s.render(&b, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "closed in the helper: its Render");
+    still(&s, "closed", vec![(1, 1)], r1);
+    s.retire();
+    assert_eq!(s.open(&a), Err(PdfError::NoWork), "the helper retired");
+    assert_eq!(s.render(&a, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "the helper retired: its Render");
+    assert_eq!((s.helper().is_none(), s.doc_infos(), s.spawns), (true, vec![], 1), "nothing spawned");
+    drop(all);
+    assert_eq!(w.held(), 0, "the budget back");
+    // Never remembered: with room, each goes.
+    for d in [&a, &b, &c, &a2] {
+        assert!(s.render(d, 0, 1.0, 10, 10).is_ok(), "doc {} gen {}", d.doc, d.gen_);
+    }
+    assert_eq!(w.held(), 0);
+    s.shutdown();
+}
+
+/// §5: one deadline for the whole Open, set before the first pull and
+/// never reset by one; a cancel between pulls ends it too.
+#[test]
+fn a_wire_open_has_one_deadline_and_a_cancel_between_its_pulls() {
+    let p = roles::pattern(6 * proto::CHUNK);
+    // A chunk every 300 ms: six of them take longer than the deadline.
+    let mut cfg = config("fake:pattern_drip");
+    cfg.open_time = Duration::from_millis(1000);
+    let (mut s, work) = sup_work(cfg, FILE_WORK_BYTES);
+    // Its helper up first, so the clock is the Open's alone.
+    s.open(&doc(2, roles::pattern(1))).expect("a small one");
+    let (d, _) = wire(1, &p);
+    let t = Instant::now();
+    assert!(matches!(failure(s.open(&d)), Failure::Deadline(_)), "never reset by a pull");
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(1000) && took < Duration::from_millis(1700), "one deadline: {took:?}");
+    assert_eq!(work.witness().held(), 0);
+    // A cancel, mid-stream.
+    let mut cfg = config("fake:pattern_drip");
+    cfg.open_time = Duration::from_secs(30);
+    let (mut s, work) = sup_work(cfg, FILE_WORK_BYTES);
+    s.open(&doc(2, roles::pattern(1))).expect("a small one");
+    let wake = s.wake.clone();
+    let t = Instant::now();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        wake.cancel();
+    });
+    assert_eq!(failure(s.open(&d)), Failure::Cancelled);
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    canceller.join().unwrap();
+    assert_eq!(work.witness().held(), 0);
+}
+
+/// §6, Shady round 4: `DocInfo`'s keys are the helper-open set after an
+/// explicit Close, the LRU past `DOCS_OPEN`, a generation replacing one, a
+/// failure, retirement (idle's path), CPU retirement and shutdown; each
+/// is reopened after and answers; failure records outlive every one.
+#[test]
+fn doc_infos_are_the_helper_open_set_on_every_path() {
+    let open_set = |s: &Supervisor| {
+        let mut o = s.helper().map(|h| h.open.clone()).unwrap_or_default();
+        o.sort_unstable();
+        o
+    };
+    let mut s = sup("fake:ok");
+    let kept = |s: &Supervisor, doc| s.failed.contains_key(&FailKey { doc, gen_: 1, page: None });
+    // A failure record: past DOC_MAX, the helper untouched.
+    assert_eq!(s.open(&wire_as(9, "AAAA".into(), proto::DOC_MAX + 1).0), Err(PdfError::TooLarge));
+    for id in 1..=3 {
+        s.open(&doc(id, vec![1])).unwrap();
+        assert_eq!(s.doc_infos(), open_set(&s), "LRU at {id}");
+    }
+    assert_eq!(s.doc_infos(), [(2, 1), (3, 1)], "the LRU's Close");
+    s.close(3, 1);
+    assert_eq!((s.doc_infos(), open_set(&s)), (vec![(2, 1)], vec![(2, 1)]), "Close");
+    s.open(&DocBytes { doc: 2, gen_: 2, bytes: vec![1].into() }).unwrap();
+    assert_eq!((s.doc_infos(), open_set(&s)), (vec![(2, 2)], vec![(2, 2)]), "a generation");
+    s.retire();
+    assert!(s.doc_infos().is_empty() && s.helper().is_none(), "retired");
+    assert_eq!(s.open(&doc(1, vec![1])).unwrap().sizes, [(612.0, 792.0)], "reopened");
+    assert_eq!(s.doc_infos(), open_set(&s));
+    // A failure (the helper ended): a mismatch.
+    let (bad, _) = wire_as(5, b64(&[1, 2, 3]), 4);
+    assert_eq!(failure(s.open(&bad)), Failure::Mismatch);
+    assert!(s.doc_infos().is_empty() && s.helper().is_none(), "failed");
+    s.open(&doc(1, vec![1])).unwrap();
+    assert_eq!(s.doc_infos(), [(1, 1)]);
+    s.shutdown();
+    assert!(s.doc_infos().is_empty(), "shut down");
+    assert!(kept(&s, 9) && kept(&s, 5), "failure records outlive DocInfo");
+    // CPU retirement, after every operation.
+    let mut cfg = config("fake:ok");
+    cfg.cpu_recycle = Duration::ZERO;
+    let mut s = sup_with(cfg);
+    for round in 1..=2 {
+        assert_eq!(s.open(&doc(1, vec![1])).unwrap().sizes.len(), 1, "round {round}");
+        assert!(s.doc_infos().is_empty() && s.helper().is_none(), "round {round}: recycled");
+        assert_eq!(s.recycles, round);
+    }
+}

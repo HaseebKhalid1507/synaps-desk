@@ -361,6 +361,18 @@ impl Lend {
     }
 }
 
+#[cfg(all(test, feature = "pdf", target_os = "linux"))]
+impl Lend {
+    /// Tests: a lend of `text` no ledger holds, with a handle on it that
+    /// says when the last lend is gone; its wake goes nowhere.
+    pub(crate) fn detached(text: String) -> (Lend, std::sync::Weak<String>) {
+        let src = Arc::new(text);
+        let weak = Arc::downgrade(&src);
+        let (wake, _) = async_channel::bounded(1);
+        (Lend { src: Some(src), wake }, weak)
+    }
+}
+
 impl Drop for Lend {
     fn drop(&mut self) {
         drop(self.src.take());
