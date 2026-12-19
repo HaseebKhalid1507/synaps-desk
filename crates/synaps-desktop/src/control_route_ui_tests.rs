@@ -20,10 +20,18 @@ use crate::control_lane::w1;
 use crate::motion::Level;
 use crate::palette::AppAct;
 
-/// A window as the kit opens one, 1440 × 900 and Motion off, with nothing
-/// in it: no demo, so nothing needs the user and no pane is frozen (the
-/// demo's chats ask, which freezes their pane and holds the rail).
+/// [`built`], its verbs live, as these tests turn them on.
 fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+    let (w, view) = built(cx);
+    view.update(cx, |v, _| v.verbs_live = true);
+    (w, view)
+}
+
+/// A window as the app builds one (`AppView::new`; verbs not live), as
+/// the kit opens it, 1440 × 900 and Motion off, with nothing in it: no
+/// demo, so nothing needs the user and no pane is frozen (the demo's chats
+/// ask, which freezes their pane and holds the rail).
+fn built(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view) = cx.update(|cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
@@ -85,6 +93,45 @@ fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
 fn toggle_rail(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
     settle(cx, w, 8);
+}
+
+/// Shady #229 B1: verbs stay off in production until D2b-3's re-aim and
+/// change marks land. A window as the app builds it, Any on and split
+/// panes on, refuses every verb `unsupported: phase`, as before D2a-3,
+/// args good or bad, and nothing changes. Each refusal is a refused entry.
+#[gpui_kit::test]
+fn a_built_window_refuses_every_verb_until_verbs_are_live(cx: &mut TestAppContext) {
+    let (w, view) = built(cx);
+    assert!(!view.read_with(cx, |v, _| v.verbs_live), "off as the app builds a window");
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let (r0, rail) = (rev(cx, &view), view.read_with(cx, |v, _| v.panels.rail_collapsed));
+    let verbs = [
+        ("pane.split", json!({ "side": "right" })),
+        ("pane.close", json!({ "_": ["p1"] })),
+        ("panel.set", json!({ "rail": if rail { "open" } else { "closed" } })),
+        ("scroll.to", json!({ "_": ["top"] })),
+        ("session.open", json!({ "_": ["20261101-000000-ab12"] })),
+        ("tab.show", json!({ "next": true })),
+        ("tab.close", json!({ "_": ["t1"] })),
+        ("view.open", json!({ "_": ["usage"] })),
+        ("pane.split", json!({ "side": "left", "nope": 1 })),
+    ];
+    for (n, (cmd, args)) in verbs.into_iter().enumerate() {
+        let f = err(turn(cx, w, &view, call(cmd, args.clone(), g, n as u8 + 1)));
+        assert_eq!(
+            (f.fault, f.message),
+            (Fault::with(Code::Unsupported, Why::Phase), format!("{cmd} comes in a later phase of the desk")),
+            "{cmd} {args}"
+        );
+    }
+    assert_eq!((panes(cx, &view), rev(cx, &view)), (1, r0), "nothing changed");
+    assert_eq!(view.read_with(cx, |v, _| v.panels.rail_collapsed), rail);
+    view.read_with(cx, |v, _| {
+        let c = v.ctl.as_ref().unwrap();
+        assert!(v.control_on(), "Any stayed on");
+        assert_eq!(c.desk.table().len(), 9, "each a refused entry");
+    });
 }
 
 /// §3.3: the four verbs from the lane. A split answers its new pane and

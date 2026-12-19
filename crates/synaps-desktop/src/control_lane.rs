@@ -294,6 +294,17 @@ fn random8() -> [u8; 8] {
     h.finish().to_le_bytes()
 }
 
+/// The lane's wake-up for the window's pump: what the lane's thread calls
+/// once it has queued a message, and what the pump awaits. It holds one:
+/// wakes coalesce, and the pump takes every queued message after each.
+pub(crate) fn lane_wake() -> (Arc<dyn Fn() + Send + Sync>, async_channel::Receiver<()>) {
+    let (wake, woken) = async_channel::bounded::<()>(1);
+    let notify = move || {
+        let _ = wake.try_send(());
+    };
+    (Arc::new(notify), woken)
+}
+
 /// The window, as the desk side reads and drives it in a turn.
 struct Here<'a, 'b> {
     v: &'a mut AppView,
@@ -517,10 +528,7 @@ impl AppView {
         {
             use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
             let (tx, rx) = sync_channel(TO_DESK_MAX);
-            let (wake, woken) = async_channel::bounded::<()>(1);
-            let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let _ = wake.try_send(());
-            });
+            let (notify, woken) = lane_wake();
             let hello = cards_spec::control::frame::DeskHello {
                 instance: c.me,
                 host: desk_host(),
@@ -984,5 +992,109 @@ mod tests {
         let r = desk.turn(base + Duration::from_millis(1), msg, &mut Registry).unwrap();
         assert_eq!(r.outcome.unwrap()["result"], golden);
         assert!(r.seal.is_some(), "sealed: dropped at the write if the grant ends first");
+    }
+
+    /// The real wake path, outside gpui's test scheduler (it refuses a wake
+    /// from another thread, so no UI test can leave the window's pump to a
+    /// live lane): a lane on a real socket queues each of the relay's calls,
+    /// then wakes through [`super::lane_wake`], the seam the pump awaits.
+    /// The wake finds its call already queued; after a burst, every call is
+    /// queued and a wake is pending, so the pump's drain takes them all.
+    #[cfg(unix)]
+    #[test]
+    fn the_lanes_wake_finds_its_calls_queued() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc::sync_channel;
+
+        use cards_spec::control::frame::{DeskHello, Summary};
+        use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
+
+        let dir = std::env::temp_dir().join(format!("synaps-control-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.sock");
+        let l = UnixListener::bind(&path).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let life = DaemonLife { boot_id: "b-1".into(), generation: 2, pid: 41 };
+        let (notify, woken) = super::lane_wake();
+        let (tx, rx) = sync_channel(TO_DESK_MAX);
+        let hello = DeskHello { instance: DeskId::mint([7; 16]), host: "desk".into(), version: "0".into(), daemon: life.clone() };
+        let cfg = Config::new(path, synaps_client::peer::uid(), hello, notify);
+        let lane = Lane::start(cfg, Arc::new(Fences::new()), Summary { windows: vec![] }, tx).unwrap();
+        let by = Instant::now() + Duration::from_secs(5);
+        let s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => panic!("never dialed: {e}"),
+            }
+        };
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut w = s;
+        let mut read = || {
+            let mut line = String::new();
+            assert!(r.read_line(&mut line).unwrap() > 0, "the lane closed");
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let mut send = |v: Value| w.write_all(format!("{v}\n").as_bytes()).unwrap();
+        assert_eq!(read()["method"], "hello");
+        let daemon = json!({ "pid": life.pid, "generation": life.generation, "boot_id": life.boot_id, "profile": null });
+        send(json!({ "id": 0, "result": { "relay_boot": RelayBoot::mint([5; 16]), "features": [], "daemon": daemon } }));
+        assert_eq!(read()["method"], "desk.hello");
+        send(json!({ "id": 1, "result": {} }));
+        assert_eq!(read()["method"], "desk.summary");
+        assert!(woken.try_recv().is_err(), "no wake before a call");
+        let call = |n: u8| {
+            let c = DeskCall {
+                request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 5 }, [n; 16]),
+                target: None,
+                cmd: Cmd::parse("pane.split").unwrap(),
+                args: Map::new(),
+                if_rev: None,
+                wait_ms: 0,
+                deadline_ms: 1_000,
+                window: WindowId::new(1).unwrap(),
+                grant: GrantId::mint([3; 8]),
+                peer_pid: None,
+            };
+            json!({ "id": 10 + u64::from(n), "method": "desk.call", "params": c })
+        };
+        let woke = |within: Duration| {
+            let by = Instant::now() + within;
+            loop {
+                if woken.try_recv().is_ok() {
+                    return true;
+                }
+                if Instant::now() >= by {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        send(call(1));
+        assert!(woke(Duration::from_secs(5)), "the call woke the pump");
+        match rx.try_recv() {
+            Ok(ToDesk::Call { id, .. }) => assert_eq!(id, 11, "the call, queued before its wake"),
+            other => panic!("woken with nothing queued: {other:?}"),
+        }
+        for n in 2..=4 {
+            send(call(n));
+        }
+        let mut got = Vec::new();
+        let by = Instant::now() + Duration::from_secs(5);
+        while got.len() < 3 && Instant::now() < by {
+            match rx.try_recv() {
+                Ok(ToDesk::Call { id, .. }) => got.push(id),
+                Ok(m) => panic!("{m:?}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert_eq!(got, [12, 13, 14], "a burst: every call queued, in order");
+        assert!(woke(Duration::from_secs(5)), "and a wake pending for them");
+        drop(lane);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

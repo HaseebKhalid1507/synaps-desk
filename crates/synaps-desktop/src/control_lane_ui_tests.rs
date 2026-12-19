@@ -21,9 +21,11 @@ use crate::palette::{Act, AppAct, Mode};
 
 const SECRET: &str = "sentinel-7f3a91";
 
-/// The demo's window, Motion off.
+/// The demo's window, Motion off, its verbs live (D2a-3's routing, off as
+/// the app builds a window: `control_route_ui_tests`' production test).
 pub(super) fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view, _events) = open_at(cx, (1440., 900.), crate::theme::Panels::default().text_size);
+    view.update(cx, |v, _| v.verbs_live = true);
     motion_level(cx, &view, Level::Off);
     settle(cx, w, 8);
     (w, view)

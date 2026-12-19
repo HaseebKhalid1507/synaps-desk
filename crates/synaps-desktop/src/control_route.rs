@@ -23,9 +23,14 @@
 //!   the desk's own detail (`pane`, `item`, `panes`, `rail_or_right`,
 //!   `tripwire`) goes in the message.
 //!
+//! **Off in production** ([`AppView::verbs_live`]): until D2b-3's
+//! presented-generation re-aim and change marks land, every verb is refused
+//! `unsupported: phase` after reservation, as D2a-2 refused them, before
+//! anything here reads it (Shady #229 B1). Tests turn it on.
+//!
 //! The navigation path's verbs (`session.open`, `tab.show`, `tab.close`,
 //! `view.open`) are D2b-2's: until their [`Verb`]s land, each is refused
-//! `unsupported: phase` after reservation, as D2a-2 refused every verb.
+//! `unsupported: phase` even when verbs are live.
 //!
 //! [`Ran::Committed`]: synaps_client::control::Ran::Committed
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
@@ -161,10 +166,14 @@ pub(crate) fn asked(call: &DeskCall) -> Result<Asked, Failure> {
         "pane.close" => Asked::PaneClose { pane: a.pane()?.ok_or_else(|| bad("pane.close takes <pane>"))? },
         "panel.set" => Asked::PanelSet { rail: a.pick("rail", &OPEN)?, right: a.pick("right", &OPEN)? },
         "scroll.to" => Asked::ScrollTo { pane: a.pane()?, to: a.to()? },
-        _ => {
-            return Err(Failure::new(Fault::with(Wire::Unsupported, WireWhy::Phase), format!("{cmd} comes in a later phase of the desk")));
-        }
+        _ => return Err(phase(call)),
     })
+}
+
+/// `call`'s verb isn't run in this phase of the desk: the answer every
+/// verb got before D2a-3 (`Reads::run`'s default).
+fn phase(call: &DeskCall) -> Failure {
+    Failure::new(Fault::with(Wire::Unsupported, WireWhy::Phase), format!("{} comes in a later phase of the desk", call.cmd.as_str()))
 }
 
 /// A refusal of the desk's, as the wire says it (§3.5): `pane` names the
