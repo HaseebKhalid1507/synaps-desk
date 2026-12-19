@@ -153,6 +153,31 @@ fn split_into_shares_a_store_only_for_its_session(cx: &mut TestAppContext) {
     let _ = client.shutdown();
 }
 
+/// `split_into` on a store whose attach is still on its way (B asked for,
+/// not yet attached: wanted, not active): the new pane shares it, one
+/// attachment for both, as for one attached. Neither alone decides it.
+#[gpui_kit::test]
+fn split_into_shares_a_store_whose_attach_is_on_its_way(cx: &mut TestAppContext) {
+    let (w, view, client, _a, attaches, _events) = on_a_listing(cx, "d2b-split-into-wanted", (1920., 1080.), false);
+    view.update(cx, |v, cx| {
+        v.open_tab(crate::app::Open::Attach { session_id: B.into(), fallback: None, open: false }, crate::tabs::Place::Current);
+        cx.notify();
+    });
+    let _b = test_waits::next_attach(cx, w, &attaches, "B's attach at the daemon");
+    let p0 = view.read_with(cx, |v, _| {
+        let l = v.panes.get(P0).expect("P0").live;
+        assert!(v.model.lives[l].is_wanted(B) && !v.model.lives[l].is_active(B), "B on its way, not attached");
+        l
+    });
+    let new = cx
+        .update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_into(P0, Some(crate::split::Side::Right), Some(B), window, cx)));
+    frame(cx, w);
+    let new = new.unwrap().expect("room to split");
+    assert_eq!(view.read_with(cx, |v, _| v.panes.get(new).map(|p| p.live)), Some(p0), "B's store, shared");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
 /// R4-1's trace (DESIGN §6, family 2): B, shown by the user in P1, which
 /// isn't focused, is ahead of its baseline. The agent closes P1: B's
 /// baseline and UNREAD stay through the step and B's `Detached`; the
