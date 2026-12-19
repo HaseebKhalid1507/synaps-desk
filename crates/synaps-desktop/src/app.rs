@@ -2721,6 +2721,11 @@ pub struct AppView {
     /// first names them.
     #[cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
     pub(crate) ctl_names: crate::control_state::Names,
+    /// Attach landings told while a lane turn holds [`AppView::ctl`] out
+    /// of the view (a command that releases an earlier receipt's attach):
+    /// `Some` only during that turn, which hands them to the replay table
+    /// before the state goes back (Shady #237 B1).
+    pub(crate) ctl_landed: Option<Vec<(u64, synaps_client::control::table::Attach)>>,
     /// Agent verbs from the lane run (D2a-3's routing,
     /// `crate::control_route`). Off as the app builds a window: until
     /// D2b-3's presented-generation re-aim and change marks land, every
@@ -3547,6 +3552,7 @@ impl AppView {
             fx: Rc::default(),
             ctl: None,
             ctl_names: Default::default(),
+            ctl_landed: None,
             verbs_live: false,
             cuts: Default::default(),
             lane: Default::default(),

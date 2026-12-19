@@ -365,7 +365,8 @@ impl AppView {
     /// `session.open`'s attach into pane `pane`'s tab `tab`, as its receipt
     /// says it now (§3.5): the one this turn sent, pending; none sent and
     /// the pane's store has the chat, landed; the store's own on its way,
-    /// pending (told when it lands, as the agent's are).
+    /// pending (told as the store takes its answer:
+    /// [`AppView::agent_landing`]).
     fn attach_of(&self, pane: PaneId, tab: Option<u64>, session: &str) -> Attach {
         if let Some((seq, ..)) = self.lane.sent.iter().rev().find(|(_, p, t)| (*p, *t) == (pane, tab)) {
             return Attach::Pending(*seq);
@@ -388,8 +389,13 @@ impl AppView {
             Landing::Failed(why) if why == MOVED => Attach::Failed(Failed::Moved),
             Landing::Failed(_) => Attach::Failed(Failed::Detached),
         };
-        if let Some(c) = self.ctl.as_mut() {
-            c.desk.landed(seq, attach);
+        match (self.ctl.as_mut(), self.ctl_landed.as_mut()) {
+            (Some(c), _) => {
+                c.desk.landed(seq, attach);
+            }
+            // A lane turn holds the state: it hands this on.
+            (None, Some(held)) => held.push((seq, attach)),
+            (None, None) => {}
         }
     }
 

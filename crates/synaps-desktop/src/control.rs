@@ -510,15 +510,18 @@ impl AppView {
     }
 
     /// Detach attachment `seq`, remembering it if an agent released it.
-    /// An agent's attach released before it landed is superseded (§5.5):
-    /// whoever released it, nothing waits on it now.
+    /// An attach released before it landed is superseded (§5.5): whoever
+    /// released it, nothing waits on it now. A store's own seq (none of
+    /// the agent's) tells only the receipts waiting on it; one that landed
+    /// stays landed.
     pub(crate) fn detach_seq(&mut self, seq: u64) {
         if let Some(c) = &self.client {
             let _ = c.on(seq).detach();
         }
         self.lane.released(seq);
-        if self.lane.take_sent(seq).is_some() {
-            self.agent_landed(seq, Landing::Superseded);
+        match self.lane.take_sent(seq) {
+            Some(_) => self.agent_landed(seq, Landing::Superseded),
+            None => self.control_landed(seq, &Landing::Superseded),
         }
     }
 
@@ -550,11 +553,14 @@ impl AppView {
             }
             _ => return true,
         };
+        let chat = attached.meta.id.as_str();
         let Some((seq, pane, tab)) = self.lane.take_sent(attach_seq) else {
-            self.control_landed(attach_seq, &Landing::Landed);
+            // Not the agent's: handled as ever, and a receipt waiting on
+            // it told as the store takes it.
+            let how = self.store_landing(attach_seq, chat);
+            self.control_landed(attach_seq, &how);
             return true;
         };
-        let chat = attached.meta.id.as_str();
         let own = self
             .panes
             .get(pane)
@@ -605,6 +611,19 @@ impl AppView {
         }
         self.detach_seq(seq);
         false
+    }
+
+    /// A store's own attach `seq` (none of the agent's) answered with
+    /// `chat`, as the model is about to take it (Shady #237 B2): landed only
+    /// if a store still waits on it for that chat; another chat is moved
+    /// (the store takes it, as the user's attach always has); none waiting
+    /// on it, superseded (the answer is ignored).
+    fn store_landing(&self, seq: u64, chat: &str) -> Landing {
+        match self.model.lives.iter().find(|l| l.current(seq)) {
+            Some(l) if l.is_wanted(chat) => Landing::Landed,
+            Some(_) => Landing::Failed(MOVED.into()),
+            None => Landing::Superseded,
+        }
     }
 
     /// Agent-origin attach `seq` landed as `how`: remembered, and the lane's

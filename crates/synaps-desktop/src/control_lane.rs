@@ -576,7 +576,12 @@ impl AppView {
         };
         self.control_names();
         let grant = c.desk.grant(w1());
+        self.ctl_landed = Some(Vec::new());
         let reply = c.desk.turn(now, msg, &mut Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx });
+        // What landed meanwhile, in the table before any replay reads it.
+        for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
+            c.desk.landed(seq, attach);
+        }
         match read {
             Some(true) => c.read = Some(now),
             Some(false) => c.lit = Some(now),
