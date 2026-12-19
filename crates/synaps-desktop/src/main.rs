@@ -77,6 +77,7 @@ mod clock;
 #[cfg(all(test, feature = "stills"))]
 mod clock_stills;
 mod clock_view;
+mod commands;
 mod contents;
 mod dash;
 mod deliver;

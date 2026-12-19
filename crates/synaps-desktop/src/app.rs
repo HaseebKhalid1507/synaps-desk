@@ -512,7 +512,7 @@ const MENU_CTX: &str = "Menu";
 
 /// The root's key context with split panes on: the pane keys
 /// ([`pane_keys`]) are bound in it only.
-const PANES_CTX: &str = "Panes";
+pub(crate) const PANES_CTX: &str = "Panes";
 /// The keys that move the focus between panes: only with two or more
 /// (Shady #36 r2 n9: one pane is main's window, Alt+1 included).
 const PANE_FOCUS_CTX: &str = "PaneFocus";

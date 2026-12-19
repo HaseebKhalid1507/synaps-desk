@@ -9221,3 +9221,41 @@ fn a_restores_clamp_is_dropped_when_the_user_changes_the_layout(cx: &mut TestApp
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
 }
+
+/// app-control D1b (DESIGN v4.1 §3.1, the drift tests): each palette row
+/// of a registry command is its row, with the registry's title and key
+/// label: one in Commands each, and Settings and Usage in Views too. An
+/// open tab's row in GO TO shows tab.show's label for its place.
+#[gpui_kit::test]
+fn the_palette_rows_of_registry_commands_are_the_registrys(cx: &mut TestAppContext) {
+    use crate::commands::{SETTINGS, SPECS, TAB_NTH, USAGE};
+    use crate::palette::Act;
+    let (_window, view, client, _a, _attaches, _events) = on_a(cx, "registry-palette", None);
+    let (goto, cmds) = view.read_with(cx, |v, cx| {
+        let (g, c) = v.palette_entries(cx);
+        let rows = |es: &[crate::palette::Entry]| -> Vec<(Act, String, Option<String>)> {
+            es.iter().map(|e| (e.act.clone(), e.title.to_string(), e.key.as_ref().map(|k| k.to_string()))).collect()
+        };
+        (rows(&g), rows(&c))
+    });
+    let one = |es: &[(Act, String, Option<String>)], r: &crate::commands::Row, group: &str| {
+        let act = Act::App(r.app.expect("a palette row"));
+        let found: Vec<_> = es.iter().filter(|e| e.0 == act).collect();
+        assert_eq!(found.len(), 1, "{}: one row in {group}: {es:?}", r.title);
+        let want = (r.title.to_string(), r.label_here().map(|k| k.to_string()));
+        assert_eq!((found[0].1.clone(), found[0].2.clone()), want, "{} in {group}", r.title);
+    };
+    let mut rows = 0;
+    for r in SPECS.iter().flat_map(|s| s.rows).filter(|r| r.app.is_some()) {
+        one(&cmds, r, "Commands");
+        rows += 1;
+    }
+    assert_eq!(rows, 8, "the splits, close pane, the panels, the views, close tab");
+    for r in [&SETTINGS, &USAGE] {
+        one(&goto, r, "Views");
+    }
+    let tab1 = TAB_NTH[0].label_here().map(|k| k.to_string());
+    assert!(tab1.is_some() && goto.iter().any(|e| e.2 == tab1), "A's tab shows {tab1:?}: {goto:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
