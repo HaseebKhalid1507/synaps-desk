@@ -54,6 +54,7 @@ fn code(a: &Arrival) -> (Code, Option<Why>) {
 
 // ---- where it looks ----
 
+#[cfg(unix)]
 #[test]
 fn it_looks_in_pages_order_and_no_other() {
     let run = Path::new("/run/u");
@@ -65,6 +66,16 @@ fn it_looks_in_pages_order_and_no_other() {
     assert_eq!(at(false, Some("  "), Some(" ")), None, "blank is not given");
     assert_eq!(socket_file(run, Some("work")), run.join("synaps-desk-control-work.sock"));
     assert_eq!(socket_file(run, Some("")), run.join("synaps-desk-control.sock"));
+}
+
+/// Windows has no lane before D6: nowhere to look, whatever is given.
+#[cfg(not(unix))]
+#[test]
+fn off_unix_it_looks_nowhere() {
+    let run = Path::new("C:/run");
+    for local in [true, false] {
+        assert_eq!(candidate(local, run, None, Some("/f.sock"), Some("/e.sock")), None);
+    }
 }
 
 // ---- the bucket ----
