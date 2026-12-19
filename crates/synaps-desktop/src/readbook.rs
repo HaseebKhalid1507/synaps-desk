@@ -54,6 +54,9 @@ impl ReadBook {
     /// it, is the baseline UNREAD compares the next poll with. Held:
     /// nothing.
     pub(crate) fn saw(&mut self, id: &str, now: (usize, bool)) {
+        if self.held {
+            return;
+        }
         match self.seen.get_mut(id) {
             Some(e) => *e = now,
             None => {
@@ -64,6 +67,9 @@ impl ReadBook {
 
     /// Opened: read, the session and its journal. Held: nothing.
     pub(crate) fn opened(&mut self, id: &str, journal: &str) {
+        if self.held {
+            return;
+        }
         self.unread.remove(id);
         self.unread.remove(journal);
     }
