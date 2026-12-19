@@ -120,7 +120,9 @@ fn yield_to(i: &LayoutIn, rail: Side, right: Side) -> (Side, Side, bool, Clamp) 
     let h = i.height - i.top;
     let tree = i.tree;
     let (wide, _) = tree.min_size(CENTRE_MIN, PANE_MIN_H);
-    let centre = |l: Side, r: Side| i.width - crate::chrome::MARK - l.width() - r.width();
+    // What the sides leave, taken as one sum (with `MARK` at 0, `- MARK`
+    // alone would be a mutant no test can tell from `+ MARK`).
+    let centre = |l: Side, r: Side| i.width - (crate::chrome::MARK + l.width() + r.width());
     // Every pane of `t` at its minimum in a centre `w` wide, as laid out.
     let fits = |t: &Node, w: f32| t.rects(Rect { x: 0., y: 0., w, h }).iter().all(|(_, r)| at_least_min(r));
     let right = if centre(rail, right) + 0.5 >= wide { right } else { Side::Strip };
