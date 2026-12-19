@@ -110,6 +110,8 @@ fn routed_and_fenced(cx: &mut TestAppContext, lvl: Level) {
         let (regions, marked) = view.read_with(cx, |v, _| (v.aims.regions(), v.marks.shown().collect::<Vec<_>>()));
         assert!(regions.contains(&Region::Pane(P1)), "{lvl:?}: the new pane unpointed: {regions:?}");
         assert!(marked.contains(&Region::Pane(P1)), "{lvl:?}: and marked from its first frame: {marked:?}");
+        let unplanned = view.read_with(cx, |v, _| v.aims.unplanned.clone());
+        assert_eq!(unplanned, vec![], "{lvl:?}: the oracle (§4.4): nothing moved that the plan didn't list");
         let at = drawn_at(cx, &view, Region::Pane(P1));
         refused(cx, w, &view, at, &format!("{lvl:?}: a parked press"));
         assert_eq!(view.read_with(cx, |v, _| v.panes.focused), P0, "{lvl:?}: reached nothing");

@@ -89,8 +89,9 @@ fn noted(cx: &mut TestAppContext, w: AnyWindowHandle) -> bool {
 fn agent_splits_p1(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     agent(cx, w, view, &Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) }).expect("admitted");
     frame(cx, w);
-    let regions = view.read_with(cx, |v, _| v.aims.regions());
+    let (regions, unplanned) = view.read_with(cx, |v, _| (v.aims.regions(), v.aims.unplanned.clone()));
     assert!(regions.contains(&Region::Pane(P1)) && regions.contains(&Region::Pane(P2)), "both unpointed: {regions:?}");
+    assert_eq!(unplanned, vec![], "the oracle (§4.4): nothing moved that the plan didn't list");
 }
 
 #[gpui_kit::test]

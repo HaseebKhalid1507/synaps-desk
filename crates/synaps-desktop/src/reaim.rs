@@ -183,14 +183,22 @@ impl Aims {
     /// (`before`): the next frame compares (two commits before a frame:
     /// the first's, the last frame's).
     pub(crate) fn expect(&mut self, before: Fences) {
-        let _ = before;
+        self.check.get_or_insert(before);
     }
 
     /// The first frame after an agent commit, every region as it draws it
     /// (`now`): one whose bounds moved and that no change unpointed is
     /// unpointed now, where it was and is, and is `unplanned`.
     pub(crate) fn observe(&mut self, now: &Fences) {
-        let _ = now;
+        let Some(before) = self.check.take() else { return };
+        for &(r, rect) in now.iter().flatten() {
+            let was = before.iter().flatten().find(|b| b.0 == r).map(|b| b.1);
+            if was == Some(rect) || self.unpointed.iter().any(|a| a.region == r) {
+                continue;
+            }
+            self.unpoint(r, was.into_iter().chain([rect]).collect());
+            self.unplanned.push(r);
+        }
     }
 
     /// A frame at `now`, each unpointed region as it is about to draw it
