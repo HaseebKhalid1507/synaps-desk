@@ -157,14 +157,24 @@ pub(crate) const NO_SIDE: Refusal = Refusal::new(Code::BadParams, Why::RailOrRig
 pub(crate) const INTERNAL: Refusal = Refusal::new(Code::Internal, Why::Tripwire);
 
 /// An agent-origin attach's landing (§5.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Landing {
     /// It filled the tab it was for.
     Landed,
     /// Its record no longer held (the pane gone, another tab current, the
     /// store wanting another seq): ignored, its attachment released.
     Superseded,
+    /// `failed: <why>`: the attachment ended before it landed (the
+    /// daemon's reason), or the daemon handed back another chat
+    /// ([`MOVED`]). The tab stays; nothing resumes.
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red: failed landings"))]
+    Failed(String),
 }
+
+/// A failed landing's why when the daemon handed back another chat (a new
+/// id) than the tab's (§5.5): `failed: moved`.
+#[cfg_attr(not(test), allow(dead_code, reason = "app-control D2b-2's red: failed landings"))]
+pub(crate) const MOVED: &str = "moved";
 
 /// Where the pointer is, as the root saw it last (G5).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,7 +268,7 @@ impl Lane {
     /// What became of agent-origin attach `seq`, once it landed.
     #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane's receipt"))]
     pub(crate) fn landing_of(&self, seq: u64) -> Option<Landing> {
-        self.landed.iter().rev().find(|l| l.0 == seq).map(|l| l.1)
+        self.landed.iter().rev().find(|l| l.0 == seq).map(|l| l.1.clone())
     }
 
     /// Agent-origin attach `seq`'s record, taken: its landing is decided
