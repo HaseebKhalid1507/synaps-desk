@@ -4,7 +4,7 @@
 //! mark for [`MARK_FOR`]:
 //! - **Look.** Four corner brackets inside the region ([`brackets`]):
 //!   [`THICK`] px thick, [`ARM`] px arms (a quarter of the side on a side
-//!   under [`SMALL`] px), inset [`INSET`] px. Unlike any focus ring or
+//!   under four arms), inset [`INSET`] px. Unlike any focus ring or
 //!   selection, so it never reads as focus moving. Painted over the
 //!   region's content, under the menus, the popups, the palette and the
 //!   chip (`crate::beat::z::OVER`).
@@ -34,9 +34,8 @@ use crate::split::Rect;
 pub(crate) const MARK_FOR: Duration = Duration::from_secs(1);
 /// A bracket's thickness, px.
 pub(crate) const THICK: f32 = 2.;
-/// A bracket's arm, px; a quarter of the side on a side under [`SMALL`].
+/// A bracket's arm, px; a quarter of the side on a side under four arms.
 pub(crate) const ARM: f32 = 12.;
-pub(crate) const SMALL: f32 = 48.;
 /// The brackets' inset from the region's edge, px.
 pub(crate) const INSET: f32 = 2.;
 
@@ -113,14 +112,7 @@ impl AppView {
         }
         let l = crate::layout::effective(&self.layout_in(scale));
         let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
-        // A region's rectangle and whether this frame draws it (none: gone).
-        let at = |r: Region| -> Option<(Rect, bool)> {
-            match r {
-                Region::Pane(id) => l.panes.iter().find(|q| q.id == id).map(|q| (q.rect, q.drawn)),
-                Region::Rail => policy::side_rect(&l, RAIL, window).map(|r| (r, true)),
-                Region::Right => policy::side_rect(&l, RIGHT, window).map(|r| (r, true)),
-            }
-        };
+        let at = |r: Region| region_at(&l, window, r);
         let now = cx.background_executor().now();
         self.marks.frame(now, |r| at(r).map(|a| a.1));
         let due = self.marks.due();
@@ -150,10 +142,20 @@ impl AppView {
     }
 }
 
+/// Region `r`'s rectangle in layout `l` of a window `(width, height,
+/// top bar)`, and whether a frame of it draws the region; none: gone.
+pub(crate) fn region_at(l: &crate::layout::Layout, window: (f32, f32, f32), r: Region) -> Option<(Rect, bool)> {
+    match r {
+        Region::Pane(id) => l.panes.iter().find(|q| q.id == id).map(|q| (q.rect, q.drawn)),
+        Region::Rail => policy::side_rect(l, RAIL, window).map(|r| (r, true)),
+        Region::Right => policy::side_rect(l, RIGHT, window).map(|r| (r, true)),
+    }
+}
+
 /// The four corner brackets inside the rectangle `(x, y, w, h)`: eight
 /// quads `(x, y, w, h)`, a horizontal and a vertical arm per corner.
 pub(crate) fn brackets(x: f32, y: f32, w: f32, h: f32) -> [(f32, f32, f32, f32); 8] {
-    let arm = |side: f32| if side < SMALL { side / 4. } else { ARM };
+    let arm = |side: f32| (side / 4.).min(ARM);
     let (aw, ah, t, i) = (arm(w), arm(h), THICK, INSET);
     let (l, r, top, bot) = (x + i, x + w - i, y + i, y + h - i);
     [
