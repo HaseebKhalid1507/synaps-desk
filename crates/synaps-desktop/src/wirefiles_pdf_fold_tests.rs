@@ -88,7 +88,8 @@ fn held(w: &Wire) -> HashSet<SourceId> {
 /// and no check is queued for a source it doesn't hold.
 fn settled(w: &Wire) {
     assert!(w.store.dead_pdfs.is_empty(), "{} PDFs let go of, unsaid", w.store.dead_pdfs.len());
-    assert!(w.doc_jobs.pdfs.keys().all(|&id| w.store.contains(id)), "a check for a source let go of");
+    assert!(w.doc_jobs.pdfs.keys().chain(w.doc_jobs.pdf_runs.keys()).all(|&id| w.store.contains(id)), "a check for a source let go of");
+    assert!(w.doc_jobs.busy() <= DOC_JOBS_MAX);
     assert!(w.work.queued() <= w.doc_jobs.pdfs.len() + w.doc_jobs.inputs.len());
 }
 
@@ -120,6 +121,7 @@ fn a_pdf_is_taken_from_its_message_as_that_allocation_and_read_only_by_its_check
     assert_eq!(d.pdf, Some(PdfState::Valid(id)), "read as held");
     assert!(d.sum.is_some());
     assert!(w.store.contains(id) && w.doc_jobs.pdfs.is_empty());
+    assert!(w.doc_jobs.pdf_runs.is_empty() && w.doc_jobs.pdf_running == 0, "its slot back as its worker ended");
     settled(&w);
 }
 

@@ -1274,14 +1274,28 @@ pub(crate) struct DocJobs {
     running: usize,
     /// Queued since the work queue last heard: each with its scratch.
     fresh: Vec<(u64, usize)>,
-    /// Wire PDFs' checks queued or running, by their source (a
-    /// source-keyed job: [`FileJob::Pdf`]), with whose document each is.
+    /// Wire PDFs' checks queued, by their source (a source-keyed job:
+    /// [`FileJob::Pdf`]), with whose document each is.
     pdfs: HashMap<SourceId, (Lineage, DocKey)>,
+    /// Checks running whose documents still wait for them (where each
+    /// lands): an answer, not a count. One whose document went leaves.
+    pdf_runs: HashMap<SourceId, (Lineage, DocKey)>,
+    /// Checks started ([`Wire::pdf_lend`]) whose workers haven't ended
+    /// ([`Wire::pdf_checked`]), whatever became of their documents:
+    /// [`DOC_JOBS_MAX`] counts each till then (Shady R209-01).
+    pdf_running: usize,
     /// PDFs' checks queued since the work queue last heard.
     pdf_fresh: Vec<SourceId>,
 }
 
 impl DocJobs {
+    /// Documents being read, every kind, waiting or running till their
+    /// workers end: what [`DOC_JOBS_MAX`] counts, for a text document's
+    /// read and a PDF's check alike.
+    fn busy(&self) -> usize {
+        self.inputs.len() + self.running + self.pdfs.len() + self.pdf_running
+    }
+
     fn push(&mut self, mut input: DocInput) -> u64 {
         self.next += 1;
         input.id = self.next;
@@ -1495,7 +1509,7 @@ impl Files {
             }
         }
         let scratch = if w.base64 { w.keep } else { 0 };
-        let charge = if jobs.inputs.len() + jobs.running < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
+        let charge = if jobs.busy() < DOC_JOBS_MAX { work.hold(src.capacity(), scratch) } else { None };
         let Some(charge) = charge else {
             // Its old text can't be checked against it: not its own.
             if w.expect.is_some()
@@ -1851,7 +1865,7 @@ impl Files {
     /// it before it's admitted.
     fn take_pdf(&mut self, key: DocKey, src: String, store: &mut SourceStore, jobs: &mut DocJobs) {
         let Some(d) = self.docs.get_mut(&key) else { return };
-        if jobs.inputs.len() + jobs.running + jobs.pdfs.len() >= DOC_JOBS_MAX {
+        if jobs.busy() >= DOC_JOBS_MAX {
             d.pdf = Some(PdfState::Refused(PdfRefused::TooMany));
             return;
         }
@@ -3331,10 +3345,15 @@ impl Wire {
         // their source as it was queued: dropped.
         self.settle_pdfs();
         let files = &self.files;
-        self.doc_jobs.pdfs.retain(|&id, (lineage, key)| {
+        // (Where a running one would land goes; its count stays till its
+        // worker ends.)
+        let applies = |id: SourceId, lineage: &Lineage, key: &DocKey, running: bool| {
             let f = files.get(&lineage.session_key()).filter(|f| f.lineage == *lineage);
-            f.and_then(|f| f.docs.get(key)).is_some_and(|d| matches!(d.pdf, Some(PdfState::Pending(s) | PdfState::Running(s)) if s == id))
-        });
+            let want = if running { PdfState::Running(id) } else { PdfState::Pending(id) };
+            f.and_then(|f| f.docs.get(key)).is_some_and(|d| d.pdf == Some(want))
+        };
+        self.doc_jobs.pdfs.retain(|&id, (lineage, key)| applies(id, lineage, key, false));
+        self.doc_jobs.pdf_runs.retain(|&id, (lineage, key)| applies(id, lineage, key, true));
         let (inputs, pdfs) = (&self.doc_jobs.inputs, &self.doc_jobs.pdfs);
         self.work.cancel(|k| match k {
             FileJob::Doc(id) => inputs.contains_key(id),
@@ -3360,6 +3379,7 @@ impl Wire {
             }
         }
         self.doc_jobs.pdfs.retain(|id, _| !dead.contains(id));
+        self.doc_jobs.pdf_runs.retain(|id, _| !dead.contains(id));
         let pdfs = &self.doc_jobs.pdfs;
         self.work.cancel(|k| !matches!(k, FileJob::Pdf(id) if !pdfs.contains_key(id)));
     }
@@ -3371,9 +3391,11 @@ impl Wire {
         self.settle_pdfs();
     }
 
-    /// The document whose PDF check `id` is, while its state is `state`.
+    /// The document whose PDF check `id` is, while its state is `state`
+    /// (`Pending`: queued, `Running`: started).
     fn pdf_doc_mut(&mut self, id: SourceId, state: PdfState) -> Option<&mut Doc> {
-        let (lineage, key) = self.doc_jobs.pdfs.get(&id)?;
+        let jobs = if state == PdfState::Running(id) { &self.doc_jobs.pdf_runs } else { &self.doc_jobs.pdfs };
+        let (lineage, key) = jobs.get(&id)?;
         let f = self.files.get_mut(&lineage.session_key()).filter(|f| f.lineage == *lineage)?;
         f.docs.get_mut(key).filter(|d| d.pdf == Some(state))
     }
@@ -3387,8 +3409,10 @@ impl Wire {
         if let Some(d) = self.pdf_doc_mut(id, PdfState::Pending(id)) {
             d.pdf = Some(if lend.is_some() { PdfState::Running(id) } else { PdfState::Evicted });
         }
-        if lend.is_none() {
-            self.doc_jobs.pdfs.remove(&id);
+        let queued = self.doc_jobs.pdfs.remove(&id);
+        if let (Some(at), true) = (queued, lend.is_some()) {
+            self.doc_jobs.pdf_runs.insert(id, at);
+            self.doc_jobs.pdf_running += 1;
         }
         lend
     }
@@ -3409,10 +3433,12 @@ impl Wire {
     /// still holds this source: let go of after the worker's release, it
     /// ends `Evicted`, never `Valid`, nothing admitted from `r` (it holds
     /// no bytes). Valid: its sum kept. Invalid: its source let go of.
+    /// Its worker has ended, whatever it answers: its slot goes back here.
     pub(crate) fn pdf_checked(&mut self, id: SourceId, r: Read) {
+        self.doc_jobs.pdf_running = self.doc_jobs.pdf_running.saturating_sub(1);
         let held = self.store.contains(id);
         let Some(d) = self.pdf_doc_mut(id, PdfState::Running(id)) else {
-            self.doc_jobs.pdfs.remove(&id);
+            self.doc_jobs.pdf_runs.remove(&id);
             return;
         };
         d.pdf = Some(match r.unread {
@@ -3423,7 +3449,7 @@ impl Wire {
             }
             Some(_) => PdfState::Invalid,
         });
-        self.doc_jobs.pdfs.remove(&id);
+        self.doc_jobs.pdf_runs.remove(&id);
         if held && r.unread.is_some() {
             self.store.drop_row(id);
         }
