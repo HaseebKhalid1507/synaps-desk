@@ -33,8 +33,10 @@ use super::table::{Arrival, Ids, Is, Receipt, Table};
 /// What the control thread hands the UI, one a turn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDesk {
-    /// A `desk.call` (frame `id`) on relay connection `conn`.
-    Call { conn: u64, id: u64, call: Box<DeskCall>, relay_boot: RelayBoot },
+    /// A `desk.call` (frame `id`) on relay connection `conn`, queued for
+    /// the UI `at`: its deadline runs from then, however long the UI takes
+    /// to reach it (§3.5).
+    Call { conn: u64, id: u64, call: Box<DeskCall>, relay_boot: RelayBoot, at: Instant },
     /// A `desk.cancel`: one waiter withdrawn.
     Cancel { conn: u64, cancel: DeskCancel },
     /// A `desk.seen` (frame `id`).
@@ -230,7 +232,10 @@ impl Desk {
     pub fn turn(&mut self, now: Instant, msg: ToDesk, reads: &mut dyn Reads) -> Option<Reply> {
         let ms = self.ms(now);
         match msg {
-            ToDesk::Call { conn, id, call, relay_boot } => Some(self.call(ms, conn, id, &call, relay_boot, reads)),
+            ToDesk::Call { conn, id, call, relay_boot, at } => {
+                let by = self.ms(at).saturating_add(call.deadline_ms);
+                Some(self.call(ms, by, conn, id, &call, relay_boot, reads))
+            }
             ToDesk::Cancel { cancel, .. } => {
                 // D2a holds no waiter past its turn: the call it names was
                 // answered then. An entry still Waiting loses this waiter.
@@ -249,7 +254,9 @@ impl Desk {
         }
     }
 
-    fn call(&mut self, ms: u64, conn: u64, id: u64, call: &DeskCall, relay_boot: RelayBoot, reads: &mut dyn Reads) -> Reply {
+    /// `by`: the call's deadline, desk ms.
+    #[allow(clippy::too_many_arguments, reason = "the message's parts, and the turn's clock and the call's deadline on it")]
+    fn call(&mut self, ms: u64, by: u64, conn: u64, id: u64, call: &DeskCall, relay_boot: RelayBoot, reads: &mut dyn Reads) -> Reply {
         let w = call.window;
         let live = self.grant(w);
         let cmd = call.cmd.as_str();
@@ -274,7 +281,7 @@ impl Desk {
                 }
                 Err(f) => (Err(f), None, false, None),
             },
-            Known::Agent => match self.verb(ms, call, live, reads) {
+            Known::Agent => match self.verb(ms, by, call, live, reads) {
                 Ok((r, replayed)) => {
                     (Ok(self.called(call, relay_boot, r.rev, r.target, r.result(), replayed)), None, replayed, Some(r.rev))
                 }
@@ -334,11 +341,26 @@ impl Desk {
     }
 
     /// A verb: its entry looked up or reserved (§3.6); a reserved one run
-    /// by the app in this turn, its outcome kept. The receipt, and whether
-    /// it is a replay: one record answers the commit and every replay.
-    fn verb(&mut self, ms: u64, call: &DeskCall, live: Option<GrantId>, reads: &mut dyn Reads) -> Result<(Receipt, bool), Failure> {
-        let deadline = ms.saturating_add(call.deadline_ms);
-        match self.table.arrive(ms, &call.request_id, call.call().op(), call.window, call.grant, live, deadline) {
+    /// by the app in this turn, its outcome kept, unless the turn came after
+    /// its deadline `by` (§3.5: then it never runs, and is Cancelled). The
+    /// receipt, and whether it is a replay: one record answers the commit
+    /// and every replay.
+    fn verb(
+        &mut self,
+        ms: u64,
+        by: u64,
+        call: &DeskCall,
+        live: Option<GrantId>,
+        reads: &mut dyn Reads,
+    ) -> Result<(Receipt, bool), Failure> {
+        match self.table.arrive(ms, &call.request_id, call.call().op(), call.window, call.grant, live, by) {
+            Arrival::Run if ms > by => {
+                self.table.settle(&call.request_id, Is::Cancelled(Why::Deadline));
+                Err(Failure::new(
+                    Fault::with(Code::Cancelled, Why::Deadline),
+                    "the desk reached this call only after its deadline: it never ran; resend the same id",
+                ))
+            }
             Arrival::Run => match reads.run(call.window, call.grant, call) {
                 Ran::Committed(receipt) => {
                     self.table.settle(&call.request_id, Is::Committed(receipt));

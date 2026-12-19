@@ -56,3 +56,11 @@ sha2 = "0.10"
 [[test]]
 name = "pages_e1"
 harness = false
+
+# D2's trace family 1 (app-control DESIGN §6): retry and routing through the
+# pinned relay and its CLI (`cards-ext` and `synaps-desk`, from the commit the
+# `cards-spec` pin names), named by `DESK_PINNED_CARDS_BIN`. Its own harness,
+# as E1's: skipped and reported so without them, failed if run by name.
+[[test]]
+name = "control_family1"
+harness = false
