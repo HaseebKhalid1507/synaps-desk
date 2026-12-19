@@ -126,6 +126,17 @@ jobs:
         with:
           name: tests-${{ runner.os }}-${{ inputs.lane }}
           path: ${{ runner.temp }}/run
+      # The desktop's test binary links gpui's Linux platform since the
+      # real-pump test (control_pump_tests: gpui's headless platform, its
+      # own dispatcher): its libraries at run time, which the build job
+      # has as -dev packages and a fresh slice runner lacks
+      # (libxkbcommon-x11.so.0 first).
+      - name: Linux runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-x11-0 libxkbcommon0 libx11-xcb1 libxcb1 libwayland-client0 libfontconfig1 libvulkan1
       - name: Tests, slice ${{ matrix.slice }} of ${{ inputs.slices }} (${{ inputs.lane }})
         shell: bash
         run: |
