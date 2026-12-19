@@ -45,8 +45,6 @@ pub const COMMANDS_PER_S: u32 = 2;
 pub const LOG_PER_S: u32 = 2;
 /// Messages waiting for the UI's turns.
 pub const TO_DESK_MAX: usize = 64;
-/// A line from the relay at most: a call's frame, and what the relay adds.
-pub const LINE_MAX: usize = FRAME_MAX + 4 * 1024;
 
 /// How the thread dials.
 #[derive(Clone)]
@@ -295,7 +293,9 @@ fn reply_by(s: &mut UnixStream, got: &mut Vec<u8>, want: u64, by: Instant) -> Re
         let line = match take_line(got) {
             Some(l) => l,
             None => {
-                if got.len() > LINE_MAX {
+                // A frame is at most FRAME_MAX with its newline: this many
+                // with none yet can't be one (the relay's own rule, §5.3).
+                if got.len() >= FRAME_MAX {
                     return Err("the relay's line is too long".into());
                 }
                 let left = by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or("the relay didn't answer in time")?;
@@ -373,7 +373,7 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
                 Err(why) => return why,
             }
         }
-        if c.got.len() > LINE_MAX {
+        if c.got.len() >= FRAME_MAX {
             return "the relay sent a line over the limit".into();
         }
         if !queue_replies(sh, fences, c) {

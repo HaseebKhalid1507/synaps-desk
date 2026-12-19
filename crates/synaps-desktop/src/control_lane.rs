@@ -11,7 +11,7 @@
 use serde_json::Value;
 use synaps_client::control::Known;
 
-use crate::commands::{AgentVariant, Effects, Kind, SPECS, Spec, listing};
+use crate::commands::{Effects, Kind, SPECS, Spec, listing};
 
 /// What the registry says `cmd` is: a read, an agent verb, the user's
 /// alone, or nothing it knows.
@@ -59,6 +59,8 @@ mod tests {
     use cards_spec::control::{BootTag, Clock, Code, DeskId, Fault, GrantId, RelayBoot, RequestId, Why, WindowId};
     use serde_json::{Map, Value, json};
     use synaps_client::control::{Desk, Fences, Known, Reads, ToDesk};
+
+    use crate::commands::{AgentVariant, Effects, Spec};
 
     struct Registry;
 

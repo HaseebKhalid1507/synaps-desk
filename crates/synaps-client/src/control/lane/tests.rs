@@ -473,25 +473,30 @@ fn an_idle_lane_waits_and_never_spins() {
     assert!(t.lane.waits() - before <= 1, "{} waits in 400 ms idle", t.lane.waits() - before);
 }
 
-/// The handshake reads a line to `LINE_MAX` and not a byte past it.
+/// The handshake reads a line to a frame (`FRAME_MAX` with its newline)
+/// and not a byte past it: at a frame's length with no newline, the relay
+/// is left at once, however the bytes arrive.
 #[test]
-fn a_hello_line_is_read_to_line_max_and_no_further() {
-    let t = start();
-    let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
-    let _ = p.read();
-    p.raw(&vec![b' '; LINE_MAX]);
-    std::thread::sleep(Duration::from_millis(150));
-    p.raw(b"\n");
-    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
-    assert!(matches!(&s, Status::Dialing(w) if w.contains("isn't a frame")), "read to its end: {s:?}");
-    let t = start();
-    let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
-    let _ = p.read();
-    let at = Instant::now();
-    p.raw(&vec![b' '; LINE_MAX + 1]);
-    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
-    assert!(matches!(&s, Status::Dialing(w) if w.contains("too long")), "{s:?}");
-    assert!(at.elapsed() < Duration::from_millis(1_500), "at once, not at the deadline");
+fn a_hello_line_is_read_to_a_frame_and_no_further() {
+    let hello = |first: usize, then: &[u8]| {
+        let t = start();
+        let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
+        let _ = p.read();
+        let at = Instant::now();
+        p.raw(&vec![b' '; first]);
+        std::thread::sleep(Duration::from_millis(150));
+        p.raw(then);
+        let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
+        let Status::Dialing(why) = s else { panic!("{s:?}") };
+        (why, at.elapsed())
+    };
+    let (why, _) = hello(FRAME_MAX - 1, b"\n");
+    assert!(why.contains("isn't a frame"), "a frame's length: read to its end ({why})");
+    for (first, then) in [(FRAME_MAX - 1, &b"  "[..]), (FRAME_MAX, &b""[..])] {
+        let (why, took) = hello(first, then);
+        assert!(why.contains("too long"), "{first}: {why}");
+        assert!(took < Duration::from_millis(1_500), "{first}: at once, not at the deadline");
+    }
 }
 
 #[test]
@@ -535,24 +540,38 @@ fn a_reset_is_told_as_one() {
     assert!(matches!(&s, Status::Dialing(w) if w.starts_with("reading from the relay: ")), "{s:?}");
 }
 
-/// After the handshake too: a line to `LINE_MAX` is read and answered; one
-/// byte past it ends the connection at once.
+/// After the handshake too: a line to a frame is read and answered, and
+/// a call at a frame's length reaches the UI whole; a frame's length with
+/// no newline ends the connection at once, however the bytes arrive.
 #[test]
-fn a_line_is_read_to_line_max_and_no_further() {
+fn a_line_is_read_to_a_frame_and_no_further() {
     let t = start();
     let mut p = t.connected();
-    p.raw(&vec![b'x'; LINE_MAX]);
+    p.raw(&vec![b'x'; FRAME_MAX - 1]);
     std::thread::sleep(Duration::from_millis(150));
     p.raw(b"\n");
-    assert!(p.read()["error"]["code"].is_string(), "refused, and the connection kept");
-    p.line(&call(7, "state"));
-    assert!(matches!(t.next(), ToDesk::Call { id: 7, .. }));
-    let at = Instant::now();
-    p.raw(&vec![b'x'; LINE_MAX + 1]);
-    assert!(p.closed());
-    assert!(at.elapsed() < Duration::from_millis(1_000));
-    let s = t.status_is(|s| matches!(s, Status::Dialing(_)));
-    assert!(matches!(&s, Status::Dialing(w) if w.contains("over the limit")), "{s:?}");
+    assert_eq!(p.read()["error"]["code"], json!("bad_request"), "refused, and the connection kept");
+    let mut c = call(7, "pane.split");
+    let pad = FRAME_MAX - (c.to_string().len() + 1) - r#""text":"""#.len();
+    c["params"]["args"]["text"] = json!("y".repeat(pad));
+    assert_eq!(c.to_string().len() + 1, FRAME_MAX, "a frame at its largest");
+    p.line(&c);
+    match t.next() {
+        ToDesk::Call { id, call, .. } => assert_eq!((id, call.args["text"].as_str().map(str::len)), (7, Some(pad))),
+        other => panic!("{other:?}"),
+    }
+    for (first, then) in [(FRAME_MAX - 1, &b"xx"[..]), (FRAME_MAX, &b""[..])] {
+        let t = start();
+        let mut p = t.connected();
+        let at = Instant::now();
+        p.raw(&vec![b'x'; first]);
+        std::thread::sleep(Duration::from_millis(150));
+        p.raw(then);
+        assert!(p.closed(), "{first}");
+        assert!(at.elapsed() < Duration::from_millis(1_000), "{first}: at once");
+        let s = t.status_is(|s| matches!(s, Status::Dialing(_)));
+        assert!(matches!(&s, Status::Dialing(w) if w.contains("over the limit")), "{first}: {s:?}");
+    }
 }
 
 /// A relay that doesn't read: replies queue to the desk's bound of 4 MiB,
@@ -580,4 +599,31 @@ fn a_relay_not_reading_gets_its_replies_then_overloaded() {
         }
     }
     assert!(full >= PENDING_DESK_MAX / pad.len() - 1 && full < n, "{full} of {n} whole");
+}
+
+/// A relay that never reads: once even an `overloaded` line won't fit in
+/// the desk's 4 MiB, the desk leaves it (what the socket held arrives,
+/// then the end).
+#[test]
+fn a_relay_that_never_reads_is_left_once_even_a_refusal_wont_fit() {
+    let t = start();
+    let mut p = t.connected();
+    let (big, small) = ("x".repeat(64 * 1024), "x".repeat(2 * 1024));
+    let n = PENDING_DESK_MAX / big.len() + 200;
+    for id in 0..n as u64 {
+        let pad = if (id as usize) < PENDING_DESK_MAX / big.len() { &big } else { &small };
+        t.lane.reply(Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let s = t.status_is(|s| matches!(s, Status::Dialing(_)));
+    assert!(matches!(&s, Status::Dialing(w) if w == "the relay isn't reading"), "{s:?}");
+    let mut got = 0;
+    let mut line = String::new();
+    while p.r.read_line(&mut line).unwrap() > 0 {
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["id"], json!(got));
+        got += 1;
+        line.clear();
+    }
+    assert!(got < n, "{got} of {n}, then the end");
 }
