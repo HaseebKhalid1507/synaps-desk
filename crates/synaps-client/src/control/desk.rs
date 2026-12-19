@@ -150,6 +150,12 @@ impl Desk {
         &self.audit
     }
 
+    /// Tests: the table, to fill to its cap ([`Table::fill`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn table_mut(&mut self) -> &mut Table {
+        &mut self.table
+    }
+
     pub fn epoch(&self) -> u64 {
         self.fences.epoch()
     }

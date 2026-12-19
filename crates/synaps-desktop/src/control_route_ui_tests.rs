@@ -21,7 +21,7 @@ use crate::motion::Level;
 use crate::palette::AppAct;
 
 /// [`built`], its verbs live, as these tests turn them on.
-fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+pub(super) fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view) = built(cx);
     view.update(cx, |v, _| v.verbs_live = true);
     (w, view)
@@ -58,7 +58,7 @@ fn built(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 }
 
 /// `call`, aimed at `pane` (`--pane`) and at `rev` (`--if-rev`).
-fn aimed(cmd: &str, args: Value, pane: Option<&str>, if_rev: Option<u64>, grant: GrantId, n: u8) -> ToDesk {
+pub(super) fn aimed(cmd: &str, args: Value, pane: Option<&str>, if_rev: Option<u64>, grant: GrantId, n: u8) -> ToDesk {
     let mut m = call(cmd, args, grant, n);
     let ToDesk::Call { call: c, .. } = &mut m else { unreachable!("a call") };
     c.target = pane.map(|p| Target { pane: Some(Pid::parse(p).expect("a pane")), ..Target::default() });
@@ -66,27 +66,27 @@ fn aimed(cmd: &str, args: Value, pane: Option<&str>, if_rev: Option<u64>, grant:
     m
 }
 
-fn ok(r: Option<Reply>) -> Value {
+pub(super) fn ok(r: Option<Reply>) -> Value {
     r.expect("answered").outcome.unwrap_or_else(|f| panic!("refused: {f:?}"))
 }
 
-fn err(r: Option<Reply>) -> Failure {
+pub(super) fn err(r: Option<Reply>) -> Failure {
     r.expect("answered").outcome.expect_err("refused")
 }
 
 /// Split panes on in this window's settings (the split-on lane's default).
-fn split_on(cx: &mut TestAppContext, view: &Entity<AppView>, on: bool) {
+pub(super) fn split_on(cx: &mut TestAppContext, view: &Entity<AppView>, on: bool) {
     view.update(cx, |v, cx| {
         v.app_settings.split = on;
         cx.notify();
     });
 }
 
-fn panes(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+pub(super) fn panes(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
     view.read_with(cx, |v, _| v.panes.iter().count())
 }
 
-fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+pub(super) fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
     view.read_with(cx, |v, _| v.rev())
 }
 
