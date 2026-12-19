@@ -441,7 +441,9 @@ fn queue_replies(sh: &Shared, fences: &Fences, c: &mut Live) -> bool {
     let conn = c.conn;
     for r in replies.into_iter().filter(|r| r.conn == conn) {
         let (id, line) = written(r, fences);
-        if !c.reply(id, line) {
+        let queued = c.reply(id, line);
+        sh.peak.fetch_max(c.out.len(), Ordering::SeqCst);
+        if !queued {
             return false;
         }
     }
