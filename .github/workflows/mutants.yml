@@ -26,7 +26,8 @@
 #                test of the package
 #   expect       the run's expect file: mutants that must be caught
 #   equivalent   the run's equivalent file: survivors claimed equivalent
-#   max_shards   at most this many shards, each its own runner
+#   max_shards   at most this many shards, each its own runner; the
+#                mutants are dealt round-robin, so none is empty
 #   name         (workflow_call only) this call's name, for its artifacts,
 #                when one workflow calls this more than once
 # A mutant is selected when it is in one of the files (any file of the
@@ -142,6 +143,11 @@ jobs:
           args=("${JUDGE[@]}")
           [ -z "$EXPECT" ] || args+=(--expect "$EXPECT")
           python3 .github/mutants/judge.py list list.txt "${args[@]}"
+      # k = min(n, max_shards) shards, the mutants dealt round-robin
+      # (`--sharding round-robin` on both `--shard` calls below): shard j
+      # holds mutant j, so none is empty for any n >= 1 (#231). cargo-
+      # mutants 27.1's default, `slice`, gives each shard ceil(n / k) in a
+      # row and can leave the last ones empty: 41 in 16 left two.
       - id: shards
         name: The shards (one per mutant, at most max_shards)
         env:
@@ -193,7 +199,7 @@ jobs:
       - name: This shard's share
         run: |
           . .github/mutants/select.sh
-          cargo mutants "${SELECT[@]}" --shard "$SHARD" --colors never --list > share.txt
+          cargo mutants "${SELECT[@]}" --shard "$SHARD" --sharding round-robin --colors never --list > share.txt
           cat share.txt
       - name: Mutants (shard ${{ matrix.shard }} of ${{ needs.list.outputs.n }})
         env:
@@ -202,7 +208,7 @@ jobs:
         run: |
           . .github/mutants/select.sh
           rc=0
-          cargo mutants --in-place "${SELECT[@]}" --test-tool nextest --shard "$SHARD" \
+          cargo mutants --in-place "${SELECT[@]}" --test-tool nextest --shard "$SHARD" --sharding round-robin \
             --timeout 1800 --build-timeout 2400 "${TESTS[@]}" || rc=$?
           # 2: survivors, 3: timeouts (the judge names them); anything
           # else (1 usage, 4 baseline failed, 70 internal) fails here.
