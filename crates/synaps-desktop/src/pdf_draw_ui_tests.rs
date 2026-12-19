@@ -750,6 +750,9 @@ fn a_broken_page_says_so_with_retry_and_retry_renders_it(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn a_pdfs_notes_are_a_banner_each_under_its_caption(cx: &mut TestAppContext) {
     let t = pdf_tab(cx, "fake:notes", 1200.);
+    // Both pages' rasters held: their flags are its notes. Each note drawn
+    // shrinks the viewport, so a page may be asked for again first.
+    holds_its_plan(cx, &t);
     let words = note_words(crate::pdf_test_roles::NOTES_DOC, crate::pdf_test_roles::NOTES_PAGES[0] | crate::pdf_test_roles::NOTES_PAGES[1]);
     assert_eq!(words.len(), 3);
     let notes: Vec<Bounds<Pixels>> = words
