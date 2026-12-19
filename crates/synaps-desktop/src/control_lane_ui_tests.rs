@@ -52,7 +52,8 @@ pub(super) fn call(cmd: &str, args: Value, grant: GrantId, n: u8) -> ToDesk {
         grant,
         peer_pid: Some(4242),
     };
-    ToDesk::Call { conn: 1, id: u64::from(n), call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]) }
+    // Queued now: `turn` stamps it with the test's clock.
+    ToDesk::Call { conn: 1, id: u64::from(n), call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]), at: std::time::Instant::now() }
 }
 
 /// A verb the desk refuses whatever the window and its settings
@@ -63,7 +64,11 @@ pub(super) fn refused_verb(grant: GrantId, n: u8) -> ToDesk {
 
 /// `msg` through the window's turn, as the lane's thread hands it over:
 /// the reply.
-pub(super) fn turn(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, msg: ToDesk) -> Option<Reply> {
+pub(super) fn turn(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, mut msg: ToDesk) -> Option<Reply> {
+    // Queued as it is taken, on the clock the turn reads.
+    if let ToDesk::Call { at, .. } = &mut msg {
+        *at = cx.executor().now();
+    }
     let tx = view.update(cx, |v, _| v.control_inject());
     tx.send(msg).unwrap();
     let took = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();

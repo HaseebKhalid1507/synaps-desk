@@ -602,7 +602,7 @@ fn handle(line: &[u8], cfg: &Config, tx: &SyncSender<ToDesk>, c: &mut Live, b: &
             {
                 return if limited(c, id, ms, what) { Ok(()) } else { Err(full()) };
             }
-            match tx.try_send(ToDesk::Call { conn: c.conn, id, call: Box::new(call), relay_boot: c.relay_boot }) {
+            match tx.try_send(ToDesk::Call { conn: c.conn, id, call: Box::new(call), relay_boot: c.relay_boot, at: Instant::now() }) {
                 Ok(()) => (cfg.notify)(),
                 Err(TrySendError::Full(_)) => {
                     let f = Failure::new(Fault::plain(Code::Overloaded), "the desk has too many calls queued; resend the same id");

@@ -33,8 +33,10 @@ use super::table::{Arrival, Ids, Is, Receipt, Table};
 /// What the control thread hands the UI, one a turn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToDesk {
-    /// A `desk.call` (frame `id`) on relay connection `conn`.
-    Call { conn: u64, id: u64, call: Box<DeskCall>, relay_boot: RelayBoot },
+    /// A `desk.call` (frame `id`) on relay connection `conn`, queued for
+    /// the UI `at`: its deadline runs from then, however long the UI takes
+    /// to reach it (§3.5).
+    Call { conn: u64, id: u64, call: Box<DeskCall>, relay_boot: RelayBoot, at: Instant },
     /// A `desk.cancel`: one waiter withdrawn.
     Cancel { conn: u64, cancel: DeskCancel },
     /// A `desk.seen` (frame `id`).
@@ -230,7 +232,7 @@ impl Desk {
     pub fn turn(&mut self, now: Instant, msg: ToDesk, reads: &mut dyn Reads) -> Option<Reply> {
         let ms = self.ms(now);
         match msg {
-            ToDesk::Call { conn, id, call, relay_boot } => Some(self.call(ms, conn, id, &call, relay_boot, reads)),
+            ToDesk::Call { conn, id, call, relay_boot, at: _ } => Some(self.call(ms, conn, id, &call, relay_boot, reads)),
             ToDesk::Cancel { cancel, .. } => {
                 // D2a holds no waiter past its turn: the call it names was
                 // answered then. An entry still Waiting loses this waiter.
