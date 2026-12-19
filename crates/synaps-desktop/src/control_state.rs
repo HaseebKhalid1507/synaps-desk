@@ -78,6 +78,12 @@ impl Names {
         self.pane_of(p.id, p.composer.entity_id()).and_then(Pid::new)
     }
 
+    /// The pane named `p`, if it's open in `v`.
+    pub(crate) fn pane_named<'a>(&self, v: &'a AppView, p: Pid) -> Option<&'a Pane> {
+        let (id, e, _) = *self.panes.iter().find(|(_, _, n)| *n == p.get())?;
+        v.panes.iter().find(|x| (x.id, x.composer.entity_id()) == (id, e))
+    }
+
     /// Tab `tab` of the pane named `pane`.
     pub(crate) fn tab(&self, pane: Pid, tab: u64) -> Option<Tid> {
         self.tab_of(pane.get(), tab).and_then(Tid::new)
