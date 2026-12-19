@@ -467,3 +467,49 @@ fn viewers_on_screen_share_the_viewers_bytes_and_one_switched_away_lets_go(cx: &
         assert_eq!(v.viewers_on_screen(), 1);
     });
 }
+
+/// A raster kept as it lands draws the window again by the window's own
+/// wake (its listener's notify), with no input and no frame of the test's:
+/// after a step in by its key, the rasters' last landing is seen by a
+/// notify, all of them held, none still landing.
+#[gpui_kit::test]
+fn a_landing_draws_the_window_again_by_its_own_wake(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::pdf_view::Ask;
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let tab = t.tab;
+    let held = |cx: &mut TestAppContext| t.view.read_with(cx, |v, _| v.file_views.pdfs.held(tab));
+    let before = held(cx);
+    let seen: Rc<RefCell<Vec<(Vec<Ask>, usize)>>> = Rc::default();
+    let s = seen.clone();
+    cx.update(|cx| {
+        cx.observe(&t.view, move |v, cx| {
+            let p = &v.read(cx).file_views.pdfs;
+            s.borrow_mut().push((p.held(tab), p.landing(tab)));
+        })
+        .detach();
+    });
+    let ks = Keystroke { modifiers: Modifiers::default(), key: "+".into(), key_char: Some("+".into()) };
+    cx.update_window(t.w, |_, window, cx| window.dispatch_keystroke(ks, cx)).expect("the window");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        let (out, landing, now) = t.view.read_with(cx, |v, _| {
+            let p = &v.file_views.pdfs;
+            (p.outstanding(), p.landing(tab), p.held(tab))
+        });
+        if out == 0 && landing == 0 && !now.is_empty() && now.iter().all(|a| !before.contains(a)) {
+            break;
+        }
+        assert!(Instant::now() < until, "never landed: {out} outstanding, {landing} landing, {now:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let last = held(cx);
+    assert!(
+        seen.borrow().iter().any(|(h, n)| *h == last && *n == 0),
+        "its last landing drew nothing: no notify saw {last:?} (saw {:?})",
+        seen.borrow()
+    );
+}
