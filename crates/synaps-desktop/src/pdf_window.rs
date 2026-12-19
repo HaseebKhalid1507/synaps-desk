@@ -31,6 +31,14 @@
 //!   bumped), and a render that failed isn't asked for again as such.
 //!   Hidden or closed, a view's rasters go ([`Pdfs::take_gone`]: out of
 //!   the atlas); only viewers on screen have a share.
+//! - **States** (P3b-1c-3): a document that draws no pages has its card's
+//!   state ([`Pdfs::card`]: opening, failed, its renderer not started, its
+//!   pages refused); a page broken says why ([`Pdfs::broke`]); what its
+//!   rasters can't show, and its document's own notes, are its flags
+//!   ([`Pdfs::notes`], §4.4). **Retry** ([`Pdfs::retry`]) is an explicit
+//!   action, never a repaint (DESIGN §7.5 9): its live source's failure
+//!   records dropped by its `Reach`, its document's failure and broken
+//!   pages forgotten, a renderer that couldn't start tried again.
 
 use std::collections::HashMap;
 use std::io;
@@ -75,8 +83,34 @@ struct Viewer {
     landing: HashMap<usize, Ask>,
     /// Rasters held, by page.
     rasters: HashMap<usize, Held>,
-    /// Pages whose render failed as asked: not asked for so again.
-    broken: HashMap<usize, Ask>,
+    /// Pages whose render failed as asked: not asked for so again
+    /// (till a Retry), and why.
+    broken: HashMap<usize, (Ask, Broke)>,
+    /// What its rasters held couldn't show: their flags, together (§4.4).
+    flags: u32,
+    /// Its document's sizes made no column.
+    refused: bool,
+}
+
+/// Why a page is broken: its render failed, or rendering is paused after
+/// repeated failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Broke {
+    Failed,
+    Paused,
+}
+
+/// Why a PDF's tab draws no pages ([`Pdfs::card`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Card {
+    /// Its document asked for, not yet answered and laid out.
+    Opening,
+    /// Its Open failed.
+    Failed(PdfError),
+    /// The window's renderer couldn't start.
+    NoStart,
+    /// Its document's sizes made no column.
+    Refused,
 }
 
 impl Viewer {
@@ -95,6 +129,8 @@ impl Viewer {
             landing: HashMap::new(),
             rasters: HashMap::new(),
             broken: HashMap::new(),
+            flags: 0,
+            refused: false,
         }
     }
 
@@ -104,7 +140,7 @@ impl Viewer {
         self.rasters.get(&p).map(|h| &h.ask) != Some(ask)
             && self.renders.get(&p).map(|r| &r.0) != Some(ask)
             && self.landing.get(&p) != Some(ask)
-            && self.broken.get(&p) != Some(ask)
+            && self.broken.get(&p).map(|b| &b.0) != Some(ask)
     }
 
     /// Off screen: what it asked for and hasn't had, and every raster it
@@ -176,7 +212,7 @@ pub(crate) enum Landing {
 /// (`None`: its pixels aren't its size).
 pub(crate) enum Landed {
     Doc { tab: u64, view: u64, column: Option<Column> },
-    Page { tab: u64, view: u64, ask: Ask, image: Option<(Arc<RenderImage>, Charge)> },
+    Page { tab: u64, view: u64, ask: Ask, flags: u32, image: Option<(Arc<RenderImage>, Charge)> },
 }
 
 /// A landing's work, off the UI thread: a column made (O(pages)), or a
@@ -185,13 +221,13 @@ pub(crate) fn land(l: Landing) -> Landed {
     match l {
         Landing::Doc { tab, view, sizes } => Landed::Doc { tab, view, column: Column::new(&sizes) },
         Landing::Page { tab, view, ask, raster } => {
-            let Raster { w, h, mut rgba, charge, .. } = raster;
+            let Raster { w, h, flags, mut rgba, charge } = raster;
             for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             let image = image::RgbaImage::from_raw(u32::from(w), u32::from(h), rgba)
                 .map(|b| (Arc::new(RenderImage::new(vec![image::Frame::new(b)])), charge));
-            Landed::Page { tab, view, ask, image }
+            Landed::Page { tab, view, ask, flags, image }
         }
     }
 }
@@ -365,8 +401,8 @@ impl Pdfs {
                         landing.push(Landing::Page { tab, view: v.view.id(), ask, raster });
                         any = true;
                     }
-                    Got::Ready(Err(_)) => {
-                        v.broken.insert(page, ask);
+                    Got::Ready(Err(e)) => {
+                        v.broken.insert(page, (ask, if e == PdfError::Paused { Broke::Paused } else { Broke::Failed }));
                         any = true;
                     }
                     Got::Discarded => any = true,
@@ -401,10 +437,11 @@ impl Pdfs {
         match l {
             Landed::Doc { tab, view, column } => {
                 let Some(v) = self.viewers.get_mut(&tab).filter(|v| v.view.id() == view) else { return false };
+                v.refused = column.is_none();
                 v.column = column.map(Arc::new);
-                v.column.is_some()
+                true
             }
-            Landed::Page { tab, view, ask, image } => {
+            Landed::Page { tab, view, ask, flags, image } => {
                 let Some(v) = self.viewers.get_mut(&tab).filter(|v| v.view.id() == view) else { return false };
                 if v.landing.get(&ask.page) == Some(&ask) {
                     v.landing.remove(&ask.page);
@@ -416,10 +453,11 @@ impl Pdfs {
                     Some((image, charge)) => {
                         let old = v.rasters.insert(ask.page, Held { ask, image, _charge: charge });
                         self.gone.extend(old.map(|h| h.image));
+                        v.flags |= flags;
                         v.trim(&mut self.gone);
                     }
                     None => {
-                        v.broken.insert(ask.page, ask);
+                        v.broken.insert(ask.page, (ask, Broke::Failed));
                     }
                 }
                 true
@@ -444,7 +482,7 @@ impl Pdfs {
         v.share = share;
         v.trim(gone);
         let plan = std::mem::take(&mut v.plan);
-        v.broken.retain(|_, a| plan.contains(a));
+        v.broken.retain(|_, (a, _)| plan.contains(a));
         // Until the table is full (the rest wait).
         let lacking: Vec<Ask> = plan.iter().filter(|a| v.lacks(a)).copied().collect();
         for ask in &lacking {
@@ -486,6 +524,48 @@ impl Pdfs {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn doc(&self, tab: u64) -> Option<&Result<DocInfo, PdfError>> {
         self.viewers.get(&tab)?.doc.as_ref()
+    }
+
+    /// Why tab `tab`'s PDF draws no pages (`None`: it has its column, or
+    /// no view).
+    pub(crate) fn card(&self, tab: u64) -> Option<Card> {
+        let v = self.viewers.get(&tab).filter(|v| v.column.is_none())?;
+        Some(match &v.doc {
+            Some(Err(e)) => Card::Failed(e.clone()),
+            Some(Ok(_)) if v.refused => Card::Refused,
+            None if self.failed.is_some() => Card::NoStart,
+            _ => Card::Opening,
+        })
+    }
+
+    /// Why page `page` of tab `tab`'s PDF is broken (`None`: it isn't).
+    pub(crate) fn broke(&self, tab: u64, page: usize) -> Option<Broke> {
+        Some(self.viewers.get(&tab)?.broken.get(&page)?.1)
+    }
+
+    /// Tab `tab`'s document's flags and its rasters' (§4.4), once it's
+    /// answered: what to say it can't show.
+    pub(crate) fn notes(&self, tab: u64) -> Option<(u32, u32)> {
+        let v = self.viewers.get(&tab)?;
+        Some((v.doc.as_ref()?.as_ref().ok()?.flags, v.flags))
+    }
+
+    /// Tab `tab`'s Retry, an explicit action (never a repaint, DESIGN §7.5
+    /// 9): its source's failure records dropped in the service, if it was
+    /// reached ([`crate::pdf_host::Reach::retry`]: a live source's only);
+    /// its document's failure and its broken pages forgotten; a renderer
+    /// that couldn't start tried again. Each is asked for again as it's
+    /// drawn, the Retry applied before.
+    pub(crate) fn retry(&mut self, tab: u64, store: &mut SourceStore) {
+        self.failed = None;
+        let Some(v) = self.viewers.get_mut(&tab) else { return };
+        if let Some(r) = store.reach(v.source) {
+            r.retry();
+        }
+        if v.doc.as_ref().is_some_and(Result::is_err) {
+            v.doc = None;
+        }
+        v.broken.clear();
     }
 
     /// Tests: its service, if started; the jobs outstanding; its views.

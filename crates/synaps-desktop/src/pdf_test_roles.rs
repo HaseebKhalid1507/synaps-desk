@@ -197,20 +197,31 @@ fn sleep() -> ! {
 }
 
 /// A fake's Doc reply's pages: `pages_N`, N of 612 × 792; `slivers_N`, N
-/// of 612 × 1 (a viewport holds hundreds); else one 612 × 792.
+/// of 612 × 1 (a viewport holds hundreds); `notes` and `render_abort`,
+/// two; else one 612 × 792.
 fn fake_pages(case: &str) -> Vec<(f32, f32)> {
     let n = |p: &str| case.strip_prefix(p).and_then(|n| n.parse::<usize>().ok());
     match (n("pages_"), n("slivers_")) {
         (Some(n), _) => vec![(612., 792.); n],
         (_, Some(n)) => vec![(612., 1.); n],
+        _ if matches!(case, "notes" | "render_abort") => vec![(612., 792.); 2],
         _ => vec![(612., 792.)],
     }
 }
 
+/// `notes`' flags (P3b-1c-3): its Doc's, and each page's Pixels'.
+pub(crate) const NOTES_DOC: u32 = proto::D_XFA;
+pub(crate) const NOTES_PAGES: [u32; 2] = [proto::P_CJK_JAPAN1, proto::P_FONT_SUBSTITUTED];
+
 /// A scripted helper: a Hello (wrong in the `h_` cases), then the case's
 /// behaviour. Doc replies are one 612 × 792 page unless the case says
-/// ([`fake_pages`]); Pixels 2 × 2.
+/// ([`fake_pages`]); Pixels 2 × 2. P3b-1c-3's states: `password` answers
+/// every Open so; `invalid_once` its first Open `Invalid`,
+/// `render_fails_once` its first Render `EmptyRaster` (a helper's own
+/// count: a Retry asks the same helper again); `render_abort` aborts on a
+/// Render; `notes` answers with [`NOTES_DOC`] and [`NOTES_PAGES`].
 fn fake(case: &str) -> i32 {
+    let (mut opens, mut renders) = (0u32, 0u32);
     // SAFETY: the parent's pipes, for the life of the process.
     let mut r = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
     let mut w = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
@@ -348,7 +359,18 @@ fn fake(case: &str) -> i32 {
                     }
                     std::process::abort();
                 }
-                let ok = proto::doc_reply(req, doc, gen_, 0, &fake_pages(case));
+                opens += 1;
+                let refuse = match case {
+                    "password" => Some(proto::Code::Password),
+                    "invalid_once" if opens == 1 => Some(proto::Code::Invalid),
+                    _ => None,
+                };
+                if let Some(code) = refuse {
+                    wr(w, &proto::error_reply(req, doc, gen_, proto::OP_OPEN, code));
+                    continue;
+                }
+                let flags = if case == "notes" { NOTES_DOC } else { 0 };
+                let ok = proto::doc_reply(req, doc, gen_, flags, &fake_pages(case));
                 if case == "stderr_forever" || case == "reply_then_stderr_forever" {
                     if case == "reply_then_stderr_forever" {
                         wr(w, &ok);
@@ -405,12 +427,21 @@ fn fake(case: &str) -> i32 {
             proto::K_RENDER => {
                 let rq = proto::parse_request(k, &p).ok();
                 let Some(proto::Request::Render(rq)) = rq else { return 3 };
+                renders += 1;
+                if case == "render_abort" {
+                    std::process::abort();
+                }
+                if case == "render_fails_once" && renders == 1 {
+                    wr(w, &proto::error_reply(rq.req, rq.doc, rq.gen_, proto::OP_RENDER, proto::Code::EmptyRaster));
+                    continue;
+                }
+                let flags = if case == "notes" { NOTES_PAGES.get(rq.page as usize).copied().unwrap_or(0) } else { 0 };
                 let (pw, ph) = match case {
                     "pixels_zero_wide" => (0, 2),
                     "pixels_wide" => (rq.box_w + 1, 2),
                     _ => (2, 2),
                 };
-                let mut f = proto::pixels_head(&rq, pw, ph, 0);
+                let mut f = proto::pixels_head(&rq, pw, ph, flags);
                 let body = vec![255u8; 4 * pw as usize * ph as usize];
                 if case == "pixels_short" {
                     f.extend_from_slice(&body[..body.len() / 2]);
