@@ -9,9 +9,10 @@
 //!   relay's from accept to that first summary.
 //! - **Serve:** `desk.call`, `desk.cancel` and `desk.seen` go to the UI, one
 //!   message a turn, over a bounded queue; replies come back in any order
-//!   and are written as they come. A read's reply is checked against the
-//!   fences immediately before it is written (§4.5). Summaries go on
-//!   change, at most 4 a second, the newest only.
+//!   and are written as they come. A read's reply keeps its seal in the
+//!   output until its first byte is written, and is checked against the
+//!   fences immediately before the write that would begin it (§4.5).
+//!   Summaries go on change, at most 4 a second, the newest only.
 //! - **Redial:** a lost connection, a `duplicate` or a `wrong_daemon` waits
 //!   1 s, doubling to 30 s, then dials again; a handshake through resets
 //!   it. A desk table outlives every connection (it is the UI's).
@@ -214,7 +215,7 @@ fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake
                 conn += 1;
                 backoff = cfg.redial.0;
                 set_status(sh, Status::Ready(welcome.relay_boot));
-                let mut live = Live { conn, s: stream, got, out: Vec::new(), relay_boot: welcome.relay_boot };
+                let mut live = Live { conn, s: stream, got, out: Out::default(), relay_boot: welcome.relay_boot };
                 let why = serve(sh, cfg, fences, tx, wake, &mut live, &mut b);
                 if tx.send(ToDesk::Closed { conn }).is_err() {
                     break;
@@ -349,16 +350,17 @@ fn take_line(got: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// A line waiting for the socket. A read's keeps its frame id and seal
 /// until its first byte is written.
-#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
 struct Line {
     text: String,
     read: Option<(u64, Seal)>,
 }
 
+/// Lines handed to one write at most.
+const BATCH: usize = 64;
+
 /// A connection's output, in order: whole lines, the first perhaps partly
 /// written.
 #[derive(Default)]
-#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
 struct Out {
     lines: VecDeque<Line>,
     /// Bytes of the first line already written.
@@ -367,26 +369,86 @@ struct Out {
     len: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
 impl Out {
-    fn push(&mut self, _text: String, _read: Option<(u64, Seal)>) {
-        todo!()
+    fn push(&mut self, text: String, read: Option<(u64, Seal)>) {
+        self.len += text.len();
+        self.lines.push_back(Line { text, read });
     }
 
     fn len(&self) -> usize {
-        todo!()
+        self.len
     }
 
-    fn write(&mut self, _w: &mut impl io::Write, _fences: &Fences) -> io::Result<()> {
-        todo!()
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// One write of what's waiting: as much as the socket takes of the
+    /// first `BATCH` lines. Each line this write may begin is checked at
+    /// its fence first, immediately before the write (§4.5): a read whose
+    /// grant has ended since (STOP, Off) is replaced whole by its refusal,
+    /// for its id, and its payload never goes. A line already begun is
+    /// finished as it is: its check came before its first byte, so it is
+    /// ordered before the revoke, and a refusal spliced into it would break
+    /// the frame. `WouldBlock` and `Interrupted` write nothing; any other
+    /// error is the connection's end.
+    fn write(&mut self, w: &mut impl io::Write, fences: &Fences) -> io::Result<()> {
+        let begun = self.sent > 0;
+        for (i, l) in self.lines.iter_mut().take(BATCH).enumerate() {
+            if i == 0 && begun {
+                continue;
+            }
+            if let Some((id, seal)) = l.read
+                && let Err(why) = fences.check(&seal)
+            {
+                let text = revoked(id, why);
+                self.len = self.len - l.text.len() + text.len();
+                *l = Line { text, read: None };
+            }
+        }
+        let n = {
+            let mut bufs = [io::IoSlice::new(&[]); BATCH];
+            let k = self.lines.len().min(BATCH);
+            for (i, l) in self.lines.iter().take(k).enumerate() {
+                let from = if i == 0 { self.sent } else { 0 };
+                bufs[i] = io::IoSlice::new(&l.text.as_bytes()[from..]);
+            }
+            match w.write_vectored(&bufs[..k]) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        };
+        self.advance(n);
+        Ok(())
+    }
+
+    /// `n` bytes went: the lines they finish go, and the one they end
+    /// inside, if any, is begun.
+    fn advance(&mut self, mut n: usize) {
+        self.len -= n;
+        while n > 0 {
+            let left = self.lines[0].text.len() - self.sent;
+            if n < left {
+                self.sent += n;
+                return;
+            }
+            n -= left;
+            self.sent = 0;
+            self.lines.pop_front();
+        }
     }
 }
 
-/// A read's refusal once its grant has ended: `not_allowed: stopped` or
-/// `grant_ended`, for its id.
-#[cfg_attr(not(test), allow(dead_code, reason = "red: not yet the lane's"))]
-fn revoked(_id: u64, _why: Why) -> String {
-    todo!()
+/// A read's line once its grant has ended: `not_allowed: stopped` or
+/// `grant_ended`, for its id, and nothing of what it read.
+fn revoked(id: u64, why: Why) -> String {
+    let message = if why == Why::Stopped {
+        "STOP was pressed before this read was written: nothing was read out"
+    } else {
+        "agents may no longer drive this window: nothing was read out"
+    };
+    frame::reply(id, Err::<&Value, _>(&Failure::new(Fault::with(Code::NotAllowed, why), message)))
 }
 
 /// One connection through its handshake.
@@ -394,30 +456,30 @@ struct Live {
     conn: u64,
     s: UnixStream,
     got: Vec<u8>,
-    out: Vec<u8>,
+    out: Out,
     relay_boot: RelayBoot,
 }
 
 impl Live {
-    /// Queue a reply line, or, past the desk's bound, an `overloaded` one
-    /// for the same id. False: not even that fits (the relay isn't
-    /// reading), and the connection ends.
-    fn reply(&mut self, id: u64, line: String) -> bool {
+    /// Queue a reply line (a read's with its seal), or, past the desk's
+    /// bound, an `overloaded` one for the same id. False: not even that
+    /// fits (the relay isn't reading), and the connection ends.
+    fn reply(&mut self, id: u64, line: String, seal: Option<Seal>) -> bool {
         if self.out.len() + line.len() <= PENDING_DESK_MAX {
-            self.out.extend_from_slice(line.as_bytes());
+            self.out.push(line, seal.map(|s| (id, s)));
             return true;
         }
         let f = Failure::new(Fault::plain(Code::Overloaded), "the desk's output is full; resend the same id");
         let small = frame::reply(id, Err::<&Value, _>(&f));
         if self.out.len() + small.len() <= PENDING_DESK_MAX {
-            self.out.extend_from_slice(small.as_bytes());
+            self.out.push(small, None);
             return true;
         }
         false
     }
 
     fn fail(&mut self, id: u64, f: &Failure) -> bool {
-        self.reply(id, frame::reply(id, Err::<&Value, _>(f)))
+        self.reply(id, frame::reply(id, Err::<&Value, _>(f)), None)
     }
 }
 
@@ -438,7 +500,7 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
         if c.got.len() >= FRAME_MAX {
             return "the relay sent a line over the limit".into();
         }
-        if !queue_replies(sh, fences, c) {
+        if !queue_replies(sh, c) {
             return "the relay isn't reading".into();
         }
         let mut timeout = -1;
@@ -447,21 +509,17 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
             if since >= pace {
                 sh.dirty.store(false, Ordering::SeqCst);
                 let s = sh.summary.lock().expect("lane").clone();
-                c.out.extend_from_slice(frame::notification(Method::DeskSummary, &s).as_bytes());
+                c.out.push(frame::notification(Method::DeskSummary, &s), None);
                 last_summary = Instant::now();
             } else {
                 timeout = ms_of(pace - since);
             }
         }
         sh.peak.fetch_max(c.out.len(), Ordering::SeqCst);
-        if !c.out.is_empty() {
-            match c.s.write(&c.out) {
-                Ok(n) => {
-                    c.out.drain(..n);
-                }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
-                Err(e) => return format!("writing to the relay: {e}"),
-            }
+        if !c.out.is_empty()
+            && let Err(e) = c.out.write(&mut c.s, fences)
+        {
+            return format!("writing to the relay: {e}");
         }
         // Closed: the replies already made went out above if the socket
         // took them.
@@ -486,14 +544,17 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
     }
 }
 
-/// The UI's replies, each checked at its fence as it is queued, which is
-/// immediately before it is written: nothing reaches the socket between.
-fn queue_replies(sh: &Shared, fences: &Fences, c: &mut Live) -> bool {
+/// The UI's replies, queued in the order they came; a read's with its
+/// seal, checked when its write begins ([`Out::write`]).
+fn queue_replies(sh: &Shared, c: &mut Live) -> bool {
     let replies: Vec<Reply> = sh.out.lock().expect("lane").drain(..).collect();
     let conn = c.conn;
     for r in replies.into_iter().filter(|r| r.conn == conn) {
-        let (id, line) = written(r, fences);
-        let queued = c.reply(id, line);
+        let line = match &r.outcome {
+            Ok(v) => frame::reply(r.id, Ok(v)),
+            Err(f) => frame::reply(r.id, Err::<&Value, _>(f)),
+        };
+        let queued = c.reply(r.id, line, r.seal);
         sh.taken.fetch_add(1, Ordering::SeqCst);
         sh.peak.fetch_max(c.out.len(), Ordering::SeqCst);
         if !queued {
@@ -501,26 +562,6 @@ fn queue_replies(sh: &Shared, fences: &Fences, c: &mut Live) -> bool {
         }
     }
     true
-}
-
-/// A reply's line. A read built under a grant that has ended since is
-/// dropped: `not_allowed: stopped` or `grant_ended` goes instead.
-pub(crate) fn written(r: Reply, fences: &Fences) -> (u64, String) {
-    if let Some(seal) = r.seal
-        && let Err(why) = fences.check(&seal)
-    {
-        let message = if why == Why::Stopped {
-            "STOP was pressed before this read was written: nothing was read out"
-        } else {
-            "agents may no longer drive this window: nothing was read out"
-        };
-        return (r.id, frame::reply(r.id, Err::<&Value, _>(&Failure::new(Fault::with(Code::NotAllowed, why), message))));
-    }
-    let line = match &r.outcome {
-        Ok(v) => frame::reply(r.id, Ok(v)),
-        Err(f) => frame::reply(r.id, Err::<&Value, _>(f)),
-    };
-    (r.id, line)
 }
 
 fn limited(c: &mut Live, id: u64, ms: u64, what: &str) -> bool {
@@ -535,7 +576,7 @@ fn handle(line: &[u8], cfg: &Config, tx: &SyncSender<ToDesk>, c: &mut Live, b: &
     let gone = || "the desk's UI is gone".to_string();
     match Frame::parse(line) {
         Err(r) => {
-            if !c.reply(r.id.unwrap_or(0), frame::refusal(&r)) {
+            if !c.reply(r.id.unwrap_or(0), frame::refusal(&r), None) {
                 return Err(full());
             }
         }

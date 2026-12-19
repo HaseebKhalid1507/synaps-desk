@@ -24,11 +24,11 @@ use cards_spec::control::frame::{
 };
 use cards_spec::control::target::Chat;
 use cards_spec::control::{Code, DeskId, Fault, GrantId, LOG_LAST_MAX, RelayBoot, RequestId, Why, WindowId};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::audit::{self, Audit, Line};
 use super::fence::{Fences, GrantKey, Seal};
-use super::table::{Arrival, Is, Receipt, Table};
+use super::table::{Arrival, Ids, Is, Receipt, Table};
 
 /// What the control thread hands the UI, one a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -270,12 +270,14 @@ impl Desk {
             Known::Read => match self.read(w, call, &*reads) {
                 Ok((result, seal)) => {
                     let rev = reads.rev(w);
-                    (Ok(self.called(call, relay_boot, rev, result, false)), Some(seal), false, Some(rev))
+                    (Ok(self.called(call, relay_boot, rev, Ids::default(), result, false)), Some(seal), false, Some(rev))
                 }
                 Err(f) => (Err(f), None, false, None),
             },
             Known::Agent => match self.verb(ms, call, live, reads) {
-                Ok((r, result, replayed)) => (Ok(self.called(call, relay_boot, r.rev, result, replayed)), None, replayed, Some(r.rev)),
+                Ok((r, replayed)) => {
+                    (Ok(self.called(call, relay_boot, r.rev, r.target, r.result(), replayed)), None, replayed, Some(r.rev))
+                }
                 Err(f) => (Err(f), None, false, None),
             },
         };
@@ -332,15 +334,15 @@ impl Desk {
     }
 
     /// A verb: its entry looked up or reserved (§3.6); a reserved one run
-    /// by the app in this turn, its outcome kept. The receipt, the result
-    /// and whether it is a replay.
-    fn verb(&mut self, ms: u64, call: &DeskCall, live: Option<GrantId>, reads: &mut dyn Reads) -> Result<(Receipt, Value, bool), Failure> {
+    /// by the app in this turn, its outcome kept. The receipt, and whether
+    /// it is a replay: one record answers the commit and every replay.
+    fn verb(&mut self, ms: u64, call: &DeskCall, live: Option<GrantId>, reads: &mut dyn Reads) -> Result<(Receipt, bool), Failure> {
         let deadline = ms.saturating_add(call.deadline_ms);
         match self.table.arrive(ms, &call.request_id, call.call().op(), call.window, call.grant, live, deadline) {
             Arrival::Run => match reads.run(call.window, call.grant, call) {
                 Ran::Committed(receipt) => {
                     self.table.settle(&call.request_id, Is::Committed(receipt));
-                    Ok((receipt, receipt.result(), false))
+                    Ok((receipt, false))
                 }
                 Ran::Refused(f) => {
                     self.table.settle(&call.request_id, Is::Refused(f.fault));
@@ -348,15 +350,17 @@ impl Desk {
                 }
             },
             Arrival::Joined => Err(Failure::new(Fault::plain(Code::InProgress), "this id is being planned; resend the same id")),
-            Arrival::Replay(r) => Ok((r, json!({}), true)),
+            Arrival::Replay(r) => Ok((r, true)),
             Arrival::Refuse(f) => Err(f),
         }
     }
 
-    fn called(&self, call: &DeskCall, relay_boot: RelayBoot, rev: u64, result: Value, replayed: bool) -> Value {
+    /// An answer: a read's, or a verb's from its receipt (`target`, `rev`
+    /// and `result` as the commit left them, first time or replayed).
+    fn called(&self, call: &DeskCall, relay_boot: RelayBoot, rev: u64, target: Ids, result: Value, replayed: bool) -> Value {
         let c = Called {
             request_id: call.request_id.clone(),
-            target: Reached { desk: self.me, window: call.window, pane: None, tab: None },
+            target: Reached { desk: self.me, window: call.window, pane: target.pane(), tab: target.tab() },
             rev,
             result,
             subject: Subject::Any,
