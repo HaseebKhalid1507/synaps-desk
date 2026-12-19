@@ -12,9 +12,9 @@
 //!   scrolls a frozen pane (one whose tab needs you), or changes its
 //!   rectangle; no side that holds attention closes.
 //! - **G3, unsent text:** nothing removed holds unsent text.
-//! - **G4, something under way:** a gesture, a menu, the palette, a
-//!   naming row, a layout or panel flight; a restore not settled. The
-//!   lane waits it out (`--wait`) and answers `busy`.
+//! - **G4, something under way:** a gesture, an IME's composition, a
+//!   menu, the palette, a naming row, a layout or panel flight; a restore
+//!   not settled. The lane waits it out (`--wait`) and answers `busy`.
 //! - **G5, the lease:** the pointer over a region the plan changes.
 //! - **G6, live only** is the navigation path's (D2b-2).
 //! - **G7, the fold:** a plan that folds or unfolds the split, or changes
@@ -40,8 +40,10 @@ pub(crate) enum Code {
     /// A cap: nine panes, the attachments.
     Full,
     NotFound,
+    /// Off, or not in this phase (`split_off`): a wait won't change it.
     Unsupported,
-    BadArgs,
+    /// The wire's `bad_params`.
+    BadParams,
     /// The desk broke its own rule (the tripwire): audited, never retried.
     Internal,
 }
@@ -55,8 +57,69 @@ impl Code {
             Code::Full => "full",
             Code::NotFound => "not_found",
             Code::Unsupported => "unsupported",
-            Code::BadArgs => "bad_args",
+            Code::BadParams => "bad_args",
             Code::Internal => "internal",
+        }
+    }
+}
+
+/// A refusal's detail (§1.4's `why`), typed: the lane's adapter maps
+/// each one to the wire's (D2a-2: `SplitOff` to cards' `Why::SplitOff`
+/// under `unsupported`), so none goes out as a stray string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// G1.
+    FocusedPane,
+    /// G2.
+    NeedsYou,
+    /// G3.
+    UnsentText,
+    /// G4: a press, a drag, a grab, an IME composition, a menu, the
+    /// palette, a naming row, a flight.
+    Gesture,
+    /// G4: a restore not settled.
+    Restoring,
+    /// G5: the pointer's lease.
+    Pointer,
+    /// G7.
+    Fold,
+    /// A split under a pane's minimum; a side that can't open alone.
+    NoRoom,
+    /// `full`: nine panes.
+    Panes,
+    /// `full`: the seqs an agent may hold released.
+    Attachments,
+    /// `not_found`: the pane.
+    Pane,
+    /// `not_found`: the transcript item.
+    Item,
+    /// `unsupported`: split panes are off in this window.
+    SplitOff,
+    /// `bad_params`: `panel.set` named neither side.
+    RailOrRight,
+    /// `internal`: the tripwire went off.
+    Tripwire,
+}
+
+impl Why {
+    /// As the wire spells it.
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Why::FocusedPane => "focused_pane",
+            Why::NeedsYou => "needs_you",
+            Why::UnsentText => "unsent_text",
+            Why::Gesture => "gesture",
+            Why::Restoring => "restoring",
+            Why::Pointer => "lease",
+            Why::Fold => "fold",
+            Why::NoRoom => "no_room",
+            Why::Panes => "panes",
+            Why::Attachments => "attachments",
+            Why::Pane => "pane",
+            Why::Item => "item",
+            Why::SplitOff => "split_off",
+            Why::RailOrRight => "rail_or_right",
+            Why::Tripwire => "tripwire",
         }
     }
 }
@@ -65,29 +128,29 @@ impl Code {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub code: Code,
-    pub why: &'static str,
+    pub why: Why,
 }
 
 impl Refusal {
-    pub(crate) const fn new(code: Code, why: &'static str) -> Refusal {
+    pub(crate) const fn new(code: Code, why: Why) -> Refusal {
         Refusal { code, why }
     }
 }
 
 /// G1.
-pub(crate) const FOCUSED_PANE: Refusal = Refusal::new(Code::NotAllowed, "focused_pane");
+pub(crate) const FOCUSED_PANE: Refusal = Refusal::new(Code::NotAllowed, Why::FocusedPane);
 /// G2.
-pub(crate) const NEEDS_YOU: Refusal = Refusal::new(Code::Busy, "needs_you");
+pub(crate) const NEEDS_YOU: Refusal = Refusal::new(Code::Busy, Why::NeedsYou);
 /// G3.
-pub(crate) const UNSENT_TEXT: Refusal = Refusal::new(Code::Busy, "unsent_text");
-/// G5.
-pub(crate) const LEASE: Refusal = Refusal::new(Code::Busy, "lease");
+pub(crate) const UNSENT_TEXT: Refusal = Refusal::new(Code::Busy, Why::UnsentText);
+/// G5: the wire's `busy: pointer`.
+pub(crate) const LEASE: Refusal = Refusal::new(Code::Busy, Why::Pointer);
 /// G7.
-pub(crate) const FOLD: Refusal = Refusal::new(Code::Busy, "fold");
+pub(crate) const FOLD: Refusal = Refusal::new(Code::Busy, Why::Fold);
 
 /// What G4 waits for (§4.4).
-pub(crate) const GESTURE: &str = "gesture";
-pub(crate) const RESTORING: &str = "restoring";
+pub(crate) const GESTURE: Why = Why::Gesture;
+pub(crate) const RESTORING: Why = Why::Restoring;
 
 /// The rail, then the right panel: a side's index.
 pub(crate) const RAIL: usize = 0;
@@ -107,7 +170,7 @@ pub(crate) struct World {
     /// Panes holding unsent text of any kind (G3).
     pub unsent: Vec<PaneId>,
     /// What's under way, if anything (G4).
-    pub under_way: Option<&'static str>,
+    pub under_way: Option<Why>,
     /// Where the pointer holds the lease, in the window (G5).
     pub lease: Option<(f32, f32)>,
     /// The window's width and height, and the top bar's: where the sides
@@ -158,7 +221,7 @@ pub(crate) struct Delta {
 }
 
 /// A side as drawn: the rail's, or the right panel's where it's drawn.
-fn shown(l: &Layout, side: usize) -> Option<Side> {
+pub(crate) fn shown(l: &Layout, side: usize) -> Option<Side> {
     match side {
         RAIL => Some(l.rail),
         _ => l.right_drawn.then_some(l.right),

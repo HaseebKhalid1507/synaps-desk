@@ -1437,13 +1437,13 @@ impl Drafts {
         d.note = Some(note);
     }
 
-    /// Session (draft key) `s`'s kept draft, out: its tab moves to another
-    /// pane (Shady #44 M2).
     /// Session `s`'s kept draft holds text (app-control G3).
     pub fn holds_text(&self, s: &str) -> bool {
         self.map.get(s).is_some_and(|d| !d.text.is_empty())
     }
 
+    /// Session (draft key) `s`'s kept draft, out: its tab moves to another
+    /// pane (Shady #44 M2).
     pub fn take(&mut self, s: &str) -> Option<Draft> {
         self.map.remove(s)
     }

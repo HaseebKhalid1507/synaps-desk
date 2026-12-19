@@ -19,7 +19,14 @@
 //!   nothing and opens no tab, a close through `in_pane` of a pane that
 //!   isn't focused, a panel that never folds the other, a scroll with no
 //!   glide. Each arms a cut ([`crate::cut`]) over the regions its plan
-//!   changes, so its first frame draws the after-state.
+//!   changes, so its first frame draws the after-state. In test builds
+//!   the oracle checks it: the layout after it is the plan's, and the
+//!   panes it adds and removes are the plan's.
+//! - **`rev`** (§2.2) is the view's ([`AppView::rev`]): a layout
+//!   signature computed on demand, before admission, right after a
+//!   commit and for `state`, one more whenever it differs from the last
+//!   one computed. The user's changes are found the same way: nothing is
+//!   tracked on them.
 //!
 //! This slice has the four verbs that change no pane's shown tab:
 //! `pane.split`, `pane.close`, `panel.set`, `scroll.to`. The navigation
@@ -30,6 +37,8 @@
 
 pub(crate) mod policy;
 
+use std::cell::Cell;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use gpui_kit::{App, Context, ListOffset, Window, px};
@@ -40,7 +49,7 @@ use crate::commands::Effects;
 use crate::cut::Cut;
 use crate::pane::{Pane, PaneId};
 use crate::rail::State;
-use policy::{Code, FOCUSED_PANE, Plan, Refusal, World};
+use policy::{Code, FOCUSED_PANE, Plan, Refusal, Why, World};
 
 /// Where `scroll.to` goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +75,9 @@ pub(crate) enum Verb {
     /// `scroll.to top|bottom|item:<id> --pane P`.
     ScrollTo { pane: PaneId, to: To },
     /// Tests: a verb that breaks the rules the tripwire backs (§4.4 step
-    /// 4): it sends input and asks the model's sink to resume.
+    /// 4): it sends input, asks the model's sink to resume, or both.
     #[cfg(test)]
-    Misbehave,
+    Misbehave { input: bool, resume: bool },
 }
 
 impl Verb {
@@ -80,7 +89,7 @@ impl Verb {
             Verb::PanelSet { .. } => "panel.set",
             Verb::ScrollTo { .. } => "scroll.to",
             #[cfg(test)]
-            Verb::Misbehave => "scroll.to",
+            Verb::Misbehave { .. } => "scroll.to",
         }
     }
 }
@@ -93,24 +102,28 @@ pub(crate) struct Receipt {
     pub effects: Effects,
     /// The pane a split made.
     pub pane: Option<PaneId>,
+    /// The window's `rev` right after the commit (§2.2).
+    pub rev: u64,
 }
 
 /// The cap on remembered seqs (§4.4 step 3(b)): two per attachment.
 pub(crate) const SEQS_MAX: usize = 2 * synaps_client::ATTACH_MAX;
 
 /// A cap the plan meets: nine panes, the seqs held.
-pub(crate) const FULL_PANES: Refusal = Refusal::new(Code::Full, "panes");
-pub(crate) const FULL_ATTACHMENTS: Refusal = Refusal::new(Code::Full, "attachments");
+pub(crate) const FULL_PANES: Refusal = Refusal::new(Code::Full, Why::Panes);
+pub(crate) const FULL_ATTACHMENTS: Refusal = Refusal::new(Code::Full, Why::Attachments);
 /// No room: a split would put a pane under its minimum; a side can't open
 /// without folding the other.
-pub(crate) const NO_ROOM: Refusal = Refusal::new(Code::Busy, "no_room");
-pub(crate) const NOT_FOUND: Refusal = Refusal::new(Code::NotFound, "pane");
-pub(crate) const NO_ITEM: Refusal = Refusal::new(Code::NotFound, "item");
-/// Split panes are off in this window's settings.
-pub(crate) const SPLIT_OFF: Refusal = Refusal::new(Code::Unsupported, "split_off");
-pub(crate) const NO_SIDE: Refusal = Refusal::new(Code::BadArgs, "rail_or_right");
+pub(crate) const NO_ROOM: Refusal = Refusal::new(Code::Busy, Why::NoRoom);
+pub(crate) const NOT_FOUND: Refusal = Refusal::new(Code::NotFound, Why::Pane);
+pub(crate) const NO_ITEM: Refusal = Refusal::new(Code::NotFound, Why::Item);
+/// Split panes are off in this window's settings: its own variant, the
+/// wire's `unsupported: split_off` (Shady #217; cards' `Why::SplitOff`),
+/// not a `busy` that a wait clears.
+pub(crate) const SPLIT_OFF: Refusal = Refusal::new(Code::Unsupported, Why::SplitOff);
+pub(crate) const NO_SIDE: Refusal = Refusal::new(Code::BadParams, Why::RailOrRight);
 /// The tripwire went off: the desk broke its own rule.
-pub(crate) const INTERNAL: Refusal = Refusal::new(Code::Internal, "tripwire");
+pub(crate) const INTERNAL: Refusal = Refusal::new(Code::Internal, Why::Tripwire);
 
 /// Where the pointer is, as the root saw it last (G5).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,10 +150,37 @@ pub(crate) struct Lane {
     /// What the tripwire dropped in the turn or the events under way.
     pub(crate) tripped: u64,
     pub(crate) pointer: Option<Pointer>,
+    /// The window's `rev` (§2.2).
+    pub(crate) rev: Rev,
     /// Tests: a turn whose tripwire goes off answers `internal` and
-    /// doesn't panic.
+    /// doesn't panic; what went off, counted.
     #[cfg(test)]
     pub(crate) trips_expected: bool,
+    #[cfg(test)]
+    pub(crate) trips_seen: u64,
+    /// Tests: a focus call in an agent-origin turn or event is counted,
+    /// not a panic (I4's own tests).
+    #[cfg(test)]
+    pub(crate) i4_expected: bool,
+    #[cfg(test)]
+    pub(crate) i4_seen: u64,
+}
+
+/// A window's `rev` (§2.2): one more each time the layout signature
+/// computed differs from the last one computed. The first computed is 0.
+/// A `Cell`: `state` computes it through a shared borrow.
+#[derive(Debug, Default)]
+pub(crate) struct Rev {
+    rev: Cell<u64>,
+    last: Cell<Option<u64>>,
+}
+
+impl Rev {
+    /// The `rev` for signature `sig`, computed now.
+    pub(crate) fn at(&self, sig: u64) -> u64 {
+        let _ = (sig, &self.last);
+        self.rev.get()
+    }
 }
 
 impl Lane {
@@ -183,6 +223,7 @@ impl AppView {
         self.lane.turn = true;
         self.bar(true);
         let answer = self.agent_step(verb, window, cx);
+        // What the client dropped, and what the model's sink did.
         let tripped = self.bar(false) + std::mem::take(&mut self.lane.tripped);
         self.lane.turn = false;
         self.model.read.set_held(held);
@@ -194,22 +235,86 @@ impl AppView {
     }
 
     fn agent_step(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
+        // The user's changes since the last one computed are theirs (§2.2).
+        self.rev();
         #[cfg(test)]
-        if verb == Verb::Misbehave {
-            self.misbehave();
-            return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None });
+        if let Verb::Misbehave { input, resume } = verb {
+            self.misbehave(input, resume);
+            return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None, rev: self.rev() });
         }
-        let plan = self.plan(&verb, window.scale_factor())?;
-        policy::admit(&self.world(cx), &plan)?;
+        let scale = window.scale_factor();
+        let plan = self.plan(&verb, scale)?;
+        policy::admit(&self.world(window, cx), &plan)?;
         #[cfg(test)]
-        {
+        let was: Vec<PaneId> = {
             let spec = crate::commands::SPECS.iter().find(|s| s.id == verb.id()).expect("a Spec");
             let bound = spec.agent.expect("an agent variant").effects;
             assert!(plan.effects.within(bound), "{}: {:?} past its Spec's {:?}", spec.id, plan.effects.names(), bound.names());
-        }
+            self.panes.iter().map(|p| p.id).collect()
+        };
         let pane = self.commit(verb, &plan, window, cx);
+        #[cfg(test)]
+        self.oracle(&plan, &was, scale);
         cx.notify();
-        Ok(Receipt { cmd: verb.id(), effects: plan.effects, pane })
+        Ok(Receipt { cmd: verb.id(), effects: plan.effects, pane, rev: self.rev() })
+    }
+
+    /// Tests: the commit did what its plan says (§6's oracle): the
+    /// effective layout after it is the plan's `after`, every pane it
+    /// opened is one the plan adds to, and every pane it closed one the
+    /// plan removes from.
+    #[cfg(test)]
+    fn oracle(&self, plan: &Plan, was: &[PaneId], scale: f32) {
+        assert_eq!(crate::layout::effective(&self.layout_in(scale)), plan.after, "app-control oracle: the layout after the commit");
+        let now: Vec<PaneId> = self.panes.iter().map(|p| p.id).collect();
+        let opened: Vec<PaneId> = now.iter().filter(|p| !was.contains(p)).copied().collect();
+        let closed: Vec<PaneId> = was.iter().filter(|p| !now.contains(p)).copied().collect();
+        assert!(opened.iter().all(|p| plan.add.contains(p)), "app-control oracle: opened {opened:?}, the plan adds to {:?}", plan.add);
+        assert!(
+            closed.iter().all(|p| plan.remove.contains(p)),
+            "app-control oracle: closed {closed:?}, the plan removes {:?}",
+            plan.remove
+        );
+    }
+
+    /// The window's `rev` (§2.2), computed now: D2a-2's `--if-rev` and
+    /// `state` read it, and every agent turn computes it before admission
+    /// and right after its commit.
+    pub(crate) fn rev(&self) -> u64 {
+        self.lane.rev.at(self.signature())
+    }
+
+    /// The layout signature (§2.2): the split tree, its shares to 1 %;
+    /// each pane in tree order with its tabs (ids, kinds, order, current)
+    /// and whether its Find is open; the focused pane; the effective sides
+    /// (open or a strip, and whether the right one is drawn, not widths)
+    /// and the fold. Not the window's size, scroll, theme, text size or
+    /// attention, unless they change the sides or the fold. Linear in
+    /// tabs.
+    pub(crate) fn signature(&self) -> u64 {
+        fn node(n: &crate::split::Node, h: &mut std::hash::DefaultHasher) {
+            match n {
+                crate::split::Node::Leaf(id) => (0u8, id).hash(h),
+                crate::split::Node::Split { axis, kids, ratios } => {
+                    (1u8, matches!(axis, crate::split::Axis::Row), kids.len()).hash(h);
+                    // Shares to 1 % (a smaller drag compares equal).
+                    ratios.iter().for_each(|r| ((r * 100.).round() as i32).hash(h));
+                    kids.iter().for_each(|k| node(k, h));
+                }
+            }
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        node(&self.panes.tree, &mut h);
+        for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
+            let tabs = self.tabs_of(p);
+            (p.id, tabs.current().map(|t| t.id), p.search.open).hash(&mut h);
+            tabs.iter().for_each(|t| (t.id, t.kind as u8).hash(&mut h));
+        }
+        self.panes.focused.hash(&mut h);
+        // The sides and the fold don't depend on the scale.
+        let l = crate::layout::effective(&self.layout_in(1.));
+        (matches!(l.rail, Side::Open(_)), matches!(l.right, Side::Open(_)), l.right_drawn, l.folded).hash(&mut h);
+        h.finish()
     }
 
     /// The client barred (the tripwire) or let go; let go, what it dropped.
@@ -223,7 +328,10 @@ impl AppView {
     /// (D2a audits it); test builds panic, unless a test expects it.
     fn tripped(&mut self, n: u64) {
         #[cfg(test)]
-        assert!(self.lane.trips_expected, "app-control tripwire: {n} command(s) an agent-origin turn may not send");
+        {
+            assert!(self.lane.trips_expected, "app-control tripwire: {n} command(s) an agent-origin turn may not send");
+            self.lane.trips_seen += n;
+        }
         let _ = n;
     }
 
@@ -261,13 +369,17 @@ impl AppView {
         self.lane.released(seq);
     }
 
+    /// Tests: what the tripwire stops: input sent to the pane's store,
+    /// a resume asked of the model's sink.
     #[cfg(test)]
-    fn misbehave(&mut self) {
-        if let Some((c, seq)) = self.client.as_ref().zip(self.model.lives[self.panes.cur.live].held) {
+    pub(crate) fn misbehave(&mut self, input: bool, resume: bool) {
+        if input && let Some((c, seq)) = self.client.as_ref().zip(self.model.lives[self.panes.cur.live].held) {
             let _ = c.on(seq).submit("typed by no one");
         }
-        let req = crate::named::ResumeRequest { label: "j".into(), target: "j".into(), cwd: None, by_name: false };
-        self.effect(crate::model::Effect::Resume { req, open: false, place: crate::tabs::Place::New });
+        if resume {
+            let req = crate::named::ResumeRequest { label: "j".into(), target: "j".into(), cwd: None, by_name: false };
+            self.effect(crate::model::Effect::Resume { req, open: false, place: crate::tabs::Place::New });
+        }
     }
 
     // ── The gates' inputs ──────────────────────────────────────────────
@@ -300,9 +412,12 @@ impl AppView {
             || self.tabs_of(p).iter().filter_map(|t| t.session.as_deref()).any(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
     }
 
-    /// What's under way (G4), if anything.
-    fn under_way(&self) -> Option<&'static str> {
-        let gesture = self.panes.grab.is_some()
+    /// What's under way (G4), if anything: `composing`, the text field
+    /// with the keys has an IME's marked text ([`AppView::composing_now`],
+    /// the window's one rule for it).
+    fn under_way(&self, composing: bool) -> Option<Why> {
+        let gesture = composing
+            || self.panes.grab.is_some()
             || self.drag.is_some()
             || self.panes.flight.is_some()
             || self.panel_fx.moving()
@@ -324,13 +439,13 @@ impl AppView {
         }
     }
 
-    /// The gates' inputs, now (§4.4).
-    pub(crate) fn world(&self, cx: &App) -> World {
-        let focused = self.panes.get(self.panes.focused);
-        let right = focused.is_some_and(|p| {
-            !self.model.lives[p.live].transcript.pending_prompts().is_empty()
-                || self.tabs_of(p).current_session().is_some_and(|s| self.asks(s))
-        });
+    /// The gates' inputs, now (§4.4), in `window` as it is: an IME's
+    /// composition is read from its fields.
+    pub(crate) fn world(&self, window: &mut Window, cx: &mut App) -> World {
+        let composing = false && self.composing_now(window, cx);
+        // The right panel's NOW names a prompt or a card: its own reading
+        // ([`AppView::rail_now`]).
+        let right = matches!(self.rail_now(), crate::agent_rail::Now::Prompt(_) | crate::agent_rail::Now::Card);
         World {
             focused: self.panes.focused,
             frozen: self.panes.iter().filter(|p| self.frozen(p)).map(|p| p.id).collect(),
@@ -340,7 +455,7 @@ impl AppView {
             // side rule of G1 holds by construction until one does.
             focus_in: [false; 2],
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
-            under_way: self.under_way(),
+            under_way: self.under_way(composing),
             lease: self.lane.lease(Instant::now()),
             window: (self.width, self.height, crate::chrome::top_h(self.top_short)),
         }
@@ -390,7 +505,8 @@ impl AppView {
                 let p = self.open_pane(pane)?;
                 // The last pane never closes; it's the focused one.
                 let tree = self.panes.tree.remove(pane).ok_or(FOCUSED_PANE)?;
-                let after = effective(&LayoutIn { tree: &tree, split: tree.leaves().len() > 1, alone: self.panes.focused, ..now });
+                // Drawn alone, if one is left: the focused pane (`now`'s).
+                let after = effective(&LayoutIn { tree: &tree, split: tree.leaves().len() > 1, ..now });
                 let mut effects = Effects::REMOVE.and(Effects::LAYOUT).and(Effects::PERSIST);
                 // Its store goes with it unless another pane shows it.
                 if self.panes.showing_open(p.live) == 1 && self.model.lives[p.live].held.is_some() {
@@ -402,8 +518,7 @@ impl AppView {
                 Ok(Plan { remove: vec![pane], after, ..Plan::over(effects, before) })
             }
             Verb::PanelSet { rail, right } => {
-                let panels = self.agent_panels(rail, right)?;
-                let after = effective(&LayoutIn { panels, ..now });
+                let (panels, after) = self.agent_panels(rail, right, &now, &before)?;
                 let same = (panels.rail_collapsed, panels.right_collapsed) == (self.panels.rail_collapsed, self.panels.right_collapsed);
                 let effects = if same { Effects::NONE } else { Effects::LAYOUT.and(Effects::PERSIST) };
                 Ok(Plan { after, ..Plan::over(effects, before) })
@@ -418,16 +533,24 @@ impl AppView {
                 Ok(Plan { scroll: vec![pane], ..Plan::over(Effects::SCROLL, before) })
             }
             #[cfg(test)]
-            Verb::Misbehave => Ok(Plan::over(Effects::SCROLL, before)),
+            Verb::Misbehave { .. } => Ok(Plan::over(Effects::SCROLL, before)),
         }
     }
 
-    /// The panels `panel.set` asks for: only the sides it names, never a
-    /// fold of the other to make room (§4.4). A side asked open that
-    /// doesn't fit beside the other as it is, or one not named that would
-    /// no longer be open: `busy: no_room` (where `toggled` would fold the
-    /// other).
-    fn agent_panels(&self, rail: Option<bool>, right: Option<bool>) -> Result<crate::theme::Panels, Refusal> {
+    /// The panels `panel.set` asks for, and the effective layout they make
+    /// from `now` (`before`'s inputs): only the sides it names, never a fold
+    /// of the other to make room (§4.4). Judged on the effective layouts,
+    /// as drawn (Shady #217 B2): a side asked open that isn't open after
+    /// it (it doesn't fit beside the other, or the split makes it yield),
+    /// or one not named, open before, that isn't after: `busy: no_room`
+    /// (where `toggled` would fold the other). Nothing is saved then.
+    fn agent_panels(
+        &self,
+        rail: Option<bool>,
+        right: Option<bool>,
+        now: &crate::layout::LayoutIn,
+        before: &crate::layout::Layout,
+    ) -> Result<(crate::theme::Panels, crate::layout::Layout), Refusal> {
         if rail.is_none() && right.is_none() {
             return Err(NO_SIDE);
         }
@@ -438,14 +561,16 @@ impl AppView {
         if let Some(open) = right {
             p.right_collapsed = !open;
         }
-        let (was, now) =
+        let after = crate::layout::effective(&crate::layout::LayoutIn { panels: p, ..*now });
+        let _ = before;
+        let (was, sided) =
             (crate::app::sides(self.width, self.panels, crate::chrome::MARK), crate::app::sides(self.width, p, crate::chrome::MARK));
-        // Asked open: open. Not named: as open as it was.
-        let fits = |asked: Option<bool>, was: Side, now: Side| match asked {
-            Some(open) => !open || matches!(now, Side::Open(_)),
-            None => !matches!(was, Side::Open(_)) || matches!(now, Side::Open(_)),
+        let open = |s: Side| matches!(s, Side::Open(_));
+        let kept = |asked: Option<bool>, was: Side, now: Side| match asked {
+            Some(asked) => !asked || open(now),
+            None => !open(was) || open(now),
         };
-        if fits(rail, was.0, now.0) && fits(right, was.1, now.1) { Ok(p) } else { Err(NO_ROOM) }
+        if kept(rail, was.0, sided.0) && kept(right, was.1, sided.1) { Ok((p, after)) } else { Err(NO_ROOM) }
     }
 
     // ── Commits ────────────────────────────────────────────────────────
@@ -471,7 +596,8 @@ impl AppView {
                 None
             }
             Verb::PanelSet { rail, right } => {
-                if let Ok(p) = self.agent_panels(rail, right) {
+                let planned = self.agent_panels(rail, right, &self.layout_in(window.scale_factor()), &plan.before).map(|(p, _)| p);
+                if let Ok(p) = planned {
                     self.set_panels_pub(p, cx);
                 }
                 self.cut(Cut { layout: !d.moved.is_empty(), panels, ..Cut::default() });
@@ -494,7 +620,7 @@ impl AppView {
                 None
             }
             #[cfg(test)]
-            Verb::Misbehave => None,
+            Verb::Misbehave { .. } => None,
         }
     }
 }

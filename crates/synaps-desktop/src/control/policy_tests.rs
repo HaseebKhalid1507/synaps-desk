@@ -48,10 +48,50 @@ fn plan() -> Plan {
 
 #[test]
 fn the_codes_are_the_wires() {
-    let all = [Code::NotAllowed, Code::Busy, Code::Full, Code::NotFound, Code::Unsupported, Code::BadArgs, Code::Internal];
+    let all = [Code::NotAllowed, Code::Busy, Code::Full, Code::NotFound, Code::Unsupported, Code::BadParams, Code::Internal];
     let wire: Vec<&str> = all.iter().map(|c| c.wire()).collect();
-    assert_eq!(wire, ["not_allowed", "busy", "full", "not_found", "unsupported", "bad_args", "internal"]);
-    assert_eq!(Refusal::new(Code::Busy, "x"), Refusal { code: Code::Busy, why: "x" });
+    assert_eq!(wire, ["not_allowed", "busy", "full", "not_found", "unsupported", "bad_params", "internal"]);
+    assert_eq!(Refusal::new(Code::Busy, Why::Gesture), Refusal { code: Code::Busy, why: Why::Gesture });
+    let whys = [
+        Why::FocusedPane,
+        Why::NeedsYou,
+        Why::UnsentText,
+        Why::Gesture,
+        Why::Restoring,
+        Why::Pointer,
+        Why::Fold,
+        Why::NoRoom,
+        Why::Panes,
+        Why::Attachments,
+        Why::Pane,
+        Why::Item,
+        Why::SplitOff,
+        Why::RailOrRight,
+        Why::Tripwire,
+    ];
+    let wire: Vec<&str> = whys.iter().map(|w| w.wire()).collect();
+    let spelt = [
+        "focused_pane",
+        "needs_you",
+        "unsent_text",
+        "gesture",
+        "restoring",
+        "pointer",
+        "fold",
+        "no_room",
+        "panes",
+        "attachments",
+        "pane",
+        "item",
+        "split_off",
+        "rail_or_right",
+        "tripwire",
+    ];
+    assert_eq!(wire, spelt, "each detail as the wire spells it");
+    // Split panes off is its own: `unsupported`, not a `busy` (Shady #217).
+    let off = crate::control::SPLIT_OFF;
+    assert_eq!((off.code.wire(), off.why), ("unsupported", Why::SplitOff));
+    assert_eq!(LEASE.why, Why::Pointer, "G5 is the wire's `busy: pointer`");
 }
 
 /// LAYOUT(Δ): a side closing (asked or yielding) and changing width, a
@@ -225,6 +265,19 @@ fn the_lease_holds_the_regions_a_plan_changes() {
     assert_eq!(lease((1600. - 299.9, 100.), &p), Err(LEASE), "its left edge, before");
     assert_eq!(lease((1600. - 300.1, 100.), &p), Ok(()), "left of it");
     assert_eq!(lease(rail, &p), Ok(()), "the rail doesn't");
+    // The regions themselves: each side from under the bar to the
+    // window's bottom edge, before and after.
+    let m = crate::chrome::MARK;
+    let mut p = plan();
+    p.after.rail = Side::Open(300.);
+    let d = delta(&p.before, &p.after);
+    let rail_at = |w: f32| Rect { x: m, y: 40., w, h: 860. };
+    assert_eq!(regions(&world(), &p, &d), [rail_at(240.), rail_at(300.)], "the rail, before and after");
+    let mut p = plan();
+    p.after.right = Side::Open(250.);
+    let d = delta(&p.before, &p.after);
+    let right_at = |w: f32| Rect { x: 1600. - w, y: 40., w, h: 860. };
+    assert_eq!(regions(&world(), &p, &d), [right_at(300.), right_at(250.)], "the right panel, before and after");
     // A detach or an attach changes the rail's rows.
     for e in [Effects::DETACH, Effects::ATTACH] {
         let p = Plan::over(e, layout());

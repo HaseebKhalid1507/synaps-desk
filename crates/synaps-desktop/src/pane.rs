@@ -1039,10 +1039,13 @@ impl crate::app::AppView {
     }
 
     /// app-control's I4 (DESIGN v4.1 §4.4): no agent-origin turn or event
-    /// moves the keys. Test builds panic.
-    fn no_focus_here(&self, what: &str) {
+    /// moves the keys. Test builds panic (I4's own tests count it).
+    fn no_focus_here(&mut self, what: &str) {
         #[cfg(test)]
-        assert!(!self.lane.agent(), "app-control I4: {what} in an agent-origin turn or event");
+        if self.lane.agent() {
+            assert!(self.lane.i4_expected, "app-control I4: {what} in an agent-origin turn or event");
+            self.lane.i4_seen += 1;
+        }
         let _ = what;
     }
 
