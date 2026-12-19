@@ -11668,7 +11668,8 @@ impl Render for AppView {
             .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, _| this.lane.pointer_at(ev.position, false)))
             // app-control's re-aim (§4.4, I7): a move re-aims a region a
             // frame showed still; a press in one not re-aimed reaches no
-            // target, nor does its release. Keys are never refused.
+            // target, nor does its release. Keys are never refused (a key
+            // clears the note: `intercept_keys`).
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.aim_moved(ev.position, cx)))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| this.aim_press(ev.position, window, cx)))
             .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, cx| {
@@ -11676,7 +11677,6 @@ impl Render for AppView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| this.aim_key(cx)))
             // A click opened a worker's tab: the rest of its double-click
             // is not the tab's (it would fold a row there, say).
             // A release that isn't on its press's target, in the window or
