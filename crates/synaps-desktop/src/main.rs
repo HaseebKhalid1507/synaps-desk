@@ -85,6 +85,8 @@ mod contents;
 mod control;
 mod control_lane;
 mod control_route;
+#[cfg(feature = "control-smoke")]
+mod control_smoke;
 mod control_state;
 mod control_ui;
 mod cut;
