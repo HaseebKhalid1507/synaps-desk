@@ -88,6 +88,10 @@ pub enum Status {
 
 struct Shared {
     stop: AtomicBool,
+    /// Tests: end the relay connection, as a reset would ([`Lane::sever`]).
+    /// Not in a build the app ships.
+    #[cfg(any(test, feature = "test-support"))]
+    sever: AtomicBool,
     out: Mutex<VecDeque<Reply>>,
     summary: Mutex<Summary>,
     dirty: AtomicBool,
@@ -116,6 +120,8 @@ impl Lane {
         wake_r.set_nonblocking(true)?;
         let sh = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            sever: AtomicBool::new(false),
             out: Mutex::new(VecDeque::new()),
             summary: Mutex::new(summary),
             dirty: AtomicBool::new(false),
@@ -167,6 +173,14 @@ impl Lane {
 
     pub fn status(&self) -> Status {
         self.sh.status.lock().expect("lane").clone()
+    }
+
+    /// Tests: the relay connection ends at the thread's next wake, as a
+    /// reset would end it, and the thread dials again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sever(&self) {
+        self.sh.sever.store(true, Ordering::SeqCst);
+        self.poke();
     }
 
     /// End the lane: the thread closes the socket at its next wake.
@@ -525,6 +539,10 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
         // took them.
         if sh.stop.load(Ordering::SeqCst) {
             return "closed: no window lets agents drive it".into();
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if sh.sever.swap(false, Ordering::SeqCst) {
+            return "severed".into();
         }
         let mut p = [pollfd(&c.s, if c.out.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT }), pollfd(wake, libc::POLLIN)];
         wait(sh, &mut p, timeout);

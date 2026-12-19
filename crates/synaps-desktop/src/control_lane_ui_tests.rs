@@ -85,7 +85,7 @@ fn door(cx: &mut TestAppContext, w: AnyWindowHandle) {
     settle(cx, w, 8);
 }
 
-fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &'static str) -> bool {
+pub(super) fn drawn(cx: &mut TestAppContext, w: AnyWindowHandle, sel: &'static str) -> bool {
     VisualTestContext::from_window(w, cx).debug_bounds(sel).is_some()
 }
 

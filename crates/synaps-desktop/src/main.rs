@@ -85,6 +85,8 @@ mod commands;
 mod contents;
 mod control;
 mod control_lane;
+#[cfg(all(test, target_os = "linux"))]
+mod control_pump_tests;
 mod control_route;
 #[cfg(feature = "control-smoke")]
 mod control_smoke;
