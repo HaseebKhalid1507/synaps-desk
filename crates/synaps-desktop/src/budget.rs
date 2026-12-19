@@ -135,4 +135,23 @@ mod tests {
         drop(quiet.take(1));
         assert_eq!(quiet.used(), 0);
     }
+
+    /// A shrink to its own size lets nothing go: what was refused stays
+    /// waiting, untold (a wake there would ask for it again for nothing).
+    #[test]
+    fn a_shrink_to_its_size_lets_nothing_go() {
+        let (b, woken) = Budget::waking(10);
+        let mut a = b.take(6).expect("fits");
+        assert!(b.take(5).is_none());
+        a.shrink(6);
+        assert_eq!((a.bytes(), b.used()), (6, 6));
+        assert!(b.waits(), "still refused");
+        assert!(woken.try_recv().is_err(), "nothing came back");
+        a.shrink(7);
+        assert_eq!((a.bytes(), b.used()), (6, 6), "never grown");
+        assert!(b.waits() && woken.try_recv().is_err());
+        a.shrink(5);
+        assert_eq!((a.bytes(), b.used()), (5, 5));
+        assert!(woken.try_recv().is_ok() && !b.waits(), "a byte back");
+    }
 }
