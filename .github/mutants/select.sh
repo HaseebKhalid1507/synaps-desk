@@ -16,8 +16,11 @@
 # named). At least one file, function or regex must be named: the run is
 # targeted.
 #
-# It sets two bash arrays: SELECT, the selection's arguments, and TESTS,
-# `--` and the test arguments (empty when there are none). Each holds one
+# It sets three bash arrays: SELECT, the selection's arguments; TESTS, `--`
+# and the test arguments (empty when there are none); and JUDGE, the same
+# regexes for the judge's list (`--re R`, `--exclude-re R`), which checks
+# that nothing beyond them was selected: cargo-mutants 27.1.0 applies
+# neither to its field deletions. Each holds one
 # argument per element, so a regex reaches cargo-mutants whole: no quote
 # characters inside an argument, no word splitting, no eval. A run whose
 # regex sat in an unquoted variable took its quotes literally and selected
@@ -36,6 +39,7 @@ mutants_lines() {
 : "${MUTANTS_PACKAGE:?the package to mutate (MUTANTS_PACKAGE)}"
 SELECT=(-p "$MUTANTS_PACKAGE")
 TESTS=()
+JUDGE=()
 mutants_targeted=0
 
 # Files: split on white space, never globbed here (cargo-mutants reads the
@@ -53,16 +57,19 @@ while IFS= read -r mutants_f; do
   # Literal: every regex metacharacter escaped; whole at both ends.
   mutants_f="$(printf '%s' "$mutants_f" | sed -e 's/[][\\.*^$()+?{}|]/\\&/g')"
   SELECT+=(--re "\\b${mutants_f}\\b")
+  JUDGE+=(--re "\\b${mutants_f}\\b")
   mutants_targeted=1
 done < <(mutants_lines "${MUTANTS_FUNCTIONS:-}")
 
 while IFS= read -r mutants_f; do
   SELECT+=(--re "$mutants_f")
+  JUDGE+=(--re "$mutants_f")
   mutants_targeted=1
 done < <(mutants_lines "${MUTANTS_RE:-}")
 
 while IFS= read -r mutants_f; do
   SELECT+=(--exclude-re "$mutants_f")
+  JUDGE+=(--exclude-re "$mutants_f")
 done < <(mutants_lines "${MUTANTS_EXCLUDE_RE:-}")
 
 if [ -n "${MUTANTS_DIFF:-}" ]; then

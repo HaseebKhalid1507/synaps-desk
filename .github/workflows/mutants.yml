@@ -1,8 +1,9 @@
 # Targeted mutants, strict. Any branch or PR can mutate the functions or
 # files it names, on the lines it changed, against its tests. The run FAILS
 # unless it tested what it was asked to (.github/mutants/judge.py):
-# - the selection isn't empty, and it holds every mutant the run's expect
-#   file names;
+# - the selection isn't empty, it holds every mutant the run's expect file
+#   names, and nothing beyond the functions and regexes named (cargo-mutants
+#   27.1.0 doesn't apply them to its field deletions: the judge does);
 # - every shard's outcomes are present and are exactly its share;
 # - every mutant was caught or unviable, or is claimed equivalent, with its
 #   reason, in the run's equivalent file;
@@ -133,10 +134,13 @@ jobs:
           [ ${#TESTS[@]} -eq 0 ] || printf 'test argument: <%s>\n' "${TESTS[@]}"
           cargo mutants "${SELECT[@]}" --colors never --list > list.txt
           cat list.txt
-      - name: Not empty, every expected mutant in it
+      # Nothing beyond the target either: cargo-mutants 27.1.0 applies no
+      # --re or --exclude-re to its field deletions (judge.py's `list`).
+      - name: Not empty, every expected mutant in it, nothing beyond the target
         run: |
-          args=()
-          [ -z "$EXPECT" ] || args=(--expect "$EXPECT")
+          . .github/mutants/select.sh
+          args=("${JUDGE[@]}")
+          [ -z "$EXPECT" ] || args+=(--expect "$EXPECT")
           python3 .github/mutants/judge.py list list.txt "${args[@]}"
       - id: shards
         name: The shards (one per mutant, at most max_shards)

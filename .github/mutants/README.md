@@ -3,6 +3,7 @@
 `.github/workflows/mutants.yml` mutates the functions or files a branch names, on the lines it changed, and tests each mutant against the branch's tests. It fails unless the run tested what it was asked to:
 
 - **The selection isn't empty.** An empty list tests nothing, and nothing tested is never clean.
+- **The selection holds nothing beyond the target:** no mutant that matches none of the functions or regexes, and none that an `exclude_re` matches. cargo-mutants 27.1.0 doesn't apply `--re` or `--exclude-re` to its field deletions (`delete field x from struct Y expression`: `visit_expr_struct` adds them without `allows_mutant`). A run naming one function that doesn't exist got all 30 of the package's field deletions. Its `-f` and `--in-diff` do apply to them. When a field deletion inside the target's files and diff is listed, name its function too, or narrow the files or the base.
 - **Every shard's outcomes are present**, and they are exactly that shard's share.
 - **Every mutant is accounted for:** caught, or unviable (it doesn't build), or claimed equivalent in the run's equivalent file, with its reason. A survivor or a timeout that isn't claimed fails the run.
 - **Every claim names a survivor of this run.** A claim for a mutant that was caught, or one this run didn't select, fails it.

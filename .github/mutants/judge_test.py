@@ -82,6 +82,30 @@ def list_good(t):
     return judge('list', t / 'list.txt', '--expect', t / 'expect.txt')
 
 
+# cargo-mutants 27.1.0 applies neither --re nor --exclude-re to its field
+# deletions: a run naming one function got every field deletion of its
+# package (the proof run on desk #224, 30 from four other files).
+FIELD = 'crates/x/src/b.rs:5:13: delete field next from struct T expression in T::load'
+
+
+@case(1, 'selected beyond the target')
+def list_a_field_deletion_beyond_the_target(t):
+    write(t / 'list.txt', [B, FIELD])
+    return judge('list', t / 'list.txt', '--re', r'\bg\b')
+
+
+@case(1, 'selected though excluded')
+def list_an_excluded_field_deletion(t):
+    write(t / 'list.txt', [A, FIELD])
+    return judge('list', t / 'list.txt', '--exclude-re', r'T::load')
+
+
+@case(0, '3 mutants selected')
+def list_every_one_in_the_target(t):
+    write(t / 'list.txt', [A, B, C])
+    return judge('list', t / 'list.txt', '--re', r'\bf\b', '--re', r'\bg\b', '--re', r'\bh\b', '--exclude-re', r'T::load')
+
+
 @case(1, 'no outcomes.json')
 def shard_without_outcomes(t):
     write(t / 'share.txt', [A])

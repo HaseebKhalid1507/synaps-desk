@@ -1,7 +1,7 @@
 """The strict mutants judge (.github/workflows/mutants.yml). A run is clean
 only when it tested what it was asked to:
-- the selection is not empty, and it holds every mutant the run's expect
-  file names;
+- the selection is not empty, it holds every mutant the run's expect file
+  names, and nothing beyond the run's target;
 - every shard's outcomes are present and cover exactly that shard's share;
 - every mutant tried was caught or unviable, or is claimed equivalent, with
   its reason, in the run's equivalent file;
@@ -11,9 +11,14 @@ only when it tested what it was asked to:
 An empty list, a shard with no outcomes, a share not tested, a timeout, a
 survivor or a claim without a reason fails. Nothing tested is never clean.
 
-  judge.py list LIST [--expect FILE]
-      The selection (`cargo mutants --list`): fails when it is empty or
-      lacks a mutant the expect file names.
+  judge.py list LIST [--expect FILE] [--re R]... [--exclude-re R]...
+      The selection (`cargo mutants --list`): fails when it is empty, lacks
+      a mutant the expect file names, or holds one beyond the target: one
+      that matches none of the `--re`s (when any is given) or matches an
+      `--exclude-re`. cargo-mutants 27.1.0 applies neither to its field
+      deletions (`delete field x from struct Y expression`, which
+      `visit_expr_struct` adds without `allows_mutant`), so its own
+      filter can't be trusted to have done it.
   judge.py shard OUT SHARE [--equivalent FILE]
       One shard: OUT (its mutants.out) holds its outcomes, and they are
       exactly SHARE (that shard's `--list`); no survivor and no timeout
@@ -80,14 +85,20 @@ def claimed(path):
     return got, bad
 
 
-def selection(lst, expect):
-    """The list's problems: empty, or an expected mutant not in it."""
+def selection(lst, expect, targets=(), excludes=()):
+    """The list's problems: empty, an expected mutant not in it, or a
+    mutant beyond the target."""
     got = names(lst)
     bad = []
     if not got:
         bad.append(f'{lst}: no mutants selected (an empty selection tests nothing)')
     have = {norm(m) for m in got}
     bad += [f'expected, not selected: {m}' for m in sorted(expect - have)]
+    for m in got:
+        if targets and not any(re.search(t, m) for t in targets):
+            bad.append(f'selected beyond the target (matches no --re; name its function, or narrow the files or base): {m}')
+        if any(re.search(x, m) for x in excludes):
+            bad.append(f'selected though excluded (narrow the files or base): {m}')
     return got, bad
 
 
@@ -132,10 +143,22 @@ def option(argv, flag):
     return argv[i + 1], argv[:i] + argv[i + 2:]
 
 
+def options(argv, flag):
+    """Every value of a repeated `flag`, and argv without them (None
+    among them: one given without its value)."""
+    got = []
+    while flag in argv:
+        v, argv = option(argv, flag)
+        got.append(v or None)
+    return got, argv
+
+
 def main(argv):
     expect_file, argv = option(argv, '--expect')
     equivalent_file, argv = option(argv, '--equivalent')
-    if len(argv) < 2 or expect_file == '' or equivalent_file == '':
+    targets, argv = options(argv, '--re')
+    excludes, argv = options(argv, '--exclude-re')
+    if len(argv) < 2 or expect_file == '' or equivalent_file == '' or None in targets + excludes:
         print(__doc__)
         return 2
     bad = []
@@ -146,8 +169,11 @@ def main(argv):
     allow, b = claimed(equivalent_file)
     bad += b
     mode, rest = argv[0], argv[1:]
+    if (targets or excludes) and mode != 'list':
+        print(__doc__)
+        return 2
     if mode == 'list' and len(rest) == 1 and equivalent_file is None:
-        got, b = selection(rest[0], expect)
+        got, b = selection(rest[0], expect, targets, excludes)
         bad += b
         print(f'{len(got)} mutants selected')
     elif mode == 'shard' and len(rest) == 2 and expect_file is None:

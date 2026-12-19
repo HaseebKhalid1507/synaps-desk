@@ -17,6 +17,14 @@ check() {
     . "$0"
     printf "S %s\n" "${SELECT[@]}"
     if [ ${#TESTS[@]} -gt 0 ]; then printf "T %s\n" "${TESTS[@]}"; fi
+    # The judge gets exactly the regexes of the selection, in order.
+    mutants_re=()
+    for ((i = 0; i < ${#SELECT[@]}; i++)); do
+      case ${SELECT[i]} in --re | --exclude-re) mutants_re+=("${SELECT[i]}" "${SELECT[i + 1]}") ;; esac
+    done
+    if [ "${#JUDGE[@]}" != "${#mutants_re[@]}" ] || [ "${JUDGE[*]-}" != "${mutants_re[*]-}" ]; then
+      echo "JUDGE differs: <${JUDGE[*]-}>"
+    fi
     case $- in *f*) echo "globbing left off" ;; esac
   ' "$here/select.sh" 2>&1)"
   status=$?
