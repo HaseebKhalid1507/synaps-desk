@@ -3719,7 +3719,7 @@ impl AppView {
             self.agent_events(seq, true, false);
         }
         // An agent's attach fills only the tab it was for (§5.5).
-        if self.lands(&ev) {
+        if self.agent_landing(&ev) {
             self.apply_event_now(ev);
         }
         if let Some((seq, gone)) = agent {

@@ -23,7 +23,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui_kit::{AnyElement, App, Bounds, Context, Pixels, Styled, Task, Window, canvas, fill, point, px, size};
 
 use crate::app::AppView;
 use crate::control::policy::{self, RAIL, RIGHT};
