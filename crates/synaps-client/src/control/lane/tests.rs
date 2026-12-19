@@ -603,7 +603,7 @@ fn a_relay_not_reading_gets_its_replies_then_overloaded() {
 
 /// A relay that never reads: once even an `overloaded` line won't fit in
 /// the desk's 4 MiB, the desk leaves it (what the socket held arrives,
-/// then the end).
+/// its last line perhaps cut, then the end).
 #[test]
 fn a_relay_that_never_reads_is_left_once_even_a_refusal_wont_fit() {
     let t = start();
@@ -620,6 +620,10 @@ fn a_relay_that_never_reads_is_left_once_even_a_refusal_wont_fit() {
     let mut got = 0;
     let mut line = String::new();
     while p.r.read_line(&mut line).unwrap() > 0 {
+        if !line.ends_with('\n') {
+            // A line the socket held part of, cut where the desk left.
+            break;
+        }
         let r: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(r["id"], json!(got));
         got += 1;
