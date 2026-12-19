@@ -47,6 +47,7 @@ use synaps_client::Event;
 use crate::app::{AppView, Side};
 use crate::commands::Effects;
 use crate::cut::Cut;
+use crate::mark::Region;
 use crate::pane::{Pane, PaneId};
 use crate::rail::State;
 use policy::{Code, FOCUSED_PANE, Plan, Refusal, Why, World};
@@ -129,6 +130,10 @@ pub(crate) struct Receipt {
 
 /// The cap on remembered seqs (§4.4 step 3(b)): two per attachment.
 pub(crate) const SEQS_MAX: usize = 2 * synaps_client::ATTACH_MAX;
+
+/// The landings remembered for D2a's receipt (§5.5): the latest, at most
+/// one per remembered seq.
+pub(crate) const LANDED_MAX: usize = SEQS_MAX;
 
 /// A cap the plan meets: nine panes, the seqs held.
 pub(crate) const FULL_PANES: Refusal = Refusal::new(Code::Full, Why::Panes);
@@ -251,8 +256,25 @@ impl Lane {
     }
 
     /// What became of agent-origin attach `seq`, once it landed.
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane's receipt"))]
     pub(crate) fn landing_of(&self, seq: u64) -> Option<Landing> {
         self.landed.iter().rev().find(|l| l.0 == seq).map(|l| l.1)
+    }
+
+    /// Agent-origin attach `seq`'s record, taken: its landing is decided
+    /// now, once.
+    pub(crate) fn take_sent(&mut self, seq: u64) -> Option<(u64, PaneId, Option<u64>)> {
+        let i = self.sent.iter().position(|r| r.0 == seq)?;
+        Some(self.sent.remove(i))
+    }
+
+    /// `seq` landed as `how`: remembered, the oldest going past
+    /// [`LANDED_MAX`].
+    pub(crate) fn land(&mut self, seq: u64, how: Landing) {
+        if self.landed.len() == LANDED_MAX {
+            self.landed.remove(0);
+        }
+        self.landed.push((seq, how));
     }
 
     /// `seq` was released: in an agent-origin turn or event, remembered.
@@ -321,6 +343,16 @@ impl AppView {
         let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
         self.oracle(&plan, &was, scale);
+        // Each region it changed carries the change mark (D-C).
+        let (panes, sides) = policy::changed(&plan, &policy::delta(&plan.before, &plan.after));
+        for p in panes {
+            self.marks.mark(Region::Pane(p));
+        }
+        for (side, region) in [(policy::RAIL, Region::Rail), (policy::RIGHT, Region::Right)] {
+            if sides[side] {
+                self.marks.mark(region);
+            }
+        }
         cx.notify();
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
     }
@@ -428,11 +460,73 @@ impl AppView {
     }
 
     /// Detach attachment `seq`, remembering it if an agent released it.
+    /// An agent's attach released before it landed is superseded (§5.5):
+    /// whoever released it, nothing waits on it now.
     pub(crate) fn detach_seq(&mut self, seq: u64) {
         if let Some(c) = &self.client {
             let _ = c.on(seq).detach();
         }
         self.lane.released(seq);
+        if self.lane.take_sent(seq).is_some() {
+            self.lane.land(seq, Landing::Superseded);
+        }
+    }
+
+    /// An agent-origin attach's answer (§5.5): it fills the tab only while
+    /// its record holds: its pane exists, the tab it was for is still that
+    /// pane's current tab, and the pane's store still wants the seq.
+    /// Landed, the pane and the rail are marked, and the chat is
+    /// `agent_shown` unless a human selected its pane meanwhile (the seq
+    /// is the user's then: [`AppView::human_selects`]). Otherwise it is
+    /// superseded: ignored (false), no store waits on it any more, and its
+    /// attachment is released. Every other event, and an answer with no
+    /// record, is handled as ever (true).
+    pub(crate) fn lands(&mut self, ev: &Event) -> bool {
+        let Event::Attached { attach_seq, attached, .. } = ev else { return true };
+        let Some((seq, pane, tab)) = self.lane.take_sent(*attach_seq) else { return true };
+        let holds = self
+            .panes
+            .get(pane)
+            .is_some_and(|p| self.model.lives[p.live].wanted == Some(seq) && self.tabs_of(p).current().map(|t| t.id) == tab);
+        if holds {
+            if self.lane.seqs.contains(&seq) {
+                self.model.read.agent_show(&attached.meta.id);
+            }
+            self.marks.mark(Region::Pane(pane));
+            self.marks.mark(Region::Rail);
+            self.lane.land(seq, Landing::Landed);
+            return true;
+        }
+        let mut unwanted = false;
+        for id in self.model.lives.ids() {
+            let l = &mut self.model.lives[id];
+            if l.wanted == Some(seq) {
+                (l.wanted, l.wanted_session, l.wanted_fact) = (None, None, None);
+                unwanted = true;
+            }
+            if l.held == Some(seq) {
+                l.held = None;
+            }
+        }
+        if unwanted {
+            self.model.rail_gen += 1;
+        }
+        self.detach_seq(seq);
+        self.lane.land(seq, Landing::Superseded);
+        false
+    }
+
+    /// A human selected pane `id` (§4.4 step 3): the chat it shows is
+    /// theirs. It is no longer `agent_shown`, and its store's seqs are no
+    /// longer agent-origin: their events are the user's.
+    pub(crate) fn human_selects(&mut self, id: PaneId) {
+        let Some(p) = self.panes.get(id) else { return };
+        let l = &self.model.lives[p.live];
+        let mine = [l.wanted, l.held, l.active.as_ref().map(|a| a.attach_seq)];
+        if let Some(s) = l.active.as_ref().map(|a| a.session_id.clone()) {
+            self.model.read.human_selected(&s);
+        }
+        self.lane.seqs.retain(|s| !mine.contains(&Some(*s)));
     }
 
     /// Tests: what the tripwire stops: input sent to the pane's store,
