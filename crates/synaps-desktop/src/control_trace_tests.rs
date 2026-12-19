@@ -1,7 +1,7 @@
 //! app-control family 2: the differential's trace (DESIGN v4.1 §6,
 //! "Effects and input, segmented differential"): user events interleaved
 //! with random D2 verbs, seeded. User events: pointer moves anywhere in
-//! the window, text typed where the keys are, clicks and drags anywhere
+//! the window, text typed where the keys are, clicks, drags and the wheel anywhere
 //! (each a selection of the user's: the trace's segments). Verbs: each of the
 //! eight, at random panes, tabs, sides and destinations; an attach the
 //! daemon answers before the next event.
@@ -15,7 +15,9 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui_kit::{AppContext as _, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use gpui_kit::{
+    AppContext as _, Focusable as _, Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+};
 
 use super::nav_tests::{C, a_and_b_and_more};
 use super::ui_tests::agent;
@@ -108,7 +110,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize) {
     let mut d = Dice(seed);
     let (mut kept, mut admitted, mut refused) = (Vec::new(), 0, 0);
     for step in 0..steps {
-        let roll = d.below(6);
+        let roll = d.below(7);
         let mut anywhere = || point(px(d.below(1600) as f32), px(d.below(900) as f32));
         match roll {
             // The pointer moves somewhere in the window.
@@ -124,6 +126,12 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize) {
                 vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
                 vcx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
                 vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            }
+            // The wheel, three lines up or down, wherever the pointer is.
+            4 => {
+                let (at, by) = (anywhere(), if d.below(2) == 0 { 3. } else { -3. });
+                let ev = ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., by)), ..Default::default() };
+                VisualTestContext::from_window(w, cx).simulate_event(ev);
             }
             _ => {
                 let verb = view.read_with(cx, |v, _| verb(&mut d, v));
