@@ -364,11 +364,14 @@ fn each_agent_change_marks_its_regions_for_a_second_from_their_first_frame(cx: &
         crate::split_motion_tests::level(cx, level);
         frame(cx, w);
         assert!(shown(cx).is_empty(), "{level:?}: no mark before any change");
+        // The turn's own frame is the first (gpui's test flush draws a
+        // window its update dirtied): the mark starts there. Armed and not
+        // drawn yet, it doesn't count: `mark::tests`.
         agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).expect("admitted");
-        assert!(shown(cx).is_empty(), "{level:?}: none before its first frame");
-        frame(cx, w);
         let t0 = cx.executor().now();
-        assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: P1 marked, nothing else");
+        assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: P1 marked from its turn's frame, nothing else");
+        frame(cx, w);
+        assert_eq!(shown(cx), vec![Region::Pane(P1)], "{level:?}: a later frame keeps it");
         assert_eq!(view.read_with(cx, |v, _| v.marks.due()), Some(t0 + MARK_FOR), "{level:?}: one timer, for its end");
         let rail = view.read_with(cx, |v, _| v.model.rail_gen);
         cx.executor().advance_clock(MARK_FOR / 2);
