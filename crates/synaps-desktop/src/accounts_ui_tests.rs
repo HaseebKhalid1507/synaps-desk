@@ -468,9 +468,14 @@ fn landed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, s
 fn landed_at(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, set: Set, broker: Broker, step: u64) {
     // The sessions at rest first, and drawn so: Live now heads the page, and
     // a Live band that shrank on a later draw would move the band under the
-    // pointer.
+    // pointer. A new rail generation with them, as a real change has: else
+    // the rail keeps their rows till the wall clock's next minute builds it
+    // again, and at Full that splice flips the rows (the app's frames for
+    // 260 ms) whenever the minute turns, in a frame the test meant to be at
+    // rest (`usage_fx_tests`' `page`, Shady #153 R2 P3-02).
     view.update(cx, |v, cx| {
         v.model.sessions.clear();
+        v.model.rail_gen += 1;
         v.model.view_dirty = true;
         v.views_changed(cx);
     });
