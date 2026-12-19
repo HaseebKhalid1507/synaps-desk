@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall, DeskCancel, DeskSeen, EntryState, Failure, Held};
 use cards_spec::control::target::Chat;
 use cards_spec::control::{
-    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, LOG_LAST_MAX, Op, PaneId, RelayBoot, RequestId, Target,
+    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, LOG_LAST_MAX, Op, PaneId, RelayBoot, RequestId, TabId, Target,
     WAITERS_MAX, WAITING_PER_DESK, WAITING_PER_WINDOW, Why, WindowId,
 };
 use serde_json::{Map, Value, json};
@@ -848,6 +848,23 @@ impl Reads for Verbs {
             }
             false => Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way")),
         }
+    }
+}
+
+/// A receipt's ids come back as they went into its 16 B, and its result
+/// names what the commit made: a pane, a tab, both, or nothing.
+#[test]
+fn a_receipt_answers_its_ids() {
+    let (p, t) = (PaneId::new(4), TabId::new(9));
+    for (pane, tab, want) in [
+        (None, None, json!({})),
+        (p, None, json!({ "pane": "p4" })),
+        (None, t, json!({ "tab": "t9" })),
+        (p, t, json!({ "pane": "p4", "tab": "t9" })),
+    ] {
+        let ids = Ids::new(pane, tab);
+        assert_eq!((ids.pane(), ids.tab()), (pane, tab));
+        assert_eq!(Receipt { rev: 3, target: Ids::default(), ids }.result(), want);
     }
 }
 
