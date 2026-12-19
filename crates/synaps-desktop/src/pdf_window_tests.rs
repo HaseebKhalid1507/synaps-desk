@@ -1105,29 +1105,80 @@ fn a_page_while_rendering_is_paused_says_so() {
     assert_eq!(w.p.broke(1, 0), Some(Broke::Paused), "one failure a minute: paused");
 }
 
-/// P3b-1c-3 (§4.4): a document's notes are its Doc's flags, and those of
-/// every raster it has held, kept as it's drawn again; none before it's
-/// answered.
+/// R230-01: a page that holds a raster and whose replacement failed keeps
+/// it, and its failure is the page's: its helper's abort, then, past the
+/// window's respawns, its pause. Neither is asked for again by a repaint;
+/// Retry asks again, and the replacement lands.
 #[test]
-fn a_documents_notes_are_its_flags_and_its_rasters() {
-    use crate::pdf_test_roles::{NOTES_DOC, NOTES_PAGES};
+fn a_failed_replacement_keeps_the_raster_it_had_and_says_why() {
+    let mark = crate::pdf_test_roles::Mark::new("replace");
+    let mut cfg = config(mark.role("marked_abort"));
+    cfg.respawns = 1;
+    let mut w = W::new(start_cfg(cfg));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.settle();
+    w.land_all();
+    let fit = w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.held(1), fit);
+    let had = |w: &W| w.p.raster(1, 0).map(|h| h.ask);
+    mark.set();
+    // Half its scale: its helper aborts on it.
+    w.moved(1, |pl| pl.column.scaled(pl.port, pl.spot, 0.5, (400., 0.)));
+    let half = w.draw(1, PORT, SHARE);
+    assert_ne!(half, fit);
+    w.land_all();
+    assert_eq!((w.p.broke(1, 0), had(&w)), (Some(Broke::Failed), Some(fit[0])), "its helper failed; the raster it had, kept");
+    w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.outstanding(), 0, "not asked again by a repaint");
+    // Half again: past the window's respawns, paused.
+    w.moved(1, |pl| pl.column.scaled(pl.port, pl.spot, 0.5, (400., 0.)));
+    let quarter = w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!((w.p.broke(1, 0), had(&w)), (Some(Broke::Paused), Some(fit[0])), "paused; still the raster it had");
+    mark.clear();
+    w.p.retry(1, &mut w.o.wire.store);
+    assert_eq!(w.p.broke(1, 0), None, "forgotten");
+    w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.held(1), quarter, "asked again: replaced");
+    assert_eq!(w.p.broke(1, 0), None);
+}
+
+/// P3b-1c-3, R230-02 (§4.4): a document's own notes are its Doc's flags;
+/// a page's, its raster's with the document-wide ones (bits 0–5) any
+/// raster of it has said. A page's own go with its raster: another page
+/// doesn't say them, and its replacement's replace them. None before
+/// it's answered, nor while a page holds no raster.
+#[test]
+fn a_pages_notes_are_its_rasters_with_the_documents_fonts() {
+    use crate::pdf_proto::{P_ANNOT_NOT_DRAWN, P_CJK_JAPAN1, P_IMAGE_FAILED};
+    use crate::pdf_test_roles::{NOTES_DOC, notes_page};
     let mut w = W::new(start("fake:notes"));
     let ks = w.session("s", vec![pdf(3000, 1)]);
     w.open(1, "s", ks[0], true);
     assert_eq!(w.p.notes(1), None, "not answered");
     w.settle();
     w.land_all();
-    assert_eq!(w.p.notes(1), Some((NOTES_DOC, 0)), "its Doc's, no raster yet");
-    assert_eq!(w.draw(1, PORT, SHARE).len(), 2);
+    let pages = |w: &W| (0..3).map(|i| w.p.page_notes(1, i)).collect::<Vec<u32>>();
+    assert_eq!((w.p.notes(1), pages(&w)), (Some(NOTES_DOC), vec![0, 0, 0]), "its Doc's; no raster yet");
+    assert_eq!(w.draw(1, PORT, SHARE).len(), 3);
     w.land_all();
-    let both = NOTES_PAGES[0] | NOTES_PAGES[1];
-    assert_eq!(w.p.notes(1), Some((NOTES_DOC, both)));
-    // Drawn again at another scale: the same pages' flags, kept.
-    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(1.5), (400., 0.)));
-    w.draw(1, PORT, SHARE);
+    assert_eq!((notes_page(0, 1), notes_page(1, 1), notes_page(2, 1)), (P_CJK_JAPAN1, P_IMAGE_FAILED, 0));
+    assert_eq!(
+        pages(&w),
+        [P_CJK_JAPAN1, P_IMAGE_FAILED | P_CJK_JAPAN1, P_CJK_JAPAN1],
+        "page 1's own its own; page 0's font the document's"
+    );
+    // Drawn again at another scale: page 1's replacement says otherwise.
+    w.moved(1, |pl| pl.column.scaled(pl.port, pl.spot, 1.5, (400., 0.)));
+    assert!(w.draw(1, PORT, SHARE).iter().any(|a| a.page == 1));
     w.land_all();
-    assert_eq!(w.p.notes(1), Some((NOTES_DOC, both)));
-    assert_eq!(w.p.notes(2), None);
+    assert_eq!(notes_page(1, 2), P_ANNOT_NOT_DRAWN);
+    assert_eq!(w.p.page_notes(1, 1), P_ANNOT_NOT_DRAWN | P_CJK_JAPAN1, "its replacement's, not its old raster's");
+    assert_eq!(w.p.notes(1), Some(NOTES_DOC));
+    assert_eq!((w.p.notes(2), w.p.page_notes(2, 0)), (None, 0));
 }
 
 /// P3b-1c-3: a failed document's notes are none.

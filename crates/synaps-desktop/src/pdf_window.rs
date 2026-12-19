@@ -37,9 +37,12 @@
 //!   screen have a share.
 //! - **States** (P3b-1c-3): a document that draws no pages has its card's
 //!   state ([`Pdfs::card`]: opening, failed, its renderer not started, its
-//!   pages refused); a page broken says why ([`Pdfs::broke`]); what its
-//!   rasters can't show, and its document's own notes, are its flags
-//!   ([`Pdfs::notes`], §4.4). **Retry** ([`Pdfs::retry`]) is an explicit
+//!   pages refused); a page broken says why ([`Pdfs::broke`]), whether or
+//!   not it still holds an older raster. What it can't show (§4.4): its
+//!   document's own flags ([`Pdfs::notes`]); a page's, its raster's, with
+//!   the document-wide ones any raster of it has said ([`Pdfs::page_notes`]:
+//!   bits 0–5 stay set for the document once seen, the others are the
+//!   page's raster's and go with it). **Retry** ([`Pdfs::retry`]) is an explicit
 //!   action, never a repaint (DESIGN §7.5 9): its live source's failure
 //!   records dropped by its `Reach`, its document's failure and broken
 //!   pages forgotten, a renderer that couldn't start tried again.
@@ -53,6 +56,7 @@ use gpui_kit::RenderImage;
 
 use crate::pdf_host::{self, Budget, Charge, DocInfo, PdfError, Raster, Reaper, Service};
 use crate::pdf_jobs::{Answer, Got, Jobs, PDF_JOBS_MAX, View};
+use crate::pdf_proto as proto;
 use crate::pdf_view::{Ask, Column, Spot};
 use crate::viewcache::FileJob;
 use crate::wirefiles::{SourceId, SourceStore};
@@ -94,11 +98,17 @@ struct Viewer {
     /// Pages whose render failed as asked: not asked for so again
     /// (till a Retry), and why.
     broken: HashMap<usize, (Ask, Broke)>,
-    /// What its rasters held couldn't show: their flags, together (§4.4).
-    flags: u32,
+    /// The document-wide flags (§4.4 bits 0–5: a font is resolved once
+    /// per document) any raster of it has said: kept for the document.
+    fonts: u32,
     /// Its document's sizes made no column.
     refused: bool,
 }
+
+/// The page flags that stay set for the document once seen (§4.4: bits
+/// 0–5, its fonts'); the others are the page's.
+const DOC_WIDE: u32 =
+    proto::P_CJK_JAPAN1 | proto::P_CJK_GB1 | proto::P_CJK_CNS1 | proto::P_CJK_KOREA1 | proto::P_CID_UNRESOLVED | proto::P_FONT_FAILED;
 
 /// Why a page is broken: its render failed, or rendering is paused after
 /// repeated failures.
@@ -142,7 +152,7 @@ impl Viewer {
             landing: Vec::new(),
             rasters: HashMap::new(),
             broken: HashMap::new(),
-            flags: 0,
+            fonts: 0,
             refused: false,
         }
     }
@@ -218,6 +228,8 @@ pub(crate) struct Held {
     pub(crate) ask: Ask,
     pub(crate) image: Arc<RenderImage>,
     paid: Charge,
+    /// What it couldn't show, as its Pixels said (§4.4).
+    flags: u32,
 }
 
 /// Where a viewer with a column rests, as its last frame drew it: its
@@ -503,9 +515,9 @@ impl Pdfs {
                 }
                 match image {
                     Some((image, charge)) => {
-                        let old = v.rasters.insert(ask.page, Held { ask, image, paid: charge });
+                        let old = v.rasters.insert(ask.page, Held { ask, image, paid: charge, flags });
                         self.gone.extend(old.map(|h| (h.image, Some(h.paid))));
-                        v.flags |= flags;
+                        v.fonts |= flags & DOC_WIDE;
                         v.room(0, &mut self.gone);
                     }
                     None => {
@@ -617,11 +629,22 @@ impl Pdfs {
         Some(self.viewers.get(&tab)?.broken.get(&page)?.1)
     }
 
-    /// Tab `tab`'s document's flags and its rasters' (§4.4), once it's
-    /// answered: what to say it can't show.
-    pub(crate) fn notes(&self, tab: u64) -> Option<(u32, u32)> {
-        let v = self.viewers.get(&tab)?;
-        Some((v.doc.as_ref()?.as_ref().ok()?.flags, v.flags))
+    /// Tab `tab`'s document's own flags (its Doc reply's: XFA,
+    /// `NeedAppearances`), once it's answered: what to say it can't show.
+    pub(crate) fn notes(&self, tab: u64) -> Option<u32> {
+        Some(self.viewers.get(&tab)?.doc.as_ref()?.as_ref().ok()?.flags)
+    }
+
+    /// What page `page` of tab `tab`'s PDF can't show (§4.4): the flags of
+    /// the raster it holds, with the document-wide ones (bits 0–5) any
+    /// raster of it has said. A page's own go with its raster, replaced
+    /// with it; 0 while it holds none.
+    pub(crate) fn page_notes(&self, tab: u64, page: usize) -> u32 {
+        if cfg!(test) {
+            return 0; // RED
+        }
+        let Some(v) = self.viewers.get(&tab) else { return 0 };
+        v.rasters.get(&page).map_or(0, |h| h.flags | v.fonts)
     }
 
     /// Tab `tab`'s Retry, an explicit action (never a repaint, DESIGN §7.5

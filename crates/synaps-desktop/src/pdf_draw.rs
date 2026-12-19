@@ -10,15 +10,18 @@
 //!
 //! Its states (P3b-1c-3): a document that draws no pages is its info card,
 //! its line saying why ([`card_words`]), with **Retry** where one can
-//! change it; a broken page says so on its blank page, with **Retry**; what
-//! its rasters can't show, and its document's own notes (XFA,
-//! `NeedAppearances`), are a banner each under its caption
-//! ([`note_words`], `p3-pdf-spike.md` §4.4), as a file tab's honest lines.
+//! change it. A broken page says so, with **Retry**: on its blank page, or
+//! at the foot of the older raster it still holds (R230-01: kept, never
+//! hiding the failure). What it can't show (`p3-pdf-spike.md` §4.4,
+//! [`note_words`]): its document's own notes (XFA, `NeedAppearances`) a
+//! banner each under its caption; a page's, one line at its foot
+//! ([`page_line`]): its raster's own, with the document-wide font ones
+//! (bits 0–5) once any page has said them (R230-02).
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::app::{AppView, mono};
@@ -54,8 +57,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let cap_h = m.mono_line + 16.;
-        // Its notes, a banner each under its caption, each one line.
-        let notes = self.file_views.pdfs.notes(tab).map_or(Vec::new(), |(doc, pages)| note_words(doc, pages));
+        // Its document's own notes, a banner each under its caption, each
+        // one line; a page's are at its foot.
+        let notes = self.file_views.pdfs.notes(tab).map_or(Vec::new(), |doc| note_words(doc, 0));
         let note_h = m.mono_line + 8.;
         let port = (w.max(1.), (h - cap_h - note_h * notes.len() as f32).max(1.));
         let Place { column: c, spot: at, settling, .. } = self.file_views.pdfs.place(tab, port)?;
@@ -79,12 +83,60 @@ impl AppView {
             .map(|i| {
                 let (l, t, pw, ph) = c.page(i);
                 let page = rect((l, t), (l + pw, t + ph));
-                let page = match (self.file_views.pdfs.raster(tab, i), self.file_views.pdfs.broke(tab, i)) {
-                    (Some(r), _) => page
-                        .child(img(r.image.clone()).object_fit(ObjectFit::Fill).size_full())
-                        .debug_selector(move || format!("pdf-raster {i}")),
+                let pdfs = &self.file_views.pdfs;
+                let (raster, broke) = (pdfs.raster(tab, i), pdfs.broke(tab, i));
+                let broke = if cfg!(test) && raster.is_some() { None } else { broke }; // RED
+                let page = match (raster, broke) {
+                    (Some(r), _) => {
+                        // Its raster, an older one too, kept. At its foot as
+                        // drawn (where the viewport cuts it, if it does), its
+                        // current ask's failure with Retry (R230-01) and what
+                        // it can't show (R230-02).
+                        let foot = broke.map(|b| {
+                            let words = broke_words(b);
+                            h_flex()
+                                .h(px(note_h))
+                                .px(px(8.))
+                                .gap(px(12.))
+                                .items_center()
+                                .overflow_hidden()
+                                // Its words give way, never its Retry.
+                                .child(mono(words, m.meta, p.dim).flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis())
+                                .child(self.pdf_retry_button(tab, i + 1, p, m, cx))
+                                .debug_selector(move || format!("pdf-broken {i} {words}"))
+                        });
+                        let line = page_line(pdfs.page_notes(tab, i)).map(|words| {
+                            mono(words.clone(), m.meta, p.dim)
+                                .h(px(note_h))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .debug_selector(move || format!("pdf-page-note {i} {words}"))
+                        });
+                        let page = page.overflow_hidden().child(img(r.image.clone()).object_fit(ObjectFit::Fill).size_full());
+                        let page = if foot.is_some() || line.is_some() {
+                            let cut = (fr.port((l + pw, t + ph)).1 - port.1).max(0.);
+                            page.child(
+                                v_flex()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom(px(cut))
+                                    .bg(p.code)
+                                    .border_t_1()
+                                    .border_color(p.hair)
+                                    .children(foot)
+                                    .children(line),
+                            )
+                        } else {
+                            page
+                        };
+                        page.debug_selector(move || format!("pdf-raster {i}"))
+                    }
                     (None, Some(b)) => {
-                        let words = if b == Broke::Paused { PAUSED } else { PAGE_FAILED };
+                        let words = broke_words(b);
                         page.bg(p.well)
                             .flex()
                             .flex_col()
@@ -338,6 +390,18 @@ fn middle(port: (f32, f32)) -> (f32, f32) {
 pub(crate) const PAGE_FAILED: &str = "page couldn't be rendered";
 /// A page's, or a document's, while rendering is paused (DESIGN §7.5 9).
 pub(crate) const PAUSED: &str = "PDF rendering paused after repeated failures";
+
+/// A broken page's words.
+fn broke_words(b: Broke) -> &'static str {
+    if b == Broke::Paused { PAUSED } else { PAGE_FAILED }
+}
+
+/// A page's one line at its foot (§4.4): what its flags `flags` say it
+/// can't show, in their bits' order (`None`: nothing).
+pub(crate) fn page_line(flags: u32) -> Option<String> {
+    let words = note_words(0, flags);
+    (!words.is_empty()).then(|| words.join(" · "))
+}
 
 /// A PDF's card's line, and whether a Retry can change it (a password
 /// can't: no password entry in P3, `p3-pdf-spike.md` §7).

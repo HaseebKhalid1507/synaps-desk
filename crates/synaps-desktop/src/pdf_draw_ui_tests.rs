@@ -22,11 +22,12 @@ use super::settings_continuity_tests::input;
 use super::settle;
 use crate::app::AppView;
 use crate::demo::IMAGES;
-use crate::pdf_draw::{PAGE_FAILED, PAUSED, card_words, note_words};
-use crate::pdf_host::{Budget, PdfError, Reaper, Service};
+use crate::pdf_draw::{PAGE_FAILED, PAUSED, card_words, note_words, page_line};
+use crate::pdf_host::{Budget, Config, PdfError, Reaper, Service};
 use crate::pdf_proto::Code;
+use crate::pdf_test_roles::Mark;
 use crate::pdf_view::{self, Spot};
-use crate::pdf_window::{Card, Pdfs, Place};
+use crate::pdf_window::{Broke, Card, Pdfs, Place};
 use crate::zoom;
 
 struct Tab {
@@ -73,7 +74,12 @@ fn until(cx: &mut TestAppContext, w: AnyWindowHandle, what: &str, mut done: impl
 /// of its own) and its frame's rasters landed and drawn; the keys on the
 /// window's surface.
 fn pdf_tab(cx: &mut TestAppContext, role: &'static str, h: f32) -> Tab {
-    let t = pdf_opened(cx, role, h);
+    pdf_tab_cfg(cx, crate::pdf_test_roles::config(role), h)
+}
+
+/// As [`pdf_tab`], its service's settings `cfg`.
+fn pdf_tab_cfg(cx: &mut TestAppContext, cfg: Config, h: f32) -> Tab {
+    let t = pdf_opened_cfg(cx, cfg, h);
     landed(cx, &t);
     surface(cx, &t);
     t
@@ -82,6 +88,11 @@ fn pdf_tab(cx: &mut TestAppContext, role: &'static str, h: f32) -> Tab {
 /// As [`pdf_tab`], its PDF opened in the file tab and drawn, nothing
 /// waited for.
 fn pdf_opened(cx: &mut TestAppContext, role: &'static str, h: f32) -> Tab {
+    pdf_opened_cfg(cx, crate::pdf_test_roles::config(role), h)
+}
+
+/// As [`pdf_opened`], its service's settings `cfg`.
+fn pdf_opened_cfg(cx: &mut TestAppContext, cfg: Config, h: f32) -> Tab {
     let (w, view, e) = open(cx, IMAGES, h);
     cx.executor().allow_parking();
     view.update(cx, |v, _| {
@@ -89,7 +100,7 @@ fn pdf_opened(cx: &mut TestAppContext, role: &'static str, h: f32) -> Tab {
         // the service's own none.
         v.file_views.pdfs = Pdfs::with_start(move |work| {
             Service::start_with(
-                crate::pdf_test_roles::config(role),
+                cfg.clone(),
                 Duration::from_secs(60),
                 Reaper::new(Duration::from_secs(2)),
                 Budget::new(1 << 40),
@@ -745,29 +756,134 @@ fn a_broken_page_says_so_with_retry_and_retry_renders_it(cx: &mut TestAppContext
     assert!(bounds(cx, t.w, "pdf-retry 1".into()).is_none());
 }
 
-/// P3b-1c-3 (§4.4): what a PDF can't show is a banner each under its
-/// caption, its document's first; its viewport, under them, is its place's.
+/// P3b-1c-3, R230-02 (§4.4): its document's own notes are a banner each
+/// under its caption, its viewport under them. A page's are one line at
+/// its foot as drawn (where the viewport cuts it, if it does): its
+/// raster's own, with the document's fonts', never in the caption.
 #[gpui_kit::test]
-fn a_pdfs_notes_are_a_banner_each_under_its_caption(cx: &mut TestAppContext) {
+fn a_pdfs_own_notes_are_under_its_caption_and_a_pages_at_its_foot(cx: &mut TestAppContext) {
+    use crate::pdf_proto::P_CJK_JAPAN1;
+    use crate::pdf_test_roles::NOTES_DOC;
     let t = pdf_tab(cx, "fake:notes", 1200.);
-    // Both pages' rasters held: their flags are its notes. Each note drawn
-    // shrinks the viewport, so a page may be asked for again first.
+    // Its frame's rasters held: their flags are its pages' notes.
     holds_its_plan(cx, &t);
-    let words = note_words(crate::pdf_test_roles::NOTES_DOC, crate::pdf_test_roles::NOTES_PAGES[0] | crate::pdf_test_roles::NOTES_PAGES[1]);
-    assert_eq!(words.len(), 3);
-    let notes: Vec<Bounds<Pixels>> = words
-        .iter()
-        .enumerate()
-        .map(|(k, n)| bounds(cx, t.w, format!("pdf-note {k} {n}")).unwrap_or_else(|| panic!("{k}: not drawn")))
-        .collect();
+    let words = note_words(NOTES_DOC, 0);
+    assert_eq!(words.len(), 1);
+    let note = bounds(cx, t.w, format!("pdf-note 0 {}", words[0])).expect("its document's note");
     let caption = bounds(cx, t.w, "file-caption".into()).expect("its caption");
-    assert_eq!(notes[0].top(), caption.bottom(), "under its caption");
-    for two in notes.windows(2) {
-        assert_eq!(two[1].top(), two[0].bottom(), "one under another");
-    }
+    assert_eq!(note.top(), caption.bottom(), "under its caption");
     let (pl, b) = (place(cx, &t), port(cx, &t));
-    assert_eq!(b.top(), notes[2].bottom(), "its viewport under them");
+    assert_eq!(b.top(), note.bottom(), "its viewport under it: no page's note there");
     assert_eq!(pl.port, (f32::from(b.size.width), f32::from(b.size.height)), "its viewport's size");
+    let (view, tab) = (t.view.clone(), t.tab);
+    let mut drawn = Vec::new();
+    for i in 0..3usize {
+        let Some(page) = bounds(cx, t.w, format!("pdf-raster {i}")) else { continue };
+        let flags = view.read_with(cx, |v, _| v.file_views.pdfs.page_notes(tab, i));
+        assert_ne!(flags & P_CJK_JAPAN1, 0, "page {i}: the document's font");
+        let line = page_line(flags).expect("a line");
+        let at = bounds(cx, t.w, format!("pdf-page-note {i} {line}")).unwrap_or_else(|| panic!("page {i}'s line: not drawn"));
+        assert!(at_foot(at, page, b), "page {i}: at its foot as drawn ({at:?}, {page:?}, {b:?})");
+        drawn.push(i);
+    }
+    assert_eq!(drawn.first(), Some(&0), "its first page drawn");
+    assert_eq!(page_line(P_CJK_JAPAN1), Some(note_words(0, P_CJK_JAPAN1)[0].to_string()), "page 0's: its font alone");
+}
+
+/// Whether `at` is on `page`, at its foot as viewport `port` draws it:
+/// its bottom the page's, or the viewport's where it cuts the page.
+fn at_foot(at: Bounds<Pixels>, page: Bounds<Pixels>, port: Bounds<Pixels>) -> bool {
+    let f = |p: Pixels| f32::from(p);
+    let foot = f(page.bottom()).min(f(port.bottom()));
+    (f(at.bottom()) - foot).abs() < 1.
+        && f(at.top()) >= f(page.top()) - 1.
+        && f(at.left()) >= f(page.left()) - 1.
+        && f(at.right()) <= f(page.right()) + 1.
+}
+
+/// Tab `t` zoomed by `k` about its viewport's middle, at once (no settle:
+/// its next frame asks for its rasters).
+fn zoom_by(cx: &mut TestAppContext, t: &Tab, k: f32) {
+    t.view.update(cx, |v, cx| {
+        let pl = v.file_views.pdfs.place_mut(t.tab).expect("its place");
+        pl.spot = pl.column.scaled(pl.port, pl.spot, k, (pl.port.0 / 2., pl.port.1 / 2.));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, t.w, 8);
+}
+
+/// Until page 0 of tab `t` is broken so.
+fn broken(cx: &mut TestAppContext, t: &Tab, b: Broke) {
+    let (view, tab) = (t.view.clone(), t.tab);
+    until(cx, t.w, "its page broken", |cx| view.read_with(cx, |v, _| v.file_views.pdfs.broke(tab, 0) == Some(b)));
+    settle(cx, t.w, 8);
+}
+
+/// Tab `t`'s rasters held.
+fn held(cx: &mut TestAppContext, t: &Tab) -> Vec<pdf_view::Ask> {
+    t.view.read_with(cx, |v, _| v.file_views.pdfs.held(t.tab))
+}
+
+/// R230-01: page 0, with the raster it had kept and drawn, says its
+/// replacement failed so (`words`) at its foot as drawn, with Retry.
+fn says_so_over_its_raster(cx: &mut TestAppContext, t: &Tab, words: &str) {
+    let page = bounds(cx, t.w, "pdf-raster 0".into()).expect("the raster it had, drawn");
+    let foot = bounds(cx, t.w, format!("pdf-broken 0 {words}")).expect("it says so");
+    let b = port(cx, t);
+    assert!(at_foot(foot, page, b), "at its foot as drawn ({foot:?}, {page:?}, {b:?})");
+    let retry = bounds(cx, t.w, "pdf-retry 1".into()).expect("with Retry");
+    assert!(foot.contains(&retry.center()) && b.contains(&retry.center()), "Retry on it, in view");
+}
+
+/// R230-01: a page whose replacement failed keeps the raster it had and
+/// says so at its foot, with Retry; pressed, its replacement is asked
+/// again and drawn.
+#[gpui_kit::test]
+fn a_failed_replacement_keeps_its_raster_and_says_so_with_retry(cx: &mut TestAppContext) {
+    let mark = Mark::new("ui-fail");
+    let t = pdf_tab(cx, mark.role("marked_fail"), 1200.);
+    let had = held(cx, &t);
+    assert_eq!(had.len(), 1);
+    mark.set();
+    zoom_by(cx, &t, 0.5);
+    broken(cx, &t, Broke::Failed);
+    assert_eq!(held(cx, &t), had, "the raster it had, kept");
+    says_so_over_its_raster(cx, &t, PAGE_FAILED);
+    mark.clear();
+    press(cx, &t, "pdf-retry 1".into());
+    holds_its_plan(cx, &t);
+    assert_ne!(held(cx, &t), had, "its replacement");
+    assert!(bounds(cx, t.w, format!("pdf-broken 0 {PAGE_FAILED}")).is_none());
+    assert!(bounds(cx, t.w, "pdf-retry 1".into()).is_none());
+    assert!(bounds(cx, t.w, "pdf-raster 0".into()).is_some());
+}
+
+/// R230-01: past the window's respawns, a page whose replacement failed
+/// says rendering is paused at its foot, over the raster it had, with
+/// Retry; pressed, its replacement is asked again and drawn.
+#[gpui_kit::test]
+fn a_paused_replacement_keeps_its_raster_and_says_so_with_retry(cx: &mut TestAppContext) {
+    let mark = Mark::new("ui-pause");
+    let mut cfg = crate::pdf_test_roles::config(mark.role("marked_abort"));
+    cfg.respawns = 1;
+    let t = pdf_tab_cfg(cx, cfg, 1200.);
+    let had = held(cx, &t);
+    assert_eq!(had.len(), 1);
+    mark.set();
+    zoom_by(cx, &t, 0.5);
+    broken(cx, &t, Broke::Failed);
+    says_so_over_its_raster(cx, &t, PAGE_FAILED);
+    zoom_by(cx, &t, 0.5);
+    broken(cx, &t, Broke::Paused);
+    assert_eq!(held(cx, &t), had, "the raster it had, kept");
+    says_so_over_its_raster(cx, &t, PAUSED);
+    mark.clear();
+    press(cx, &t, "pdf-retry 1".into());
+    holds_its_plan(cx, &t);
+    assert_ne!(held(cx, &t), had, "its replacement");
+    assert!(bounds(cx, t.w, format!("pdf-broken 0 {PAUSED}")).is_none());
+    assert!(bounds(cx, t.w, "pdf-retry 1".into()).is_none());
 }
 
 /// P3b-1c-3: each state's words, and whether a Retry can change it; the
