@@ -1150,8 +1150,9 @@ impl AppView {
             of.wire.work.done(&job, budget);
             return false;
         };
+        // Not a highlighting job (`started`), and nothing a path's look or
+        // Go To caches reads (`wire_gen`): what draws a PDF (P3b-1c) asks.
         self.file_views.running = Some((job, Arc::new(AtomicBool::new(false))));
-        self.file_views.started += 1;
         cx.spawn(async move |this, cx| {
             let ex = cx.background_executor().clone();
             let read = crate::app::off_ui(ex, move || crate::wirefiles::check_pdf(lend)).await;
@@ -1159,7 +1160,6 @@ impl AppView {
                 let of = &mut v.model.open_files;
                 of.wire.work.done(&job, budget);
                 of.wire.pdf_checked(id, read);
-                of.wire_gen += 1;
                 v.file_views.running = None;
                 v.file_pump(cx);
                 cx.notify();

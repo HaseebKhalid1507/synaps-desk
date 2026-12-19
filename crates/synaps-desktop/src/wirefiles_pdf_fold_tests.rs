@@ -115,7 +115,9 @@ fn a_pdf_is_taken_from_its_message_as_that_allocation_and_read_only_by_its_check
     settled(&w);
     assert_eq!(w.run_doc_jobs(), 1);
     assert_eq!(state(&w, &l, &k), Some(PdfState::Valid(id)));
-    assert!(w.doc(&l, &k).unwrap().sum.is_some());
+    let d = w.doc(&l, &k).unwrap();
+    assert_eq!(d.pdf, Some(PdfState::Valid(id)), "read as held");
+    assert!(d.sum.is_some());
     assert!(w.store.contains(id) && w.doc_jobs.pdfs.is_empty());
     settled(&w);
 }
@@ -260,6 +262,9 @@ fn a_check_whose_source_went_before_it_landed_is_evicted_never_valid() {
     // Released: another PDF's admission evicts it before the answer lands.
     let other = w.store.admit_pdf(pdf(3000, 9), &l).expect("room once it's let go of");
     assert!(!w.store.contains(id));
+    // Read before it lands: what's let go of is gone, whatever's recorded.
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Running(id)));
+    assert_eq!(w.doc(&l, &k).unwrap().pdf, Some(PdfState::Evicted));
     w.pdf_checked(id, read);
     w.work.done(&job, budget);
     assert_eq!(state(&w, &l, &k), Some(PdfState::Evicted));
