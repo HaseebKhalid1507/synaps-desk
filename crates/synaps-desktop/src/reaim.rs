@@ -1,0 +1,394 @@
+//! app-control's re-aim (DESIGN v4.1 §4.4 "Re-aim, by presented
+//! generation"; I7: no press activates a control in a region an agent
+//! changed until the region is re-aimed).
+//!
+//! - **Unpointed.** Each region (each pane, the rail, the right panel) an
+//!   agent change touches, landings included, takes the window's next
+//!   generation and is unpointed ([`Aims::unpoint`]): the same regions,
+//!   at the same moments, as the change mark (`crate::mark`). A later
+//!   agent change unpoints it again.
+//! - **Drawn.** A frame's paint records each unpointed region it draws:
+//!   its generation, its rectangle, when, and whether anything in it still
+//!   moves ([`record`]). GPUI draws and presents in one frame callback
+//!   (F29), so input handled after that paint comes after that frame was
+//!   presented. The first frame that shows a generation with nothing
+//!   moving is kept: the frame re-aim keys on.
+//! - **Re-aimed.** A pointer move inside a region re-aims it only if a
+//!   recorded frame showed it at its current generation with nothing
+//!   moving ([`Aims::moved`]). A move handled before that frame, a parked
+//!   pointer, re-aims nothing.
+//! - **A press** acts only in a re-aimed region, and at least
+//!   [`JUST_MOVED`] after that frame; otherwise it does nothing and the
+//!   window says `this moved just now` where it was pressed, until the
+//!   next input ([`Aims::refuses`]). "In a region": inside where the
+//!   region was before the change or is after it (a press before the
+//!   change's frame hits what the last frame drew), or where a frame drew
+//!   it since. A region re-aimed [`JUST_MOVED`] ago is pointed again: it
+//!   goes.
+//! - **Never unpointed:** the chip and STOP (the top bar is no region),
+//!   and keys. A press already down stays bound to its target until
+//!   release (F13): no agent change commits while one is held (G4).
+//! - **Cost.** Nothing while no region is unpointed: no frame, no timer
+//!   (timestamps, compared when input comes).
+
+#![allow(dead_code, unused_imports, reason = "D2b-3's red: the core is the next commit")]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui_kit::{AnyElement, App, Bounds, Context, InteractiveElement as _, ParentElement as _, Pixels, Styled, Window, canvas, div, px};
+
+use crate::app::AppView;
+use crate::fonts::TextPx as _;
+use crate::lease::JUST_MOVED;
+use crate::mark::{MOST, Region};
+use crate::split::Rect;
+
+/// Before/after rectangles kept for a region changed again before a frame
+/// drew it: the latest.
+const RECTS_MAX: usize = 4;
+
+/// What a frame draws of the unpointed regions: at most one per region.
+pub(crate) type Shown = [Option<(Region, u64, Rect, bool)>; MOST];
+
+fn inside(r: &Rect, p: (f32, f32)) -> bool {
+    p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
+}
+
+/// A region an agent changed, not pointed again yet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Aim {
+    pub(crate) region: Region,
+    /// Its generation: the window's next, at the change.
+    pub(crate) generation: u64,
+    /// Where it was before the change and is after it.
+    pub(crate) rects: Vec<Rect>,
+    /// The frame a move re-aimed it at: presses act from [`JUST_MOVED`]
+    /// after it.
+    pub(crate) aimed: Option<Instant>,
+}
+
+/// What frames drew of an unpointed region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Drawn {
+    pub(crate) region: Region,
+    pub(crate) generation: u64,
+    pub(crate) rect: Rect,
+    /// The first frame that drew it at `generation` with nothing in it moving;
+    /// while it moves, the latest.
+    pub(crate) at: Instant,
+    pub(crate) moving: bool,
+}
+
+/// A region as a frame is about to draw it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Seen {
+    /// Gone (a pane closed): its aim goes.
+    Gone,
+    /// There, not drawn (a pane the fold hides): kept, not recorded.
+    Hidden,
+    /// Drawn at this rectangle, moving or not.
+    Drawn(Rect, bool),
+}
+
+/// A window's unpointed regions.
+#[derive(Default)]
+pub(crate) struct Aims {
+    /// The window's last generation.
+    generation: u64,
+    unpointed: Vec<Aim>,
+    /// Written by the frames' paint, read by the pointer's events.
+    drawn: Rc<RefCell<Vec<Drawn>>>,
+    /// The press refused last, where, until the next input.
+    pub(crate) note: Option<(f32, f32)>,
+    /// A press refused: its release is refused with it.
+    up: bool,
+}
+
+impl Aims {
+    /// An agent change to `r`, which was and is at `rects`: unpointed, at
+    /// the window's next generation.
+    pub(crate) fn unpoint(&mut self, r: Region, mut rects: Vec<Rect>) {
+        let _ = (r, &mut rects, RECTS_MAX);
+    }
+
+    /// The unpointed regions.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the tests' window on the aims"))]
+    pub(crate) fn regions(&self) -> Vec<Region> {
+        self.unpointed.iter().map(|a| a.region).collect()
+    }
+
+    /// Region `r`'s aim, if it is unpointed.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the tests' window on the aims"))]
+    pub(crate) fn aim(&self, r: Region) -> Option<&Aim> {
+        self.unpointed.iter().find(|a| a.region == r)
+    }
+
+    /// Nothing to record, check or say.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unpointed.is_empty() && self.note.is_none()
+    }
+
+    /// A frame at `now`, each unpointed region as it is about to draw it
+    /// (`seen`): those pointed again and those gone go; what it draws is
+    /// what its paint records ([`record`]).
+    pub(crate) fn frame(&mut self, now: Instant, seen: impl Fn(Region) -> Seen) -> Shown {
+        let _ = (now, seen);
+        [None; MOST]
+    }
+
+    /// The record the frames' paint writes.
+    pub(crate) fn recorder(&self) -> Rc<RefCell<Vec<Drawn>>> {
+        self.drawn.clone()
+    }
+
+    /// The pointer moved to `p`: the unpointed region under it re-aims if
+    /// a frame showed it at its generation with nothing moving.
+    pub(crate) fn moved(&mut self, p: (f32, f32)) {
+        let _ = p;
+        self.note = None;
+    }
+
+    /// A press at `p`, at `now`: refused (true, and said there until the
+    /// next input) in a region not re-aimed, or re-aimed less than
+    /// [`JUST_MOVED`] after its frame.
+    pub(crate) fn refuses(&mut self, p: (f32, f32), now: Instant) -> bool {
+        let _ = (p, now, inside, still);
+        self.note = None;
+        false
+    }
+
+    /// A release: refused if its press was (once).
+    pub(crate) fn refuses_up(&mut self) -> bool {
+        std::mem::take(&mut self.up)
+    }
+}
+
+/// What the note says where a press was refused (§4.4).
+pub(crate) const MOVED_JUST_NOW: &str = "this moved just now";
+
+impl AppView {
+    /// An agent change to region `r` (`was` and `is`: the layouts before
+    /// and after it): its change mark (`crate::mark`), and it is unpointed,
+    /// where it was and is drawn.
+    pub(crate) fn agent_changed(&mut self, r: Region, was: &crate::layout::Layout, is: &crate::layout::Layout) {
+        self.marks.mark(r);
+        let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
+        let rects = [was, is].into_iter().filter_map(|l| crate::mark::region_at(l, window, r)).filter(|x| x.1).map(|x| x.0).collect();
+        self.aims.unpoint(r, rects);
+    }
+
+    /// This frame's re-aim, on its layout `l` (§4.4): each unpointed region
+    /// as it draws it, recorded in paint; and the note where a press was
+    /// refused. None, and nothing computed, when no region is unpointed.
+    /// Nothing in a region an agent changed moves: its change is cut
+    /// (`crate::cut`, R3-4); a frame that draws it at another rectangle
+    /// moves it ([`record`]).
+    pub(crate) fn aims_frame(&mut self, l: &crate::layout::Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.aims.is_empty() {
+            return None;
+        }
+        let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
+        let now = cx.background_executor().now();
+        let shown = self.aims.frame(now, |r| match crate::mark::region_at(l, window, r) {
+            Some((rect, true)) => Seen::Drawn(rect, false),
+            Some((_, false)) => Seen::Hidden,
+            None if matches!(r, Region::Pane(_)) => Seen::Gone,
+            None => Seen::Hidden,
+        });
+        let drawn = self.aims.recorder();
+        let paint = move |_: Bounds<Pixels>, _: (), _: &mut Window, cx: &mut App| {
+            record(&mut drawn.borrow_mut(), cx.background_executor().now(), &shown);
+        };
+        let p = crate::theme::palette(cx);
+        let note = self.aims.note.map(|(x, y)| {
+            div()
+                .absolute()
+                .left(px(x + 10.))
+                .top(px(y + 12.))
+                .px(px(6.))
+                .py(px(2.))
+                .bg(p.chrome)
+                .border_1()
+                .border_color(p.agent_mark)
+                .text_color(p.ink)
+                .text_px(12.)
+                .debug_selector(|| "reaim-note".into())
+                .child(MOVED_JUST_NOW)
+        });
+        Some(crate::views::over_panes(div().absolute().inset_0().child(canvas(|_, _, _| {}, paint).absolute().inset_0()).children(note)))
+    }
+
+    /// The pointer moved: the region under it re-aims if a frame showed
+    /// it still; the note goes.
+    pub(crate) fn aim_moved(&mut self, at: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        if self.aims.is_empty() {
+            return;
+        }
+        let said = self.aims.note.is_some();
+        self.aims.moved((f32::from(at.x), f32::from(at.y)));
+        if said {
+            cx.notify();
+        }
+    }
+
+    /// A press: in a region not re-aimed, or under [`JUST_MOVED`] after
+    /// its frame, it does nothing (no target sees it, no focus moves) and
+    /// the note says why.
+    pub(crate) fn aim_press(&mut self, at: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.aims.is_empty() {
+            return;
+        }
+        let said = self.aims.note.is_some();
+        let now = cx.background_executor().now();
+        if self.aims.refuses((f32::from(at.x), f32::from(at.y)), now) {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        } else if said {
+            cx.notify();
+        }
+    }
+
+    /// A key: the note goes (keys are never refused).
+    pub(crate) fn aim_key(&mut self, cx: &mut Context<Self>) {
+        if self.aims.note.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+/// The still frame that drew `a` at its generation, if one did.
+fn still<'a>(drawn: &'a [Drawn], a: &Aim) -> Option<&'a Drawn> {
+    drawn.iter().find(|d| d.region == a.region && d.generation == a.generation && !d.moving)
+}
+
+/// A frame's paint at `now`: what it drew of each unpointed region
+/// ([`Aims::frame`]). A generation's first still frame is kept; one that
+/// draws it at another rectangle moves it (its next still frame counts).
+pub(crate) fn record(drawn: &mut Vec<Drawn>, now: Instant, shown: &Shown) {
+    let _ = (drawn, now, shown);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::pane::PaneId;
+
+    const P: Region = Region::Pane(PaneId::nth(1));
+    const R: Rect = Rect { x: 100., y: 50., w: 200., h: 100. };
+    const IN: (f32, f32) = (150., 80.);
+
+    fn painted(a: &mut Aims, now: Instant, seen: &[(Region, Seen)]) {
+        let shown = a.frame(now, |r| seen.iter().find(|s| s.0 == r).map_or(Seen::Hidden, |s| s.1));
+        record(&mut a.recorder().borrow_mut(), now, &shown);
+    }
+
+    #[test]
+    fn a_press_in_a_changed_region_waits_for_a_move_after_its_frame_and_600_ms() {
+        let t0 = Instant::now();
+        let mut a = Aims::default();
+        assert!(!a.refuses(IN, t0), "nothing unpointed: a press acts");
+        a.unpoint(P, vec![R]);
+        assert!(a.refuses(IN, t0 + Duration::from_secs(5)), "unpointed, parked: refused at any delay");
+        assert_eq!(a.note, Some(IN), "said where it was pressed");
+        assert!(!a.refuses((10., 10.), t0), "outside it: acts");
+        assert_eq!(a.note, None, "the next input clears it");
+        // A move before the change's frame re-aims nothing.
+        a.moved(IN);
+        let t1 = t0 + Duration::from_millis(100);
+        painted(&mut a, t1, &[(P, Seen::Drawn(R, false))]);
+        assert!(a.refuses(IN, t1 + JUST_MOVED), "moved before its frame");
+        // After it: re-aimed, at that frame.
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t1), "re-aimed at its frame");
+        assert!(a.refuses(IN, t1 + JUST_MOVED - Duration::from_millis(1)), "under 600 ms after its frame");
+        assert!(!a.refuses(IN, t1 + JUST_MOVED), "600 ms after its frame: acts");
+        assert!(a.aim(P).is_none(), "and it is pointed again");
+    }
+
+    #[test]
+    fn only_a_still_frame_at_its_generation_re_aims_and_its_first_counts() {
+        let t0 = Instant::now();
+        let mut a = Aims::default();
+        a.unpoint(P, vec![R]);
+        painted(&mut a, t0, &[(P, Seen::Drawn(R, true))]);
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), None, "still moving: no re-aim");
+        let t1 = t0 + Duration::from_millis(16);
+        painted(&mut a, t1, &[(P, Seen::Drawn(R, false))]);
+        let t2 = t1 + Duration::from_millis(16);
+        painted(&mut a, t2, &[(P, Seen::Drawn(R, false))]);
+        a.moved((10., 10.));
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), None, "a move outside it");
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t1), "the first still frame");
+        // A later change unpoints it again: its frame is the next one.
+        a.unpoint(P, vec![R]);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), None, "unpointed again");
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), None, "the old frame shows the old generation");
+        let t3 = t2 + Duration::from_millis(16);
+        painted(&mut a, t3, &[(P, Seen::Drawn(R, false))]);
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t3));
+    }
+
+    #[test]
+    fn a_frame_drawing_it_elsewhere_takes_its_aim_back() {
+        let t0 = Instant::now();
+        let r2 = Rect { x: 120., ..R };
+        let mut a = Aims::default();
+        a.unpoint(P, vec![R]);
+        painted(&mut a, t0, &[(P, Seen::Drawn(R, false))]);
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t0));
+        let t1 = t0 + Duration::from_millis(16);
+        painted(&mut a, t1, &[(P, Seen::Drawn(r2, false))]);
+        assert!(a.refuses(IN, t0 + JUST_MOVED * 2), "drawn elsewhere since its aim");
+        let t2 = t1 + Duration::from_millis(16);
+        painted(&mut a, t2, &[(P, Seen::Drawn(r2, false))]);
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t2), "its next still frame");
+        assert!(a.refuses(IN, t2 + JUST_MOVED - Duration::from_millis(1)));
+        assert!(!a.refuses(IN, t2 + JUST_MOVED));
+    }
+
+    #[test]
+    fn a_press_where_it_was_or_is_drawn_is_in_it_and_a_region_gone_goes() {
+        let t0 = Instant::now();
+        let before = Rect { x: 400., y: 50., w: 100., h: 100. };
+        let moved = Rect { x: 600., y: 50., w: 100., h: 100. };
+        let mut a = Aims::default();
+        a.unpoint(P, vec![before, R]);
+        assert!(a.refuses((450., 80.), t0), "where it was: the last frame drew it there");
+        assert!(a.refuses(IN, t0), "where it is");
+        painted(&mut a, t0, &[(P, Seen::Drawn(moved, false))]);
+        assert!(a.refuses((650., 80.), t0), "where a frame drew it since");
+        // Hidden: kept, unrecorded; gone: it goes.
+        painted(&mut a, t0, &[(P, Seen::Hidden)]);
+        assert!(a.aim(P).is_some(), "hidden: kept");
+        painted(&mut a, t0, &[(P, Seen::Gone)]);
+        assert!(a.regions().is_empty() && a.recorder().borrow().is_empty(), "gone: nothing left");
+        assert!(!a.refuses(IN, t0));
+    }
+
+    #[test]
+    fn each_change_takes_the_next_generation_and_a_frame_records_only_its_own() {
+        let mut a = Aims::default();
+        a.unpoint(P, vec![R]);
+        a.unpoint(Region::Rail, vec![R]);
+        let (p, rail) = (a.aim(P).map(|x| x.generation), a.aim(Region::Rail).map(|x| x.generation));
+        assert!(p.is_some() && rail > p, "{p:?} then {rail:?}");
+        a.unpoint(P, vec![R]);
+        assert!(a.aim(P).map(|x| x.generation) > rail, "again: the next");
+        assert_eq!(a.regions(), vec![Region::Rail, P], "one aim each");
+        let t0 = Instant::now();
+        let shown = a.frame(t0, |r| if r == P { Seen::Drawn(R, false) } else { Seen::Hidden });
+        let shown: Vec<_> = shown.iter().flatten().copied().collect();
+        assert_eq!(shown, vec![(P, a.aim(P).expect("P").generation, R, false)], "what it draws, at its generation");
+    }
+}

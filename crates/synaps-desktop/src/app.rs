@@ -2730,6 +2730,8 @@ pub struct AppView {
     pub(crate) lane: crate::control::Lane,
     /// app-control's change marks ([`crate::mark`]).
     pub(crate) marks: crate::mark::Marks,
+    /// app-control's re-aim ([`crate::reaim`]).
+    pub(crate) aims: crate::reaim::Aims,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
     /// The answer this window sent to the card, until its prompt resolves.
@@ -3542,6 +3544,7 @@ impl AppView {
             cuts: Default::default(),
             lane: Default::default(),
             marks: Default::default(),
+            aims: Default::default(),
             receipts: HashMap::new(),
             sent: None,
             halted: None,
@@ -11352,6 +11355,8 @@ impl Render for AppView {
         // Its change marks ([`crate::mark`]), on this layout: none, nothing
         // done.
         let marks = self.marks_frame(&layout, cx);
+        // And its re-aim ([`crate::reaim`]): none unpointed, nothing done.
+        let aims = self.aims_frame(&layout, cx);
         let (rail, right) = self.apply_layout(layout);
         // Settings or Usage came on screen or went (a focus, a tab or pane
         // closed, a fold or an unfold: this frame's layout, its fold just
@@ -11661,6 +11666,17 @@ impl Render for AppView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.lane.pointer_at(ev.position, ev.pressed_button.is_some())))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.lane.pointer_at(ev.position, true)))
             .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, _| this.lane.pointer_at(ev.position, false)))
+            // app-control's re-aim (§4.4, I7): a move re-aims a region a
+            // frame showed still; a press in one not re-aimed reaches no
+            // target, nor does its release. Keys are never refused.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.aim_moved(ev.position, cx)))
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| this.aim_press(ev.position, window, cx)))
+            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if this.aims.refuses_up() {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| this.aim_key(cx)))
             // A click opened a worker's tab: the rest of its double-click
             // is not the tab's (it would fold a row there, say).
             // A release that isn't on its press's target, in the window or
@@ -12080,6 +12096,7 @@ impl Render for AppView {
             // The change marks, over the panes and the sides, under the
             // menus, the popups and the palette.
             .children(marks)
+            .children(aims)
             .children(retired)
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
                 d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))

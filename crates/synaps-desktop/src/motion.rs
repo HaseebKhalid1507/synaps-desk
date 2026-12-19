@@ -2597,6 +2597,11 @@ impl Motion {
         self.scale.set(scale.max(0.5));
     }
 
+    /// The window's scale factor, as the last frame set it.
+    pub(crate) fn scale(&self) -> f32 {
+        self.scale.get()
+    }
+
     /// `v` logical px on the nearest device pixel (a moving 2 px quad stays
     /// solid: no anti-aliased edge, which is alpha).
     pub(crate) fn snap(&self, v: f32) -> f32 {
