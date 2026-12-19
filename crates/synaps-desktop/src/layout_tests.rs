@@ -239,7 +239,7 @@ fn effective_is_what_render_did_over_restores_folds_yields_rects_and_the_drag_ho
         let (rail, right) = sides(i.width, i.panels, MARK);
         let want = was.pane_sides(rail, right);
         let got = effective(i);
-        let ctx = || format!("{} × {} top {} scale {} {:?} split {} held {:?} clamp {:?} tree {:?}", i.width, i.height, i.top, i.scale, i.panels, i.split, i.held, i.clamp.is_some(), i.tree);
+        let ctx = || format!("{i:?}");
         assert_eq!((got.rail, got.right), want, "the panels: {}", ctx());
         assert_eq!(got.folded, was.folded, "the fold: {}", ctx());
         // `pane_yield`: none with one pane; kept while held (the old code

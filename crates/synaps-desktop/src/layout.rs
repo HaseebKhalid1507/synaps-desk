@@ -68,6 +68,7 @@ pub(crate) enum Clamp {
 /// A pane as laid out: its rectangle in the window at rest, and whether
 /// it is drawn (a folded split draws only [`LayoutIn::alone`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
 pub(crate) struct Placed {
     pub id: PaneId,
     pub rect: Rect,
@@ -80,6 +81,7 @@ pub(crate) struct Layout {
     pub rail: Side,
     pub right: Side,
     /// The right panel is drawn (a view alone in the window: it isn't).
+    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
     pub right_drawn: bool,
     /// The split doesn't fit: [`LayoutIn::alone`] fills the centre.
     pub folded: bool,
@@ -87,6 +89,7 @@ pub(crate) struct Layout {
     pub yields: Option<Yields>,
     pub clamp: Clamp,
     /// Every pane in the tree, in tree order (the adopted one's, if any).
+    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
     pub panes: Vec<Placed>,
 }
 
@@ -98,8 +101,88 @@ pub(crate) struct Layout {
 /// panels as one pane's. A moved divider holds the last frame's yields.
 pub(crate) fn effective(i: &LayoutIn) -> Layout {
     let (rail, right) = sides(i.width, i.panels, crate::chrome::MARK);
-    let _ = (CENTRE_MIN, PANE_MIN_H, PANE_MIN_W, Node::Leaf(PaneId::FIRST), Rect { x: 0., y: 0., w: 0., h: 0. });
-    Layout { rail, right, right_drawn: true, folded: false, yields: None, clamp: Clamp::Keep, panes: Vec::new() }
+    let (l, r, folded, yields, clamp) = if !i.split {
+        (rail, right, false, None, Clamp::Keep)
+    } else if let Some((yl, yr, f)) = i.held {
+        (if yl { Side::Strip } else { rail }, if yr { Side::Strip } else { right }, f, i.held, Clamp::Keep)
+    } else {
+        let (l, r, folded, clamp) = yield_to(i, rail, right);
+        (l, r, folded, Some((l == Side::Strip && rail != Side::Strip, r == Side::Strip && right != Side::Strip, folded)), clamp)
+    };
+    let tree = match &clamp {
+        Clamp::Adopt(c) => c,
+        _ => i.tree,
+    };
+    let panes = place(i, tree, l, r, folded);
+    Layout { rail: l, right: r, right_drawn: !i.view || i.split, folded, yields, clamp, panes }
+}
+
+/// The panels with the split judged now (not held), the fold, and what
+/// becomes of the clamp.
+fn yield_to(i: &LayoutIn, rail: Side, right: Side) -> (Side, Side, bool, Clamp) {
+    let h = i.height - i.top;
+    let tree = i.tree;
+    let (wide, _) = tree.min_size(CENTRE_MIN, PANE_MIN_H);
+    let centre = |l: Side, r: Side| i.width - crate::chrome::MARK - l.width() - r.width();
+    // Every pane of `t` at its minimum in a centre `w` wide, as laid out.
+    let fits = |t: &Node, w: f32| t.rects(Rect { x: 0., y: 0., w, h }).iter().all(|(_, r)| at_least_min(r));
+    let right = if centre(rail, right) + 0.5 >= wide { right } else { Side::Strip };
+    // A restored layout's ratios, re-clamped to this window first
+    // (split/architecture.md §5): every pane at its minimum if it can be.
+    // Tried until it fits (Shady #55 L3), while the tree is still the one
+    // restored: any change of the user's (a split, a close, a divider,
+    // Equalise, Join) ends it.
+    let mut clamp = Clamp::Keep;
+    match i.clamp {
+        Some(restored) if restored == tree => {
+            for (l, r) in [(rail, right), (Side::Strip, right)] {
+                let w = centre(l, r);
+                let c = tree.clamped(Rect { x: 0., y: 0., w, h });
+                if fits(&c, w) {
+                    return (l, r, false, Clamp::Adopt(c));
+                }
+            }
+        }
+        Some(_) => clamp = Clamp::Drop,
+        None => {}
+    }
+    for (l, r) in [(rail, right), (Side::Strip, right)] {
+        if fits(tree, centre(l, r)) {
+            return (l, r, false, clamp);
+        }
+    }
+    (rail, right, true, clamp)
+}
+
+/// A pane no smaller than [`PANE_MIN_W`] × [`PANE_MIN_H`] (to half a
+/// pixel: a split's rounding).
+fn at_least_min(r: &Rect) -> bool {
+    r.w + 0.5 >= PANE_MIN_W && r.h + 0.5 >= PANE_MIN_H
+}
+
+/// Each pane's rectangle in the window at rest, as render draws it: the
+/// centre's width cut on device pixels, its left edge where the rail
+/// lands ([`crate::motion::Motion::snap`]), under the top bar.
+fn place(i: &LayoutIn, tree: &Node, rail: Side, right: Side, folded: bool) -> Vec<Placed> {
+    let s = i.scale;
+    let dp = |v: f32| (v * s).round();
+    let column_of = |less: &[f32]| ((dp(i.width) - less.iter().map(|&v| dp(v)).sum::<f32>()) / s).max(0.);
+    let mark = crate::chrome::MARK;
+    let origin = (mark + dp(rail.width()) / s, i.top);
+    let h = i.height - i.top;
+    // A view alone takes the right panel's width too.
+    let w = if i.view && !i.split { column_of(&[mark, rail.width()]) } else { column_of(&[mark, rail.width(), right.width()]) };
+    let whole = Rect { x: origin.0, y: origin.1, w, h };
+    if !i.split {
+        return vec![Placed { id: i.alone, rect: whole, drawn: true }];
+    }
+    tree.rects_in(Rect { x: 0., y: 0., w, h }, origin)
+        .into_iter()
+        .map(|(id, r)| match folded {
+            true if id == i.alone => Placed { id, rect: whole, drawn: true },
+            _ => Placed { id, rect: Rect { x: origin.0 + r.x, y: origin.1 + r.y, ..r }, drawn: !folded },
+        })
+        .collect()
 }
 
 #[cfg(test)]

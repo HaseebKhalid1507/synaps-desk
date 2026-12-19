@@ -2494,7 +2494,7 @@ pub struct AppView {
     /// whose tabs all close collapses (architecture §5).
     pub(crate) restored: Vec<PaneId>,
     /// A restored layout's tree, its ratios re-clamped to the window when
-    /// it is next laid out ([`Self::pane_yields`]); kept until that fits,
+    /// it is next laid out ([`crate::layout::effective`]); kept until that fits,
     /// or the user changes the layout (Shady #55 L3: a window too small at
     /// launch clamps once it widens, never over the user's own layout).
     pub(crate) layout_clamp: Option<crate::split::Node>,
@@ -2542,7 +2542,7 @@ pub struct AppView {
     /// Ctrl+Alt+← / →'s presses ([`OnceKey::MovePane`]).
     move_keys: FoldKeys,
     /// The panels the split yielded (rail, right) and its fold, as last
-    /// judged ([`AppView::pane_sides`]).
+    /// judged ([`crate::layout::effective`]).
     pub(crate) pane_yield: Option<(bool, bool, bool)>,
     /// Drag and drop (split panes step 4, [`crate::dnd`]).
     pub(crate) dnd: crate::dnd::Dnd,
@@ -4908,7 +4908,7 @@ impl AppView {
     /// were, with no flight (a launch draws its final layout on its first
     /// frame, #36 R1); each pane's tabs come with the first session list
     /// ([`Self::start_tabs`]) and its ratios are re-clamped to the window
-    /// as it is first laid out ([`Self::pane_yields`]). One pane: its tabs
+    /// as it is first laid out ([`crate::layout::effective`]). One pane: its tabs
     /// are `tabs.<key>`'s. Split panes off: the tabs alone, as before.
     fn restore_layout_now(&mut self, layout: theme::Layout, window: &mut Window, cx: &mut Context<Self>) {
         // Split panes off: no layout (Shady #55 n2), the tabs as they are.
@@ -10617,32 +10617,22 @@ impl AppView {
         crate::layout::effective(&self.layout_in(scale))
     }
 
-    /// The side panels with split panes in the window (split.md §5): the
-    /// right panel yields to its strip while the split would put a pane
-    /// under 480 px (`CENTRE_MIN` per pane: the session wins; by the
-    /// tree's shape, as the mock's, so a divider's drag never folds it),
-    /// then the rail while a pane would be under its 320 × 240 minimum.
-    /// When the minimums still can't be met, the split folds (no pane is
-    /// ever drawn under its minimum; its ratios are kept), and the panels
-    /// are as one pane's. Sets [`Panes::folded`].
-    fn pane_sides(&mut self, rail: Side, right: Side) -> (Side, Side) {
-        self.panes.folded = false;
-        if !self.panes.split() {
-            self.pane_yield = None;
-            return (rail, right);
+    /// Render's: the layout it draws, applied ([`crate::layout::Clamp`]:
+    /// a restored layout's clamp, kept, dropped or adopted), its yields and
+    /// fold kept ([`crate::pane::Panes::folded`]). The side panels it draws.
+    fn apply_layout(&mut self, layout: crate::layout::Layout) -> (Side, Side) {
+        self.panes.folded = layout.folded;
+        self.pane_yield = layout.yields;
+        match layout.clamp {
+            crate::layout::Clamp::Keep => {}
+            crate::layout::Clamp::Drop => self.layout_clamp = None,
+            crate::layout::Clamp::Adopt(c) => {
+                self.layout_clamp = None;
+                self.panes.drawn = c.clone();
+                self.panes.tree = c;
+            }
         }
-        // Held while a divider is dragged (Shady #44 L5: the rail is judged
-        // by the ratios, and opening it mid-drag rescaled every pane under
-        // the pointer).
-        if self.panes.grab.as_ref().is_some_and(|g| g.moved)
-            && let Some((l, r, folded)) = self.pane_yield
-        {
-            self.panes.folded = folded;
-            return (if l { Side::Strip } else { rail }, if r { Side::Strip } else { right });
-        }
-        let (l, r) = self.pane_yields(rail, right);
-        self.pane_yield = Some((l == Side::Strip && rail != Side::Strip, r == Side::Strip && right != Side::Strip, self.panes.folded));
-        (l, r)
+        (layout.rail, layout.right)
     }
 
     /// A panel that yields to the split, or comes back from it, moves on
@@ -10692,44 +10682,6 @@ impl AppView {
             }
         }
         (flew && (!panels || (rode && !others))) || (!flew && rode && panels)
-    }
-
-    /// [`AppView::pane_sides`], judged now.
-    fn pane_yields(&mut self, rail: Side, right: Side) -> (Side, Side) {
-        use crate::split::{PANE_MIN_H, PANE_MIN_W, Rect};
-        let h = self.height - crate::chrome::top_h(self.top_short);
-        let tree = &self.panes.tree;
-        let (wide, _) = tree.min_size(CENTRE_MIN, PANE_MIN_H);
-        let centre = |l: Side, r: Side| self.width - crate::chrome::MARK - l.width() - r.width();
-        // Every pane at its minimum in a centre `w` wide, as laid out.
-        let fits = |w: f32| tree.rects(Rect { x: 0., y: 0., w, h }).iter().all(|(_, r)| r.w + 0.5 >= PANE_MIN_W && r.h + 0.5 >= PANE_MIN_H);
-        let right = if centre(rail, right) + 0.5 >= wide { right } else { Side::Strip };
-        // A restored layout's ratios, re-clamped to this window first
-        // (split/architecture.md §5): every pane at its minimum if it can be.
-        // Tried until it fits (Shady #55 L3), while the tree is still the
-        // one restored: any change of the user's (a split, a close, a
-        // divider, Equalise, Join) ends it.
-        if let Some(restored) = self.layout_clamp.take()
-            && restored == *tree
-        {
-            for (l, r) in [(rail, right), (Side::Strip, right)] {
-                let area = Rect { x: 0., y: 0., w: centre(l, r), h };
-                let c = tree.clamped(area);
-                if c.rects(area).iter().all(|(_, r)| r.w + 0.5 >= PANE_MIN_W && r.h + 0.5 >= PANE_MIN_H) {
-                    self.panes.drawn = c.clone();
-                    self.panes.tree = c;
-                    return (l, r);
-                }
-            }
-            self.layout_clamp = Some(restored);
-        }
-        for (l, r) in [(rail, right), (Side::Strip, right)] {
-            if fits(centre(l, r)) {
-                return (l, r);
-            }
-        }
-        self.panes.folded = true;
-        (rail, right)
     }
 
     /// The pane map (split.md §4, §6): the layout's tree in `w` × `h`, a
@@ -11272,9 +11224,9 @@ impl Render for AppView {
         // the short bar, then jumped 12 px; a resize across the threshold
         // drew the old bar).
         self.top_short = self.height - crate::chrome::TOP < crate::fit::short_below(&m);
-        let (rail, right) = sides(self.width, self.panels, crate::chrome::MARK);
         let yielded = self.pane_yield;
-        let (rail, right) = self.pane_sides(rail, right);
+        let layout = crate::layout::effective(&self.layout_in(window.scale_factor()));
+        let (rail, right) = self.apply_layout(layout);
         // Settings or Usage came on screen or went (a focus, a tab or pane
         // closed, a fold or an unfold: this frame's layout, its fold just
         // decided): after this frame, never inside it, what it shows is
