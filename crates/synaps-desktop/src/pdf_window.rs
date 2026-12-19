@@ -8,8 +8,9 @@
 //! its document and keeps its answer; drawing its pages is the next
 //! slice's.
 //!
-//! - **Shown** (its tab on screen): its Open is sent, as the table has
-//!   room; one at a time, never again once answered.
+//! - **Drawn**: its tab's view is made (only then), and while its tab is
+//!   on screen its Open is sent, as the table has room; one at a time,
+//!   never again once answered.
 //! - **Hidden** isn't closed: its view is bumped, so what it asked for and
 //!   hasn't had is superseded (answered unrun), and asked again when it's
 //!   shown.
@@ -68,7 +69,8 @@ impl Pdfs {
     /// The window's file tabs holding a valid PDF
     /// ([`crate::openfiles::OpenFiles::pdf_tabs`]): views of tabs gone or
     /// now of another source close, a source's Close with its last; hidden
-    /// ones are bumped; shown ones ask for what they lack.
+    /// ones are bumped; shown ones ask for what they lack. A view is made
+    /// only by its tab's drawing ([`Pdfs::show`]).
     pub(crate) fn frame(&mut self, tabs: &[(u64, SourceId, bool)], store: &mut SourceStore, work: &Work<FileJob>) {
         let live: HashMap<u64, SourceId> = tabs.iter().map(|&(t, s, _)| (t, s)).collect();
         let mut closed = Vec::new();
@@ -82,10 +84,12 @@ impl Pdfs {
         for s in closed {
             self.closed(s, store);
         }
-        for &(tab, source, shown) in tabs {
+        for &(tab, _, shown) in tabs {
+            let Some(v) = self.viewers.get_mut(&tab) else { continue };
             if shown {
-                self.show(tab, source, store, work);
-            } else if let Some(v) = self.viewers.get_mut(&tab).filter(|v| v.shown) {
+                v.shown = true;
+                self.ask(tab, store, work);
+            } else if v.shown {
                 v.shown = false;
                 v.view.bump();
                 v.open = None;
@@ -93,20 +97,28 @@ impl Pdfs {
         }
     }
 
-    /// Tab `tab` drawn, showing `source`: its viewer, made if new, sends
-    /// its Open if it has none answered or asked for and the table has
-    /// room.
+    /// Tab `tab` drawn, showing `source`: its viewer, made if new (one of
+    /// another source closed), asks for what it lacks.
     pub(crate) fn show(&mut self, tab: u64, source: SourceId, store: &mut SourceStore, work: &Work<FileJob>) {
         if let Some(old) = self.viewers.get(&tab).map(|v| v.source).filter(|&s| s != source) {
             self.viewers.remove(&tab);
             self.closed(old, store);
         }
-        let Pdfs { svc, failed, jobs, viewers, views, answered, start } = self;
+        let Pdfs { jobs, viewers, views, .. } = self;
         let v = viewers.entry(tab).or_insert_with(|| {
             *views.entry(source).or_default() += 1;
             Viewer { source, view: jobs.view(), shown: false, open: None, doc: None }
         });
         v.shown = true;
+        self.ask(tab, store, work);
+    }
+
+    /// Tab `tab`'s view, on screen, sends its Open if it has none answered
+    /// or asked for and the table has room (the service started with the
+    /// first); else its demand waits.
+    fn ask(&mut self, tab: u64, store: &mut SourceStore, work: &Work<FileJob>) {
+        let Pdfs { svc, failed, jobs, viewers, answered, start, .. } = self;
+        let Some(v) = viewers.get_mut(&tab) else { return };
         if v.doc.is_some() || v.open.is_some() || jobs.outstanding() >= PDF_JOBS_MAX || failed.is_some() {
             return;
         }
@@ -130,7 +142,7 @@ impl Pdfs {
             }
         }
         let svc = svc.as_ref().expect("started");
-        let Some((d, reach)) = store.pdf_job(source, svc) else { return };
+        let Some((d, reach)) = store.pdf_job(v.source, svc) else { return };
         v.open = jobs.open(svc, &v.view, reach, d).ok();
     }
 

@@ -137,7 +137,8 @@ impl W {
         (self.o.wire.store.token(id).expect("a token").0, 1)
     }
 
-    /// Tab `tab` of `s`'s document `k`, looked at (on screen or not).
+    /// Tab `tab` of `s`'s document `k`, looked at (on screen or not), and
+    /// drawn if on screen.
     fn open(&mut self, tab: u64, s: &str, k: DocKey, shown: bool) {
         let f = FileTab {
             lineage: self.o.lineage(s).expect("folded"),
@@ -151,12 +152,26 @@ impl W {
         };
         self.o.look(tab, &f, shown);
         self.tabs.insert(tab, (f, shown));
+        if shown {
+            self.drawn(tab);
+        }
+    }
+
+    /// Tab `tab` drawn: its viewer's ([`Pdfs::show`]), as the window's
+    /// drawing of it does.
+    fn drawn(&mut self, tab: u64) {
+        if let Some(id) = self.o.pdf_source(tab) {
+            self.p.show(tab, id, &mut self.o.wire.store, &self.o.wire.work);
+        }
     }
 
     fn show(&mut self, tab: u64, shown: bool) {
         let f = self.tabs[&tab].0.clone();
         self.o.look(tab, &f, shown);
         self.tabs.insert(tab, (f, shown));
+        if shown {
+            self.drawn(tab);
+        }
         self.frame();
     }
 
@@ -180,7 +195,7 @@ impl W {
         let pdfs = self.o.pdf_tabs();
         // A frame sends at most the table's: every view on screen is asked
         // for once in at most this many.
-        let rounds = 2 + pdfs.len().div_ceil(J);
+        let rounds = 4 + pdfs.len().div_ceil(J);
         for _ in 0..rounds {
             self.p.frame(&pdfs, &mut self.o.wire.store, &self.o.wire.work);
             if self.p.unanswered() == 0 && self.p.outstanding() == 0 {
