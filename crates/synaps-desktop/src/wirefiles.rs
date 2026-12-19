@@ -1939,14 +1939,24 @@ impl Files {
     fn check_copy(&mut self, key: DocKey, src: String, store: &mut SourceStore, jobs: &mut DocJobs, work: &mut Work<FileJob>) {
         let Some(d) = self.docs.get_mut(&key) else { return };
         let (old, sum) = match d.pdf {
-            Some(PdfState::Checking { old, .. }) => (old, d.sum),
+            Some(PdfState::Checking { job, old }) => {
+                jobs.copies.remove(&job);
+                (old, d.sum)
+            }
             Some(PdfState::Valid(id)) => (Some(id), d.sum),
             Some(PdfState::Pending(id) | PdfState::Running(id)) => (Some(id), None),
             _ => return,
         };
-        // Red stub: no refusal before the check.
-        let _ = store;
-        let Some(charge) = work.guard(src.capacity()) else { return };
+        let refused = if jobs.busy() >= DOC_JOBS_MAX { Some(PdfRefused::TooMany) } else { None };
+        let charge = if refused.is_none() { work.guard(src.capacity()) } else { None };
+        let Some(charge) = charge else {
+            d.pdf = Some(PdfState::Refused(refused.unwrap_or(PdfRefused::NoCheckRoom)));
+            d.sum = None;
+            if let Some(id) = old {
+                store.drop_row(id);
+            }
+            return;
+        };
         jobs.next += 1;
         let job = jobs.next;
         jobs.copies.insert(job, PdfInput { src, charge, id: job, lineage: self.lineage.clone(), key, sum });
@@ -3467,8 +3477,14 @@ impl Wire {
         }
         let dead: HashSet<SourceId> = dead.into_iter().collect();
         for d in self.files.values_mut().flat_map(|f| f.docs.values_mut()) {
-            if d.pdf.and_then(PdfState::source).is_some_and(|id| dead.contains(&id)) {
-                d.pdf = Some(PdfState::Evicted);
+            match d.pdf {
+                // Being checked: its copy's verdict decides (§7); the old
+                // source is just gone.
+                Some(PdfState::Checking { job, old: Some(id) }) if dead.contains(&id) => {
+                    d.pdf = Some(PdfState::Checking { job, old: None });
+                }
+                Some(s) if s.source().is_some_and(|id| dead.contains(&id)) => d.pdf = Some(PdfState::Evicted),
+                _ => {}
             }
         }
         self.doc_jobs.pdfs.retain(|id, _| !dead.contains(id));
@@ -3561,8 +3577,18 @@ impl Wire {
     /// Copy `job` refused by the work budget before its check: terminal,
     /// its document's old source's row hold gone.
     pub(crate) fn pdf_copy_refused(&mut self, job: u64) {
-        // Red stub.
-        self.doc_jobs.copies.remove(&job);
+        let Some(i) = self.doc_jobs.copies.remove(&job) else { return };
+        let f = self.files.get_mut(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage);
+        let Some(d) = f.and_then(|f| f.docs.get_mut(&i.key)) else { return };
+        if let Some(PdfState::Checking { job: j, old }) = d.pdf
+            && j == job
+        {
+            (d.pdf, d.sum) = (Some(PdfState::Refused(PdfRefused::NoCheckRoom)), None);
+            if let Some(id) = old {
+                self.store.drop_row(id);
+            }
+        }
+        self.settle_pdfs();
     }
 
     /// A copy's check landed (§7's own rule, in its order): only as its
@@ -3575,9 +3601,34 @@ impl Wire {
     /// one is still held or not. Every outcome drops the copy unless it's
     /// admitted.
     pub(crate) fn pdf_replaced(&mut self, i: PdfInput, r: Read) {
-        // Red stub: the copy dropped, nothing decided.
         self.doc_jobs.copies_running = self.doc_jobs.copies_running.saturating_sub(1);
-        drop((i, r));
+        let f = self.files.get_mut(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage);
+        let Some(d) = f.and_then(|f| f.docs.get_mut(&i.key)) else { return };
+        let Some(PdfState::Checking { job, old }) = d.pdf else { return };
+        if job != i.id {
+            return;
+        }
+        let held = old.filter(|&id| self.store.contains(id));
+        if r.unread.is_some() {
+            (d.pdf, d.sum) = (Some(PdfState::Invalid), None);
+            if let Some(id) = held {
+                self.store.drop_row(id);
+            }
+        } else if i.sum == Some(r.sum) {
+            d.pdf = Some(held.map_or(PdfState::Evicted, PdfState::Valid));
+            d.sum = held.and(i.sum);
+        } else {
+            if let Some(id) = held {
+                self.store.drop_row(id);
+            }
+            let PdfInput { src, charge, lineage, .. } = i;
+            (d.pdf, d.sum) = match self.store.admit_pdf(src, &lineage) {
+                Ok(id) => (Some(PdfState::Valid(id)), Some(r.sum)),
+                Err(_) => (Some(PdfState::Refused(PdfRefused::NoRoom)), None),
+            };
+            drop(charge);
+        }
+        self.settle_pdfs();
     }
 
     /// Document job `id`'s input, as it starts (running till it lands,
@@ -3805,8 +3856,13 @@ impl Wire {
         if d.text.id().is_some_and(|id| !self.store.contains(id)) {
             d.text = Held::None;
         }
-        if d.pdf.and_then(PdfState::source).is_some_and(|id| !self.store.contains(id)) {
-            d.pdf = Some(PdfState::Evicted);
+        match d.pdf {
+            // Being checked: its copy's verdict decides (§7).
+            Some(PdfState::Checking { job, old: Some(id) }) if !self.store.contains(id) => {
+                d.pdf = Some(PdfState::Checking { job, old: None });
+            }
+            Some(s) if s.source().is_some_and(|id| !self.store.contains(id)) => d.pdf = Some(PdfState::Evicted),
+            _ => {}
         }
         Some(d)
     }

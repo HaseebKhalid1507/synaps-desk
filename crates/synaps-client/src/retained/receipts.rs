@@ -675,13 +675,10 @@ impl Window {
     /// proof's end), else a rebase, which takes the proof's end if it's
     /// these messages' whole history's, or leaves the index unproven.
     pub fn replace(&mut self, lineage: LineageId, messages: &[Value], proof: Option<&PrefixProof>) -> Proof {
+        let proven = self.proven(lineage, messages.len(), proof);
         let ix = self.indexes.entry(lineage).or_default();
         let whole = proof.filter(|p| p.len == messages.len() && p.prefix(0).is_some());
-        if let Some(p) = whole
-            && ix.proven
-            && p.prefix(ix.folded) == Some(ix.digest)
-        {
-            let from = ix.folded;
+        if let (Some(from), Some(p)) = (proven, whole) {
             ix.take_end(p.len, Some(p.hash));
             return Proof::Extension { from };
         }
@@ -714,8 +711,10 @@ impl Window {
     /// messages, changing nothing: the length of the prefix its index has
     /// folded, when `proof` is of that whole history and proves that
     /// prefix the one folded. Hashes nothing.
-    pub fn proven(&self, _lineage: LineageId, _len: usize, _proof: Option<&PrefixProof>) -> Option<usize> {
-        None // red stub
+    pub fn proven(&self, lineage: LineageId, len: usize, proof: Option<&PrefixProof>) -> Option<usize> {
+        let ix = self.indexes.get(&lineage)?;
+        let p = proof.filter(|p| p.len == len && p.prefix(0).is_some())?;
+        (ix.proven && p.prefix(ix.folded) == Some(ix.digest)).then_some(ix.folded)
     }
 
     /// A first fold of `lineage` (a first attach, a new lineage, a reopened
