@@ -1051,3 +1051,7 @@ mod pointer_tests;
 #[cfg(all(test, unix))]
 #[path = "control_segments_tests.rs"]
 mod segments_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_trace_tests.rs"]
+mod trace_tests;
