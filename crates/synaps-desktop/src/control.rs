@@ -179,8 +179,12 @@ impl AppView {
     /// changed. The whole turn is agent-origin (the module's doc).
     pub(crate) fn agent(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
         let held = self.model.read.held();
+        self.model.read.set_held(true);
+        self.lane.turn = true;
+        self.bar(true);
         let answer = self.agent_step(verb, window, cx);
         let tripped = self.bar(false) + std::mem::take(&mut self.lane.tripped);
+        self.lane.turn = false;
         self.model.read.set_held(held);
         if tripped > 0 {
             self.tripped(tripped);
@@ -441,13 +445,7 @@ impl AppView {
             Some(open) => !open || matches!(now, Side::Open(_)),
             None => !matches!(was, Side::Open(_)) || matches!(now, Side::Open(_)),
         };
-        let _ = (fits, was, now);
-        match (rail, right) {
-            (Some(true), _) => {
-                crate::app::toggled(self.width, self.panels, true).filter(|_| !matches!(was.0, Side::Open(_))).or(Some(p)).ok_or(NO_ROOM)
-            }
-            _ => Ok(p),
-        }
+        if fits(rail, was.0, now.0) && fits(right, was.1, now.1) { Ok(p) } else { Err(NO_ROOM) }
     }
 
     // ── Commits ────────────────────────────────────────────────────────
@@ -461,7 +459,7 @@ impl AppView {
             Verb::PaneSplit { pane, side } => {
                 // An empty pane, nothing focused (Shady #216: never the
                 // user's handler unchanged).
-                let new = self.split_at(pane, side, None, window, cx)?;
+                let new = self.split_into(pane, side, None, window, cx).ok()?;
                 // Its tabs and column too: an empty pane's are drawn as
                 // they'll be (Shady #216).
                 self.cut(Cut { layout: true, panels, tabs: vec![new], ..Cut::default() });

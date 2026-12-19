@@ -221,10 +221,6 @@ pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
 /// then what may clear (G7, G2, G3, G4, G5).
 pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
     let d = delta(&p.before, &p.after);
-    if cfg!(not(any())) {
-        let _ = (w, d);
-        return Ok(());
-    }
     // G1.
     if p.touched().any(|id| *id == w.focused) || (0..2).any(|s| d.closes[s] && w.focus_in[s]) {
         return Err(FOCUSED_PANE);

@@ -3683,7 +3683,14 @@ impl AppView {
     /// handled under the read hold and the tripwire, and its `Detached`
     /// ends that (app-control §4.4 step 3(b): [`AppView::agent_events`]).
     pub(crate) fn apply_event(&mut self, ev: Event) {
+        let agent = self.lane.seq_of(&ev).map(|seq| (seq, matches!(ev, Event::Detached { .. })));
+        if let Some((seq, _)) = agent {
+            self.agent_events(seq, true, false);
+        }
         self.apply_event_now(ev);
+        if let Some((seq, gone)) = agent {
+            self.agent_events(seq, false, gone);
+        }
     }
 
     fn apply_event_now(&mut self, ev: Event) {

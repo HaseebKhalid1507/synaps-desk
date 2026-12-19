@@ -945,7 +945,7 @@ impl Bar {
 
     /// `cmd` is barred: counted, not sent.
     fn trips(&self, cmd: &Command) -> bool {
-        let barred = self.on.load(Ordering::Relaxed) && !Bar::passes(cmd) && cfg!(any());
+        let barred = self.on.load(Ordering::Relaxed) && !Bar::passes(cmd);
         if barred {
             self.tripped.fetch_add(1, Ordering::Relaxed);
         }
