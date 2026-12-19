@@ -33,10 +33,12 @@
 use cards_spec::control::frame::{DeskCall, Failure};
 use cards_spec::control::{Code as Wire, Fault, PaneId as Pid, Why as WireWhy};
 use gpui_kit::{Context, Window};
+use serde_json::{Map, Value};
 use synaps_client::control::table::{Ids, Receipt};
 
 use crate::app::AppView;
-use crate::control::policy::Refusal;
+use crate::commands::{SPECS, Spec};
+use crate::control::policy::{Code, Refusal, Why};
 use crate::control::{To, Verb};
 use crate::pane::PaneId;
 use crate::split::Side;
@@ -55,16 +57,153 @@ pub(crate) enum Asked {
     ScrollTo { pane: Option<Pid>, to: To },
 }
 
+fn bad(message: impl Into<String>) -> Failure {
+    Failure::new(Fault::plain(Wire::BadParams), message)
+}
+
+/// A call's args, as its Spec names them.
+struct Args {
+    got: Map<String, Value>,
+}
+
+impl Args {
+    /// `call`'s args against `spec`: every key one of its args; the CLI's
+    /// words (`_`) its positionals, in order; `--pane` its `pane`; none
+    /// given twice; every required one given.
+    fn read(spec: &Spec, call: &DeskCall) -> Result<Args, Failure> {
+        let id = spec.id;
+        let takes = |name: &str| spec.args.iter().any(|a| a.name == name);
+        let mut got = Map::new();
+        for (k, v) in call.args.iter().filter(|(k, _)| *k != "_") {
+            if !takes(k) {
+                return Err(bad(format!("{k}: not an arg of {id} (synaps-desk help {id})")));
+            }
+            got.insert(k.clone(), v.clone());
+        }
+        if let Some(words) = call.args.get("_") {
+            let Value::Array(words) = words else { return Err(bad("_: the positional words, a list")) };
+            let mut slots = spec.args.iter().filter(|a| a.positional);
+            for w in words {
+                let Some(a) = slots.next() else { return Err(bad(format!("{id}: too many positional words"))) };
+                if got.insert(a.name.into(), w.clone()).is_some() {
+                    return Err(bad(format!("{}: given twice", a.name)));
+                }
+            }
+        }
+        let target = call.target.clone().unwrap_or_default();
+        if let Some(p) = target.pane {
+            if !takes("pane") {
+                return Err(bad(format!("{id} takes no --pane")));
+            }
+            let p = Value::String(p.to_string());
+            if got.get("pane").is_some_and(|v| *v != p) {
+                return Err(bad("pane: given twice, as two panes"));
+            }
+            got.insert("pane".into(), p);
+        }
+        if target.tab.is_some() && !takes("tab") {
+            return Err(bad(format!("{id} takes no --tab")));
+        }
+        if let Some(a) = spec.args.iter().find(|a| a.required && !got.contains_key(a.name)) {
+            return Err(bad(format!("{id} takes <{}>", a.name)));
+        }
+        Ok(Args { got })
+    }
+
+    /// Arg `name`'s word, if given.
+    fn text(&self, name: &str) -> Result<Option<&str>, Failure> {
+        match self.got.get(name) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(bad(format!("{name}: a word"))),
+        }
+    }
+
+    /// The pane, if given: `p<n>`.
+    fn pane(&self) -> Result<Option<Pid>, Failure> {
+        let Some(s) = self.text("pane")? else { return Ok(None) };
+        Pid::parse(s).map(Some).ok_or_else(|| bad(format!("pane: {s:?} isn't a pane (p<n>: state names them)")))
+    }
+
+    /// Arg `name`, one of `words`' words: what it stands for.
+    fn pick<T: Copy>(&self, name: &str, words: &[(&str, T)]) -> Result<Option<T>, Failure> {
+        let Some(s) = self.text(name)? else { return Ok(None) };
+        match words.iter().find(|(w, _)| *w == s) {
+            Some((_, t)) => Ok(Some(*t)),
+            None => Err(bad(format!("{name}: {}", words.iter().map(|(w, _)| *w).collect::<Vec<_>>().join(" or ")))),
+        }
+    }
+
+    /// `scroll.to`'s `<to>`: `top`, `bottom` or `item:<id>`.
+    fn to(&self) -> Result<To, Failure> {
+        let wrong = || bad("to: top, bottom or item:<id>");
+        match self.text("to")?.ok_or_else(wrong)? {
+            "top" => Ok(To::Top),
+            "bottom" => Ok(To::Bottom),
+            s => {
+                let id = s.strip_prefix("item:").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                id.and_then(|n| n.parse().ok()).map(To::Item).ok_or_else(wrong)
+            }
+        }
+    }
+}
+
 /// `call` as its Spec reads it: `bad_params` if it can't be; `unsupported:
 /// phase` for a verb this desk doesn't route yet.
 pub(crate) fn asked(call: &DeskCall) -> Result<Asked, Failure> {
-    Err(Failure::new(Fault::with(Wire::Unsupported, WireWhy::Phase), format!("{} comes in a later phase of the desk", call.cmd.as_str())))
+    let cmd = call.cmd.as_str();
+    let Some(spec) = SPECS.iter().find(|s| s.id == cmd) else {
+        return Err(Failure::new(Fault::plain(Wire::Internal), format!("{cmd} isn't in the registry")));
+    };
+    let a = Args::read(spec, call)?;
+    Ok(match cmd {
+        "pane.split" => Asked::PaneSplit { pane: a.pane()?, side: a.pick("side", &SIDES)? },
+        "pane.close" => Asked::PaneClose { pane: a.pane()?.ok_or_else(|| bad("pane.close takes <pane>"))? },
+        "panel.set" => Asked::PanelSet { rail: a.pick("rail", &OPEN)?, right: a.pick("right", &OPEN)? },
+        "scroll.to" => Asked::ScrollTo { pane: a.pane()?, to: a.to()? },
+        _ => {
+            return Err(Failure::new(Fault::with(Wire::Unsupported, WireWhy::Phase), format!("{cmd} comes in a later phase of the desk")));
+        }
+    })
 }
 
 /// A refusal of the desk's, as the wire says it (§3.5): `pane` names the
 /// pane the call acted on (none: the window).
-pub(crate) fn refused(_: Refusal, _: Option<Pid>) -> Failure {
-    Failure::new(Fault::with(Wire::Unsupported, WireWhy::Phase), "D2a-3")
+pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
+    let code = match r.code {
+        Code::NotAllowed => Wire::NotAllowed,
+        Code::Busy => Wire::Busy,
+        Code::Full => Wire::Full,
+        Code::NotFound => Wire::NotFound,
+        Code::Unsupported => Wire::Unsupported,
+        Code::BadParams => Wire::BadParams,
+        Code::Internal => Wire::Internal,
+    };
+    let at = pane.map_or_else(|| "the pane".to_string(), |p| p.to_string());
+    let (why, message) = match r.why {
+        Why::FocusedPane => {
+            (Some(WireWhy::FocusedPane), format!("{at} is the focused pane, the user's: name another with --pane, or split one off"))
+        }
+        Why::NeedsYou => (Some(WireWhy::NeedsYou), "what it changes needs the user (a prompt or a question): wait for them".into()),
+        Why::UnsentText => (Some(WireWhy::UnsentText), format!("{at} holds text the user hasn't sent")),
+        Why::Gesture => {
+            (Some(WireWhy::Gesture), "the user is in the middle of something (a press, a drag, a menu, the palette, a flight)".into())
+        }
+        Why::Restoring => (Some(WireWhy::Restoring), "the window is still restoring its tabs".into()),
+        Why::Pointer => (Some(WireWhy::Pointer), "the user's pointer is over what it would change".into()),
+        Why::Fold => (Some(WireWhy::Fold), "it would fold or unfold the split, or change which panes are drawn".into()),
+        Why::NoRoom => {
+            (Some(WireWhy::NoRoom), "no room: a pane would go under its minimum, or a side can't open without folding the other".into())
+        }
+        Why::Panes => (None, "nine panes is the most a window has".into()),
+        Why::Attachments => (Some(WireWhy::Attachments), "agents hold as many chats released as they may: wait for them to land".into()),
+        Why::Pane => (None, format!("{at} isn't open in this window: read state")),
+        Why::Item => (None, format!("that item isn't in {at}'s transcript")),
+        Why::SplitOff => (Some(WireWhy::SplitOff), "split panes are off in this window's settings: ask the user".into()),
+        Why::RailOrRight => (None, "panel.set takes --rail, --right or both".into()),
+        Why::Tripwire => (None, "the desk stopped a command an agent may not send; nothing of it was sent (audited)".into()),
+    };
+    Failure::new(Fault::new(code, why).unwrap_or_else(|| Fault::plain(Wire::Internal)), message)
 }
 
 impl AppView {
