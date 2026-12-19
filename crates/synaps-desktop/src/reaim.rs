@@ -25,6 +25,8 @@
 //!   before the change's frame hits what the last frame drew); from then
 //!   on, where frames drew it (where it was is another region's now). A region re-aimed [`JUST_MOVED`] ago is pointed again: it
 //!   goes.
+//! - **Dividers** are fenced with the panes beside them: a pane's region
+//!   reaches over its 1 px lines, within the centre ([`fence`]).
 //! - **Never unpointed:** the chip and STOP (the top bar is no region),
 //!   and keys. A press already down stays bound to its target until
 //!   release (F13): no agent change commits while one is held (G4).
@@ -52,6 +54,31 @@ pub(crate) type Shown = [Option<(Region, u64, Rect, bool)>; MOST];
 
 fn inside(r: &Rect, p: (f32, f32)) -> bool {
     p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
+}
+
+/// Region `r` as re-aim fences it on layout `l`: a side panel as drawn;
+/// a pane reaching over the dividers beside it ([`crate::split::DIVIDER`]
+/// each side: the 1 px line is no pane's, and a divider an agent moved
+/// moved with its panes), never past the centre (the panes' extent: the
+/// top bar, the chip and STOP, and the side panels stay outside).
+pub(crate) fn fence(l: &crate::layout::Layout, window: (f32, f32, f32), r: Region) -> Option<(Rect, bool)> {
+    let (rect, drawn) = crate::mark::region_at(l, window, r)?;
+    Some((if matches!(r, Region::Pane(_)) { reach(rect, &l.panes) } else { rect }, drawn))
+}
+
+/// Pane rectangle `rect` grown by [`crate::split::DIVIDER`] each side,
+/// within the extent of the drawn `panes`.
+fn reach(rect: Rect, panes: &[crate::layout::Placed]) -> Rect {
+    let d = crate::split::DIVIDER;
+    let mut centre: Option<(f32, f32, f32, f32)> = None;
+    for q in panes.iter().filter(|q| q.drawn) {
+        let (x0, y0, x1, y1) = (q.rect.x, q.rect.y, q.rect.x + q.rect.w, q.rect.y + q.rect.h);
+        centre = Some(centre.map_or((x0, y0, x1, y1), |c| (c.0.min(x0), c.1.min(y0), c.2.max(x1), c.3.max(y1))));
+    }
+    let Some((cx0, cy0, cx1, cy1)) = centre else { return rect };
+    let (x0, y0) = ((rect.x - d).max(cx0), (rect.y - d).max(cy0));
+    let (x1, y1) = ((rect.x + rect.w + d).min(cx1), (rect.y + rect.h + d).min(cy1));
+    Rect { x: x0, y: y0, w: (x1 - x0).max(0.), h: (y1 - y0).max(0.) }
 }
 
 /// A region an agent changed, not pointed again yet.
@@ -231,7 +258,7 @@ impl AppView {
     pub(crate) fn agent_changed(&mut self, r: Region, was: &crate::layout::Layout, is: &crate::layout::Layout) {
         self.marks.mark(r);
         let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
-        let rects = [was, is].into_iter().filter_map(|l| crate::mark::region_at(l, window, r)).filter(|x| x.1).map(|x| x.0).collect();
+        let rects = [was, is].into_iter().filter_map(|l| fence(l, window, r)).filter(|x| x.1).map(|x| x.0).collect();
         self.aims.unpoint(r, rects);
     }
 
@@ -247,7 +274,7 @@ impl AppView {
         }
         let window = (self.width, self.height, crate::chrome::top_h(self.top_short));
         let now = cx.background_executor().now();
-        let shown = self.aims.frame(now, |r| match crate::mark::region_at(l, window, r) {
+        let shown = self.aims.frame(now, |r| match fence(l, window, r) {
             Some((rect, true)) => Seen::Drawn(rect, false),
             Some((_, false)) => Seen::Hidden,
             None if matches!(r, Region::Pane(_)) => Seen::Gone,
@@ -462,6 +489,31 @@ mod tests {
         a.unpoint(P, vec![whole, half]);
         painted(&mut a, t0, &[(P, Seen::Hidden)]);
         assert!(a.refuses((600., 100.), t0), "not drawn yet: kept");
+    }
+
+    /// A pane's fence reaches over the dividers beside it, never past the
+    /// panes' extent; a side panel's is as drawn.
+    #[test]
+    fn a_panes_fence_reaches_over_its_dividers_within_the_centre() {
+        use crate::layout::Placed;
+        let d = crate::split::DIVIDER;
+        let left = Rect { x: 300., y: 40., w: 400., h: 800. };
+        let right = Rect { x: 701., y: 40., w: 399., h: 800. };
+        let hidden = Rect { x: 0., y: 0., w: 2000., h: 2000. };
+        let panes = [
+            Placed { id: PaneId::nth(0), rect: left, drawn: true },
+            Placed { id: PaneId::nth(1), rect: right, drawn: true },
+            Placed { id: PaneId::nth(2), rect: hidden, drawn: false },
+        ];
+        let l0 = reach(left, &panes);
+        assert_eq!(l0, Rect { x: 300., y: 40., w: 400. + d, h: 800. }, "over the divider, not past the centre");
+        let r1 = reach(right, &panes);
+        assert_eq!(r1, Rect { x: 701. - d, y: 40., w: 399. + d, h: 800. });
+        assert!(inside(&l0, (700.5, 400.)) && inside(&r1, (700.5, 400.)), "the line is both panes'");
+        assert!(!inside(&r1, (900., 39.5)) && !inside(&l0, (299.5, 400.)), "never the top bar or the rail");
+        assert_eq!(reach(left, &[]), left, "no pane drawn: as it is");
+        let off = reach(Rect { x: 1200., y: 900., w: 100., h: 100. }, &panes);
+        assert_eq!((off.w, off.h), (0., 0.), "outside the centre: nothing");
     }
 
     #[test]
