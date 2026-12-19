@@ -11,16 +11,23 @@
 use serde_json::Value;
 use synaps_client::control::Known;
 
-use crate::commands::{Effects, Kind, SPECS, listing};
+use crate::commands::{AgentVariant, Effects, Kind, SPECS, Spec, listing};
 
 /// What the registry says `cmd` is: a read, an agent verb, the user's
 /// alone, or nothing it knows.
 pub(crate) fn known(cmd: &str) -> Known {
-    match SPECS.iter().find(|s| s.id == cmd) {
-        None => Known::Unknown,
-        Some(s) if s.effects.has(Effects::USER_ONLY) || s.agent.is_none() => Known::UserOnly,
-        Some(s) if s.effects == Effects::READ => Known::Read,
-        Some(_) => Known::Agent,
+    SPECS.iter().find(|s| s.id == cmd).map_or(Known::Unknown, kind)
+}
+
+/// A Spec's kind: the user's alone if it says so or has no agent
+/// version; else a read if it only reads; else an agent verb.
+fn kind(s: &Spec) -> Known {
+    if s.effects.has(Effects::USER_ONLY) || s.agent.is_none() {
+        Known::UserOnly
+    } else if s.effects == Effects::READ {
+        Known::Read
+    } else {
+        Known::Agent
     }
 }
 
@@ -28,7 +35,12 @@ pub(crate) fn known(cmd: &str) -> Known {
 /// without `--all`, the Specs an agent may run. D2b's plans add each one's
 /// `off` for the target.
 pub(crate) fn commands(all: bool) -> Value {
-    let Value::Array(specs) = listing() else { unreachable!("the listing is an array") };
+    pick(listing(), all)
+}
+
+/// A listing's Specs: all of them, or those with an agent version.
+fn pick(listing: Value, all: bool) -> Value {
+    let Value::Array(specs) = listing else { unreachable!("the listing is an array") };
     Value::Array(specs.into_iter().filter(|s| all || !s["agent"].is_null()).collect())
 }
 
@@ -70,6 +82,30 @@ mod tests {
         fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
             super::verbatim(cmd, arg, value)
         }
+    }
+
+    /// Every kind, on Specs of the test's own (today's registry has no
+    /// user-only Spec, and every Spec has an agent version).
+    #[test]
+    fn a_specs_kind_is_its_effects_and_agent_version() {
+        let spec = |effects, agent: Option<Effects>| Spec {
+            id: "x.y",
+            title: "",
+            summary: "",
+            args: &[],
+            effects,
+            agent: agent.map(|effects| AgentVariant { effects, how: "" }),
+            rows: &[],
+        };
+        assert_eq!(super::kind(&spec(Effects::READ, Some(Effects::READ))), Known::Read);
+        assert_eq!(super::kind(&spec(Effects::LAYOUT, Some(Effects::LAYOUT))), Known::Agent);
+        assert_eq!(super::kind(&spec(Effects::LAYOUT.and(Effects::USER_ONLY), Some(Effects::LAYOUT))), Known::UserOnly);
+        assert_eq!(super::kind(&spec(Effects::READ.and(Effects::USER_ONLY), Some(Effects::READ))), Known::UserOnly);
+        assert_eq!(super::kind(&spec(Effects::LAYOUT, None)), Known::UserOnly, "no agent version");
+        assert_eq!(super::kind(&spec(Effects::READ, None)), Known::UserOnly);
+        let listing = json!([{ "id": "a", "agent": { "how": "" } }, { "id": "b", "agent": null }]);
+        assert_eq!(super::pick(listing.clone(), true), listing);
+        assert_eq!(super::pick(listing, false), json!([{ "id": "a", "agent": { "how": "" } }]), "an agent's: those it may run");
     }
 
     #[test]
