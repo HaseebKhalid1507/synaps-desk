@@ -2515,6 +2515,36 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    /// R228-01: a frame asks for the next only while its viewers' budget
+    /// waits on bytes it let go of (they come back as the next frame
+    /// begins). With no budget, nothing refused, or a refusal and nothing
+    /// let go of, none: else every frame asks for another and the window
+    /// never rests (strict run 50530060171's timeout, `-> true`).
+    #[test]
+    fn a_frame_asks_for_the_next_only_while_a_refusal_waits_on_what_it_let_go_of() {
+        let (a, b) = ((64, 64), (48, 48));
+        let mut s = Store::default();
+        assert!(!s.refused_while_letting_go(), "no budget");
+        let (budget, _) = s.viewers();
+        s.frame();
+        assert!(s.full(9, b).1);
+        let paid = s.start_full(9, b, &budget).expect("room");
+        s.landed_full(9, b, true, Ok(fake(48, 48)), Some(paid));
+        assert!(!s.refused_while_letting_go(), "nothing refused");
+        let rest = budget.take(budget.cap - budget.used()).expect("the rest");
+        assert!(budget.take(1).is_none());
+        assert!(budget.waits());
+        assert!(!s.refused_while_letting_go(), "refused, nothing let go of");
+        s.frame();
+        assert!(s.full(9, a).1);
+        assert!(s.start_full(9, a, &budget).is_none(), "its own b let go of, its tile not gone yet");
+        assert!(s.refused_while_letting_go(), "the next frame lets it go");
+        s.take_gone();
+        assert!(!budget.waits());
+        assert!(!s.refused_while_letting_go(), "let go of");
+        drop(rest);
+    }
+
     /// Shady #155 P1-01: a WebP whose frame says more than its canvas is
     /// refused before any decoder sees it: nothing big is allocated.
     #[test]
