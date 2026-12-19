@@ -100,6 +100,14 @@ impl Names {
         self.tab_of(pane.get(), tab).and_then(Tid::new)
     }
 
+    /// The tab named `t` and the pane that has it, if both are open in `v`
+    /// as named.
+    pub(crate) fn tab_named<'a>(&self, v: &'a AppView, t: Tid) -> Option<(&'a Pane, u64)> {
+        let (n, id, _) = *self.tabs.iter().find(|(_, _, x)| *x == t.get())?;
+        let p = v.panes.iter().find(|p| self.pane(p).is_some_and(|q| q.get() == n))?;
+        v.tabs_of(p).iter().any(|x| x.id == id).then_some((p, id))
+    }
+
     /// Tests: how many panes and tabs are named.
     #[cfg(test)]
     pub(crate) fn named(&self) -> (usize, usize) {
