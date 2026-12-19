@@ -19,7 +19,7 @@
 use std::io::BufRead as _;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, Entity, Focusable as _, TestAppContext, VisualTestContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 use serde_json::Value;
 
 use super::nav_tests::{C, a_and_b_and_more};

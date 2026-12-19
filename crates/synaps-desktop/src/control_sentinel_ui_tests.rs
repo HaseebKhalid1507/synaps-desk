@@ -14,7 +14,7 @@
 
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
 use super::control_lane_ui_tests::{any, call, turn, window};
