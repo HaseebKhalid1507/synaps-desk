@@ -84,6 +84,12 @@ impl Cuts {
         self.armed.add(cut);
     }
 
+    /// Tests: what is armed for the next frame.
+    #[cfg(test)]
+    pub(crate) fn armed(&self) -> &Cut {
+        &self.armed
+    }
+
     /// A frame begins: what was armed is its cut, and no later frame's.
     pub(crate) fn frame(&mut self) {
         self.now = std::mem::take(&mut self.armed);
@@ -93,7 +99,7 @@ impl Cuts {
 impl AppView {
     /// `cut`'s regions are drawn as cuts in the next frame (the module's
     /// doc): D2's agent handlers, around the change they make.
-    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the agent's handlers arm it"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane's calls reach the handlers that arm it"))]
     pub(crate) fn cut(&mut self, cut: Cut) {
         self.cuts.arm(cut);
     }

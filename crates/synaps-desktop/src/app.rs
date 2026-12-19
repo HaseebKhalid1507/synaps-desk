@@ -2705,6 +2705,8 @@ pub struct AppView {
     /// app-control's cuts: armed by a change, drawn by the next frame
     /// ([`crate::cut`]).
     pub(crate) cuts: crate::cut::Cuts,
+    /// app-control's agent-origin state ([`crate::control::Lane`]).
+    pub(crate) lane: crate::control::Lane,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
     /// The answer this window sent to the card, until its prompt resolves.
@@ -3508,6 +3510,7 @@ impl AppView {
             visible: i.visible,
             fx: Rc::default(),
             cuts: Default::default(),
+            lane: Default::default(),
             receipts: HashMap::new(),
             sent: None,
             halted: None,
@@ -3676,7 +3679,14 @@ impl AppView {
     }
 
     /// One event, in the pane acted on ([`AppView::apply_batch`]).
-    fn apply_event(&mut self, ev: Event) {
+    /// One event, handled. One of a seq an agent-origin turn released is
+    /// handled under the read hold and the tripwire, and its `Detached`
+    /// ends that (app-control §4.4 step 3(b): [`AppView::agent_events`]).
+    pub(crate) fn apply_event(&mut self, ev: Event) {
+        self.apply_event_now(ev);
+    }
+
+    fn apply_event_now(&mut self, ev: Event) {
         {
             // A worker's menu, the workers menu, or a cancel armed
             // from the tray, means nothing across a reconnect (a
@@ -3743,6 +3753,11 @@ impl AppView {
     }
 
     pub(crate) fn effect(&mut self, fx: Effect) {
+        // app-control's tripwire (§4.4 step 4): nothing an agent-origin
+        // turn or event does opens, attaches by the user's path or resumes.
+        if self.trips(&fx) {
+            return;
+        }
         match fx {
             // To the composer of the pane that sent it; a pane closed since
             // gets nothing (its text was its draft's).
@@ -4570,8 +4585,8 @@ impl AppView {
         self.model.switch_in(live, transcript, stats);
         let l = &mut self.model.lives[live];
         l.board.settled(l.transcript.blocks_rev());
-        if let (Some(c), Some(seq)) = (&self.client, self.model.lives[live].release()) {
-            let _ = c.on(seq).detach();
+        if let Some(seq) = self.model.lives[live].release() {
+            self.detach_seq(seq);
         }
     }
 
@@ -4706,8 +4721,8 @@ impl AppView {
     /// Before the pane's store asks for another attachment beside the
     /// others: the one it holds goes (#31, Shady #32 r2's step-3 trap).
     fn detach_held(&mut self) {
-        if let (Some(c), Some(seq)) = (&self.client, self.model.lives[self.panes.cur.live].held.take()) {
-            let _ = c.on(seq).detach();
+        if let Some(seq) = self.model.lives[self.panes.cur.live].held.take() {
+            self.detach_seq(seq);
         }
     }
 
@@ -4775,9 +4790,8 @@ impl AppView {
     /// of the tab (`stash`) cleared that first (Shady #32 H1).
     fn detach_all(&mut self) {
         self.panes.cur.attach_wait = None;
-        let held = self.model.lives[self.panes.cur.live].release();
-        if let (Some(c), Some(seq)) = (&self.client, held) {
-            let _ = c.on(seq).detach();
+        if let Some(seq) = self.model.lives[self.panes.cur.live].release() {
+            self.detach_seq(seq);
         }
     }
 
@@ -11562,6 +11576,11 @@ impl Render for AppView {
                 cx.propagate();
             }))
             .map(|d| crate::palette::capture_keys(d, cx))
+            // app-control's G5: where the pointer is, and whether a button
+            // is held (nothing drawn changes: no notify).
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.lane.pointer_at(ev.position, ev.pressed_button.is_some())))
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.lane.pointer_at(ev.position, true)))
+            .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, _, _| this.lane.pointer_at(ev.position, false)))
             // A click opened a worker's tab: the rest of its double-click
             // is not the tab's (it would fold a row there, say).
             // A release that isn't on its press's target, in the window or

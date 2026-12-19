@@ -11,7 +11,8 @@
 //! of a seq an agent attached or released) leaves its baseline where the
 //! last poll put it, so the next poll marks anything newer unread. An
 //! agent can make a chat look unread, never read. The poll and the prune
-//! are never held. In D1 nothing sets the hold.
+//! are never held. `AppView::agent` and `AppView::agent_events` (D2b) set
+//! it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,14 +39,13 @@ impl ReadBook {
     }
 
     /// Whether the book is held.
-    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's guard reads it"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "app-control D2a: the lane's turns reach AppView::agent"))]
     pub(crate) fn held(&self) -> bool {
         self.held
     }
 
-    /// Holds the book, or lets it go: D2's guard, opened and dropped by
-    /// `LaneCx` around an agent-origin turn and an agent seq's events.
-    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: LaneCx's guard sets it; never set in D1"))]
+    /// Holds the book, or lets it go: around an agent-origin turn
+    /// (`AppView::agent`) and an agent seq's events (`AppView::agent_events`).
     pub(crate) fn set_held(&mut self, held: bool) {
         self.held = held;
     }
@@ -117,6 +117,12 @@ impl ReadBook {
     #[cfg(test)]
     pub(crate) fn mark(&mut self, id: &str) {
         self.unread.insert(id.to_string());
+    }
+
+    /// Tests: session `id`'s baseline.
+    #[cfg(test)]
+    pub(crate) fn seen_of(&self, id: &str) -> Option<(usize, bool)> {
+        self.seen.get(id).copied()
     }
 
     /// Tests: no UNREAD mark.

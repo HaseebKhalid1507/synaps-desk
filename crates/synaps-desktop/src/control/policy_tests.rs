@@ -1,0 +1,257 @@
+//! The gates (DESIGN v4.1 §4.4) over hand-built layouts: each refuses its
+//! own case and nothing else, in order; LAYOUT(Δ) names each part.
+
+use super::*;
+use crate::layout::{Clamp, Placed};
+
+const P0: PaneId = PaneId::FIRST;
+const P1: PaneId = PaneId::nth(1);
+const P2: PaneId = PaneId::nth(2);
+
+/// A window 1600 × 900 under a 40 px bar: the rail open at 240 (from the
+/// mark), the right panel at 300, three panes side by side between.
+const WINDOW: (f32, f32, f32) = (1600., 900., 40.);
+
+fn pane(id: PaneId, x: f32, w: f32) -> Placed {
+    Placed { id, rect: Rect { x, y: 40., w, h: 860. }, drawn: true }
+}
+
+fn layout() -> Layout {
+    let left = crate::chrome::MARK + 240.;
+    Layout {
+        rail: Side::Open(240.),
+        right: Side::Open(300.),
+        right_drawn: true,
+        folded: false,
+        yields: None,
+        clamp: Clamp::Keep,
+        panes: vec![pane(P0, left, 300.), pane(P1, left + 300., 300.), pane(P2, left + 600., 300.)],
+    }
+}
+
+fn world() -> World {
+    World {
+        focused: P0,
+        frozen: vec![],
+        attention: [false; 2],
+        focus_in: [false; 2],
+        unsent: vec![],
+        under_way: None,
+        lease: None,
+        window: WINDOW,
+    }
+}
+
+fn plan() -> Plan {
+    Plan::over(Effects::LAYOUT, layout())
+}
+
+#[test]
+fn the_codes_are_the_wires() {
+    let all = [Code::NotAllowed, Code::Busy, Code::Full, Code::NotFound, Code::Unsupported, Code::BadArgs, Code::Internal];
+    let wire: Vec<&str> = all.iter().map(|c| c.wire()).collect();
+    assert_eq!(wire, ["not_allowed", "busy", "full", "not_found", "unsupported", "bad_args", "internal"]);
+    assert_eq!(Refusal::new(Code::Busy, "x"), Refusal { code: Code::Busy, why: "x" });
+}
+
+/// LAYOUT(Δ): a side closing (asked or yielding) and changing width, a
+/// right panel no longer drawn, panes moved or not, the fold and a
+/// pane's drawn flag; a pane only in one layout is neither moved nor a
+/// fold.
+#[test]
+fn the_delta_names_each_part() {
+    let before = layout();
+    assert_eq!(delta(&before, &before), Delta::default(), "no change");
+    let mut after = before.clone();
+    after.rail = Side::Strip;
+    after.panes[0].rect.x -= 200.;
+    after.panes[0].rect.w += 200.;
+    let d = delta(&before, &after);
+    assert_eq!(d, Delta { closes: [true, false], changes: [true, false], moved: vec![P0], fold: false });
+    // Wider, not closed.
+    let mut after = before.clone();
+    after.right = Side::Open(400.);
+    assert_eq!(delta(&before, &after), Delta { closes: [false, false], changes: [false, true], ..Delta::default() });
+    // Opened: changed, not closed.
+    assert_eq!(delta(&after_strip(), &before).closes, [false, false]);
+    assert_eq!(delta(&after_strip(), &before).changes, [true, false]);
+    // The right panel no longer drawn (a view alone): it closes.
+    let mut after = before.clone();
+    after.right_drawn = false;
+    assert_eq!(delta(&before, &after), Delta { closes: [false, true], changes: [false, true], ..Delta::default() });
+    // A strip not drawn and not drawn after: no change.
+    let mut a = before.clone();
+    (a.right, a.right_drawn) = (Side::Strip, false);
+    let mut b = a.clone();
+    b.right = Side::Open(300.);
+    assert_eq!(delta(&a, &b), Delta::default(), "undrawn either way");
+    // The fold; a pane's drawn flag alone.
+    let mut after = before.clone();
+    after.folded = true;
+    assert!(delta(&before, &after).fold);
+    let mut after = before.clone();
+    after.panes[2].drawn = false;
+    assert_eq!(delta(&before, &after), Delta { fold: true, ..Delta::default() });
+    // A pane only before (closed) or only after (split): neither.
+    let mut after = before.clone();
+    after.panes.remove(1);
+    assert_eq!(delta(&before, &after), Delta::default());
+    assert_eq!(delta(&after, &before), Delta::default());
+}
+
+fn after_strip() -> Layout {
+    let mut l = layout();
+    l.rail = Side::Strip;
+    l
+}
+
+/// Each gate refuses its own case, and the same case without its
+/// trigger is admitted.
+#[test]
+fn each_gate_refuses_its_own_case_and_only_it() {
+    assert_eq!(admit(&world(), &plan()), Ok(()), "the base case");
+    // G1: each effect on the focused pane; the other panes' are fine.
+    for (name, f) in [
+        ("show", (|p: &mut Plan, id| p.show.push(id)) as fn(&mut Plan, PaneId)),
+        ("add", |p: &mut Plan, id| p.add.push(id)),
+        ("remove", |p: &mut Plan, id| p.remove.push(id)),
+        ("scroll", |p: &mut Plan, id| p.scroll.push(id)),
+    ] {
+        let mut p = plan();
+        f(&mut p, P0);
+        assert_eq!(admit(&world(), &p), Err(FOCUSED_PANE), "G1: {name} of the focused pane");
+        let mut p = plan();
+        f(&mut p, P1);
+        assert_eq!(admit(&world(), &p), Ok(()), "{name} of another pane");
+        // G2: of a frozen pane.
+        let w = World { frozen: vec![P1], ..world() };
+        assert_eq!(admit(&w, &p), Err(NEEDS_YOU), "G2: {name} of a frozen pane");
+        let w = World { frozen: vec![P2], ..world() };
+        assert_eq!(admit(&w, &p), Ok(()), "{name}: another pane is frozen");
+    }
+    // G1: a layout change that moves and resizes the focused pane is fine.
+    let mut p = plan();
+    p.after.panes[0].rect.w += 50.;
+    assert_eq!(admit(&world(), &p), Ok(()), "the focused pane resized");
+    // G2: unless it's frozen; any pane moved that's frozen.
+    for id in [P0, P1] {
+        let mut p = plan();
+        p.after.panes[id_ix(id)].rect.x += 1.;
+        assert_eq!(admit(&World { frozen: vec![id], ..world() }, &p), Err(NEEDS_YOU), "G2: {id:?} moved");
+    }
+    // Sides: closing with the focus holder (G1), or attention (G2); a
+    // side that changes width, or opens, holding either: fine.
+    let mut closes = plan();
+    closes.after.rail = Side::Strip;
+    let mut wider = plan();
+    wider.after.rail = Side::Open(300.);
+    let mut opens = plan();
+    opens.before.rail = Side::Strip;
+    for s in [RAIL, RIGHT] {
+        let mut focus_in = [false; 2];
+        focus_in[s] = true;
+        let mut attention = [false; 2];
+        attention[s] = true;
+        let mut closes = closes.clone();
+        let mut wider = wider.clone();
+        let mut opens = opens.clone();
+        if s == RIGHT {
+            (closes.after.rail, closes.after.right) = (Side::Open(240.), Side::Strip);
+            (wider.after.rail, wider.after.right) = (Side::Open(240.), Side::Open(400.));
+            (opens.before.rail, opens.before.right) = (Side::Open(240.), Side::Strip);
+        }
+        assert_eq!(admit(&World { focus_in, ..world() }, &closes), Err(FOCUSED_PANE), "G1: side {s} closes");
+        assert_eq!(admit(&World { attention, ..world() }, &closes), Err(NEEDS_YOU), "G2: side {s} closes");
+        assert_eq!(admit(&world(), &closes), Ok(()), "side {s} closes, holding neither");
+        for p in [&wider, &opens] {
+            assert_eq!(admit(&World { focus_in, attention, ..world() }, p), Ok(()), "side {s} doesn't close");
+        }
+    }
+    // G3: a removed pane holding unsent text; one not removed may hold it.
+    let mut p = plan();
+    p.remove.push(P1);
+    assert_eq!(admit(&World { unsent: vec![P1], ..world() }, &p), Err(UNSENT_TEXT), "G3");
+    assert_eq!(admit(&World { unsent: vec![P2], ..world() }, &p), Ok(()));
+    // G4.
+    assert_eq!(admit(&World { under_way: Some(GESTURE), ..world() }, &plan()), Err(Refusal::new(Code::Busy, GESTURE)), "G4");
+    // G7: the fold, a pane's drawn flag.
+    let mut p = plan();
+    p.after.folded = true;
+    assert_eq!(admit(&world(), &p), Err(FOLD), "G7: folds");
+    let mut p = plan();
+    p.before.panes[2].drawn = false;
+    assert_eq!(admit(&world(), &p), Err(FOLD), "G7: a pane drawn again");
+}
+
+fn id_ix(id: PaneId) -> usize {
+    [P0, P1, P2].iter().position(|p| *p == id).unwrap()
+}
+
+/// G5: the lease over a region the plan changes, before or after, to the
+/// pixel at its edges; over one it doesn't change: fine.
+#[test]
+fn the_lease_holds_the_regions_a_plan_changes() {
+    let lease = |at: (f32, f32), p: &Plan| admit(&World { lease: Some(at), ..world() }, p);
+    // A scroll of P1 (x from mark + 540, 300 wide; y from 40).
+    let x1 = crate::chrome::MARK + 540.;
+    let mut p = plan();
+    p.scroll.push(P1);
+    assert_eq!(lease((x1, 40.), &p), Err(LEASE), "its top left corner");
+    assert_eq!(lease((x1 + 299.9, 899.9), &p), Err(LEASE), "just inside its far corner");
+    assert_eq!(lease((x1 - 0.1, 100.), &p), Ok(()), "just left of it");
+    assert_eq!(lease((x1 + 300., 100.), &p), Ok(()), "its right edge is the next pane's");
+    assert_eq!(lease((x1 + 10., 39.9), &p), Ok(()), "above it");
+    assert_eq!(lease((x1 + 10., 900.), &p), Ok(()), "below it");
+    assert_eq!(admit(&world(), &p), Ok(()), "no lease");
+    // A pane moved: where it was and where it goes.
+    let mut p = plan();
+    p.after.panes[2].rect.x += 100.;
+    let x2 = crate::chrome::MARK + 840.;
+    assert_eq!(lease((x2 + 50., 100.), &p), Err(LEASE), "where it was");
+    assert_eq!(lease((x2 + 350., 100.), &p), Err(LEASE), "where it goes");
+    assert_eq!(lease((x1 + 50., 100.), &p), Ok(()), "a pane that stays");
+    // The sides: the rail from the mark, the right panel at the window's
+    // right edge; each only when it changes.
+    let rail = (crate::chrome::MARK + 10., 100.);
+    let right = (1600. - 10., 100.);
+    let mut p = plan();
+    p.after.rail = Side::Open(300.);
+    assert_eq!(lease(rail, &p), Err(LEASE), "the rail changes");
+    assert_eq!(lease(right, &p), Ok(()), "the right panel doesn't");
+    assert_eq!(lease((crate::chrome::MARK - 0.1, 100.), &p), Ok(()), "the mark isn't the rail");
+    let mut p = plan();
+    p.after.right = Side::Open(250.);
+    assert_eq!(lease(right, &p), Err(LEASE), "the right panel changes");
+    assert_eq!(lease((1600. - 299.9, 100.), &p), Err(LEASE), "its left edge, before");
+    assert_eq!(lease((1600. - 300.1, 100.), &p), Ok(()), "left of it");
+    assert_eq!(lease(rail, &p), Ok(()), "the rail doesn't");
+    // A detach or an attach changes the rail's rows.
+    for e in [Effects::DETACH, Effects::ATTACH] {
+        let p = Plan::over(e, layout());
+        assert_eq!(lease(rail, &p), Err(LEASE), "the rail's rows: {:?}", e.names());
+        assert_eq!(lease(right, &p), Ok(()), "not the right panel's");
+    }
+}
+
+/// The order: a refusal no retry changes (G1) before what may clear, and
+/// those as §4.4 lists them (G7, G2, G3, G4, G5).
+#[test]
+fn the_gates_are_judged_in_order() {
+    let mut p = plan();
+    p.remove.push(P0);
+    p.after.folded = true;
+    let all =
+        World { frozen: vec![P0], unsent: vec![P0], under_way: Some(GESTURE), lease: Some((crate::chrome::MARK + 250., 100.)), ..world() };
+    assert_eq!(admit(&all, &p), Err(FOCUSED_PANE));
+    let all = World { focused: P2, ..all };
+    assert_eq!(admit(&all, &p), Err(FOLD));
+    p.after.folded = false;
+    assert_eq!(admit(&all, &p), Err(NEEDS_YOU));
+    let all = World { frozen: vec![], ..all };
+    assert_eq!(admit(&all, &p), Err(UNSENT_TEXT));
+    let all = World { unsent: vec![], ..all };
+    assert_eq!(admit(&all, &p), Err(Refusal::new(Code::Busy, GESTURE)));
+    let all = World { under_way: None, ..all };
+    assert_eq!(admit(&all, &p), Err(LEASE));
+    assert_eq!(admit(&World { lease: None, ..all }, &p), Ok(()));
+}

@@ -1015,6 +1015,7 @@ impl crate::app::AppView {
     /// the next frame, as `how` says ([`AppView::apply_keys`]): a click's
     /// own target always keeps them.
     pub(crate) fn focus_pane(&mut self, id: PaneId, how: KeysTo, cx: &mut Context<Self>) {
+        self.no_focus_here("focus_pane");
         if self.panes.focused == id && self.panes.cur.id == id {
             return;
         }
@@ -1028,12 +1029,21 @@ impl crate::app::AppView {
     /// The keys go to the focused pane at the next frame, as `how` says
     /// ([`AppView::apply_keys`]); a pane key's ask outranks a follow's.
     pub(crate) fn ask_keys(&mut self, how: KeysTo) {
+        self.no_focus_here("ask_keys");
         self.keys_to = Some(match (self.keys_to, how) {
             (Some(KeysTo::Pane), _) | (_, KeysTo::Pane) => KeysTo::Pane,
             (Some(KeysTo::Closed), _) | (_, KeysTo::Closed) => KeysTo::Closed,
             (Some(KeysTo::Quiet), _) | (_, KeysTo::Quiet) => KeysTo::Quiet,
             _ => KeysTo::Follow,
         });
+    }
+
+    /// app-control's I4 (DESIGN v4.1 §4.4): no agent-origin turn or event
+    /// moves the keys. Test builds panic.
+    fn no_focus_here(&self, what: &str) {
+        #[cfg(test)]
+        assert!(!self.lane.agent(), "app-control I4: {what} in an agent-origin turn or event");
+        let _ = what;
     }
 
     /// The focused pane's composer takes the keys at the next frame
@@ -1156,6 +1166,7 @@ impl crate::app::AppView {
 
     /// The focus mark on pane `id` (entered): its card's keys wait again.
     fn mark_pane(&mut self, id: PaneId) -> bool {
+        self.no_focus_here("mark_pane");
         if !self.enter_pane(id) {
             return false;
         }
@@ -1256,32 +1267,60 @@ impl crate::app::AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        use crate::split::Refused;
-        let new = self.panes.free_id();
-        let area = self.centre.get();
-        let next = match new {
-            None => Err(Refused::Most),
-            Some(new) => match side {
-                None => self.panes.tree.split_right(at, new, area),
-                Some(s) => self.panes.tree.split(at, s, new, area).map(|t| (t, s)),
-            },
-        };
-        let ((tree, side), new) = match (next, new) {
-            (Ok(t), Some(n)) => (t, n),
-            (Err(r), _) => {
+        let new = match self.split_into(at, side, session.as_ref().map(|(s, _)| s.as_str()), window, cx) {
+            Ok(new) => new,
+            Err(r) => {
                 self.split_refused(r.note(), cx);
                 return None;
             }
-            (Ok(_), None) => {
-                self.split_refused(Refused::Most.note(), cx);
-                return None;
-            }
         };
+        self.focus_pane(new, KeysTo::Pane, cx);
+        if let Some((s, label)) = session {
+            self.model.tabs.open(&s, &label, crate::tabs::Place::New);
+            self.model.rail_gen += 1;
+            self.reconcile(None);
+        }
+        self.focus_composer(cx);
+        Some(new)
+    }
+
+    /// The layout's tree after splitting pane `at` (`side` as
+    /// [`Self::split_at`]'s), the side it splits on, and the new pane's
+    /// id: what [`Self::split_into`] makes, worked out and not applied
+    /// (app-control's plan reads it too).
+    pub(crate) fn split_tree(
+        &self,
+        at: PaneId,
+        side: Option<crate::split::Side>,
+    ) -> Result<(crate::split::Node, crate::split::Side, PaneId), crate::split::Refused> {
+        let new = self.panes.free_id().ok_or(crate::split::Refused::Most)?;
+        let area = self.centre.get();
+        let (tree, side) = match side {
+            None => self.panes.tree.split_right(at, new, area)?,
+            Some(s) => (self.panes.tree.split(at, s, new, area)?, s),
+        };
+        Ok((tree, side, new))
+    }
+
+    /// Split pane `at`: the new pane, on `at`'s store if that has
+    /// `session`, else a fresh one, in the tree and its flight. Nothing
+    /// else: no focus moves and no tab opens (app-control's `pane.split`
+    /// is this alone; [`Self::split_at`] adds the user's). Refused: why.
+    pub(crate) fn split_into(
+        &mut self,
+        at: PaneId,
+        side: Option<crate::split::Side>,
+        session: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, crate::split::Refused> {
+        let (tree, side, new) = self.split_tree(at, side)?;
+        let area = self.centre.get();
         // On `at`'s store if it has the session (one attachment, two
         // lists), else a fresh one (its reconcile shows the session from a
         // store another pane has it on: `repoint`).
-        let live = match (&session, self.panes.get(at).map(|p| p.live)) {
-            (Some((s, _)), Some(l)) if self.model.lives[l].is_active(s) || self.model.lives[l].is_wanted(s) => l,
+        let live = match (session, self.panes.get(at).map(|p| p.live)) {
+            (Some(s), Some(l)) if self.model.lives[l].is_active(s) || self.model.lives[l].is_wanted(s) => l,
             _ => self.fresh_live(),
         };
         let (composer, secret, allow_all, subs) = Self::pane_inputs(new, window, cx);
@@ -1313,14 +1352,7 @@ impl crate::app::AppView {
         self.panes.tree = tree;
         self.panes.grab = None;
         self.panes.rest.push(pane);
-        self.focus_pane(new, KeysTo::Pane, cx);
-        if let Some((s, label)) = session {
-            self.model.tabs.open(&s, &label, crate::tabs::Place::New);
-            self.model.rail_gen += 1;
-            self.reconcile(None);
-        }
-        self.focus_composer(cx);
-        Some(new)
+        Ok(new)
     }
 
     /// Why a split of the focused pane (`side` as [`Self::split_pane`]'s)
@@ -1663,8 +1695,8 @@ impl crate::app::AppView {
         if self.panes.showing(live) > 0 {
             return;
         }
-        if let (Some(c), Some(seq)) = (&self.client, self.model.lives[live].release()) {
-            let _ = c.on(seq).detach();
+        if let Some(seq) = self.model.lives[live].release() {
+            self.detach_seq(seq);
         }
         self.board_out(live);
         self.edit_store_left(live);
