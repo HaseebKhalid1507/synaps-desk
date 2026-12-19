@@ -65,25 +65,63 @@ const SENTINEL: u64 = 999;
 struct Kid(Child);
 
 impl Kid {
-    /// Its end within `within`: its stdout closed ([`lines`]' channel gone),
-    /// then reaped; else a named failure (it killed and reaped).
+    /// Its end within `within`: its stdout closed ([`lines`]' channel
+    /// gone), then its exit, both by the one deadline (a closed stdout, or
+    /// its reader's error, isn't an exit: Shady #236 r3), then reaped;
+    /// else a named failure, it killed and reaped first.
     fn end_within(&mut self, out: &mpsc::Receiver<String>, within: Duration) -> std::process::ExitStatus {
         let by = Instant::now() + within;
         loop {
-            let left = by.checked_duration_since(Instant::now()).unwrap_or_default();
-            match out.recv_timeout(left) {
+            match out.recv_timeout(by.saturating_duration_since(Instant::now())) {
                 Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return self.0.wait().unwrap(),
-                Err(mpsc::RecvTimeoutError::Timeout) => panic!("the child: no end within {within:?} (killed and reaped)"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => self.fail(&format!("no end within {within:?}")),
             }
         }
+        if !exits_by(&self.0, by) {
+            self.fail(&format!("its stdout closed, no exit within {within:?}"));
+        }
+        self.0.wait().expect("the child, exited, reaped")
+    }
+
+    /// A named failure, the child killed and reaped first.
+    fn fail(&mut self, why: &str) -> ! {
+        self.kill();
+        panic!("the child: {why} (killed and reaped)");
+    }
+
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
 impl Drop for Kid {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.kill();
+    }
+}
+
+/// Whether `child` has exited by `by`, left unreaped: its pidfd turns
+/// readable, `poll`ed for the time left (no sleep-poll).
+fn exits_by(child: &Child, by: Instant) -> bool {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+    // SAFETY: pidfd_open takes a pid and no flags; the fd it returns is ours.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: a fresh fd, owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(libc::c_int::try_from(fd).expect("an fd")) };
+    loop {
+        let ms = by.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
+        let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd, ours for the call.
+        match unsafe { libc::poll(&mut p, 1, libc::c_int::try_from(ms).unwrap_or(libc::c_int::MAX)) } {
+            0 => return false,
+            n if n > 0 => return true,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => panic!("poll: {}", std::io::Error::last_os_error()),
+        }
     }
 }
 
