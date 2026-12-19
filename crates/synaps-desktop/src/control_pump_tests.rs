@@ -7,10 +7,19 @@
 //! relay on a real socket. No turn is taken by hand: every answer below is
 //! the lane's wake reaching the window's pump.
 //!
-//! Then STOP under a flood (§4.5: at most 16 ms on the UI thread; family
-//! 4): the relay floods the lane with calls, the child presses STOP among
-//! the pump's turns and says how long its turn took; nothing commits, and
-//! the lane closes.
+//! Then STOP with work queued (§4.5: at most 16 ms on the UI thread;
+//! family 4). A call of the flood's own kind commits first, through the
+//! pump: `scroll.to` of a real pane (p2, open and not focused). Then the
+//! child holds its UI thread (`hold`), so the pump can't turn, and the
+//! relay floods the lane with the same, each one admissible: the lane's
+//! thread queues them for the UI, and a malformed frame after them, which
+//! that thread answers itself, says it has. STOP is pressed in that held
+//! turn, timed, with the window's rev, its panes and the flood's commits
+//! read in the same turn: the linearization point. After it, read again
+//! by the child as the authority (not inferred from the closed lane):
+//! nothing of the flood committed, the rev and the panes are where STOP
+//! left them; and a call of the flood handed to the window afterwards is
+//! refused, `cancelled: grant_ended`, never run.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,9 +28,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use cards_spec::control::frame::{Cmd, DeskCall};
-use cards_spec::control::{BootTag, Clock, DeskId, GrantId, RelayBoot, RequestId};
+use cards_spec::control::frame::{Cmd, DeskCall, EntryState};
+use cards_spec::control::target::Target;
+use cards_spec::control::{BootTag, Clock, DeskId, GrantId, PaneId, RelayBoot, RequestId};
 use serde_json::{Value, json};
+
+use synaps_client::control::ToDesk;
 
 use crate::control_lane::{test_daemon, w1};
 
@@ -29,6 +41,40 @@ use crate::control_lane::{test_daemon, w1};
 const SOCK: &str = "SYNAPS_PUMP_SMOKE_SOCK";
 /// STOP's budget on the UI thread (§4.5).
 const STOP_MS: u128 = 16;
+/// The flood: under the lane's arrival bucket (40 at once, less what came
+/// before) and its queue to the UI (64), so the lane's thread queues every
+/// one; none is refused there.
+const FLOOD: u8 = 32;
+/// The flood's first call's `n` ([`call`]): its ids are the child's to
+/// look up too.
+const FLOOD_N: u8 = 20;
+/// The frame after the flood that the lane's thread answers itself
+/// (`bad_params`): its answer says every frame before it was handled.
+const SENTINEL: u64 = 999;
+
+/// The child, killed and reaped however the test leaves it.
+struct Kid(Child);
+
+impl Kid {
+    /// Its end within `within`, or a named failure (it killed and reaped).
+    fn end_within(&mut self, within: Duration) -> std::process::ExitStatus {
+        let by = Instant::now() + within;
+        loop {
+            if let Some(s) = self.0.try_wait().unwrap() {
+                return s;
+            }
+            assert!(Instant::now() < by, "the child: no end within {within:?} (killed and reaped)");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Kid {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 /// The relay's end of the lane.
 struct Relay {
@@ -67,9 +113,26 @@ impl Relay {
     }
 }
 
+/// Call `n`'s id: the same in the parent and the child.
+fn rid(n: u8) -> RequestId {
+    RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 100 + u64::from(n) }, [n; 16])
+}
+
+/// `scroll.to bottom` of `pane`, as call `n`.
+fn scroll(n: u8, pane: &str, grant: GrantId) -> DeskCall {
+    let mut c = call(n, "scroll.to", json!({ "_": ["bottom"] }), grant);
+    c.target = Some(Target { pane: Some(PaneId::parse(pane).expect("a pane")), ..Target::default() });
+    c
+}
+
+/// The flood's call `i`: `scroll.to` of p2.
+fn flood(i: u8, grant: GrantId) -> DeskCall {
+    scroll(FLOOD_N + i, "p2", grant)
+}
+
 fn call(n: u8, cmd: &str, args: Value, grant: GrantId) -> DeskCall {
     DeskCall {
-        request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 100 + u64::from(n) }, [n; 16]),
+        request_id: rid(n),
         target: None,
         cmd: Cmd::parse(cmd).unwrap(),
         args: args.as_object().unwrap().clone(),
@@ -83,7 +146,8 @@ fn call(n: u8, cmd: &str, args: Value, grant: GrantId) -> DeskCall {
 }
 
 /// The child's lines, as they come.
-fn lines(c: &mut Child) -> mpsc::Receiver<String> {
+fn lines(c: &mut Kid) -> mpsc::Receiver<String> {
+    let c = &mut c.0;
     let (tx, rx) = mpsc::channel();
     let out = BufReader::new(c.stdout.take().unwrap());
     std::thread::spawn(move || {
@@ -117,16 +181,16 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("c.sock");
     let l = UnixListener::bind(&path).unwrap();
-    let mut child = Command::new(crate::test_exe::this_binary())
+    let mut child = Kid(Command::new(crate::test_exe::this_binary())
         .args(["--exact", "control_pump_tests::pump_child", "--ignored", "--nocapture", "--test-threads=1"])
         .env(SOCK, &path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("the child");
+        .expect("the child"));
     let out = lines(&mut child);
-    let mut cmd = child.stdin.take().unwrap();
+    let mut cmd = child.0.stdin.take().unwrap();
     said(&out, "any");
     l.set_nonblocking(true).unwrap();
     let by = Instant::now() + Duration::from_secs(30);
@@ -138,6 +202,8 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
         }
     };
     s.set_nonblocking(false).unwrap();
+    // A desk that stops reading fails the write, not the test's wait.
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut relay = Relay { r: BufReader::new(s.try_clone().unwrap()), w: s };
     assert_eq!(relay.next(10_000).unwrap()["method"], "hello");
     let d = test_daemon::life("b-pump");
@@ -161,47 +227,88 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
     let again = relay.reply(12);
     assert_eq!(again["result"]["replayed"], json!(true), "{again}");
 
-    // A flood: more calls than the lane holds for the UI, sent at once
-    // (past its arrival bucket, the lane's thread refuses them itself);
-    // then STOP, among the pump's turns. Each names a pane that isn't open:
-    // none can commit. (`control_lane_ui_tests`' STOP with every queue
-    // full times the same turn with the queue, table and ring at their
-    // caps.)
-    let calls = synaps_client::control::lane::TO_DESK_MAX as u8 + 16;
+    // The flood's kind, `scroll.to` of p2, commits through the pump before
+    // STOP.
+    relay.send(&json!({ "id": 13, "method": "desk.call", "params": scroll(3, "p2", g) }));
+    let scrolled = relay.reply(13);
+    assert_eq!((&scrolled["result"]["target"]["pane"], &scrolled["result"]["result"]), (&json!("p2"), &json!({})), "{scrolled}");
+
+    // The UI thread held: the flood, each call admissible, all queued by
+    // the lane's thread for the UI; the sentinel's answer says it has
+    // handled them all.
+    writeln!(cmd, "hold").unwrap();
+    said(&out, "held");
     let mut sent = String::new();
-    for n in 0..calls {
-        let c = call(20 + n, "pane.close", json!({ "_": ["p99"] }), g);
-        sent.push_str(&format!("{}\n", json!({ "id": 100 + u64::from(n), "method": "desk.call", "params": c })));
+    for i in 0..FLOOD {
+        let frame = json!({ "id": 100 + u64::from(i), "method": "desk.call", "params": flood(i, g) });
+        sent.push_str(&format!("{frame}\n"));
     }
+    sent.push_str(&format!("{}\n", json!({ "id": SENTINEL, "method": "desk.call", "params": {} })));
     relay.w.write_all(sent.as_bytes()).unwrap();
+    let mut refused_at_the_lane = 0;
+    loop {
+        let v = relay.next(30_000).expect("the lane closed");
+        if v["id"] == json!(SENTINEL) {
+            assert_eq!(v["error"]["code"], "bad_params", "{v}");
+            break;
+        }
+        if v["method"] == "desk.summary" {
+            continue;
+        }
+        // The UI is held: only the lane's thread answers.
+        assert!(v["error"].is_object(), "nothing ran while the UI was held: {v}");
+        refused_at_the_lane += 1;
+    }
+    assert_eq!(refused_at_the_lane, 0, "the lane's thread queued the whole flood for the UI");
+
+    // STOP, in the held turn, with the flood queued.
     writeln!(cmd, "stop").unwrap();
     let took: u128 = said(&out, "stopped in").trim_end_matches(" us").parse().expect("microseconds");
     assert!(took <= STOP_MS * 1_000, "STOP took {took} µs on the UI thread, over {STOP_MS} ms");
-    // What the relay reads now: answers to calls turned before STOP or
-    // refused at the lane's thread (its arrival bucket), none committed,
-    // and summaries; then the lane's end.
+    let at_stop = said(&out, "at stop");
+    let held = at_stop.strip_suffix(" reserved 0").unwrap_or_else(|| panic!("STOP's turn: none of the flood turned yet: {at_stop}"));
+    let rev = held.strip_prefix("rev ").and_then(|r| r.strip_suffix(" panes 2 committed 0"));
+    assert!(rev.is_some_and(|r| r.parse::<u64>().is_ok()), "STOP's turn: two panes, nothing of the flood committed: {held}");
+    let held = held.to_string();
+    // The child's account, the pump free again: the same rev and panes,
+    // nothing of the flood committed; a flood call handed to the window
+    // now is refused and never runs.
+    writeln!(cmd, "report").unwrap();
+    assert_eq!(said(&out, "after"), held, "nothing admitted after STOP");
+    let refused: Value = serde_json::from_str(&said(&out, "refused")).expect("the refusal");
+    assert_eq!((&refused["code"], &refused["why"]), (&json!("cancelled"), &json!("grant_ended")), "{refused}");
+    assert_eq!(said(&out, "then"), held, "the refused call ran nothing");
+    // Then the lane's end: no flood call answered. (Not the evidence: that
+    // is the child's account, above.)
     while let Some(v) = relay.next(30_000) {
-        if v["method"] != "desk.summary" {
-            assert!(v["error"].is_object(), "nothing commits: {v}");
-        }
+        assert_eq!(v["method"], "desk.summary", "nothing more from the desk: {v}");
     }
     writeln!(cmd, "quit").unwrap();
-    let by = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        assert!(Instant::now() < by, "the child never quit");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = child.end_within(Duration::from_secs(30));
     assert!(status.success(), "the child: {status}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The window's rev, its panes, and how many of the flood's ids it
+/// committed: the child's own account.
+fn account(v: &crate::app::AppView) -> (String, usize) {
+    let table = v.ctl.as_ref().map(|c| c.desk.table());
+    let held = |i: u8| table.and_then(|t| t.held(&rid(FLOOD_N + i))).map(|h| h.is);
+    let committed = (0..FLOOD).filter(|&i| held(i) == Some(EntryState::Committed)).count();
+    let reserved = (0..FLOOD).filter(|&i| held(i).is_some()).count();
+    (format!("rev {} panes {} committed {committed}", v.rev(), v.panes.iter().count()), reserved)
+}
+
 /// The desk, on gpui's real headless platform: a window as the app builds
 /// it, verbs live, Any on, dialing the parent's socket. Its stdin's lines:
-/// `stop` presses STOP (its turn timed); anything else quits. Run without
-/// [`SOCK`], it does nothing.
+/// - `hold`: its UI thread held in one turn until the next line, `stop`,
+///   then STOP pressed in that turn (timed) and the window's account read
+///   in it;
+/// - `report`: the account again; one of the flood's calls handed to the
+///   window and turned, its refusal said; the account again;
+/// - anything else quits.
+///
+/// Run without [`SOCK`], it does nothing.
 #[test]
 #[ignore = "a child of the_real_pump_answers_the_lane_and_stop_is_one_short_turn"]
 fn pump_child() {
@@ -213,9 +320,18 @@ fn pump_child() {
     let Some(sock) = std::env::var_os(SOCK).map(PathBuf::from) else { return };
     test_daemon::set(Some((DeskId::mint([9; 16]), test_daemon::life("b-pump"))));
     let (tx, rx) = async_channel::unbounded::<String>();
+    // The line after `hold` goes to the held turn, not the loop.
+    let (to_held, held) = mpsc::channel::<String>();
     std::thread::spawn(move || {
+        let mut holding = false;
         for l in std::io::stdin().lines() {
             let Ok(l) = l else { break };
+            if holding {
+                holding = false;
+                let _ = to_held.send(l);
+                continue;
+            }
+            holding = l == "hold";
             if tx.send_blocking(l).is_err() {
                 return;
             }
@@ -244,19 +360,49 @@ fn pump_child() {
         assert!(any.is_ok(), "Any: {any:?}");
         println!("pump: any");
         cx.spawn(async move |cx| {
+            let mut grant = None;
             while let Ok(l) = rx.recv().await {
-                if l == "stop" {
-                    let _ = cx.update_window(w, |_, _, cx| {
-                        view.update(cx, |v, cx| {
-                            let t = Instant::now();
-                            v.control_stop(cx);
-                            println!("pump: stopped in {} us", t.elapsed().as_micros());
-                        })
-                    });
-                    continue;
+                match l.as_str() {
+                    "hold" => {
+                        let _ = cx.update_window(w, |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                // The pump can't turn while this turn lasts.
+                                println!("pump: held");
+                                let next = held.recv_timeout(Duration::from_secs(60));
+                                assert_eq!(next.as_deref(), Ok("stop"), "the held turn's next line");
+                                grant = v.ctl.as_ref().and_then(|c| c.desk.grant(w1()));
+                                let t = Instant::now();
+                                v.control_stop(cx);
+                                let took = t.elapsed().as_micros();
+                                let (now, reserved) = account(v);
+                                println!("pump: stopped in {took} us");
+                                println!("pump: at stop {now} reserved {reserved}");
+                            })
+                        });
+                    }
+                    "report" => {
+                        let _ = cx.update_window(w, |_, window, cx| {
+                            view.update(cx, |v, cx| {
+                                println!("pump: after {}", account(v).0);
+                                let g = grant.expect("the grant STOP ended");
+                                let late = flood(0, g);
+                                let tx = v.control_inject();
+                                let relay_boot = RelayBoot::mint([5; 16]);
+                                let msg = ToDesk::Call { conn: 1, id: 7, call: Box::new(late), relay_boot, at: Instant::now() };
+                                tx.send(msg).unwrap();
+                                assert!(v.control_turn(window, cx), "one turn");
+                                let r = v.ctl.as_mut().and_then(|c| c.kept.pop()).expect("its answer");
+                                let f = r.outcome.expect_err("refused after STOP");
+                                println!("pump: refused {}", f.to_json());
+                                println!("pump: then {}", account(v).0);
+                            })
+                        });
+                    }
+                    _ => {
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
                 }
-                cx.update(|cx| cx.quit());
-                return;
             }
         })
         .detach();
