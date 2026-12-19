@@ -546,6 +546,10 @@ mod tests {
         assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t3));
     }
 
+    /// A frame drawing it elsewhere takes its aim back for good: frames
+    /// past the old aim's 600 ms, the pointer parked, keep it unpointed
+    /// (a frame retires only an aim still valid: Shady's #234 review). It
+    /// waits for a move at its next still frame, and that frame's 600 ms.
     #[test]
     fn a_frame_drawing_it_elsewhere_takes_its_aim_back() {
         let t0 = Instant::now();
@@ -558,12 +562,67 @@ mod tests {
         let t1 = t0 + Duration::from_millis(16);
         painted(&mut a, t1, &[(P, Seen::Drawn(r2, false))]);
         assert!(a.refuses(IN, t0 + JUST_MOVED * 2), "drawn elsewhere since its aim");
-        let t2 = t1 + Duration::from_millis(16);
+        // Its next still frame comes at the old aim's 600 ms, another after
+        // it; the pointer parked.
+        let t2 = t0 + JUST_MOVED;
         painted(&mut a, t2, &[(P, Seen::Drawn(r2, false))]);
+        let t3 = t2 + Duration::from_millis(16);
+        painted(&mut a, t3, &[(P, Seen::Drawn(r2, false))]);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t0), "past the old 600 ms: unpointed, its old aim taken back");
+        assert!(a.refuses(IN, t3), "past the old 600 ms, no move: refused");
+        // A move at its next still frame: that frame's own 600 ms.
         a.moved(IN);
         assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t2), "its next still frame");
         assert!(a.refuses(IN, t2 + JUST_MOVED - Duration::from_millis(1)));
         assert!(!a.refuses(IN, t2 + JUST_MOVED));
+    }
+
+    /// The frame that would retire an aim, 600 ms after its frame, is the
+    /// first to draw the region elsewhere: it takes the aim back as any
+    /// frame before it would have, and retires nothing. Frames after it,
+    /// the pointer parked, past the next still frame's 600 ms too, keep it.
+    #[test]
+    fn a_frame_at_600_ms_drawing_it_elsewhere_takes_its_aim_back_too() {
+        let t0 = Instant::now();
+        let r2 = Rect { x: 120., ..R };
+        let mut a = Aims::default();
+        a.unpoint(P, vec![R]);
+        painted(&mut a, t0, &[(P, Seen::Drawn(R, false))]);
+        a.moved(IN);
+        let t1 = t0 + JUST_MOVED;
+        painted(&mut a, t1, &[(P, Seen::Drawn(r2, false))]);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t0), "kept: this frame drew it elsewhere");
+        assert!(a.refuses(IN, t1), "refused where it is drawn now");
+        let t2 = t1 + Duration::from_millis(16);
+        painted(&mut a, t2, &[(P, Seen::Drawn(r2, false))]);
+        painted(&mut a, t2 + JUST_MOVED, &[(P, Seen::Drawn(r2, false))]);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t0), "no move at its next still frame: still unpointed");
+        assert!(a.refuses(IN, t2 + JUST_MOVED), "and refused");
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t2), "re-aimed at its next still frame");
+        assert!(!a.refuses(IN, t2 + JUST_MOVED), "600 ms after that frame: acts");
+        assert!(a.aim(P).is_none(), "and it is pointed again");
+    }
+
+    /// A still aim is pointed again by the frame 600 ms after the frame it
+    /// was re-aimed at, if that frame draws it where it was (moving or
+    /// not, as `record` keeps a still frame) or doesn't draw it; a frame
+    /// before then keeps it.
+    #[test]
+    fn a_frame_600_ms_after_a_still_aim_points_it_again() {
+        let t0 = Instant::now();
+        for (is, what) in
+            [(Seen::Drawn(R, false), "drawn where it was"), (Seen::Drawn(R, true), "drawn there, moving"), (Seen::Hidden, "hidden")]
+        {
+            let mut a = Aims::default();
+            a.unpoint(P, vec![R]);
+            painted(&mut a, t0, &[(P, Seen::Drawn(R, false))]);
+            a.moved(IN);
+            painted(&mut a, t0 + JUST_MOVED - Duration::from_millis(1), &[(P, is)]);
+            assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t0), "{what}: under 600 ms, kept");
+            painted(&mut a, t0 + JUST_MOVED, &[(P, is)]);
+            assert!(a.aim(P).is_none(), "{what}: 600 ms after its frame, pointed again");
+        }
     }
 
     #[test]
