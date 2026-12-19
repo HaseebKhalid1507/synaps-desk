@@ -198,7 +198,9 @@ fn sleep() -> ! {
 
 /// A fake's Doc reply's pages: `pages_N`, N of 612 × 792; `slivers_N`, N
 /// of 612 × 1 (a viewport holds hundreds); `notes`, three;
-/// `render_abort`, two; else one 612 × 792. `full_` first: its Pixels fill the box asked
+/// `render_abort`, two; `marked_`, one 612 × 100 (a strip: zoomed in past
+/// its sides, its rasters stay well within the viewers' bytes); else one
+/// 612 × 792. `full_` first: its Pixels fill the box asked
 /// (a real raster's bytes).
 fn fake_pages(case: &str) -> Vec<(f32, f32)> {
     let case = case.strip_prefix("full_").unwrap_or(case);
@@ -208,6 +210,7 @@ fn fake_pages(case: &str) -> Vec<(f32, f32)> {
         (_, Some(n)) => vec![(612., 1.); n],
         _ if case == "notes" => vec![(612., 792.); 3],
         _ if case == "render_abort" => vec![(612., 792.); 2],
+        _ if case.starts_with("marked_") => vec![(612., 100.)],
         _ => vec![(612., 792.)],
     }
 }

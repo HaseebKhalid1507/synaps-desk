@@ -790,15 +790,14 @@ fn a_pdfs_own_notes_are_under_its_caption_and_a_pages_at_its_foot(cx: &mut TestA
     assert_eq!(page_line(P_CJK_JAPAN1), Some(note_words(0, P_CJK_JAPAN1)[0].to_string()), "page 0's: its font alone");
 }
 
-/// Whether `at` is on `page`, at its foot as viewport `port` draws it:
-/// its bottom the page's, or the viewport's where it cuts the page.
+/// Whether `at` is on `page`'s part in viewport `port`, at its foot: its
+/// bottom the page's, or the viewport's where it cuts the page; its sides
+/// within the page's and the viewport's.
 fn at_foot(at: Bounds<Pixels>, page: Bounds<Pixels>, port: Bounds<Pixels>) -> bool {
     let f = |p: Pixels| f32::from(p);
     let foot = f(page.bottom()).min(f(port.bottom()));
-    (f(at.bottom()) - foot).abs() < 1.
-        && f(at.top()) >= f(page.top()) - 1.
-        && f(at.left()) >= f(page.left()) - 1.
-        && f(at.right()) <= f(page.right()) + 1.
+    let (left, right) = (f(page.left()).max(f(port.left())), f(page.right()).min(f(port.right())));
+    (f(at.bottom()) - foot).abs() < 1. && f(at.top()) >= f(page.top()) - 1. && f(at.left()) >= left - 1. && f(at.right()) <= right + 1.
 }
 
 /// Tab `t` zoomed by `k` about its viewport's middle, at once (no settle:
@@ -825,15 +824,31 @@ fn held(cx: &mut TestAppContext, t: &Tab) -> Vec<pdf_view::Ask> {
     t.view.read_with(cx, |v, _| v.file_views.pdfs.held(t.tab))
 }
 
+/// Whether all of `r` is within `o`.
+fn within(r: Bounds<Pixels>, o: Bounds<Pixels>) -> bool {
+    let f = |p: Pixels| f32::from(p);
+    f(r.left()) >= f(o.left()) - 0.5
+        && f(r.right()) <= f(o.right()) + 0.5
+        && f(r.top()) >= f(o.top()) - 0.5
+        && f(r.bottom()) <= f(o.bottom()) + 0.5
+}
+
 /// R230-01: page 0, with the raster it had kept and drawn, says its
-/// replacement failed so (`words`) at its foot as drawn, with Retry.
+/// replacement failed so (`words`) at the foot of its part in view, with
+/// Retry: all of it on the page and in view, pressable where it is.
 fn says_so_over_its_raster(cx: &mut TestAppContext, t: &Tab, words: &str) {
     let page = bounds(cx, t.w, "pdf-raster 0".into()).expect("the raster it had, drawn");
     let foot = bounds(cx, t.w, format!("pdf-broken 0 {words}")).expect("it says so");
     let b = port(cx, t);
     assert!(at_foot(foot, page, b), "at its foot as drawn ({foot:?}, {page:?}, {b:?})");
     let retry = bounds(cx, t.w, "pdf-retry 1".into()).expect("with Retry");
-    assert!(foot.contains(&retry.center()) && b.contains(&retry.center()), "Retry on it, in view");
+    assert!(within(retry, foot) && within(retry, page) && within(retry, b), "all of its Retry on it, in view ({retry:?}, {foot:?}, {b:?})");
+}
+
+/// Page 0 of tab `t` zoomed in past both its sides: neither is in view.
+fn past_its_sides(cx: &mut TestAppContext, t: &Tab) {
+    let (page, b) = (bounds(cx, t.w, "pdf-raster 0".into()).expect("its raster"), port(cx, t));
+    assert!(page.left() < b.left() && page.right() > b.right(), "past its sides ({page:?}, {b:?})");
 }
 
 /// R230-01: a page whose replacement failed keeps the raster it had and
@@ -857,6 +872,62 @@ fn a_failed_replacement_keeps_its_raster_and_says_so_with_retry(cx: &mut TestApp
     assert!(bounds(cx, t.w, format!("pdf-broken 0 {PAGE_FAILED}")).is_none());
     assert!(bounds(cx, t.w, "pdf-retry 1".into()).is_none());
     assert!(bounds(cx, t.w, "pdf-raster 0".into()).is_some());
+}
+
+/// R230-01 (Shady round 2): zoomed in past its page's sides, no pan, a
+/// page whose replacement failed keeps the raster it had and says so at
+/// the foot of its part in view, all of its Retry in view; pressed where
+/// it is, its replacement is asked again and drawn.
+#[gpui_kit::test]
+fn a_failed_replacement_zoomed_past_its_sides_has_all_its_retry_in_view(cx: &mut TestAppContext) {
+    let mark = Mark::new("ui-fail-in");
+    let t = pdf_tab(cx, mark.role("marked_fail"), 1200.);
+    let had = held(cx, &t);
+    assert_eq!(had.len(), 1);
+    mark.set();
+    zoom_by(cx, &t, 3.);
+    broken(cx, &t, Broke::Failed);
+    assert_eq!(held(cx, &t), had, "the raster it had, kept");
+    past_its_sides(cx, &t);
+    says_so_over_its_raster(cx, &t, PAGE_FAILED);
+    mark.clear();
+    press(cx, &t, "pdf-retry 1".into());
+    holds_its_plan(cx, &t);
+    assert_ne!(held(cx, &t), had, "its replacement");
+    past_its_sides(cx, &t);
+    assert!(bounds(cx, t.w, format!("pdf-broken 0 {PAGE_FAILED}")).is_none());
+    assert!(bounds(cx, t.w, "pdf-retry 1".into()).is_none());
+}
+
+/// R230-01 (Shady round 2): past the window's respawns, zoomed in past its
+/// page's sides, no pan: rendering paused, said at the foot of its part in
+/// view over the raster it had, all of its Retry in view; pressed where it
+/// is, its replacement is asked again and drawn. (Its first failure is
+/// zoomed out: a box of another size than the paused one's, which the
+/// service would answer from that failure's record.)
+#[gpui_kit::test]
+fn a_paused_replacement_zoomed_past_its_sides_has_all_its_retry_in_view(cx: &mut TestAppContext) {
+    let mark = Mark::new("ui-pause-in");
+    let mut cfg = crate::pdf_test_roles::config(mark.role("marked_abort"));
+    cfg.respawns = 1;
+    let t = pdf_tab_cfg(cx, cfg, 1200.);
+    let had = held(cx, &t);
+    assert_eq!(had.len(), 1);
+    mark.set();
+    zoom_by(cx, &t, 0.5);
+    broken(cx, &t, Broke::Failed);
+    zoom_by(cx, &t, 6.);
+    broken(cx, &t, Broke::Paused);
+    assert_eq!(held(cx, &t), had, "the raster it had, kept");
+    past_its_sides(cx, &t);
+    says_so_over_its_raster(cx, &t, PAUSED);
+    mark.clear();
+    press(cx, &t, "pdf-retry 1".into());
+    holds_its_plan(cx, &t);
+    assert_ne!(held(cx, &t), had, "its replacement");
+    past_its_sides(cx, &t);
+    assert!(bounds(cx, t.w, format!("pdf-broken 0 {PAUSED}")).is_none());
+    assert!(bounds(cx, t.w, "pdf-retry 1".into()).is_none());
 }
 
 /// R230-01: past the window's respawns, a page whose replacement failed
