@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{DaemonLife, DeskHello, Failure, Summary, WindowSummary};
-use cards_spec::control::{Code, DeskId, Fault, GrantId, RelayBoot, Why, WindowId};
+use cards_spec::control::{Code, DeskId, Fault, GrantId, HELLO_MS, PENDING_DESK_MAX, RelayBoot, Why, WindowId};
 use serde_json::{Value, json};
 
 use super::*;
@@ -114,6 +114,10 @@ struct T {
 }
 
 fn start_with(uid: u32, queue: usize) -> T {
+    start_tuned(uid, queue, Duration::from_millis(HELLO_MS))
+}
+
+fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let path = dir().join("c.sock");
     let l = UnixListener::bind(&path).unwrap();
     let woke = Arc::new(AtomicUsize::new(0));
@@ -127,6 +131,7 @@ fn start_with(uid: u32, queue: usize) -> T {
         }),
     );
     cfg.redial = (Duration::from_millis(100), Duration::from_millis(400));
+    cfg.handshake = handshake;
     let fences = Arc::new(Fences::new());
     let (tx, rx) = sync_channel(queue);
     let lane = Lane::start(cfg, fences.clone(), summary(true), tx).unwrap();
@@ -281,10 +286,12 @@ fn a_read_is_checked_at_the_fence_as_it_is_written() {
     t.lane.reply(sealed(2));
     let r = p.read();
     assert_eq!((r["error"]["code"].clone(), r["error"]["why"].clone()), (json!("not_allowed"), json!("grant_ended")));
+    assert_eq!(r["error"]["message"], json!("agents may no longer drive this window: nothing was read out"));
     t.fences.stop();
     t.lane.reply(sealed(3));
     let r = p.read();
     assert_eq!((r["error"]["code"].clone(), r["error"]["why"].clone()), (json!("not_allowed"), json!("stopped")));
+    assert_eq!(r["error"]["message"], json!("STOP was pressed before this read was written: nothing was read out"));
     assert!(!r.to_string().contains("SENTINEL"), "the payload is dropped");
     // Not a read: no seal, written as it is.
     t.lane.reply(Reply { conn: 1, id: 4, outcome: Ok(json!({ "done": true })), seal: None });
@@ -305,6 +312,10 @@ fn arrivals_are_bucketed_before_the_ui_sees_them() {
         assert!(matches!(t.next(), ToDesk::Call { .. }));
     }
     assert!(t.rx.try_recv().is_err(), "the 41st never reached the UI");
+    // 40 a second: one more in 25 ms, on the desk's clock.
+    std::thread::sleep(Duration::from_millis(60));
+    p.line(&call(99, "pane.split"));
+    assert!(matches!(t.next(), ToDesk::Call { id: 99, .. }), "refilled");
 }
 
 #[test]
@@ -381,6 +392,7 @@ fn summaries_go_on_change_at_most_four_a_second_newest_only() {
     let s = p.read();
     assert_eq!(s, json!({ "method": "desk.summary", "params": summary(false) }), "the newest only");
     assert!(start.elapsed() >= Duration::from_millis(200), "250 ms after the first: {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_millis(600), "and no later: {:?}", start.elapsed());
     p.w.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
     let mut more = String::new();
     assert!(p.r.read_line(&mut more).is_err(), "nothing changed since: nothing sent ({more})");
@@ -423,9 +435,149 @@ fn a_missing_socket_is_dialled_again_on_the_backoff() {
     let mut cfg = Config::new(path.clone(), crate::peer::uid(), me(), Arc::new(|| {}));
     cfg.redial = (Duration::from_millis(50), Duration::from_millis(100));
     let lane = Lane::start(cfg, Arc::new(Fences::new()), summary(true), tx).unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(300));
     assert!(matches!(lane.status(), Status::Dialing(w) if w.contains("none.sock")), "{:?}", lane.status());
+    // 50, 100, 100 ms: one wait each, never a spin.
+    assert!(lane.waits() <= 8, "{} waits in 300 ms", lane.waits());
     let l = UnixListener::bind(&path).unwrap();
     let mut p = accept(&l, Duration::from_secs(2)).expect("there now: dialled");
     let _ = p.through(1, &life());
+}
+
+/// A change late in the pace waits only what is left of it.
+#[test]
+fn a_summary_waits_only_what_is_left_of_its_pace() {
+    let t = start();
+    let mut p = t.connected();
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    t.lane.summary(summary(false));
+    assert_eq!(p.read()["method"], json!("desk.summary"));
+    assert!(start.elapsed() < Duration::from_millis(250), "50 ms were left: {:?}", start.elapsed());
+}
+
+/// Idle, the thread waits on its socket and its wake-ups; it never spins,
+/// with a reply written, a summary paced, or nothing to do.
+#[test]
+fn an_idle_lane_waits_and_never_spins() {
+    let t = start();
+    let mut p = t.connected();
+    t.lane.reply(Reply { conn: 1, id: 5, outcome: Ok(json!({})), seal: None });
+    assert_eq!(p.read()["id"], json!(5));
+    let before = t.lane.waits();
+    t.lane.summary(summary(false));
+    let _ = p.read();
+    assert!(t.lane.waits() - before <= 4, "{} waits for one paced summary", t.lane.waits() - before);
+    let before = t.lane.waits();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(t.lane.waits() - before <= 1, "{} waits in 400 ms idle", t.lane.waits() - before);
+}
+
+/// The handshake reads a line to `LINE_MAX` and not a byte past it.
+#[test]
+fn a_hello_line_is_read_to_line_max_and_no_further() {
+    let t = start();
+    let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
+    let _ = p.read();
+    p.raw(&vec![b' '; LINE_MAX]);
+    std::thread::sleep(Duration::from_millis(150));
+    p.raw(b"\n");
+    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
+    assert!(matches!(&s, Status::Dialing(w) if w.contains("isn't a frame")), "read to its end: {s:?}");
+    let t = start();
+    let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
+    let _ = p.read();
+    let at = Instant::now();
+    p.raw(&vec![b' '; LINE_MAX + 1]);
+    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
+    assert!(matches!(&s, Status::Dialing(w) if w.contains("too long")), "{s:?}");
+    assert!(at.elapsed() < Duration::from_millis(1_500), "at once, not at the deadline");
+}
+
+#[test]
+fn a_hello_answered_under_another_id_is_left() {
+    let t = start();
+    let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
+    let _ = p.read();
+    p.line(&json!({ "id": 5, "result": welcome(1, &life()) }));
+    assert!(p.closed());
+    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
+    assert!(matches!(&s, Status::Dialing(w) if w.contains("something else")), "{s:?}");
+}
+
+/// A relay silent through the handshake's deadline is left at it.
+#[test]
+fn a_silent_relay_is_left_at_the_handshakes_deadline() {
+    let t = start_tuned(crate::peer::uid(), TO_DESK_MAX, Duration::from_millis(300));
+    let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
+    let _ = p.read();
+    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
+    assert!(matches!(&s, Status::Dialing(w) if w == "the relay didn't answer in time"), "{s:?}");
+}
+
+/// A relay that goes with the desk's bytes unread resets the connection
+/// (Linux); the desk says so, in the handshake and after it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reset_is_told_as_one() {
+    let t = start();
+    let p = accept(&t.l, Duration::from_secs(3)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    drop(p);
+    let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));
+    assert!(matches!(&s, Status::Dialing(w) if w.starts_with("the handshake: ")), "{s:?}");
+    let t = start();
+    let p = t.connected();
+    t.lane.summary(summary(false));
+    std::thread::sleep(Duration::from_millis(400));
+    drop(p);
+    let s = t.status_is(|s| matches!(s, Status::Dialing(_)));
+    assert!(matches!(&s, Status::Dialing(w) if w.starts_with("reading from the relay: ")), "{s:?}");
+}
+
+/// After the handshake too: a line to `LINE_MAX` is read and answered; one
+/// byte past it ends the connection at once.
+#[test]
+fn a_line_is_read_to_line_max_and_no_further() {
+    let t = start();
+    let mut p = t.connected();
+    p.raw(&vec![b'x'; LINE_MAX]);
+    std::thread::sleep(Duration::from_millis(150));
+    p.raw(b"\n");
+    assert!(p.read()["error"]["code"].is_string(), "refused, and the connection kept");
+    p.line(&call(7, "state"));
+    assert!(matches!(t.next(), ToDesk::Call { id: 7, .. }));
+    let at = Instant::now();
+    p.raw(&vec![b'x'; LINE_MAX + 1]);
+    assert!(p.closed());
+    assert!(at.elapsed() < Duration::from_millis(1_000));
+    let s = t.status_is(|s| matches!(s, Status::Dialing(_)));
+    assert!(matches!(&s, Status::Dialing(w) if w.contains("over the limit")), "{s:?}");
+}
+
+/// A relay that doesn't read: replies queue to the desk's bound of 4 MiB,
+/// then each is `overloaded` for its own id instead; once it reads, every
+/// one arrives, in order.
+#[test]
+fn a_relay_not_reading_gets_its_replies_then_overloaded() {
+    let t = start();
+    let mut p = t.connected();
+    let pad = "x".repeat(64 * 1024);
+    let n = PENDING_DESK_MAX / pad.len() + 16;
+    for id in 0..n as u64 {
+        t.lane.reply(Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let mut full = 0;
+    for id in 0..n as u64 {
+        let r = p.read();
+        assert_eq!(r["id"], json!(id));
+        if r.get("result").is_some() {
+            assert_eq!(full, id as usize, "the full ones first");
+            full += 1;
+        } else {
+            assert_eq!(r["error"]["code"], json!("overloaded"), "{id}");
+        }
+    }
+    assert!(full >= PENDING_DESK_MAX / pad.len() - 1 && full < n, "{full} of {n} whole");
 }

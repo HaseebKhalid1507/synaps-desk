@@ -20,10 +20,10 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -93,6 +93,8 @@ struct Shared {
     summary: Mutex<Summary>,
     dirty: AtomicBool,
     status: Mutex<Status>,
+    /// Each wait the thread has made: an idle lane waits, never spins.
+    waits: AtomicU64,
 }
 
 /// The UI's handle on the thread.
@@ -114,6 +116,7 @@ impl Lane {
             summary: Mutex::new(summary),
             dirty: AtomicBool::new(false),
             status: Mutex::new(Status::Dialing("dialing".into())),
+            waits: AtomicU64::new(0),
         });
         let sh2 = sh.clone();
         std::thread::Builder::new().name("synaps-desk control".into()).spawn(move || run(&sh2, &cfg, &fences, &to_desk, &wake_r))?;
@@ -135,6 +138,12 @@ impl Lane {
         *self.sh.summary.lock().expect("lane") = s;
         self.sh.dirty.store(true, Ordering::SeqCst);
         self.poke();
+    }
+
+    /// How many times the thread has waited (tests: it never spins).
+    #[cfg(test)]
+    pub(crate) fn waits(&self) -> u64 {
+        self.sh.waits.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> Status {
@@ -216,7 +225,8 @@ fn nap(sh: &Shared, wake: &UnixStream, d: Duration) {
         if left.is_zero() {
             return;
         }
-        poll2(wake.as_raw_fd(), libc::POLLIN, None, ms_of(left));
+        let mut p = [pollfd(wake, libc::POLLIN)];
+        wait(sh, &mut p, ms_of(left));
         drain(wake);
     }
 }
@@ -225,25 +235,21 @@ fn ms_of(d: Duration) -> i32 {
     i32::try_from(d.as_millis()).unwrap_or(i32::MAX).max(1)
 }
 
+/// Take the wake-ups waiting: one read of up to 4 KiB of them. Any left
+/// wake the next wait at once, and are taken then.
 fn drain(wake: &UnixStream) {
-    let mut buf = [0u8; 64];
-    while let Ok(n) = (&*wake).read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-    }
+    let _ = (&*wake).read(&mut [0u8; 4_096]);
 }
 
-/// `poll` on `a` for `events` and, if given, on `b` for input: `a`'s
-/// revents and whether `b` is readable.
-fn poll2(a: RawFd, events: libc::c_short, b: Option<RawFd>, timeout_ms: i32) -> (libc::c_short, bool) {
-    let mut p = [libc::pollfd { fd: a, events, revents: 0 }, libc::pollfd { fd: b.unwrap_or(-1), events: libc::POLLIN, revents: 0 }];
-    // SAFETY: two pollfds, the second ignored by poll when its fd is -1.
-    let n = unsafe { libc::poll(p.as_mut_ptr(), 2, timeout_ms) };
-    if n <= 0 {
-        return (0, false);
-    }
-    (p[0].revents, p[1].revents != 0)
+fn pollfd(fd: &impl AsRawFd, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }
+}
+
+/// `poll`, counted: each fd's `revents`, left 0 if it fails or times out.
+fn wait(sh: &Shared, fds: &mut [libc::pollfd], timeout_ms: i32) {
+    sh.waits.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `fds` is a live slice of pollfds, its length as given.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
 }
 
 /// The handshake, by one deadline: the stream, the relay's welcome, and
@@ -298,10 +304,8 @@ fn reply_by(s: &mut UnixStream, got: &mut Vec<u8>, want: u64, by: Instant) -> Re
                 match s.read(&mut buf) {
                     Ok(0) => return Err("the relay closed the connection".into()),
                     Ok(n) => got.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                        return Err("the relay didn't answer in time".into());
-                    }
+                    // A signal, or the read's timeout: the deadline says.
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
                     Err(e) => return Err(format!("the handshake: {e}")),
                 }
                 continue;
@@ -363,11 +367,6 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
     let pace = Duration::from_millis(1_000 / u64::from(SUMMARY_PER_S));
     let mut last_summary = Instant::now();
     loop {
-        if sh.stop.load(Ordering::SeqCst) {
-            // The replies already made go out if the socket takes them now.
-            write_now(sh, fences, c);
-            return "closed: no window lets agents drive it".into();
-        }
         while let Some(line) = take_line(&mut c.got) {
             match handle(&line, cfg, tx, c, b) {
                 Ok(()) => {}
@@ -401,13 +400,19 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
                 Err(e) => return format!("writing to the relay: {e}"),
             }
         }
-        let events = libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT };
-        let (rev, woken) = poll2(c.s.as_raw_fd(), events, Some(wake.as_raw_fd()), timeout);
-        if woken {
+        // Closed: the replies already made went out above if the socket
+        // took them.
+        if sh.stop.load(Ordering::SeqCst) {
+            return "closed: no window lets agents drive it".into();
+        }
+        let mut p = [pollfd(&c.s, if c.out.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT }), pollfd(wake, libc::POLLIN)];
+        wait(sh, &mut p, timeout);
+        if p[1].revents != 0 {
             drain(wake);
         }
-        if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let mut buf = [0u8; 16 * 1024];
+        // Anything on the socket: read what there is (none is WouldBlock).
+        if p[0].revents != 0 {
+            let mut buf = [0u8; 16_384];
             match c.s.read(&mut buf) {
                 Ok(0) => return "the relay closed the connection".into(),
                 Ok(n) => c.got.extend_from_slice(&buf[..n]),
@@ -430,12 +435,6 @@ fn queue_replies(sh: &Shared, fences: &Fences, c: &mut Live) -> bool {
         }
     }
     true
-}
-
-fn write_now(sh: &Shared, fences: &Fences, c: &mut Live) {
-    if queue_replies(sh, fences, c) {
-        let _ = c.s.write(&c.out);
-    }
 }
 
 /// A reply's line. A read built under a grant that has ended since is

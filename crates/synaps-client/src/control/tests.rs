@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall, DeskCancel, DeskSeen, EntryState, Failure, Held};
 use cards_spec::control::target::Chat;
 use cards_spec::control::{
-    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, Op, RelayBoot, RequestId, Target, WAITERS_MAX, WAITING_PER_DESK,
-    WAITING_PER_WINDOW, Why, WindowId,
+    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, LOG_LAST_MAX, Op, RelayBoot, RequestId, Target, WAITERS_MAX,
+    WAITING_PER_DESK, WAITING_PER_WINDOW, Why, WindowId,
 };
 use serde_json::{Map, Value, json};
 
@@ -570,6 +570,8 @@ fn stop_ends_every_grant_and_moves_the_epoch() {
     assert_eq!(d.d.fences().check(&seal), Err(Why::Stopped));
     let r = d.call(2, "state", json!({}), again);
     assert_eq!(r.outcome.unwrap()["life"]["desk_epoch"], json!(1));
+    d.d.stop();
+    assert_eq!(d.d.epoch(), 2, "each STOP moves it");
     let _ = other;
 }
 
@@ -826,6 +828,10 @@ impl Reads for Verbs {
         self.fake.commands(w, all)
     }
 
+    fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+        self.fake.verbatim(cmd, arg, value)
+    }
+
     fn run(&mut self, window: WindowId, grant: GrantId, call: &DeskCall) -> Ran {
         self.ran.push(format!("{} {window} {grant}", call.cmd.as_str()));
         match self.commit {
@@ -867,4 +873,68 @@ fn a_reserved_verb_runs_once_through_the_apps_handler() {
     assert_eq!((again["replayed"].clone(), again["rev"].clone()), (json!(true), json!(8)), "the receipt, again");
     assert_eq!(v.ran, vec![format!("pane.split w1 {grant}"); 2], "run twice: refused, then committed; never for the replay");
     assert_eq!(d.d.audit().log(w(1), 10, None)["entries"][2]["replayed"], json!(true));
+}
+
+/// The reads' args as the CLI sends them (`--all`, `--last 5`: text) and
+/// as `--args` types them, read alike; nothing else guesses a value.
+#[test]
+fn reads_take_the_clis_text_and_typed_values_alike() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    for (n, all, want) in [(1, json!(true), true), (2, json!("true"), true), (3, json!(false), false), (4, json!("false"), false)] {
+        let r = d.call(n, "commands", json!({ "all": all }), grant);
+        assert_eq!(r.outcome.unwrap()["result"], json!({ "all": want }), "{all}");
+    }
+    assert_eq!(d.call(5, "commands", json!({}), grant).outcome.unwrap()["result"], json!({ "all": false }), "absent: false");
+    for (n, all) in [(6, json!("yes")), (7, json!(1)), (8, json!("True"))] {
+        assert_eq!(err(&d.call(n, "commands", json!({ "all": all }), grant)), (Code::BadParams, None), "{all}");
+    }
+    for (n, last, want) in [(10, json!(2), 2), (11, json!("2"), 2), (12, json!("1"), 1)] {
+        let r = d.call(n, "log", json!({ "last": last }), grant);
+        assert_eq!(r.outcome.unwrap()["result"]["entries"].as_array().unwrap().len(), want, "{last}");
+    }
+    for (n, last) in [(13, json!("")), (14, json!("+2")), (15, json!("2x")), (16, json!(0)), (17, json!(LOG_LAST_MAX + 1)), (18, json!(-1))]
+    {
+        assert_eq!(err(&d.call(n, "log", json!({ "last": last }), grant)), (Code::BadParams, None), "{last}");
+    }
+}
+
+/// What a dead id is told: STOP's words for STOP, the grant's for the rest.
+#[test]
+fn a_dead_id_is_told_why_in_words() {
+    let stopped = table::dead(Why::Stopped, None);
+    assert!(stopped.message.starts_with("STOP was pressed"), "{}", stopped.message);
+    let ended = table::dead(Why::GrantEnded, None);
+    assert!(ended.message.starts_with("the grant this id was reserved under has ended"), "{}", ended.message);
+    assert!(ended.message.contains("mint a new id"));
+}
+
+/// Names the registry could spell are kept (lower case, digits, `_` and
+/// `-`, at most 24); any other key is only counted. Inside an arg, two
+/// levels: a list in a list, or a map in a map, is its length only; a list
+/// of exactly 8 keeps all 8.
+#[test]
+fn the_audit_keeps_names_and_two_levels_only() {
+    let keep = |_: &str, _: &str| false;
+    let args = json!({
+        "if_rev": 3, "x-y": 1, "k9": 2, "Bad": 1, "9x": 1, "": 1, "a b": 1,
+        "abcdefghijklmnopqrstuvwx": 1, "abcdefghijklmnopqrstuvwxy": 1,
+    });
+    let r = audit::redact(args.as_object().unwrap(), &keep);
+    assert_eq!(r, json!({ "abcdefghijklmnopqrstuvwx": 1, "if_rev": 3, "k9": 2, "x-y": 1, "_more": 5 }));
+    let r = audit::redact(
+        json!({ "l": [[1, 2], { "a": 1 }, 3], "e": [1, 2, 3, 4, 5, 6, 7, 8], "m": { "n": [1] } }).as_object().unwrap(),
+        &keep,
+    );
+    assert_eq!(r, json!({ "e": [1, 2, 3, 4, 5, 6, 7, 8], "l": [{ "len": 2 }, { "len": 1 }, 3], "m": { "n": { "len": 1 } } }));
+}
+
+/// A table or ring with something in it isn't empty.
+#[test]
+fn held_is_not_empty() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    assert!(d.d.table().is_empty() && d.d.audit().is_empty());
+    let _ = d.call(1, "pane.split", json!({}), grant);
+    assert!(!d.d.table().is_empty() && !d.d.audit().is_empty());
 }

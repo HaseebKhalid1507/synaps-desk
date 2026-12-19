@@ -88,9 +88,7 @@ pub trait Reads {
     /// `commands`: the registry, with `off` evaluated for the window.
     fn commands(&self, window: WindowId, all: bool) -> Value;
     /// `value` is one of `cmd`'s `arg`'s enum words: the audit shows it.
-    fn verbatim(&self, _cmd: &str, _arg: &str, _value: &str) -> bool {
-        false
-    }
+    fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool;
     /// A reserved verb, planned, gated and committed in this UI turn under
     /// `grant`, the window's live one (§4.4). D2a serves none: every verb
     /// is refused `unsupported: phase` after reservation.
