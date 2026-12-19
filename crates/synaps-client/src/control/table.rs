@@ -160,6 +160,12 @@ impl Receipt {
         if let Some(t) = self.ids.tab() {
             m.insert("tab".into(), json!(t));
         }
+        if self.already_open {
+            m.insert("already_open".into(), json!(true));
+        }
+        if let Some(a) = self.attach.word() {
+            m.insert("attach".into(), json!(a));
+        }
         Value::Object(m)
     }
 }
@@ -440,8 +446,16 @@ impl Table {
     /// waiting on it says so from now on, first answer or replay. How many
     /// did.
     pub fn landed(&mut self, seq: u64, attach: Attach) -> usize {
-        let _ = (seq, attach);
-        0
+        let mut n = 0;
+        for e in self.entries.values_mut() {
+            if let Is::Committed(r) = &mut e.is
+                && r.attach == Attach::Pending(seq)
+            {
+                r.attach = attach;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// When the next entry expires, if any is held: the UI's one expiry
