@@ -301,6 +301,30 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A child whose stdout closed and that lives on: the closed stdout (or
+/// its reader's error) isn't its end, so [`Kid::end_within`] still holds
+/// it to the deadline, then kills and reaps it, a named failure (Shady
+/// #236 r3).
+#[test]
+fn a_child_that_closes_its_stdout_and_lives_on_is_killed_and_reaped_by_the_deadline() {
+    let mut kid =
+        Kid(Command::new("sh").args(["-c", "exec >&-; exec sleep 10"]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().expect("sh"));
+    let pid = libc::pid_t::try_from(kid.0.id()).expect("a pid");
+    let out = lines(&mut kid);
+    let within = Duration::from_millis(500);
+    let t = Instant::now();
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || kid.end_within(&out, within)));
+    let took = t.elapsed();
+    let why = ended.expect_err("a closed stdout isn't an end");
+    let why = why.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(why.contains("its stdout closed, no exit within 500ms"), "{why}");
+    assert!(took < within + Duration::from_secs(3), "killed in {took:?}");
+    // Reaped too: no zombie of that pid is left to signal.
+    // SAFETY: signal 0 sends nothing; it only checks the pid.
+    let left = unsafe { libc::kill(pid, 0) };
+    assert_eq!((left, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ESRCH)), "the child {pid} reaped");
+}
+
 /// The window's rev, its panes, and how many of the flood's ids it
 /// committed: the child's own account.
 fn account(v: &crate::app::AppView) -> (String, usize) {
