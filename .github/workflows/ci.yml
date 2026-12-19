@@ -277,6 +277,9 @@ jobs:
         run: cargo clippy -p synaps-desktop --bin synaps-desktop --locked --features control-smoke -- -D warnings
       - name: Build the desk with the smoke's preset (debug)
         run: cargo build -p synaps-desktop --locked --features control-smoke
+      # The release job's check, shown to see the preset where it is built.
+      - name: The preset's variable is in this build
+        run: grep -aq SYNAPS_DESK_CONTROL_SMOKE target/debug/synaps-desktop
       - name: The smoke
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24" \
