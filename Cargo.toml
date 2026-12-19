@@ -27,8 +27,10 @@ anyhow = "1"
 # dismissals, D6b) from fb72358 (#12). Pinned to a revision: a new catalog
 # version is a new pin. The pages reader (`synaps_client::pages`, R2b of
 # agent pages) reads `cards_spec::page` from afc97b5 (cards #23, R2a.1b) on:
-# §7.2 names R2a.1b as its first reader's pin.
-cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "afc97b5cba888d49cee50fd5dbfacbe44ca24f06" }
+# §7.2 names R2a.1b as its first reader's pin. App control's desk side
+# (`synaps_client::control`, D2a) reads `cards_spec::control` from d8a9544
+# (cards #25 and #26, C1): the relay it dials is that commit's `cards-ext`.
+cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "d8a95441f5721ba48f9c75f0115eb62bdc1e8055" }
 
 # The Markdown parser the kit renders with (`markdown` 1.0.0, the newest
 # release; upstream has had no commit since), vendored with its panic fixes

@@ -638,12 +638,16 @@ fn a_method_and_its_params_as_the_dashs_path() {
 /// and a tunnel that dies while the app runs. On every exit every
 /// forward's path is gone (Shady #135 P3: an ssh already dead stopped the
 /// cleanup before them). The pages lane's forward (agent pages §7.2, R2b)
-/// is carried through the whole life as telemetry's is: named by host and
-/// profile, removed before, forwarded on the same `ssh`, waited for, given
-/// the app as `$SYNAPS_PAGES_SOCKET`, and removed on every exit.
+/// and app control's (its §1.3, D2) are carried through the whole life as
+/// telemetry's is: named by profile at the host's end, forwarded on the
+/// same `ssh`, waited for, given the app as `$SYNAPS_PAGES_SOCKET` and
+/// `$SYNAPS_DESK_CONTROL_SOCKET`. All four local ends are in a folder of
+/// the launch's own (0700, under the run dir; app control's §1.7, F12):
+/// every exit removes that folder, and another launch's is never touched.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_launchers_tunnel_leaves_nothing_behind_on_any_exit() {
+    use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/synaps-desktop-remote");
     let d = std::env::temp_dir().join(format!("sd-tel-launch-{}", std::process::id()));
@@ -652,7 +656,6 @@ fn the_launchers_tunnel_leaves_nothing_behind_on_any_exit() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&run).unwrap();
     let write = |name: &str, text: &str| {
-        use std::os::unix::fs::PermissionsExt as _;
         let p = bin.join(name);
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -678,59 +681,79 @@ esac
     let app = write(
         "app",
         r#"#!/bin/bash
-echo "$SYNAPS_TELEMETRY_SOCKET $SYNAPS_PAGES_SOCKET $*" > "$(dirname "$0")/app-ran"
+echo "$SYNAPS_TELEMETRY_SOCKET $SYNAPS_PAGES_SOCKET $SYNAPS_DESK_CONTROL_SOCKET $* $(stat -c %a "$(dirname "$SYNAPS_PAGES_SOCKET")")" > "$(dirname "$0")/app-ran"
 sleep "${APP_WAIT:-0}"
 exit "${APP_STATUS:-0}"
 "#,
     );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let (sock, tsock, psock) = (run.join("synaps-h.sock"), run.join("synaps-telemetry-h.sock"), run.join("synaps-pages-h.sock"));
-    for (mode, wait, status, want, ran) in [("partial", "0", "0", 1, false), ("", "0", "23", 23, true), ("dies", "1.5", "0", 0, true)] {
+    // Another launch's folder, its forward live: never touched.
+    let other = run.join("synaps-desktop-remote.OTHER1");
+    std::fs::create_dir_all(&other).unwrap();
+    let _held = std::os::unix::net::UnixListener::bind(other.join("daemon.sock")).unwrap();
+    let launches = || {
+        let mut v: Vec<String> = std::fs::read_dir(&run).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let launch = |mode: &str, wait: &str, status: &str, profile: Option<&str>| {
         let _ = std::fs::remove_file(bin.join("app-ran"));
-        // A stale forward of an earlier run: removed before the tunnel.
-        drop(std::os::unix::net::UnixListener::bind(&psock).unwrap());
-        let out = Command::new("bash")
-            .arg(&script)
+        let mut c = Command::new("bash");
+        c.arg(&script)
             .arg("h")
             .env("PATH", &path)
             .env("XDG_RUNTIME_DIR", &run)
             .env("SYNAPS_DESKTOP_BIN", &app)
             .env("SSH_MODE", mode)
             .env("APP_WAIT", wait)
-            .env("APP_STATUS", status)
-            .env_remove("SYNAPS_PROFILE")
-            .output()
-            .unwrap();
+            .env("APP_STATUS", status);
+        match profile {
+            Some(p) => c.env("SYNAPS_PROFILE", p),
+            None => c.env_remove("SYNAPS_PROFILE"),
+        };
+        let out = c.output().unwrap();
+        let said = std::fs::read_to_string(bin.join("app-ran")).ok();
+        let args = std::fs::read_to_string(bin.join("ssh-args")).unwrap();
+        (out, said, args)
+    };
+    // What the app was told: four paths in one folder of this launch's,
+    // 0700, and the args.
+    let told = |said: &str| -> (PathBuf, String) {
+        let w: Vec<&str> = said.split_whitespace().collect();
+        let folder = Path::new(w[0]).parent().unwrap().to_path_buf();
+        assert_eq!(folder.parent(), Some(run.as_path()), "{said}");
+        assert!(folder.file_name().unwrap().to_string_lossy().starts_with("synaps-desktop-remote."), "{said}");
+        let at = |n: &str| folder.join(n).display().to_string();
+        assert_eq!(
+            w,
+            [at("telemetry.sock"), at("pages.sock"), at("control.sock"), "--socket".into(), at("daemon.sock"), "700".into()],
+            "{said}"
+        );
+        (folder.clone(), at("control.sock"))
+    };
+    for (mode, wait, status, want, ran) in [("partial", "0", "0", 1, false), ("", "0", "23", 23, true), ("dies", "1.5", "0", 0, true)] {
+        let (out, said, args) = launch(mode, wait, status, None);
         let at = if mode.is_empty() { "app exits 23" } else { mode };
         assert_eq!(out.status.code(), Some(want), "{at}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(bin.join("app-ran").exists(), ran, "{at}: the app run");
-        if ran {
-            let said = std::fs::read_to_string(bin.join("app-ran")).unwrap();
-            assert_eq!(said.trim(), format!("{} {} --socket {}", tsock.display(), psock.display(), sock.display()), "{at}");
+        assert_eq!(said.is_some(), ran, "{at}: the app run");
+        if let Some(said) = said {
+            let (folder, control) = told(&said);
+            for (local, remote) in [("pages", "synaps-pages"), ("telemetry", "synaps-telemetry"), ("daemon", "daemon")] {
+                let f = format!("{}:/home/remote/.synaps-cli/run/{remote}.sock", folder.join(format!("{local}.sock")).display());
+                assert!(args.lines().any(|a| a == f), "{at}: the {local} forward isn't on the tunnel: {args}");
+            }
+            let f = format!("{control}:/home/remote/.synaps-cli/run/synaps-desk-control.sock");
+            assert!(args.lines().any(|a| a == f), "{at}: the control forward isn't on the tunnel: {args}");
         }
-        let args = std::fs::read_to_string(bin.join("ssh-args")).unwrap();
-        assert!(
-            args.lines().any(|a| a == format!("{}:/home/remote/.synaps-cli/run/synaps-pages.sock", psock.display())),
-            "{at}: the pages forward isn't on the tunnel: {args}"
-        );
-        assert!(!sock.exists() && !tsock.exists() && !psock.exists(), "{at}: every forward's path gone");
+        assert_eq!(launches(), ["synaps-desktop-remote.OTHER1"], "{at}: this launch's folder gone, the other's kept");
+        assert!(other.join("daemon.sock").exists(), "{at}");
     }
-    // A profile's: the pages forward names it at both ends.
-    let out = Command::new("bash")
-        .arg(&script)
-        .arg("h")
-        .env("PATH", &path)
-        .env("XDG_RUNTIME_DIR", &run)
-        .env("SYNAPS_DESKTOP_BIN", &app)
-        .env("SYNAPS_PROFILE", "work")
-        .output()
-        .unwrap();
+    // A profile's: the forwards name it at the host's end.
+    let (out, said, args) = launch("", "0", "0", Some("work"));
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    let said = std::fs::read_to_string(bin.join("app-ran")).unwrap();
-    let pw = run.join("synaps-pages-h-work.sock");
-    assert!(said.contains(&format!(" {} ", pw.display())), "{said}");
-    let args = std::fs::read_to_string(bin.join("ssh-args")).unwrap();
-    assert!(args.lines().any(|a| a == format!("{}:/home/remote/.synaps-cli/run/synaps-pages-work.sock", pw.display())), "{args}");
-    assert!(!pw.exists());
+    let (_, control) = told(&said.unwrap());
+    assert!(args.lines().any(|a| a == format!("{control}:/home/remote/.synaps-cli/run/synaps-desk-control-work.sock")), "{args}");
+    assert!(args.lines().any(|a| a.ends_with(":/home/remote/.synaps-cli/run/synaps-pages-work.sock")), "{args}");
+    assert_eq!(launches(), ["synaps-desktop-remote.OTHER1"]);
     let _ = std::fs::remove_dir_all(&d);
 }

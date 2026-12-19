@@ -1,0 +1,532 @@
+//! The control thread (§5.3), Unix. It runs while some window has Any, off
+//! the UI thread, and owns the socket, the framing, the parsing and the
+//! arrival and read buckets. It holds no UI snapshot and no replay state.
+//!
+//! - **Dial** (§1.3): connect; the server must be this user, asked of the
+//!   connection; `hello {role: desk}`; the relay's daemon lifetime must be
+//!   this desk's own `Welcome`'s; `desk.hello`; then the first summary at
+//!   once. All three go out within the handshake's one deadline (2 s), the
+//!   relay's from accept to that first summary.
+//! - **Serve:** `desk.call`, `desk.cancel` and `desk.seen` go to the UI, one
+//!   message a turn, over a bounded queue; replies come back in any order
+//!   and are written as they come. A read's reply is checked against the
+//!   fences immediately before it is written (§4.5). Summaries go on
+//!   change, at most 4 a second, the newest only.
+//! - **Redial:** a lost connection, a `duplicate` or a `wrong_daemon` waits
+//!   1 s, doubling to 30 s, then dials again; a handshake through resets
+//!   it. A desk table outlives every connection (it is the UI's).
+//! - **End:** [`Lane::close`], when the last grant ends. The UI never joins
+//!   the thread; it ends at its next wake.
+
+use std::collections::VecDeque;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cards_spec::control::frame::{self, DeskCall, DeskCancel, DeskHello, DeskSeen, Failure, Frame, Hello, Method, Role, Summary, Welcome};
+use cards_spec::control::{Code, FRAME_MAX, Fault, HELLO_MS, PENDING_DESK_MAX, PROTOCOL, REDIAL_MS, RelayBoot, SUMMARY_PER_S, Why};
+use serde_json::Value;
+
+use super::bucket::Bucket;
+use super::desk::{Reply, ToDesk};
+use super::fence::Fences;
+use crate::peer::same_user;
+
+/// Every `desk.call` frame, before the UI sees it (§4.5).
+pub const ARRIVAL_PER_S: u32 = 40;
+/// The reads, at arrival: `state`, `commands`, `log`.
+pub const STATE_PER_S: u32 = 10;
+pub const COMMANDS_PER_S: u32 = 2;
+pub const LOG_PER_S: u32 = 2;
+/// Messages waiting for the UI's turns.
+pub const TO_DESK_MAX: usize = 64;
+/// A line from the relay at most: a call's frame, and what the relay adds.
+pub const LINE_MAX: usize = FRAME_MAX + 4 * 1024;
+
+/// How the thread dials.
+#[derive(Clone)]
+pub struct Config {
+    pub path: PathBuf,
+    /// The server must be this user (this process's, outside tests).
+    pub uid: u32,
+    /// This desk: its instance, host label, version and daemon lifetime.
+    pub hello: DeskHello,
+    pub handshake: Duration,
+    /// The first wait before a redial, and the longest.
+    pub redial: (Duration, Duration),
+    /// Called after each message for the UI: wake its turn.
+    pub notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Config {
+    pub fn new(path: PathBuf, uid: u32, hello: DeskHello, notify: Arc<dyn Fn() + Send + Sync>) -> Config {
+        Config {
+            path,
+            uid,
+            hello,
+            handshake: Duration::from_millis(HELLO_MS),
+            redial: (Duration::from_millis(REDIAL_MS.0), Duration::from_millis(REDIAL_MS.1)),
+            notify,
+        }
+    }
+}
+
+/// Where the lane is, for Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Not connected; why the last try didn't hold.
+    Dialing(String),
+    /// Through the handshake with this relay.
+    Ready(RelayBoot),
+    /// Closed: no window has Any.
+    Ended,
+}
+
+struct Shared {
+    stop: AtomicBool,
+    out: Mutex<VecDeque<Reply>>,
+    summary: Mutex<Summary>,
+    dirty: AtomicBool,
+    status: Mutex<Status>,
+}
+
+/// The UI's handle on the thread.
+pub struct Lane {
+    sh: Arc<Shared>,
+    wake: UnixStream,
+}
+
+impl Lane {
+    /// Start the thread, with the summary to send first. Messages for the
+    /// UI go to `to_desk`.
+    pub fn start(cfg: Config, fences: Arc<Fences>, summary: Summary, to_desk: SyncSender<ToDesk>) -> io::Result<Lane> {
+        todo!("D2a-1: red")
+    }
+
+    fn poke(&self) {
+        let _ = (&self.wake).write(&[1]);
+    }
+
+    /// Write `r` when its turn comes; dropped if its connection is gone.
+    pub fn reply(&self, r: Reply) {
+        self.sh.out.lock().expect("lane").push_back(r);
+        self.poke();
+    }
+
+    /// The newest summary, sent at most 4 a second.
+    pub fn summary(&self, s: Summary) {
+        *self.sh.summary.lock().expect("lane") = s;
+        self.sh.dirty.store(true, Ordering::SeqCst);
+        self.poke();
+    }
+
+    pub fn status(&self) -> Status {
+        self.sh.status.lock().expect("lane").clone()
+    }
+
+    /// End the lane: the thread closes the socket at its next wake.
+    pub fn close(&self) {
+        self.sh.stop.store(true, Ordering::SeqCst);
+        self.poke();
+    }
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn set_status(sh: &Shared, s: Status) {
+    *sh.status.lock().expect("lane") = s;
+}
+
+/// The buckets, per desk: they outlive connections.
+struct Buckets {
+    base: Instant,
+    arrival: Bucket,
+    reads: [Bucket; 3],
+}
+
+impl Buckets {
+    fn ms(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake: &UnixStream) {
+    let mut backoff = cfg.redial.0;
+    let mut conn = 0u64;
+    let mut b = Buckets {
+        base: Instant::now(),
+        arrival: Bucket::new(ARRIVAL_PER_S, ARRIVAL_PER_S),
+        reads: [Bucket::new(STATE_PER_S, STATE_PER_S), Bucket::new(COMMANDS_PER_S, COMMANDS_PER_S), Bucket::new(LOG_PER_S, LOG_PER_S)],
+    };
+    while !sh.stop.load(Ordering::SeqCst) {
+        match dial(sh, cfg) {
+            Ok((stream, welcome, got)) => {
+                // Each connection through its handshake has its own number:
+                // a reply made for one is never written to another.
+                conn += 1;
+                backoff = cfg.redial.0;
+                set_status(sh, Status::Ready(welcome.relay_boot));
+                let mut live = Live { conn, s: stream, got, out: Vec::new(), relay_boot: welcome.relay_boot };
+                let why = serve(sh, cfg, fences, tx, wake, &mut live, &mut b);
+                if tx.send(ToDesk::Closed { conn }).is_err() {
+                    break;
+                }
+                (cfg.notify)();
+                set_status(sh, Status::Dialing(why));
+            }
+            Err(why) => set_status(sh, Status::Dialing(why)),
+        }
+        // Replies for a connection that's gone go with it.
+        sh.out.lock().expect("lane").clear();
+        if sh.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        nap(sh, wake, backoff);
+        backoff = (backoff * 2).min(cfg.redial.1);
+    }
+    set_status(sh, Status::Ended);
+}
+
+/// Wait `d`, or until closed.
+fn nap(sh: &Shared, wake: &UnixStream, d: Duration) {
+    let end = Instant::now() + d;
+    while !sh.stop.load(Ordering::SeqCst) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        poll2(wake.as_raw_fd(), libc::POLLIN, None, ms_of(left));
+        drain(wake);
+    }
+}
+
+fn ms_of(d: Duration) -> i32 {
+    i32::try_from(d.as_millis()).unwrap_or(i32::MAX).max(1)
+}
+
+fn drain(wake: &UnixStream) {
+    let mut buf = [0u8; 64];
+    while let Ok(n) = (&*wake).read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// `poll` on `a` for `events` and, if given, on `b` for input: `a`'s
+/// revents and whether `b` is readable.
+fn poll2(a: RawFd, events: libc::c_short, b: Option<RawFd>, timeout_ms: i32) -> (libc::c_short, bool) {
+    let mut p = [libc::pollfd { fd: a, events, revents: 0 }, libc::pollfd { fd: b.unwrap_or(-1), events: libc::POLLIN, revents: 0 }];
+    // SAFETY: two pollfds, the second ignored by poll when its fd is -1.
+    let n = unsafe { libc::poll(p.as_mut_ptr(), 2, timeout_ms) };
+    if n <= 0 {
+        return (0, false);
+    }
+    (p[0].revents, p[1].revents != 0)
+}
+
+/// The handshake, by one deadline: the stream, the relay's welcome, and
+/// any bytes read past it.
+fn dial(sh: &Shared, cfg: &Config) -> Result<(UnixStream, Welcome, Vec<u8>), String> {
+    let at = cfg.path.display().to_string();
+    let by = Instant::now() + cfg.handshake;
+    let mut s = UnixStream::connect(&cfg.path).map_err(|e| format!("{at}: {e}"))?;
+    same_user(&s, cfg.uid).map_err(|e| format!("{at}: {e}"))?;
+    let mut got = Vec::new();
+    send_by(&mut s, &frame::request(0, Method::Hello, &Hello { role: Role::Desk, protocol: PROTOCOL }), by)?;
+    let w: Welcome = match reply_by(&mut s, &mut got, 0, by)? {
+        Ok(Value::Object(o)) => frame::params(&o).map_err(|e| format!("the relay's hello: {e}"))?,
+        Ok(_) => return Err("the relay's hello isn't an object".into()),
+        Err(f) => return Err(format!("the relay refused hello: {} ({})", f.fault, f.message)),
+    };
+    let theirs = w.daemon.life();
+    if theirs != cfg.hello.daemon {
+        return Err(format!(
+            "wrong daemon: the relay serves pid {} generation {}, and this desk's daemon is pid {} generation {}",
+            theirs.pid, theirs.generation, cfg.hello.daemon.pid, cfg.hello.daemon.generation
+        ));
+    }
+    send_by(&mut s, &frame::request(1, Method::DeskHello, &cfg.hello), by)?;
+    if let Err(f) = reply_by(&mut s, &mut got, 1, by)? {
+        return Err(format!("the relay refused desk.hello: {} ({})", f.fault, f.message));
+    }
+    sh.dirty.store(false, Ordering::SeqCst);
+    let first = sh.summary.lock().expect("lane").clone();
+    send_by(&mut s, &frame::notification(Method::DeskSummary, &first), by)?;
+    Ok((s, w, got))
+}
+
+fn send_by(s: &mut UnixStream, line: &str, by: Instant) -> Result<(), String> {
+    let left = by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or("the handshake ran out of time")?;
+    s.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
+    s.write_all(line.as_bytes()).map_err(|e| format!("the handshake: {e}"))
+}
+
+/// The reply to request `want`, by `by`.
+fn reply_by(s: &mut UnixStream, got: &mut Vec<u8>, want: u64, by: Instant) -> Result<Result<Value, Failure>, String> {
+    loop {
+        let line = match take_line(got) {
+            Some(l) => l,
+            None => {
+                if got.len() > LINE_MAX {
+                    return Err("the relay's line is too long".into());
+                }
+                let left = by.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or("the relay didn't answer in time")?;
+                s.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+                let mut buf = [0u8; 8192];
+                match s.read(&mut buf) {
+                    Ok(0) => return Err("the relay closed the connection".into()),
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                        return Err("the relay didn't answer in time".into());
+                    }
+                    Err(e) => return Err(format!("the handshake: {e}")),
+                }
+                continue;
+            }
+        };
+        return match Frame::parse(&line) {
+            Ok(Frame::Reply { id, outcome }) if id == want => Ok(outcome),
+            Ok(_) => Err("the relay sent something else in the handshake".into()),
+            Err(r) => Err(format!("the relay's line isn't a frame: {}", r.message)),
+        };
+    }
+}
+
+/// The next whole line, without its newline.
+fn take_line(got: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let i = got.iter().position(|&b| b == b'\n')?;
+    let mut line: Vec<u8> = got.drain(..=i).collect();
+    line.pop();
+    Some(line)
+}
+
+/// One connection through its handshake.
+struct Live {
+    conn: u64,
+    s: UnixStream,
+    got: Vec<u8>,
+    out: Vec<u8>,
+    relay_boot: RelayBoot,
+}
+
+impl Live {
+    /// Queue a reply line, or, past the desk's bound, an `overloaded` one
+    /// for the same id. False: not even that fits (the relay isn't
+    /// reading), and the connection ends.
+    fn reply(&mut self, id: u64, line: String) -> bool {
+        if self.out.len() + line.len() <= PENDING_DESK_MAX {
+            self.out.extend_from_slice(line.as_bytes());
+            return true;
+        }
+        let f = Failure::new(Fault::plain(Code::Overloaded), "the desk's output is full; resend the same id");
+        let small = frame::reply(id, Err::<&Value, _>(&f));
+        if self.out.len() + small.len() <= PENDING_DESK_MAX {
+            self.out.extend_from_slice(small.as_bytes());
+            return true;
+        }
+        false
+    }
+
+    fn fail(&mut self, id: u64, f: &Failure) -> bool {
+        self.reply(id, frame::reply(id, Err::<&Value, _>(f)))
+    }
+}
+
+/// Serve one connection until it ends or the lane closes: why it ended.
+fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake: &UnixStream, c: &mut Live, b: &mut Buckets) -> String {
+    if let Err(e) = c.s.set_nonblocking(true) {
+        return e.to_string();
+    }
+    let pace = Duration::from_millis(1_000 / u64::from(SUMMARY_PER_S));
+    let mut last_summary = Instant::now();
+    loop {
+        if sh.stop.load(Ordering::SeqCst) {
+            // The replies already made go out if the socket takes them now.
+            write_now(sh, fences, c);
+            return "closed: no window lets agents drive it".into();
+        }
+        while let Some(line) = take_line(&mut c.got) {
+            match handle(&line, cfg, tx, c, b) {
+                Ok(()) => {}
+                Err(why) => return why,
+            }
+        }
+        if c.got.len() > LINE_MAX {
+            return "the relay sent a line over the limit".into();
+        }
+        if !queue_replies(sh, fences, c) {
+            return "the relay isn't reading".into();
+        }
+        let mut timeout = -1;
+        if sh.dirty.load(Ordering::SeqCst) {
+            let since = last_summary.elapsed();
+            if since >= pace {
+                sh.dirty.store(false, Ordering::SeqCst);
+                let s = sh.summary.lock().expect("lane").clone();
+                c.out.extend_from_slice(frame::notification(Method::DeskSummary, &s).as_bytes());
+                last_summary = Instant::now();
+            } else {
+                timeout = ms_of(pace - since);
+            }
+        }
+        if !c.out.is_empty() {
+            match c.s.write(&c.out) {
+                Ok(n) => {
+                    c.out.drain(..n);
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return format!("writing to the relay: {e}"),
+            }
+        }
+        let events = libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT };
+        let (rev, woken) = poll2(c.s.as_raw_fd(), events, Some(wake.as_raw_fd()), timeout);
+        if woken {
+            drain(wake);
+        }
+        if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut buf = [0u8; 16 * 1024];
+            match c.s.read(&mut buf) {
+                Ok(0) => return "the relay closed the connection".into(),
+                Ok(n) => c.got.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return format!("reading from the relay: {e}"),
+            }
+        }
+    }
+}
+
+/// The UI's replies, each checked at its fence as it is queued, which is
+/// immediately before it is written: nothing reaches the socket between.
+fn queue_replies(sh: &Shared, fences: &Fences, c: &mut Live) -> bool {
+    let replies: Vec<Reply> = sh.out.lock().expect("lane").drain(..).collect();
+    let conn = c.conn;
+    for r in replies.into_iter().filter(|r| r.conn == conn) {
+        let (id, line) = written(r, fences);
+        if !c.reply(id, line) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_now(sh: &Shared, fences: &Fences, c: &mut Live) {
+    if queue_replies(sh, fences, c) {
+        let _ = c.s.write(&c.out);
+    }
+}
+
+/// A reply's line. A read built under a grant that has ended since is
+/// dropped: `not_allowed: stopped` or `grant_ended` goes instead.
+pub(crate) fn written(r: Reply, fences: &Fences) -> (u64, String) {
+    if let Some(seal) = r.seal
+        && let Err(why) = fences.check(&seal)
+    {
+        let message = if why == Why::Stopped {
+            "STOP was pressed before this read was written: nothing was read out"
+        } else {
+            "agents may no longer drive this window: nothing was read out"
+        };
+        return (r.id, frame::reply(r.id, Err::<&Value, _>(&Failure::new(Fault::with(Code::NotAllowed, why), message))));
+    }
+    let line = match &r.outcome {
+        Ok(v) => frame::reply(r.id, Ok(v)),
+        Err(f) => frame::reply(r.id, Err::<&Value, _>(f)),
+    };
+    (r.id, line)
+}
+
+fn limited(c: &mut Live, id: u64, ms: u64, what: &str) -> bool {
+    let mut f = Failure::new(Fault::plain(Code::RateLimited), format!("{what}; retry after {ms} ms"));
+    f.extra.insert("retry_ms".into(), Value::from(ms));
+    c.fail(id, &f)
+}
+
+/// One frame from the relay. `Err`: the connection ends, and why.
+fn handle(line: &[u8], cfg: &Config, tx: &SyncSender<ToDesk>, c: &mut Live, b: &mut Buckets) -> Result<(), String> {
+    let full = || "the relay isn't reading".to_string();
+    let gone = || "the desk's UI is gone".to_string();
+    match Frame::parse(line) {
+        Err(r) => {
+            if !c.reply(r.id.unwrap_or(0), frame::refusal(&r)) {
+                return Err(full());
+            }
+        }
+        Ok(Frame::Request { id, method: Method::DeskCall, params }) => {
+            let call: DeskCall = match frame::params(&params) {
+                Ok(call) => call,
+                Err(e) => {
+                    return if c.fail(id, &Failure::new(Fault::plain(Code::BadParams), e.to_string())) { Ok(()) } else { Err(full()) };
+                }
+            };
+            let now = b.ms();
+            if let Err(ms) = b.arrival.take(now) {
+                return if limited(c, id, ms, "at most 40 calls a second reach a desk") { Ok(()) } else { Err(full()) };
+            }
+            let read = match call.cmd.as_str() {
+                "state" => Some((0, "state: at most 10 a second")),
+                "commands" => Some((1, "commands: at most 2 a second")),
+                "log" => Some((2, "log: at most 2 a second")),
+                _ => None,
+            };
+            if let Some((i, what)) = read
+                && let Err(ms) = b.reads[i].take(now)
+            {
+                return if limited(c, id, ms, what) { Ok(()) } else { Err(full()) };
+            }
+            match tx.try_send(ToDesk::Call { conn: c.conn, id, call: Box::new(call), relay_boot: c.relay_boot }) {
+                Ok(()) => (cfg.notify)(),
+                Err(TrySendError::Full(_)) => {
+                    let f = Failure::new(Fault::plain(Code::Overloaded), "the desk has too many calls queued; resend the same id");
+                    if !c.fail(id, &f) {
+                        return Err(full());
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return Err(gone()),
+            }
+        }
+        Ok(Frame::Request { id, method: Method::DeskSeen, params }) => match frame::params::<DeskSeen>(&params) {
+            // Not queued: unanswered, which the relay counts as not here.
+            Ok(seen) => match tx.try_send(ToDesk::Seen { conn: c.conn, id, seen }) {
+                Ok(()) => (cfg.notify)(),
+                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => return Err(gone()),
+            },
+            Err(e) => {
+                if !c.fail(id, &Failure::new(Fault::plain(Code::BadParams), e.to_string())) {
+                    return Err(full());
+                }
+            }
+        },
+        Ok(Frame::Notification { method: Method::DeskCancel, params }) => {
+            if let Ok(cancel) = frame::params::<DeskCancel>(&params) {
+                match tx.try_send(ToDesk::Cancel { conn: c.conn, cancel }) {
+                    Ok(()) => (cfg.notify)(),
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => return Err(gone()),
+                }
+            }
+        }
+        Ok(Frame::Request { id, method, .. }) => {
+            let f = Failure::new(Fault::plain(Code::UnknownMethod), format!("a desk isn't sent {method}"));
+            if !c.fail(id, &f) {
+                return Err(full());
+            }
+        }
+        Ok(Frame::Notification { .. } | Frame::Reply { .. }) => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -91,6 +91,8 @@
 //!   and same-user check ported from Synaps)
 //! - [`protocol`]: tolerant serde mirrors of the v3 frames (`#[non_exhaustive]`)
 //! - [`conn`]: one handshaken connection, [`Identity`], [`Endpoint`]
+//! - [`control`]: app control's desk side (D2a): the lane to the `cards`
+//!   relay, the grants and fences, the replay table, the audit and the reads
 //! - [`client`]: the connection thread (control + attached session, reload
 //!   reconnect, history drift resync)
 //! - [`history`]: the digest-checked history mirror ([`HistoryUpdate`])
@@ -104,6 +106,7 @@ pub mod cache_expiry;
 pub mod cards;
 pub mod client;
 pub mod conn;
+pub mod control;
 pub mod discovery;
 pub mod events;
 pub mod history;
