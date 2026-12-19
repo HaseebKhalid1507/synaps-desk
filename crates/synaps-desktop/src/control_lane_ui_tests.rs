@@ -106,9 +106,19 @@ fn a_window_never_switched_on_holds_nothing(cx: &mut TestAppContext) {
     );
     wait(cx, w, &view, 60_000);
     stop_key(cx, w);
+    // The user's tabs and panes changing (what the summary follows).
+    view.update(cx, |v, cx| {
+        v.model.tabs.open("20261101-000000-ab12", "two", crate::tabs::Place::New);
+        v.model.tabs.open_view(crate::tabs::Kind::Settings);
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(None, window, cx))).unwrap();
+    wait(cx, w, &view, 1_000);
     view.read_with(cx, |v, _| {
         assert!(v.ctl.is_none(), "no control state");
         assert!(!v.control_on());
+        assert_eq!(v.ctl_names.named(), (0, 0), "nothing named");
     });
     assert!(!drawn(cx, w, "control-chip"), "no chip");
 }
@@ -724,9 +734,9 @@ fn state_says_the_windows_facts(cx: &mut TestAppContext) {
     assert_eq!(state(cx, json!({ "cursor": "c0" })).unwrap_err().fault, Fault::plain(Code::BadParams));
     assert!(state(cx, json!({ "sessions": true, "cursor": "c0" })).unwrap()["result"]["sessions"]["chats"].is_array());
     // Turn after turn, nothing new to name: the names stay as they were.
-    let named = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().names.named());
+    let named = view.read_with(cx, |v, _| v.ctl_names.named());
     let _ = state(cx, json!({}));
-    assert_eq!(view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().names.named()), named);
+    assert_eq!(view.read_with(cx, |v, _| v.ctl_names.named()), named);
 }
 
 /// §2.1: each pane and each tab has a name of its own, and a name gone is
@@ -781,6 +791,235 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
     assert_eq!(panes, ["p1", "p3"], "p2's name gone with it");
     let new: Vec<&String> = three.iter().filter(|t| !one.contains(t)).collect();
     assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
+}
+
+/// §2.1, Shady #221 B1: the names are the process's, not one Any's. The
+/// control state freed at Off (nothing reserved) or once its last entry
+/// expired, the next Any names on from where it was: a pane or tab that
+/// stayed keeps its name, and a new pane, a new tab or one reopened never
+/// gets a name used before.
+#[gpui_kit::test]
+fn the_names_outlive_the_control_state(cx: &mut TestAppContext) {
+    use crate::tabs::Kind;
+    use std::collections::BTreeSet;
+    let (w, view) = window(cx);
+    // The chat, Settings and Usage in the first pane; splits on.
+    view.update(cx, |v, cx| {
+        v.model.tabs.open_view(Kind::Settings);
+        v.model.tabs.open_view(Kind::Usage);
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let n = std::cell::Cell::new(0u8);
+    // Each pane's name, sorted, with its tabs' kinds and names.
+    let names = |cx: &mut TestAppContext, g: GrantId| {
+        n.set(n.get() + 1);
+        let st = turn(cx, w, &view, call("state", json!({}), g, n.get())).unwrap().outcome.expect("state")["result"].clone();
+        let mut panes: Vec<(String, Vec<(String, String)>)> = st["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let tabs =
+                    p["tabs"].as_array().unwrap().iter().map(|t| (t["kind"].as_str().unwrap().into(), t["id"].as_str().unwrap().into()));
+                (p["id"].as_str().unwrap().to_string(), tabs.collect())
+            })
+            .collect();
+        panes.sort();
+        panes
+    };
+    let tab = |panes: &[(String, Vec<(String, String)>)], pane: &str, kind: &str| {
+        panes.iter().find(|p| p.0 == pane).and_then(|p| p.1.iter().find(|t| t.0 == kind)).map(|t| t.1.clone())
+    };
+    let every = |panes: &[(String, Vec<(String, String)>)]| -> BTreeSet<String> {
+        panes.iter().flat_map(|p| std::iter::once(p.0.clone()).chain(p.1.iter().map(|t| t.1.clone()))).collect()
+    };
+    let split = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(None, window, cx))).unwrap();
+        wait(cx, w, &view, 1_000);
+    };
+    let off = |cx: &mut TestAppContext| view.update(cx, |v, cx| v.control_off(cx));
+    let g = any(cx, w, &view);
+    let one = names(cx, g);
+    let (chat, settings, usage) =
+        (tab(&one, "p1", "chat").unwrap(), tab(&one, "p1", "settings").unwrap(), tab(&one, "p1", "usage").unwrap());
+    // Off, nothing reserved (reads never are): the control state freed.
+    off(cx);
+    assert!(view.read_with(cx, |v, _| v.ctl.is_none()), "freed at Off");
+    // Meanwhile Settings closed and reopened, and a pane split off.
+    view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|t| t.kind == Kind::Settings).unwrap();
+        v.close_tab(ix);
+        v.model.tabs.open_view(Kind::Settings);
+        cx.notify();
+    });
+    split(cx);
+    let g = any(cx, w, &view);
+    let two = names(cx, g);
+    assert_eq!(two.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["p1", "p2"], "{two:?}");
+    assert_eq!(
+        (tab(&two, "p1", "chat"), tab(&two, "p1", "usage")),
+        (Some(chat.clone()), Some(usage.clone())),
+        "the tabs that stayed keep theirs"
+    );
+    let reopened = tab(&two, "p1", "settings").unwrap();
+    assert!(!every(&one).contains(&reopened), "reopened: a new name, not {settings}: {two:?}");
+    let new2: BTreeSet<String> = every(&two).difference(&every(&one)).cloned().collect();
+    assert!(new2.contains("p2") && new2.contains(&reopened), "{two:?}");
+    // A verb's refused entry keeps the control state past Off, until it
+    // expires; meanwhile p2 closes and another pane splits off.
+    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 99)).expect("answered");
+    off(cx);
+    assert!(view.read_with(cx, |v, _| v.ctl.is_some()), "the entry keeps it");
+    view.update(cx, |v, cx| {
+        v.close_pane();
+        cx.notify();
+    });
+    wait(cx, w, &view, 1_000);
+    view.read_with(cx, |v, _| {
+        let c = v.ctl.as_ref().unwrap();
+        assert!(c.found == Found::Idle && c.summary.is_none(), "Off: the window's changes start nothing");
+    });
+    wait(cx, w, &view, ENTRY_MS);
+    assert!(view.read_with(cx, |v, _| v.ctl.is_none()), "freed once it expired");
+    split(cx);
+    let g = any(cx, w, &view);
+    let three = names(cx, g);
+    assert_eq!(three.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["p1", "p3"], "p2's name gone for good: {three:?}");
+    assert_eq!(tab(&three, "p1", "chat"), Some(chat), "{three:?}");
+    let before: BTreeSet<String> = every(&one).union(&every(&two)).cloned().collect();
+    let new3: BTreeSet<String> = every(&three).difference(&every(&two)).cloned().collect();
+    assert!(new3.contains("p3") && new3.is_disjoint(&before), "never a name used before: {three:?}");
+}
+
+/// §1.6, Shady #221 B2: the summary follows the user's changes, with no
+/// control traffic: a chat opened, another tab selected, a tab closed, a
+/// pane split off and closed. A burst of changes is coalesced, at most 4
+/// summaries a second, the last one the window as it ended. Off, the
+/// window's changes dial nothing.
+#[gpui_kit::test]
+fn the_summary_follows_the_users_changes(cx: &mut TestAppContext) {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::{Context, Window};
+    let (w, view) = window(cx);
+    let dir = std::env::temp_dir().join(format!("synaps-control-sum-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let l = UnixListener::bind(&path).unwrap();
+    l.set_nonblocking(true).unwrap();
+    view.update(cx, |v, cx| {
+        v.dash.launch.control_flag = Some(path.display().to_string());
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    let accept = |l: &UnixListener, within: Duration| {
+        let by = Instant::now() + within;
+        loop {
+            match l.accept() {
+                Ok((s, _)) => return Some(s),
+                Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => return None,
+            }
+        }
+    };
+    any(cx, w, &view);
+    cx.run_until_parked();
+    let s = accept(&l, Duration::from_secs(5)).expect("dialed");
+    s.set_nonblocking(false).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+    let mut wr = s.try_clone().unwrap();
+    let read = |r: &mut std::io::BufReader<std::os::unix::net::UnixStream>| {
+        let mut line = String::new();
+        match r.read_line(&mut line) {
+            Ok(n) if n > 0 => Some(serde_json::from_str::<Value>(&line).unwrap()),
+            _ => None,
+        }
+    };
+    let mut write = |v: Value| wr.write_all(format!("{v}\n").as_bytes()).unwrap();
+    assert_eq!(read(&mut r).unwrap()["method"], "hello");
+    let daemon = crate::control_lane::test_daemon::life("b-test");
+    write(json!({ "id": 0, "result": {
+        "relay_boot": RelayBoot::mint([5; 16]), "features": [],
+        "daemon": { "pid": daemon.pid, "generation": daemon.generation, "boot_id": daemon.boot_id, "profile": null },
+    } }));
+    assert_eq!(read(&mut r).unwrap()["method"], "desk.hello");
+    write(json!({ "id": 1, "result": {} }));
+    let showing = |v: &Value| -> Vec<String> {
+        assert_eq!(v["method"], "desk.summary", "{v}");
+        v["params"]["windows"][0]["showing"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect()
+    };
+    // A change, then summaries read until one shows `want` (5 s at most;
+    // the first, the lane's own, among them).
+    let mut until =
+        |cx: &mut TestAppContext, what: &str, want: Vec<String>, change: &dyn Fn(&mut AppView, &mut Window, &mut Context<AppView>)| {
+            cx.update_window(w, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    change(v, window, cx);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            settle(cx, w, 8);
+            let by = Instant::now() + Duration::from_secs(5);
+            loop {
+                let got = read(&mut r).map(|v| showing(&v));
+                if got.as_ref() == Some(&want) {
+                    return;
+                }
+                assert!(Instant::now() < by && got.is_some(), "{what}: never {want:?} (last {got:?})");
+            }
+        };
+    let (ab12, ab13) = ("20261101-000000-ab12".to_string(), "20261101-000000-ab13".to_string());
+    until(cx, "a chat opened", vec![ab12.clone()], &|v, _, _| {
+        v.model.tabs.open("20261101-000000-ab12", "two", crate::tabs::Place::New);
+    });
+    until(cx, "another opened", vec![ab13.clone()], &|v, _, _| {
+        v.model.tabs.open("20261101-000000-ab13", "three", crate::tabs::Place::New);
+    });
+    until(cx, "a tab selected", vec![ab12.clone()], &|v, _, _| {
+        v.model.tabs.open("20261101-000000-ab12", "two", crate::tabs::Place::New);
+    });
+    until(cx, "a tab closed", vec![ab13.clone()], &|v, _, _| {
+        let ix = v.model.tabs.iter().position(|t| t.session.as_deref() == Some("20261101-000000-ab12")).unwrap();
+        v.close_tab(ix);
+        v.model.tabs.open("20261101-000000-ab13", "three", crate::tabs::Place::New);
+    });
+    until(cx, "a pane split off", vec![ab13.clone(), ab13.clone()], &|v, window, cx| v.split_pane(None, window, cx));
+    until(cx, "a pane closed", vec![ab13.clone()], &|v, _, _| v.close_pane());
+    // A burst: twenty changes at once, then quiet.
+    let t0 = Instant::now();
+    for k in 0..20 {
+        let chat = if k % 2 == 0 { "20261101-000000-ab12" } else { "20261101-000000-ab13" };
+        view.update(cx, |v, cx| {
+            v.model.tabs.open(chat, "x", crate::tabs::Place::New);
+            cx.notify();
+        });
+    }
+    settle(cx, w, 8);
+    r.get_ref().set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+    let mut seen = Vec::new();
+    while let Some(v) = read(&mut r) {
+        seen.push(showing(&v));
+    }
+    let took = t0.elapsed().as_secs_f64();
+    assert_eq!(seen.last(), Some(&vec![ab13.clone()]), "the last, the window as it ended: {seen:?}");
+    assert!(seen.len() as f64 <= 1. + 4. * took, "at most 4 a second: {} in {took:.2} s", seen.len());
+    // Off: the window's changes dial nothing.
+    view.update(cx, |v, cx| v.control_off(cx));
+    view.update(cx, |v, cx| {
+        v.model.tabs.open("20261101-000000-ab12", "two", crate::tabs::Place::New);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(view.read_with(cx, |v, _| v.ctl.is_none()), "freed, and not made again");
+    assert!(accept(&l, Duration::from_millis(500)).is_none(), "nothing dials after Off");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The timer fires once for each deadline: the dot's going out, then the
