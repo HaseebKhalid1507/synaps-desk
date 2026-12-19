@@ -405,7 +405,8 @@ impl AppView {
     /// moves; Waiting and Refused entries die; the lane is told to close.
     pub(crate) fn control_stop(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.ctl.as_mut() else { return };
-        c.desk.stop();
+        // RED: STOP's fence left out (throwaway).
+        let _ = c;
         self.control_settle(cx);
     }
 
