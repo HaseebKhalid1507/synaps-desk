@@ -197,22 +197,87 @@ fn sleep() -> ! {
 }
 
 /// A fake's Doc reply's pages: `pages_N`, N of 612 × 792; `slivers_N`, N
-/// of 612 × 1 (a viewport holds hundreds); else one 612 × 792. `full_`
-/// first: its Pixels fill the box asked (a real raster's bytes).
+/// of 612 × 1 (a viewport holds hundreds); `notes`, three;
+/// `render_abort`, two; `marked_tall_`, two 612 × 792 (at Fit the first
+/// fills the viewport); `marked_`, one 612 × 100 (a strip: zoomed in past
+/// its sides, its rasters stay well within the viewers' bytes); else one
+/// 612 × 792. `full_` first: its Pixels fill the box asked
+/// (a real raster's bytes).
 fn fake_pages(case: &str) -> Vec<(f32, f32)> {
     let case = case.strip_prefix("full_").unwrap_or(case);
     let n = |p: &str| case.strip_prefix(p).and_then(|n| n.parse::<usize>().ok());
     match (n("pages_"), n("slivers_")) {
         (Some(n), _) => vec![(612., 792.); n],
         (_, Some(n)) => vec![(612., 1.); n],
+        _ if case == "notes" => vec![(612., 792.); 3],
+        _ if case == "render_abort" => vec![(612., 792.); 2],
+        _ if case.starts_with("marked_tall_") => vec![(612., 792.); 2],
+        _ if case.starts_with("marked_") => vec![(612., 100.)],
         _ => vec![(612., 792.)],
+    }
+}
+
+/// A `marked_` fake's marker file (R230-01): absent till [`Mark::set`],
+/// gone again with it.
+pub(crate) struct Mark(std::path::PathBuf);
+
+impl Mark {
+    pub(crate) fn new(name: &str) -> Mark {
+        let m = Mark(std::env::temp_dir().join(format!("synaps-pdf-mark-{}-{name}", std::process::id())));
+        m.clear();
+        m
+    }
+
+    /// The fake `case`'s role, this marker its path.
+    pub(crate) fn role(&self, case: &str) -> &'static str {
+        Box::leak(format!("fake:{case}:{}", self.0.display()).into_boxed_str())
+    }
+
+    pub(crate) fn set(&self) {
+        File::create(&self.0).expect("the marker");
+    }
+
+    pub(crate) fn clear(&self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// `notes`' flags (P3b-1c-3): its Doc's.
+pub(crate) const NOTES_DOC: u32 = proto::D_XFA;
+
+/// `notes`' Pixels' flags for page `page`, its `nth` render by one helper
+/// (R230-02): page 0 a document-wide one (§4.4 bit 0), page 1 a page's own
+/// that its later renders replace, page 2 none.
+pub(crate) fn notes_page(page: u32, nth: u32) -> u32 {
+    match (page, nth) {
+        (0, _) => proto::P_CJK_JAPAN1,
+        (1, 1) => proto::P_IMAGE_FAILED,
+        (1, _) => proto::P_ANNOT_NOT_DRAWN,
+        _ => 0,
     }
 }
 
 /// A scripted helper: a Hello (wrong in the `h_` cases), then the case's
 /// behaviour. Doc replies are one 612 × 792 page unless the case says
-/// ([`fake_pages`]); Pixels 2 × 2, or the box (`full_`).
+/// ([`fake_pages`]); Pixels 2 × 2, or the box (`full_`). P3b-1c-3's
+/// states: `password` answers every Open so; `invalid_once` its first
+/// Open `Invalid`, `render_fails_once` its first Render `EmptyRaster` (a
+/// helper's own count: a Retry asks the same helper again);
+/// `render_abort` aborts on a Render; `notes` answers with [`NOTES_DOC`]
+/// and [`notes_page`]. R230-01: `marked_fail:PATH` answers a Render
+/// `EmptyRaster` while PATH exists, `marked_abort:PATH` aborts on one
+/// (`marked_tall_fail`, `marked_tall_abort` the same, its pages tall): a
+/// test says when a replacement fails, across respawns, and when it
+/// recovers.
 fn fake(case: &str) -> i32 {
+    let (mut opens, mut renders) = (0u32, 0u32);
+    let mut by_page = [0u32; 3];
     // SAFETY: the parent's pipes, for the life of the process.
     let mut r = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
     let mut w = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
@@ -350,7 +415,18 @@ fn fake(case: &str) -> i32 {
                     }
                     std::process::abort();
                 }
-                let ok = proto::doc_reply(req, doc, gen_, 0, &fake_pages(case));
+                opens += 1;
+                let refuse = match case {
+                    "password" => Some(proto::Code::Password),
+                    "invalid_once" if opens == 1 => Some(proto::Code::Invalid),
+                    _ => None,
+                };
+                if let Some(code) = refuse {
+                    wr(w, &proto::error_reply(req, doc, gen_, proto::OP_OPEN, code));
+                    continue;
+                }
+                let flags = if case == "notes" { NOTES_DOC } else { 0 };
+                let ok = proto::doc_reply(req, doc, gen_, flags, &fake_pages(case));
                 if case == "stderr_forever" || case == "reply_then_stderr_forever" {
                     if case == "reply_then_stderr_forever" {
                         wr(w, &ok);
@@ -407,13 +483,38 @@ fn fake(case: &str) -> i32 {
             proto::K_RENDER => {
                 let rq = proto::parse_request(k, &p).ok();
                 let Some(proto::Request::Render(rq)) = rq else { return 3 };
+                renders += 1;
+                let nth = by_page.get_mut(rq.page as usize).map_or(0, |n| {
+                    *n += 1;
+                    *n
+                });
+                if case == "render_abort" {
+                    std::process::abort();
+                }
+                let marked = |kind: &str| {
+                    let (k, path) = case.split_once(':').unwrap_or((case, ""));
+                    let k = k.strip_prefix("marked_").map(|k| k.strip_prefix("tall_").unwrap_or(k));
+                    k == Some(kind) && std::path::Path::new(path).exists()
+                };
+                if marked("abort") {
+                    std::process::abort();
+                }
+                if marked("fail") {
+                    wr(w, &proto::error_reply(rq.req, rq.doc, rq.gen_, proto::OP_RENDER, proto::Code::EmptyRaster));
+                    continue;
+                }
+                if case == "render_fails_once" && renders == 1 {
+                    wr(w, &proto::error_reply(rq.req, rq.doc, rq.gen_, proto::OP_RENDER, proto::Code::EmptyRaster));
+                    continue;
+                }
+                let flags = if case == "notes" { notes_page(rq.page, nth) } else { 0 };
                 let (pw, ph) = match case {
                     "pixels_zero_wide" => (0, 2),
                     "pixels_wide" => (rq.box_w + 1, 2),
                     _ if case.starts_with("full_") => (rq.box_w, rq.box_h),
                     _ => (2, 2),
                 };
-                let mut f = proto::pixels_head(&rq, pw, ph, 0);
+                let mut f = proto::pixels_head(&rq, pw, ph, flags);
                 let body = vec![255u8; 4 * pw as usize * ph as usize];
                 if case == "pixels_short" {
                     f.extend_from_slice(&body[..body.len() / 2]);

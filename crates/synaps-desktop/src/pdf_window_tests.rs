@@ -828,7 +828,7 @@ fn a_landing_makes_bgra_and_refuses_what_isnt_its_size() {
     w.drain();
     w.p.take_landing();
     let (id, _) = w.p.view(1).unwrap();
-    assert!(w.p.landed(Landed::Page { tab: 1, view: id, ask: plan[0], image: None }));
+    assert!(w.p.landed(Landed::Page { tab: 1, view: id, ask: plan[0], flags: 0, image: None }));
     assert_eq!((w.p.broken(1), w.p.held(1).len()), (1, 0));
     let mut w = W::new(start("fake:ok"));
     let ks = w.session("s", vec![pdf(3000, 1)]);
@@ -837,8 +837,10 @@ fn a_landing_makes_bgra_and_refuses_what_isnt_its_size() {
     w.p.answers();
     w.p.take_landing();
     let (id, _) = w.p.view(1).unwrap();
-    assert!(!w.p.landed(Landed::Doc { tab: 1, view: id, column: None }), "refused: nothing to draw");
+    assert_eq!(w.p.card(1), Some(Card::Opening), "answered, not laid out");
+    assert!(w.p.landed(Landed::Doc { tab: 1, view: id, column: None }), "refused: drawn again, as its card");
     assert!(w.p.place(1, PORT).is_none());
+    assert_eq!(w.p.card(1), Some(Card::Refused));
 }
 
 /// P3b-1c-2, R222-01's for rasters: a view on screen whose plan the table
@@ -987,4 +989,205 @@ fn the_mailbox_bound_holds_across_the_ledgers_lifecycle() {
     assert_eq!(w.svc().reaches(new[J]), 0, "the one that waited: never reached");
     assert!(new.iter().all(|t| tokens.iter().all(|o| o.0 < t.0)), "never given again");
     assert_eq!((w.o.wire.work.held(), w.p.outstanding()), (0, 0));
+}
+
+/// A window whose service is started by `start` with `cfg`.
+fn start_cfg(cfg: crate::pdf_host::Config) -> Pdfs {
+    Pdfs::with_start(move |work| {
+        Service::start_with(
+            cfg.clone(),
+            Duration::from_secs(60),
+            Reaper::new(Duration::from_secs(2)),
+            Budget::new(1 << 40),
+            Budget::new(1 << 40),
+            work,
+        )
+    })
+}
+
+/// P3b-1c-3: a document's state before its pages. Opening till it's
+/// answered and laid out; a failed Open is its card, kept: a frame never
+/// asks again (DESIGN §7.5 9). Retry drops its failure record in the
+/// service (its live source's `Reach`), and its view asks again as it's
+/// drawn: the same helper's second Open answers, and its pages are drawn.
+#[test]
+fn a_failed_open_is_its_card_till_a_retry_asks_again() {
+    let mut w = W::new(start("fake:invalid_once"));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    assert_eq!(w.p.card(1), Some(Card::Opening), "asked, not answered");
+    w.settle();
+    assert_eq!(w.p.card(1), Some(Card::Failed(PdfError::Doc(crate::pdf_proto::Code::Invalid))));
+    assert_eq!(status(w.svc()).failed, 1, "its failure record");
+    for _ in 0..3 {
+        w.frame();
+        w.drawn(1);
+    }
+    assert_eq!(w.p.outstanding(), 0, "a frame never asks again");
+    assert!(!w.land(), "nothing waits: no frame");
+    w.p.retry(1, &mut w.o.wire.store);
+    assert_eq!(w.p.card(1), Some(Card::Opening), "its failure forgotten");
+    w.settle();
+    assert_eq!(status(w.svc()).failed, 0, "its record dropped by its Reach");
+    assert!(matches!(w.p.doc(1), Some(Ok(_))), "{:?}", w.p.doc(1));
+    w.land_all();
+    assert_eq!(w.p.card(1), None, "its column: its pages drawn");
+}
+
+/// P3b-1c-3: a window whose renderer couldn't start says so, and doesn't
+/// try again each frame; Retry starts it.
+#[test]
+fn a_renderer_that_couldnt_start_is_its_card_till_a_retry_starts_it() {
+    let tries = Rc::new(Cell::new(0));
+    let t = tries.clone();
+    let mut w = W::new(Pdfs::with_start(move |work| {
+        t.set(t.get() + 1);
+        if t.get() == 1 {
+            return Err(io::Error::other("no"));
+        }
+        Service::start_with(
+            config("fake:ok"),
+            Duration::from_secs(60),
+            Reaper::new(Duration::from_secs(2)),
+            Budget::new(1 << 40),
+            Budget::new(1 << 40),
+            work,
+        )
+    }));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.frame();
+    assert_eq!((w.p.card(1), tries.get()), (Some(Card::NoStart), 1));
+    w.p.retry(1, &mut w.o.wire.store);
+    assert_eq!(w.p.card(1), Some(Card::Opening));
+    w.settle();
+    assert_eq!(tries.get(), 2);
+    assert!(matches!(w.p.doc(1), Some(Ok(_))));
+}
+
+/// P3b-1c-3: a page whose render failed says so, and isn't asked for again
+/// by a repaint; Retry drops its record in the service and forgets it, and
+/// it's asked for again: the helper's second Render answers.
+#[test]
+fn a_broken_page_says_why_till_a_retry_asks_again() {
+    let mut w = paged("fake:render_fails_once");
+    let plan = w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!((w.p.broke(1, 0), w.p.broke(1, 1), w.p.broke(2, 0)), (Some(Broke::Failed), None, None));
+    w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.outstanding(), 0, "not by a repaint");
+    w.p.retry(1, &mut w.o.wire.store);
+    assert_eq!(w.p.broke(1, 0), None, "forgotten");
+    assert_eq!(w.p.card(1), None, "its document untouched");
+    w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.held(1), plan, "asked again, its record dropped: rendered");
+}
+
+/// P3b-1c-3: past the window's respawns, its pages say rendering is
+/// paused (not that they couldn't be rendered).
+#[test]
+fn a_page_while_rendering_is_paused_says_so() {
+    let mut cfg = config("fake:render_abort");
+    cfg.respawns = 1;
+    let mut w = W::new(start_cfg(cfg));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.settle();
+    w.land_all();
+    let plan = w.draw(1, PORT, SHARE);
+    assert_eq!(plan.len(), 2);
+    w.land_all();
+    assert_eq!((w.p.broke(1, 0), w.p.broke(1, 1)), (Some(Broke::Failed), Some(Broke::Failed)), "its helper failed");
+    w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(2.), (400., 0.)));
+    w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.broke(1, 0), Some(Broke::Paused), "one failure a minute: paused");
+}
+
+/// R230-01: a page that holds a raster and whose replacement failed keeps
+/// it, and its failure is the page's: its helper's abort, then, past the
+/// window's respawns, its pause. Neither is asked for again by a repaint;
+/// Retry asks again, and the replacement lands.
+#[test]
+fn a_failed_replacement_keeps_the_raster_it_had_and_says_why() {
+    let mark = crate::pdf_test_roles::Mark::new("replace");
+    let mut cfg = config(mark.role("marked_abort"));
+    cfg.respawns = 1;
+    let mut w = W::new(start_cfg(cfg));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.settle();
+    w.land_all();
+    let fit = w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.held(1), fit);
+    let had = |w: &W| w.p.raster(1, 0).map(|h| h.ask);
+    mark.set();
+    // Half its scale: its helper aborts on it.
+    w.moved(1, |pl| pl.column.scaled(pl.port, pl.spot, 0.5, (400., 0.)));
+    let half = w.draw(1, PORT, SHARE);
+    assert_ne!(half, fit);
+    w.land_all();
+    assert_eq!((w.p.broke(1, 0), had(&w)), (Some(Broke::Failed), Some(fit[0])), "its helper failed; the raster it had, kept");
+    w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.outstanding(), 0, "not asked again by a repaint");
+    // Half again: past the window's respawns, paused.
+    w.moved(1, |pl| pl.column.scaled(pl.port, pl.spot, 0.5, (400., 0.)));
+    let quarter = w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!((w.p.broke(1, 0), had(&w)), (Some(Broke::Paused), Some(fit[0])), "paused; still the raster it had");
+    mark.clear();
+    w.p.retry(1, &mut w.o.wire.store);
+    assert_eq!(w.p.broke(1, 0), None, "forgotten");
+    w.draw(1, PORT, SHARE);
+    w.land_all();
+    assert_eq!(w.p.held(1), quarter, "asked again: replaced");
+    assert_eq!(w.p.broke(1, 0), None);
+}
+
+/// P3b-1c-3, R230-02 (§4.4): a document's own notes are its Doc's flags;
+/// a page's, its raster's with the document-wide ones (bits 0–5) any
+/// raster of it has said. A page's own go with its raster: another page
+/// doesn't say them, and its replacement's replace them. None before
+/// it's answered, nor while a page holds no raster.
+#[test]
+fn a_pages_notes_are_its_rasters_with_the_documents_fonts() {
+    use crate::pdf_proto::{P_ANNOT_NOT_DRAWN, P_CJK_JAPAN1, P_IMAGE_FAILED};
+    use crate::pdf_test_roles::{NOTES_DOC, notes_page};
+    let mut w = W::new(start("fake:notes"));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    assert_eq!(w.p.notes(1), None, "not answered");
+    w.settle();
+    w.land_all();
+    let pages = |w: &W| (0..3).map(|i| w.p.page_notes(1, i)).collect::<Vec<u32>>();
+    assert_eq!((w.p.notes(1), pages(&w)), (Some(NOTES_DOC), vec![0, 0, 0]), "its Doc's; no raster yet");
+    assert_eq!(w.draw(1, PORT, SHARE).len(), 3);
+    w.land_all();
+    assert_eq!((notes_page(0, 1), notes_page(1, 1), notes_page(2, 1)), (P_CJK_JAPAN1, P_IMAGE_FAILED, 0));
+    assert_eq!(
+        pages(&w),
+        [P_CJK_JAPAN1, P_IMAGE_FAILED | P_CJK_JAPAN1, P_CJK_JAPAN1],
+        "page 1's own its own; page 0's font the document's"
+    );
+    // Drawn again at another scale: page 1's replacement says otherwise.
+    w.moved(1, |pl| pl.column.scaled(pl.port, pl.spot, 1.5, (400., 0.)));
+    assert!(w.draw(1, PORT, SHARE).iter().any(|a| a.page == 1));
+    w.land_all();
+    assert_eq!(notes_page(1, 2), P_ANNOT_NOT_DRAWN);
+    assert_eq!(w.p.page_notes(1, 1), P_ANNOT_NOT_DRAWN | P_CJK_JAPAN1, "its replacement's, not its old raster's");
+    assert_eq!(w.p.notes(1), Some(NOTES_DOC));
+    assert_eq!((w.p.notes(2), w.p.page_notes(2, 0)), (None, 0));
+}
+
+/// P3b-1c-3: a failed document's notes are none.
+#[test]
+fn a_failed_documents_notes_are_none() {
+    let mut w = W::new(start("fake:password"));
+    let ks = w.session("s", vec![pdf(3000, 1)]);
+    w.open(1, "s", ks[0], true);
+    w.settle();
+    assert_eq!(w.p.card(1), Some(Card::Failed(PdfError::Doc(crate::pdf_proto::Code::Password))));
+    assert_eq!(w.p.notes(1), None);
 }
