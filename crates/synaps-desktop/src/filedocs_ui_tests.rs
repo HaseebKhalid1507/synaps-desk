@@ -222,6 +222,36 @@ fn a_pdf_is_checked_off_the_ui_thread_and_its_last_release_swept(cx: &mut TestAp
     assert_eq!(state(cx), Some(PdfState::Evicted));
 }
 
+/// P3b-1b slice 2b (`p3b-source.md` §7): the history replaced, not
+/// proven (no hashes), a PDF's copy is checked off the UI thread against
+/// what it holds, with no other action; the same bytes keep its source,
+/// and the copy's charge goes back.
+#[gpui_kit::test]
+fn a_replaced_pdfs_copy_is_checked_off_the_ui_thread(cx: &mut TestAppContext) {
+    use crate::wirefiles::PdfState;
+    let (_w, view, _e) = docs(cx);
+    let h = history();
+    let key = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0)[1].key;
+    let state = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let of = &v.model.open_files;
+            of.wire.doc(&of.lineage(IMAGES).expect("folded"), &key).and_then(|d| d.pdf)
+        })
+    };
+    let Some(PdfState::Valid(id)) = state(cx) else { panic!("checked: {:?}", state(cx)) };
+    let (seq, sid) = attachment(cx, &view);
+    let during = view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: history() };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
+        let of = &v.model.open_files;
+        of.wire.doc(&of.lineage(IMAGES).expect("folded"), &key).and_then(|d| d.pdf)
+    });
+    assert!(matches!(during, Some(PdfState::Checking { old: Some(o), .. }) if o == id), "being checked: {during:?}");
+    cx.run_until_parked();
+    assert_eq!(state(cx), Some(PdfState::Valid(id)), "the same bytes: its source kept");
+    assert_eq!(view.read_with(cx, |v, _| v.model.open_files.wire.work.held()), 0, "the copy's charge back");
+}
+
 /// The card's and a chip's words, from what each document is.
 #[test]
 fn a_cards_and_a_chips_words() {

@@ -45,7 +45,7 @@ use synaps_client::transcript::reads::{ReadLines, ReadView};
 use crate::diff::{self, Hunk};
 use crate::shell;
 use crate::viewcache::FileJob;
-use crate::work::{Job, Work};
+use crate::work::{Guard, Job, Work};
 
 // ── the ledger's contracts ────────────────────────────────────────────
 
@@ -1208,6 +1208,12 @@ pub(crate) struct Files {
     want: Vec<DocInput>,
     /// PDFs of the message being folded waiting for their source.
     want_pdf: Vec<DocKey>,
+    /// Carried PDFs of the message being folded whose copy is checked
+    /// against what they hold (§7, unproven).
+    want_check: Vec<DocKey>,
+    /// A replace's proven prefix (§7): messages before it are the ones
+    /// folded, their PDFs the same documents. 0 when nothing is proven.
+    proven: u64,
     /// The greatest place (message, block) its documents' map has let go
     /// of (`p3b-source.md` §7): a PDF at or below it the map doesn't hold
     /// is refused, whatever its print. Lives as long as its lineage's
@@ -1286,14 +1292,21 @@ pub(crate) struct DocJobs {
     pdf_running: usize,
     /// PDFs' checks queued since the work queue last heard.
     pdf_fresh: Vec<SourceId>,
+    /// Replaces' copies of PDFs (§7) waiting for their checks, by job.
+    copies: HashMap<u64, PdfInput>,
+    /// Copies taken by their checks ([`Wire::pdf_copy`]) that haven't
+    /// landed.
+    copies_running: usize,
+    /// Copies queued since the work queue last heard.
+    copy_fresh: Vec<u64>,
 }
 
 impl DocJobs {
     /// Documents being read, every kind, waiting or running till their
     /// workers end: what [`DOC_JOBS_MAX`] counts, for a text document's
-    /// read and a PDF's check alike.
+    /// read, a PDF's check and a replace's copy alike.
     fn busy(&self) -> usize {
-        self.inputs.len() + self.running + self.pdfs.len() + self.pdf_running
+        self.inputs.len() + self.running + self.pdfs.len() + self.pdf_running + self.copies.len() + self.copies_running
     }
 
     fn push(&mut self, mut input: DocInput) -> u64 {
@@ -1378,6 +1391,10 @@ pub(crate) enum PdfState {
     Running(SourceId),
     /// Checked: strict base64, its exact length, its sum.
     Valid(SourceId),
+    /// A replace's copy, not proven the same (§7), being checked (its
+    /// [`PdfInput`] `job`) against `old`, the source it held, kept for
+    /// it meanwhile; `None` once the ledger let it go.
+    Checking { job: u64, old: Option<SourceId> },
     /// Not valid base64: its source let go of.
     Invalid,
     /// Never taken, or let go of unchecked: why.
@@ -1391,6 +1408,7 @@ impl PdfState {
     pub(crate) fn source(self) -> Option<SourceId> {
         match self {
             PdfState::Pending(id) | PdfState::Running(id) | PdfState::Valid(id) => Some(id),
+            PdfState::Checking { old, .. } => old,
             PdfState::Invalid | PdfState::Refused(_) | PdfState::Evicted => None,
         }
     }
@@ -1405,6 +1423,25 @@ pub(crate) enum PdfRefused {
     NoRoom,
     /// [`DOC_JOBS_MAX`] documents already being read.
     TooMany,
+    /// A replace's copy with no room in the work budget to be checked.
+    NoCheckRoom,
+}
+
+/// A replace's copy of a wire PDF (`p3b-source.md` §7), not proven the
+/// same as the one its document holds: its `String` as it was taken from
+/// its message, and the work budget's charge for it, which goes back when
+/// it's dropped, on any thread (its `String` first: declared first).
+/// Checked off the UI thread ([`check_pdf_input`]); it lands by §7's own
+/// rule ([`Wire::pdf_replaced`]).
+#[derive(Debug)]
+pub(crate) struct PdfInput {
+    src: String,
+    charge: Guard,
+    id: u64,
+    lineage: Lineage,
+    key: DocKey,
+    /// The sum of the source its document held, if it was checked.
+    sum: Option<u64>,
 }
 
 /// A document a lineage's history carried (§3.1 `DocId`, §3.4
@@ -1456,6 +1493,8 @@ impl Files {
             kept_texts: 0,
             want: Vec::new(),
             want_pdf: Vec::new(),
+            want_check: Vec::new(),
+            proven: 0,
             pdf_floor: None,
         }
     }
@@ -1470,7 +1509,7 @@ impl Files {
             for e in events {
                 self.take(e, store);
             }
-            if !self.want.is_empty() || !self.want_pdf.is_empty() {
+            if !self.want.is_empty() || !self.want_pdf.is_empty() || !self.want_check.is_empty() {
                 let content = m.get_mut("content").and_then(Value::as_array_mut);
                 let mut srcs = content.map(|b| docs::take_sources(b.as_mut_slice())).unwrap_or_default();
                 for w in std::mem::take(&mut self.want) {
@@ -1480,6 +1519,10 @@ impl Files {
                 for key in std::mem::take(&mut self.want_pdf) {
                     let src = srcs.get_mut(key.block as usize).map(std::mem::take).unwrap_or_default();
                     self.take_pdf(key, src, store, jobs);
+                }
+                for key in std::mem::take(&mut self.want_check) {
+                    let src = srcs.get_mut(key.block as usize).map(std::mem::take).unwrap_or_default();
+                    self.check_copy(key, src, store, jobs, work);
                 }
             }
             store.settle();
@@ -1843,6 +1886,25 @@ impl Files {
         let key = d.chip.key;
         if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
             old.seen = true;
+            // Proven (§7): the same document, nothing taken. One evicted,
+            // refused or invalid stays so (ruling 2). Else its copy, the
+            // replace's chip, is checked against what it holds: held to a
+            // PDF's max by its own length, as a new one is (§4 step 1; a
+            // key is a lookup, not its length, Shady R211-03). Past it:
+            // terminal, never taken, its old row hold gone.
+            let held = old.pdf.and_then(PdfState::source).is_some() || matches!(old.pdf, Some(PdfState::Checking { .. }));
+            if key.message < self.proven || !held {
+                return;
+            }
+            if d.chip.len > PDF_WIRE_MAX {
+                if let Some(id) = old.pdf.and_then(PdfState::source) {
+                    store.drop_row(id);
+                }
+                (old.pdf, old.sum) = (Some(PdfState::Refused(PdfRefused::OverMax)), None);
+            } else {
+                self.want_check.push(key);
+            }
+            old.chip = d.chip;
             return;
         }
         if self.pdf_floor.is_some_and(|f| (key.message, key.block) <= f) && !self.docs.contains_key(&key) {
@@ -1877,6 +1939,52 @@ impl Files {
             }
             Err(_) => PdfState::Refused(PdfRefused::NoRoom),
         });
+    }
+
+    /// A carried PDF's copy from a replace not proven the same (§7): it
+    /// owns its charge from the moment it's taken (`Work::guard`, by its
+    /// capacity) and is checked against what its document holds, which
+    /// stays meanwhile; one being checked already is superseded (its copy
+    /// dropped now if it waits, discarded when it lands if it runs).
+    /// Refused before it's checked (no work room, [`DOC_JOBS_MAX`]): that's
+    /// terminal, and its document's old source's row hold goes.
+    fn check_copy(&mut self, key: DocKey, src: String, store: &mut SourceStore, jobs: &mut DocJobs, work: &mut Work<FileJob>) {
+        let Some(d) = self.docs.get_mut(&key) else { return };
+        // What it supersedes leaves the count first (Shady R211-01): a
+        // waiting copy (its charge with it) and a waiting initial check
+        // free their slots now; a running check keeps its slot till its
+        // worker ends, only where it would land goes.
+        let (old, sum) = match d.pdf {
+            Some(PdfState::Checking { job, old }) => {
+                jobs.copies.remove(&job);
+                (old, d.sum)
+            }
+            Some(PdfState::Valid(id)) => (Some(id), d.sum),
+            Some(PdfState::Pending(id)) => {
+                jobs.pdfs.remove(&id);
+                (Some(id), None)
+            }
+            Some(PdfState::Running(id)) => {
+                jobs.pdf_runs.remove(&id);
+                (Some(id), None)
+            }
+            _ => return,
+        };
+        let refused = if jobs.busy() >= DOC_JOBS_MAX { Some(PdfRefused::TooMany) } else { None };
+        let charge = if refused.is_none() { work.guard(src.capacity()) } else { None };
+        let Some(charge) = charge else {
+            d.pdf = Some(PdfState::Refused(refused.unwrap_or(PdfRefused::NoCheckRoom)));
+            d.sum = None;
+            if let Some(id) = old {
+                store.drop_row(id);
+            }
+            return;
+        };
+        jobs.next += 1;
+        let job = jobs.next;
+        jobs.copies.insert(job, PdfInput { src, charge, id: job, lineage: self.lineage.clone(), key, sum });
+        jobs.copy_fresh.push(job);
+        d.pdf = Some(PdfState::Checking { job, old });
     }
 
     /// Documents held (tests).
@@ -3022,8 +3130,13 @@ impl Wire {
     /// and proven against `proof` (§4 rules 5, 6).
     pub(crate) fn replace(&mut self, lineage: &Lineage, cwd: &str, messages: &mut [Value], proof: Option<&PrefixProof>) {
         self.reopen(lineage, cwd);
+        // What the proof proves, first (`p3b-source.md` §7): its carried
+        // PDFs before it are the same documents, nothing of them taken.
+        let proven = self.retained.proven(lineage.retained_id(), messages.len(), proof).unwrap_or(0);
         let f = self.files.get_mut(&lineage.session_key()).expect("made");
+        f.proven = proven as u64;
         f.history(messages, &mut self.store, &mut self.doc_jobs, &mut self.work);
+        f.proven = 0;
         f.sweep(&mut self.store);
         self.retained_fold(lineage, messages, proof);
         self.sweep_outputs();
@@ -3318,6 +3431,12 @@ impl Wire {
                 self.work.queue(FileJob::Pdf(id), 0);
             }
         }
+        // A copy's bytes are its own charge already.
+        for id in self.doc_jobs.copy_fresh.drain(..) {
+            if self.doc_jobs.copies.contains_key(&id) {
+                self.work.queue(FileJob::Copy(id), 0);
+            }
+        }
     }
 
     /// Jobs not started whose documents went (their index closed or
@@ -3354,10 +3473,17 @@ impl Wire {
         };
         self.doc_jobs.pdfs.retain(|&id, (lineage, key)| applies(id, lineage, key, false));
         self.doc_jobs.pdf_runs.retain(|&id, (lineage, key)| applies(id, lineage, key, true));
-        let (inputs, pdfs) = (&self.doc_jobs.inputs, &self.doc_jobs.pdfs);
+        // Copies whose documents no longer wait for them: dropped, their
+        // charges with them.
+        self.doc_jobs.copies.retain(|&job, i| {
+            let f = files.get(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage);
+            f.and_then(|f| f.docs.get(&i.key)).is_some_and(|d| matches!(d.pdf, Some(PdfState::Checking { job: j, .. }) if j == job))
+        });
+        let (inputs, pdfs, copies) = (&self.doc_jobs.inputs, &self.doc_jobs.pdfs, &self.doc_jobs.copies);
         self.work.cancel(|k| match k {
             FileJob::Doc(id) => inputs.contains_key(id),
             FileJob::Pdf(id) => pdfs.contains_key(id),
+            FileJob::Copy(id) => copies.contains_key(id),
             _ => true,
         });
     }
@@ -3374,8 +3500,14 @@ impl Wire {
         }
         let dead: HashSet<SourceId> = dead.into_iter().collect();
         for d in self.files.values_mut().flat_map(|f| f.docs.values_mut()) {
-            if d.pdf.and_then(PdfState::source).is_some_and(|id| dead.contains(&id)) {
-                d.pdf = Some(PdfState::Evicted);
+            match d.pdf {
+                // Being checked: its copy's verdict decides (§7); the old
+                // source is just gone.
+                Some(PdfState::Checking { job, old: Some(id) }) if dead.contains(&id) => {
+                    d.pdf = Some(PdfState::Checking { job, old: None });
+                }
+                Some(s) if s.source().is_some_and(|id| dead.contains(&id)) => d.pdf = Some(PdfState::Evicted),
+                _ => {}
             }
         }
         self.doc_jobs.pdfs.retain(|id, _| !dead.contains(id));
@@ -3452,6 +3584,72 @@ impl Wire {
         self.doc_jobs.pdf_runs.remove(&id);
         if held && r.unread.is_some() {
             self.store.drop_row(id);
+        }
+        self.settle_pdfs();
+    }
+
+    /// Copy `job` as its check starts (§7): its input, taken; `None`: no
+    /// longer its document's copy being checked (superseded, or its
+    /// document gone), dropped unrun, its charge with it.
+    pub(crate) fn pdf_copy(&mut self, job: u64) -> Option<PdfInput> {
+        let i = self.doc_jobs.copies.remove(&job)?;
+        self.doc_jobs.copies_running += 1;
+        Some(i)
+    }
+
+    /// Copy `job` refused by the work budget before its check: terminal,
+    /// its document's old source's row hold gone.
+    pub(crate) fn pdf_copy_refused(&mut self, job: u64) {
+        let Some(i) = self.doc_jobs.copies.remove(&job) else { return };
+        let f = self.files.get_mut(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage);
+        let Some(d) = f.and_then(|f| f.docs.get_mut(&i.key)) else { return };
+        if let Some(PdfState::Checking { job: j, old }) = d.pdf
+            && j == job
+        {
+            (d.pdf, d.sum) = (Some(PdfState::Refused(PdfRefused::NoCheckRoom)), None);
+            if let Some(id) = old {
+                self.store.drop_row(id);
+            }
+        }
+        self.settle_pdfs();
+    }
+
+    /// A copy's check landed (§7's own rule, in its order): only as its
+    /// document's copy being checked, else dropped. Invalid: terminal, its
+    /// old source's row hold gone if it's still held. The same sum: the old
+    /// source kept, if the ledger still holds it; else `Evicted`, nothing
+    /// refilled from the copy. Different and valid: the old source's row
+    /// hold goes first, then the copy is admitted as a fold's PDF is (its
+    /// charge given back only after the ledger holds it), whether the old
+    /// one is still held or not. Every outcome drops the copy unless it's
+    /// admitted.
+    pub(crate) fn pdf_replaced(&mut self, i: PdfInput, r: Read) {
+        self.doc_jobs.copies_running = self.doc_jobs.copies_running.saturating_sub(1);
+        let f = self.files.get_mut(&i.lineage.session_key()).filter(|f| f.lineage == i.lineage);
+        let Some(d) = f.and_then(|f| f.docs.get_mut(&i.key)) else { return };
+        let Some(PdfState::Checking { job, old }) = d.pdf else { return };
+        if job != i.id {
+            return;
+        }
+        let held = old.filter(|&id| self.store.contains(id));
+        if r.unread.is_some() {
+            (d.pdf, d.sum) = (Some(PdfState::Invalid), None);
+            if let Some(id) = held {
+                self.store.drop_row(id);
+            }
+        } else if i.sum == Some(r.sum) {
+            d.pdf = Some(held.map_or(PdfState::Evicted, PdfState::Valid));
+            d.sum = held.and(i.sum);
+        } else {
+            if let Some(id) = held {
+                self.store.drop_row(id);
+            }
+            let PdfInput { src, charge, lineage, .. } = i;
+            (d.pdf, d.sum) = match self.store.admit_pdf(src, &lineage) {
+                Ok(id) => (Some(PdfState::Valid(id)), Some(r.sum)),
+                Err(_) => (Some(PdfState::Refused(PdfRefused::NoRoom)), None),
+            };
+            drop(charge);
         }
         self.settle_pdfs();
     }
@@ -3568,8 +3766,21 @@ impl Wire {
                     self.pdf_refused(id);
                     continue;
                 }
+                Err(FileJob::Copy(id)) => {
+                    self.pdf_copy_refused(id);
+                    continue;
+                }
                 Err(_) => continue,
             };
+            if let FileJob::Copy(id) = job {
+                if let Some(i) = self.pdf_copy(id) {
+                    let (i, r) = check_pdf_copy(i);
+                    self.pdf_replaced(i, r);
+                    n += 1;
+                }
+                self.work.done(&job, budget);
+                continue;
+            }
             if let FileJob::Pdf(id) = job {
                 if let Some(lend) = self.pdf_lend(id) {
                     self.pdf_checked(id, check_pdf(lend));
@@ -3668,8 +3879,13 @@ impl Wire {
         if d.text.id().is_some_and(|id| !self.store.contains(id)) {
             d.text = Held::None;
         }
-        if d.pdf.and_then(PdfState::source).is_some_and(|id| !self.store.contains(id)) {
-            d.pdf = Some(PdfState::Evicted);
+        match d.pdf {
+            // Being checked: its copy's verdict decides (§7).
+            Some(PdfState::Checking { job, old: Some(id) }) if !self.store.contains(id) => {
+                d.pdf = Some(PdfState::Checking { job, old: None });
+            }
+            Some(s) if s.source().is_some_and(|id| !self.store.contains(id)) => d.pdf = Some(PdfState::Evicted),
+            _ => {}
         }
         Some(d)
     }
@@ -3883,6 +4099,14 @@ pub(crate) fn check_pdf(lend: Lend) -> Read {
     let r = docs::read(lend.text(), true, None);
     drop(lend);
     r
+}
+
+/// A replace's copy's check (`p3b-source.md` §7), off the UI thread: read
+/// once, as [`check_pdf`] reads; the copy handed back to land, its charge
+/// with it (dropped wherever it's dropped).
+pub(crate) fn check_pdf_copy(i: PdfInput) -> (PdfInput, Read) {
+    let r = docs::read(&i.src, true, None);
+    (i, r)
 }
 
 /// A document job's work, off the UI thread: its source read once
