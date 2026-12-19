@@ -312,7 +312,7 @@ fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppCo
         vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 });
     }
     cx.run_until_parked();
-    cx.update_window(w, |_, window, cx| window.simulate_next_frame(cx)).expect("the window");
+    settle(cx, w, 1);
     let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap());
     assert!(view.read_with(cx, |v, _| v.file_views.pdfs.view(tab).is_some()), "its viewer, from the frame that drew it");
     assert_eq!(view.read_with(cx, |v, _| v.file_views.pdfs.outstanding()), 1, "its Open sent");
