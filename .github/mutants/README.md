@@ -53,7 +53,7 @@ jobs:
 | `test_args` | The test tool's own arguments (nextest's), one per line. One line is one argument | none: every test of the package |
 | `expect` | The run's expect file: mutants that must be caught | none |
 | `equivalent` | The run's equivalent file: survivors claimed equivalent | none: no claim |
-| `max_shards` | At most this many shards, each on its own runner (one per mutant below that) | 16 |
+| `max_shards` | At most this many shards, each on its own runner (one per mutant below that). The mutants are dealt round-robin, so no shard is empty | 16 |
 | `name` | `workflow_call` only: this call's name, for its artifacts | `run` |
 
 A mutant is selected when two things hold:
