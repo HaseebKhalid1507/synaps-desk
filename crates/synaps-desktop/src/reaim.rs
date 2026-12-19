@@ -91,7 +91,7 @@ pub(crate) enum Seen {
 }
 
 /// A window's unpointed regions.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Aims {
     /// The window's last generation.
     generation: u64,
@@ -437,6 +437,27 @@ mod tests {
         painted(&mut a, t0, &[(P, Seen::Gone)]);
         assert!(a.regions().is_empty() && a.recorder().borrow().is_empty(), "gone: nothing left");
         assert!(!a.refuses(IN, t0));
+    }
+
+    /// Where it was is on screen only until a frame draws it where it is:
+    /// from then on that place is another region's (the pane beside it
+    /// that grew into it), never refused for this one.
+    #[test]
+    fn where_it_was_goes_once_a_frame_draws_it() {
+        let t0 = Instant::now();
+        let whole = Rect { x: 0., y: 50., w: 800., h: 400. };
+        let half = Rect { x: 0., y: 50., w: 400., h: 400. };
+        let mut a = Aims::default();
+        a.unpoint(P, vec![whole, half]);
+        assert!(a.refuses((600., 100.), t0), "before its frame: the last frame drew it there");
+        painted(&mut a, t0, &[(P, Seen::Drawn(half, false))]);
+        assert!(!a.refuses((600., 100.), t0), "after it: another region's place");
+        assert!(a.refuses((200., 100.), t0), "where it is: still unpointed");
+        // Hidden first: where it was and is stay until it is drawn.
+        let mut a = Aims::default();
+        a.unpoint(P, vec![whole, half]);
+        painted(&mut a, t0, &[(P, Seen::Hidden)]);
+        assert!(a.refuses((600., 100.), t0), "not drawn yet: kept");
     }
 
     #[test]
