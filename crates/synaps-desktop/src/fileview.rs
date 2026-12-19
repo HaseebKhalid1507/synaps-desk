@@ -1077,7 +1077,7 @@ impl AppView {
             FileJob::Make(x) => views.pending(*x),
             FileJob::Layout(k) => views.building(*k),
             // A document's: until it starts (one gone is dropped then).
-            FileJob::Doc(_) | FileJob::Pdf(_) => true,
+            FileJob::Doc(_) | FileJob::Pdf(_) | FileJob::Copy(_) => true,
         };
         of.wire.work.cancel(wanted);
         fv.paths.retain(|k, _| views.hl(*k).is_some());
@@ -1160,6 +1160,36 @@ impl AppView {
                 let of = &mut v.model.open_files;
                 of.wire.work.done(&job, budget);
                 of.wire.pdf_checked(id, read);
+                v.file_views.running = None;
+                v.file_pump(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// A replace's copy of a wire PDF checked (`p3b-source.md` §7), off
+    /// the UI thread: the copy and its charge go to the worker and come
+    /// back with its verdict, landing by §7's rule
+    /// ([`crate::wirefiles::Wire::pdf_replaced`]); dropped wherever it's
+    /// dropped (the window gone), its charge goes back. `false`: no longer
+    /// wanted (the next may start).
+    fn start_pdf_copy_check(&mut self, id: u64, budget: crate::work::Job, cx: &Context<Self>) -> bool {
+        let of = &mut self.model.open_files;
+        let job = FileJob::Copy(id);
+        let Some(input) = of.wire.pdf_copy(id) else {
+            of.wire.work.done(&job, budget);
+            return false;
+        };
+        self.file_views.running = Some((job, Arc::new(AtomicBool::new(false))));
+        cx.spawn(async move |this, cx| {
+            let ex = cx.background_executor().clone();
+            let (input, read) = crate::app::off_ui(ex, move || crate::wirefiles::check_pdf_copy(input)).await;
+            let _ = this.update(cx, |v, cx| {
+                let of = &mut v.model.open_files;
+                of.wire.work.done(&job, budget);
+                of.wire.pdf_replaced(input, read);
                 v.file_views.running = None;
                 v.file_pump(cx);
                 cx.notify();
@@ -1252,6 +1282,10 @@ impl AppView {
                     of.wire.pdf_refused(id);
                     continue;
                 }
+                Err(FileJob::Copy(id)) => {
+                    of.wire.pdf_copy_refused(id);
+                    continue;
+                }
                 Err(j) => {
                     // No room in the work budget: plain, and it says so.
                     let key = j.view().expect("a view's");
@@ -1288,13 +1322,19 @@ impl AppView {
                     }
                     continue;
                 }
+                FileJob::Copy(id) => {
+                    if self.start_pdf_copy_check(id, budget, cx) {
+                        return;
+                    }
+                    continue;
+                }
             };
             let layout = of.views.held_layout(key);
             let prepared = of.views.prepared(key);
             let input = match job {
                 FileJob::Prepare(_) => fv.paths.remove(&key).map(Ok),
                 FileJob::Tones(_, tab) => fv.want.remove(&(key, tab)).zip(prepared).map(|(w, p)| Err((tab, w, p))),
-                FileJob::Make(_) | FileJob::Doc(_) | FileJob::Layout(_) | FileJob::Pdf(_) => None,
+                FileJob::Make(_) | FileJob::Doc(_) | FileJob::Layout(_) | FileJob::Pdf(_) | FileJob::Copy(_) => None,
             };
             let parts = layout.as_ref().and(input.as_ref()).and_then(|_| of.wire.store.borrow(key.source));
             let (Some(layout), Some(input), Some(parts)) = (layout, input, parts) else {

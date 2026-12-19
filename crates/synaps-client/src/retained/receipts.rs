@@ -710,6 +710,14 @@ impl Window {
         Proof::Rebased
     }
 
+    /// What [`Window::replace`] would prove of a whole history of `len`
+    /// messages, changing nothing: the length of the prefix its index has
+    /// folded, when `proof` is of that whole history and proves that
+    /// prefix the one folded. Hashes nothing.
+    pub fn proven(&self, _lineage: LineageId, _len: usize, _proof: Option<&PrefixProof>) -> Option<usize> {
+        None // red stub
+    }
+
     /// A first fold of `lineage` (a first attach, a new lineage, a reopened
     /// session): of the eligible results `newest_first` (position, kept
     /// bytes), the newest [`ATTACH_ELIGIBLE`] at most whose costs fit

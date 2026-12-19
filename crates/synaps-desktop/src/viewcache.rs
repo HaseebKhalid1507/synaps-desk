@@ -70,6 +70,9 @@ pub(crate) enum FileJob {
     /// A wire PDF's one check (`p3b-source.md` §4), keyed by its source:
     /// it lands only while its document still asks for that source.
     Pdf(SourceId),
+    /// A replace's copy of a wire PDF, checked against what its document
+    /// holds (`p3b-source.md` §7), by its job.
+    Copy(u64),
 }
 
 impl FileJob {
@@ -77,7 +80,7 @@ impl FileJob {
     pub(crate) fn view(&self) -> Option<ViewKey> {
         match self {
             FileJob::Prepare(k) | FileJob::Tones(k, _) | FileJob::Layout(k) => Some(*k),
-            FileJob::Make(_) | FileJob::Doc(_) | FileJob::Pdf(_) => None,
+            FileJob::Make(_) | FileJob::Doc(_) | FileJob::Pdf(_) | FileJob::Copy(_) => None,
         }
     }
 }

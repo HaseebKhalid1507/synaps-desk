@@ -90,7 +90,7 @@ fn settled(w: &Wire) {
     assert!(w.store.dead_pdfs.is_empty(), "{} PDFs let go of, unsaid", w.store.dead_pdfs.len());
     assert!(w.doc_jobs.pdfs.keys().chain(w.doc_jobs.pdf_runs.keys()).all(|&id| w.store.contains(id)), "a check for a source let go of");
     assert!(w.doc_jobs.busy() <= DOC_JOBS_MAX);
-    assert!(w.work.queued() <= w.doc_jobs.pdfs.len() + w.doc_jobs.inputs.len());
+    assert!(w.work.queued() <= w.doc_jobs.pdfs.len() + w.doc_jobs.inputs.len() + w.doc_jobs.copies.len());
 }
 
 /// §4 step 2: the `String` is moved out of its message and held as that
@@ -341,11 +341,21 @@ fn the_floor_forgets_by_place_whatever_the_print() {
     assert!(state(&w, &l, &k0).is_none());
     let was = held(&w);
     assert_eq!(was.len(), DOCS_MAX);
-    // Unchanged: nothing admitted, copied or evicted; states kept.
+    // Appends prove no replace: the first replace's copies are checked,
+    // the same bytes, kept (2b); its proof now the index's.
     let k3 = keys(&h[3], 3)[0];
     let s3 = state(&w, &l, &k3);
     let used = w.store.used();
-    w.replace(&l, CWD, &mut h.clone(), None);
+    let proved = |w: &mut Wire, r: &mut Vec<Value>| {
+        let p = proof(r);
+        w.replace(&l, CWD, r, Some(&p));
+        w.run_doc_jobs();
+    };
+    proved(&mut w, &mut h.clone());
+    assert_eq!((held(&w), w.store.used(), w.work.held()), (was.clone(), used, 0));
+    // Unchanged and proven: nothing taken, admitted, copied or evicted.
+    let p = proof(&h);
+    w.replace(&l, CWD, &mut h.clone(), Some(&p));
     settled(&w);
     assert_eq!((held(&w), w.store.used(), w.work.queued()), (was.clone(), used, 0));
     assert_eq!(state(&w, &l, &k3), s3);
@@ -356,18 +366,21 @@ fn the_floor_forgets_by_place_whatever_the_print() {
         r[at] = changed(keys(&h[at], at as u64)[0], at as u64, above);
         let k = keys(&r[at], at as u64)[0];
         let data = r[at]["content"][0]["source"]["data"].clone();
-        w.replace(&l, CWD, &mut r, None);
+        proved(&mut w, &mut r);
         settled(&w);
         assert!(state(&w, &l, &k).is_none(), "message {at}, print above: {above}");
         assert_eq!(r[at]["content"][0]["source"]["data"], data, "never taken");
         assert_eq!((held(&w), w.store.used()), (was.clone(), used));
         assert_eq!(floor(&w, &l), Some((2, 0)));
     }
-    // Past the floor: a genuine suffix, admitted (the oldest kept goes).
+    // Past the floor: a genuine suffix, admitted (the oldest kept goes),
+    // its prefix proven (else 1,024 copies would fill DOC_JOBS_MAX).
+    proved(&mut w, &mut h.clone());
     let mut r = h.clone();
     r.push(msg(&[&pdf(12, 7777)]));
     let k = keys(&r[DOCS_MAX + 3], (DOCS_MAX + 3) as u64)[0];
-    w.replace(&l, CWD, &mut r, None);
+    let p = proof(&r);
+    w.replace(&l, CWD, &mut r, Some(&p));
     let id = pending(&w, &l, &k);
     assert!(!was.contains(&id));
     assert_eq!(floor(&w, &l), Some((3, 0)), "raised, monotone");
@@ -463,6 +476,8 @@ fn a_pdf_no_longer_in_a_replaced_history_goes() {
     w.run_doc_jobs();
     let Some(PdfState::Valid(gone)) = state(&w, &l, &ks[1]) else { panic!("valid") };
     w.replace(&l, CWD, &mut h[..1].to_vec(), None);
+    // The other's copy, unproven, checked: the same (2b).
+    w.run_doc_jobs();
     assert!(state(&w, &l, &ks[1]).is_none(), "its record gone");
     assert!(!w.store.contains(gone), "its source let go of");
     assert!(matches!(state(&w, &l, &ks[0]), Some(PdfState::Valid(_))), "the other carried");
@@ -611,4 +626,297 @@ fn a_death_elsewhere_while_a_check_runs_leaves_it_landing() {
     assert_eq!(state(&w, &l, &ks[0]), Some(PdfState::Valid(a)));
     assert_eq!(w.doc_jobs.pdf_running, 0);
     settled(&w);
+}
+
+// ── a replace's copy (`p3b-source.md` §7; P3b-1b slice 2b) ─────────────
+
+/// `data` with its character at `at` changed to another of the alphabet
+/// (or `to`): the same length and ends, so the same print and key.
+fn changed_at(data: &str, at: usize, to: Option<u8>) -> String {
+    let mut b = data.as_bytes().to_vec();
+    b[at] = to.unwrap_or(if b[at] == b'A' { b'B' } else { b'A' });
+    String::from_utf8(b).unwrap()
+}
+
+/// One message with one PDF of `data` (30,000 bytes' base64: its middle is
+/// past its print's ends).
+fn one(data: &str) -> Vec<Value> {
+    vec![msg(&[data])]
+}
+
+fn proof(h: &[Value]) -> synaps_client::history::PrefixProof {
+    synaps_client::history::Hashed::of(h).proof()
+}
+
+/// Its document checked: `Valid` on a source the ledger holds.
+fn valid(w: &Wire, l: &Lineage, k: &DocKey) -> SourceId {
+    match state(w, l, k) {
+        Some(PdfState::Valid(id)) if w.store.contains(id) => id,
+        other => panic!("not valid: {other:?}"),
+    }
+}
+
+/// A PDF folded and checked; its key and source.
+fn folded(w: &mut Wire, l: &Lineage, data: &str) -> (DocKey, SourceId) {
+    let h = one(data);
+    let k = keys(&h[0], 0)[0];
+    w.replace(l, CWD, &mut h.clone(), Some(&proof(&h)));
+    w.run_doc_jobs();
+    (k, valid(w, l, &k))
+}
+
+/// Its copy being checked: its job, and the old source it keeps.
+fn checking(w: &Wire, l: &Lineage, k: &DocKey) -> (u64, Option<SourceId>) {
+    match state(w, l, k) {
+        Some(PdfState::Checking { job, old }) => (job, old),
+        other => panic!("not being checked: {other:?}"),
+    }
+}
+
+/// A replace not proven: the copy, taken from its message, owns its
+/// charge (its capacity in the work budget) and is checked against what
+/// its document holds, which stays meanwhile; the same bytes keep the old
+/// source (nothing admitted), and the charge goes back.
+#[test]
+fn an_unproven_replace_checks_its_copy_and_the_same_bytes_keep_the_source() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, id) = folded(&mut w, &l, &data);
+    let mut h = one(&data);
+    let at = h[0]["content"][0]["source"]["data"].as_str().unwrap().len();
+    w.replace(&l, CWD, &mut h, None);
+    assert_eq!(h[0]["content"][0]["source"]["data"], "", "its copy taken");
+    let (job, old) = checking(&w, &l, &k);
+    assert_eq!(old, Some(id));
+    assert!(w.store.contains(id), "the old source kept while it's checked");
+    assert_eq!(w.work.held(), at, "the copy charged by its capacity");
+    assert_eq!(w.doc_jobs.copies[&job].charge.bytes(), at);
+    assert_eq!(w.work.queued(), 1);
+    assert_eq!(held(&w), HashSet::from([id]), "nothing admitted for it");
+    assert_eq!(w.run_doc_jobs(), 1);
+    assert_eq!(valid(&w, &l, &k), id, "the same source");
+    assert_eq!(held(&w), HashSet::from([id]));
+    assert_eq!(w.work.held(), 0, "its charge back");
+    assert!(w.doc_jobs.copies.is_empty() && w.doc_jobs.copies_running == 0);
+    settled(&w);
+}
+
+/// §7: a replace whose prefix the retained index proves keeps its PDFs as
+/// they are: nothing taken, charged, checked, admitted or evicted. A
+/// suffix past the proof is folded as new.
+#[test]
+fn a_proven_replace_keeps_its_pdfs_and_takes_nothing() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let (k, id) = folded(&mut w, &l, &pdf(30_000, 1));
+    let mut h = one(&pdf(30_000, 1));
+    let used = w.store.used();
+    w.replace(&l, CWD, &mut h, Some(&proof(&one(&pdf(30_000, 1)))));
+    assert_ne!(h[0]["content"][0]["source"]["data"], "", "nothing taken");
+    assert_eq!(valid(&w, &l, &k), id);
+    assert_eq!((w.work.held(), w.work.queued(), w.store.used(), held(&w)), (0, 0, used, HashSet::from([id])));
+    // Its history grown: the old prefix proven, the new message's PDF new.
+    let mut h2 = one(&pdf(30_000, 1));
+    h2.push(msg(&[&pdf(3000, 2)]));
+    let k2 = keys(&h2[1], 1)[0];
+    let p2 = proof(&h2);
+    w.replace(&l, CWD, &mut h2, Some(&p2));
+    assert_ne!(h2[0]["content"][0]["source"]["data"], "", "the proven one not taken");
+    assert_eq!(valid(&w, &l, &k), id);
+    pending(&w, &l, &k2);
+    assert_eq!(w.work.held(), 0, "no copy charged");
+    settled(&w);
+}
+
+/// §7's table, the copy different and valid: the old source's row hold
+/// goes first, then the copy is admitted, `Valid` at once with its own
+/// sum; the charge goes back once the ledger holds it.
+#[test]
+fn a_changed_copy_is_admitted_and_the_old_source_goes() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, id) = folded(&mut w, &l, &data);
+    let sum = w.doc(&l, &k).unwrap().sum;
+    let new = changed_at(&data, 20_000, None);
+    let mut h = one(&new);
+    assert_eq!(keys(&h[0], 0)[0], k, "the same key: its print's ends unchanged");
+    let ptr = h[0]["content"][0]["source"]["data"].as_str().unwrap().as_ptr();
+    w.replace(&l, CWD, &mut h, None);
+    checking(&w, &l, &k);
+    assert_eq!(w.run_doc_jobs(), 1);
+    let now = valid(&w, &l, &k);
+    assert_ne!(now, id);
+    let Body::Pdf(src) = &w.store.sources[&now].body else { panic!("a PDF") };
+    assert_eq!(src.as_ptr(), ptr, "the copy's own allocation: nothing copied");
+    assert!(!w.store.contains(id), "the old one let go of (no tab holds it)");
+    assert_ne!(w.doc(&l, &k).unwrap().sum, sum);
+    assert_eq!(w.work.held(), 0);
+    settled(&w);
+}
+
+/// §7's table, invalid: terminal, `not read`, the old source's row hold
+/// gone, nothing admitted.
+#[test]
+fn an_invalid_copy_is_not_read_and_the_old_source_goes() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, id) = folded(&mut w, &l, &data);
+    w.replace(&l, CWD, &mut one(&changed_at(&data, 20_000, Some(b'!'))), None);
+    checking(&w, &l, &k);
+    assert_eq!(w.run_doc_jobs(), 1);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Invalid));
+    assert_eq!(w.doc(&l, &k).unwrap().sum, None);
+    assert!(held(&w).is_empty(), "the old one let go of, nothing admitted");
+    assert_eq!(w.work.held(), 0);
+    settled(&w);
+}
+
+/// §7: the old source let go of between the copy's start and its landing.
+/// Different and valid: admitted all the same. Invalid: `not read`. The
+/// same bytes: `Evicted`, nothing refilled from the copy. None stays
+/// being checked; the work budget goes back to zero.
+#[test]
+fn a_copy_landing_after_its_old_source_went_is_decided_by_its_verdict() {
+    let data = pdf(30_000, 1);
+    for (copy, want) in
+        [(changed_at(&data, 20_000, None), "admitted"), (changed_at(&data, 20_000, Some(b'!')), "invalid"), (data.clone(), "evicted")]
+    {
+        let mut w = Wire::default();
+        let l = lineage("s1", 0);
+        let (k, id) = folded(&mut w, &l, &data);
+        w.replace(&l, CWD, &mut one(&copy), None);
+        let (job, _) = checking(&w, &l, &k);
+        let Some(Ok((fj, budget))) = w.work.next() else { panic!("its check") };
+        assert_eq!(fj, FileJob::Copy(job));
+        let (i, r) = check_pdf_copy(w.pdf_copy(job).expect("its copy"));
+        w.store.drop_row(id);
+        assert!(!w.store.contains(id));
+        w.settle_pdfs();
+        assert_eq!(checking(&w, &l, &k), (job, None), "{want}: still being checked, its old source gone");
+        w.pdf_replaced(i, r);
+        w.work.done(&fj, budget);
+        match want {
+            "admitted" => assert_ne!(valid(&w, &l, &k), id),
+            "invalid" => assert_eq!(state(&w, &l, &k), Some(PdfState::Invalid)),
+            _ => {
+                assert_eq!(state(&w, &l, &k), Some(PdfState::Evicted));
+                assert!(held(&w).is_empty(), "nothing refilled");
+            }
+        }
+        assert_eq!(w.work.held(), 0, "{want}");
+        assert_eq!(w.doc_jobs.copies_running, 0);
+        settled(&w);
+    }
+}
+
+/// §7's table, different and valid with no room: the old source pinned
+/// (a stray lend), so the copy finds none; `not kept: no room`, the old
+/// source's row hold gone (it goes once its lend does).
+#[test]
+fn a_changed_copy_with_no_room_is_not_kept() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, id) = folded(&mut w, &l, &data);
+    w.store.set_pdf_max(w.store.pdfs() * 3 / 2);
+    let stray = w.store.lend_pdf(id).expect("held");
+    w.replace(&l, CWD, &mut one(&changed_at(&data, 20_000, None)), None);
+    assert_eq!(w.run_doc_jobs(), 1);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::NoRoom)));
+    assert_eq!(held(&w), HashSet::from([id]), "only the pinned old one");
+    assert_eq!(w.work.held(), 0);
+    drop(stray);
+    w.released();
+    assert!(held(&w).is_empty(), "its row hold gone: swept once let go");
+    settled(&w);
+}
+
+/// §7: refused before it's checked, with no room in the work budget or
+/// past [`DOC_JOBS_MAX`]: terminal, the old source's row hold gone,
+/// nothing charged.
+#[test]
+fn a_copy_refused_before_its_check_is_terminal() {
+    let data = pdf(30_000, 1);
+    // No work room.
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let (k, _) = folded(&mut w, &l, &data);
+    w.work = Work::with_cap(1000);
+    w.replace(&l, CWD, &mut one(&data), None);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::NoCheckRoom)));
+    assert!(held(&w).is_empty() && w.work.queued() == 0 && w.work.held() == 0);
+    settled(&w);
+    // Too many being read: another session's 1,024 checks waiting.
+    let mut w = Wire::default();
+    let (k, _) = folded(&mut w, &l, &data);
+    let many: Vec<String> = (0..DOC_JOBS_MAX as u32).map(|i| pdf(12, 100 + i)).collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    w.fold(&lineage("s2", 0), CWD, &mut [msg(&refs)], None);
+    assert_eq!(w.doc_jobs.busy(), DOC_JOBS_MAX);
+    w.replace(&l, CWD, &mut one(&data), None);
+    assert_eq!(state(&w, &l, &k), Some(PdfState::Refused(PdfRefused::TooMany)));
+    assert_eq!(w.work.held(), 0, "nothing charged");
+    assert_eq!(held(&w).len(), DOC_JOBS_MAX, "the old one let go of");
+}
+
+/// §9: replaced three times while its first check runs: the first check
+/// is discarded, the first copy (running) and the second (waiting) never
+/// land, only the third does; every charge goes back.
+#[test]
+fn a_replace_three_times_while_its_first_check_runs_lands_only_the_third() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let h = one(&data);
+    let k = keys(&h[0], 0)[0];
+    w.fold(&l, CWD, &mut h.clone(), None);
+    let a = pending(&w, &l, &k);
+    let first = check_pdf(w.pdf_lend(a).expect("lent"));
+    let (j1, _) = {
+        w.replace(&l, CWD, &mut one(&changed_at(&data, 20_000, Some(b'B'))), None);
+        checking(&w, &l, &k)
+    };
+    let c1 = check_pdf_copy(w.pdf_copy(j1).expect("the first copy, running"));
+    w.replace(&l, CWD, &mut one(&changed_at(&data, 20_000, Some(b'C'))), None);
+    let (j2, _) = checking(&w, &l, &k);
+    let charged = w.work.held();
+    w.replace(&l, CWD, &mut one(&changed_at(&data, 20_000, Some(b'D'))), None);
+    let (j3, old) = checking(&w, &l, &k);
+    assert_eq!(old, Some(a));
+    assert!(!w.doc_jobs.copies.contains_key(&j2), "the second dropped unrun");
+    assert_eq!(w.work.held(), charged, "the second's charge back, the third's taken");
+    w.pdf_checked(a, first);
+    assert_eq!(checking(&w, &l, &k).0, j3, "the first check discarded");
+    let (c1, r1) = c1;
+    w.pdf_replaced(c1, r1);
+    assert_eq!(checking(&w, &l, &k).0, j3, "the first copy discarded");
+    assert_eq!(w.work.queued(), 1, "only the third's check waits");
+    assert_eq!(w.run_doc_jobs(), 1, "only the third");
+    let now = valid(&w, &l, &k);
+    assert_eq!(w.doc(&l, &k).unwrap().sum, Some(docs::read(&changed_at(&data, 20_000, Some(b'D')), true, None).sum));
+    assert!(!w.store.contains(a) && now != a);
+    assert!(w.doc_jobs.copies.is_empty() && w.doc_jobs.copies_running == 0);
+    assert_eq!(w.work.held(), 0, "every charge back");
+    settled(&w);
+}
+
+/// §9: a copy's result whose receiver is gone (its window): its charge
+/// goes back when the copy is dropped, on whatever thread drops it.
+#[test]
+fn a_copy_dropped_unlanded_gives_its_charge_back() {
+    let mut w = Wire::default();
+    let l = lineage("s1", 0);
+    let data = pdf(30_000, 1);
+    let (k, _) = folded(&mut w, &l, &data);
+    w.replace(&l, CWD, &mut one(&changed_at(&data, 20_000, None)), None);
+    let (job, _) = checking(&w, &l, &k);
+    let witness = w.work.witness();
+    let i = w.pdf_copy(job).expect("its copy");
+    assert!(witness.held() > 0);
+    drop(w);
+    std::thread::spawn(move || drop(check_pdf_copy(i))).join().unwrap();
+    assert_eq!(witness.held(), 0, "given back with the copy");
 }
