@@ -31,7 +31,7 @@ fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 /// the kit opens it, 1440 × 900 and Motion off, with nothing in it: no
 /// demo, so nothing needs the user and no pane is frozen (the demo's chats
 /// ask, which freezes their pane and holds the rail).
-fn built(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
+pub(super) fn built(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
     let (w, view) = cx.update(|cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
@@ -66,23 +66,23 @@ fn aimed(cmd: &str, args: Value, pane: Option<&str>, if_rev: Option<u64>, grant:
     m
 }
 
-fn ok(r: Option<Reply>) -> Value {
+pub(super) fn ok(r: Option<Reply>) -> Value {
     r.expect("answered").outcome.unwrap_or_else(|f| panic!("refused: {f:?}"))
 }
 
-fn err(r: Option<Reply>) -> Failure {
+pub(super) fn err(r: Option<Reply>) -> Failure {
     r.expect("answered").outcome.expect_err("refused")
 }
 
 /// Split panes on in this window's settings (the split-on lane's default).
-fn split_on(cx: &mut TestAppContext, view: &Entity<AppView>, on: bool) {
+pub(super) fn split_on(cx: &mut TestAppContext, view: &Entity<AppView>, on: bool) {
     view.update(cx, |v, cx| {
         v.app_settings.split = on;
         cx.notify();
     });
 }
 
-fn panes(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+pub(super) fn panes(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
     view.read_with(cx, |v, _| v.panes.iter().count())
 }
 
