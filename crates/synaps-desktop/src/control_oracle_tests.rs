@@ -81,7 +81,9 @@ pub(super) struct D {
 }
 
 /// A pane's scroll anchor (I4): following the tail, or its top item. An
-/// allowed resize may reflow pixel offsets, never this.
+/// allowed resize may reflow pixel offsets, never this. Following is the
+/// list's own state, not where its end is drawn: a list that fits its
+/// pane is at its top and its end at once, and a resize may say either.
 #[derive(Debug, PartialEq)]
 pub(super) enum Anchor {
     Tail,
@@ -96,7 +98,11 @@ pub(super) fn d(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppVi
             tabs: v.model.tabs.iter().map(|t| t.id).collect(),
             find: v.panes.cur.search.open,
             keys: window.focused(cx),
-            anchor: if v.at_end() == Some(true) { Anchor::Tail } else { Anchor::Top(v.panes.cur.list.logical_scroll_top().item_ix) },
+            anchor: if v.panes.cur.list.is_following_tail() {
+                Anchor::Tail
+            } else {
+                Anchor::Top(v.panes.cur.list.logical_scroll_top().item_ix)
+            },
             book: v.model.read.snapshot(),
             folded: crate::layout::effective(&v.layout_in(v.fx.scale())).folded,
         })
