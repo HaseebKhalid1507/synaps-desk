@@ -23,14 +23,18 @@
 //!   column, made off the UI thread ([`land`]); where it rests is its
 //!   [`Place`]. Each frame that draws it says which rasters it wants
 //!   ([`Pdfs::want`]: [`Column::rasters`]' plan, within its share of
-//!   [`crate::images::VIEWER_BYTES`]). Each is sent through the same table
-//!   once, and made BGRA off the UI thread as it lands. A page the plan asks
-//!   for at another scale keeps its old raster, drawn stretched, till the
-//!   new one lands; what a view holds never passes its share. A render in
-//!   flight that the plan asks for otherwise is superseded (its view
-//!   bumped), and a render that failed isn't asked for again as such.
-//!   Hidden or closed, a view's rasters go ([`Pdfs::take_gone`]: out of
-//!   the atlas); only viewers on screen have a share.
+//!   [`crate::images::VIEWER_BYTES`]); while its zoom settles it asks for
+//!   none (R228-03). Each is sent through the same table once, and made
+//!   BGRA off the UI thread as it lands. A page the plan asks for at
+//!   another scale keeps its old raster, drawn stretched, till the new one
+//!   lands, as far as its share lets it: what a view has paid for (held,
+//!   landing, sent, superseded till answered) never passes it, and each
+//!   raster is paid in the window's viewers' budget from its send till it
+//!   leaves the atlas (R228-01). A render in flight that the plan doesn't
+//!   ask for as sent is superseded, alone (R228-02), and a render that
+//!   failed isn't asked for again as such. Hidden or closed, a view's
+//!   rasters go ([`Pdfs::take_gone`]: out of the atlas); only viewers on
+//!   screen have a share.
 
 use std::collections::HashMap;
 use std::io;
@@ -39,7 +43,7 @@ use std::time::Duration;
 
 use gpui_kit::RenderImage;
 
-use crate::pdf_host::{self, Charge, DocInfo, PdfError, Raster, Reaper, Service};
+use crate::pdf_host::{self, Budget, Charge, DocInfo, PdfError, Raster, Reaper, Service};
 use crate::pdf_jobs::{Answer, Got, Jobs, PDF_JOBS_MAX, View};
 use crate::pdf_view::{Ask, Column, Spot};
 use crate::viewcache::FileJob;
@@ -69,15 +73,23 @@ struct Viewer {
     /// The last frame's rasters wanted, and the share they kept to.
     plan: Vec<Ask>,
     share: u64,
-    /// Renders sent, by page, as asked for.
-    renders: HashMap<usize, (Ask, Answer<Raster>)>,
-    /// Rasters answered and being made BGRA ([`land`]), by page.
-    landing: HashMap<usize, Ask>,
+    /// Renders sent, by page, as asked for: each its own view, so one the
+    /// plan no longer asks for is superseded alone (R228-02).
+    renders: HashMap<usize, (Ask, View, Answer<Raster>)>,
+    /// Renders superseded, till they're answered (unrun, or run if they
+    /// were running): what paid for them is let go of only then.
+    superseded: Vec<(Ask, Answer<Raster>)>,
+    /// Rasters answered and being made BGRA ([`land`]).
+    landing: Vec<Ask>,
     /// Rasters held, by page.
     rasters: HashMap<usize, Held>,
     /// Pages whose render failed as asked: not asked for so again.
     broken: HashMap<usize, Ask>,
 }
+
+/// What's let go of: an image, to leave the atlas, and what paid for it,
+/// let go of with it (R228-01).
+pub(crate) type Gone = (Arc<RenderImage>, Option<Charge>);
 
 impl Viewer {
     fn new(source: SourceId, view: View) -> Self {
@@ -92,7 +104,8 @@ impl Viewer {
             plan: Vec::new(),
             share: 0,
             renders: HashMap::new(),
-            landing: HashMap::new(),
+            superseded: Vec::new(),
+            landing: Vec::new(),
             rasters: HashMap::new(),
             broken: HashMap::new(),
         }
@@ -103,54 +116,72 @@ impl Viewer {
         let p = ask.page;
         self.rasters.get(&p).map(|h| &h.ask) != Some(ask)
             && self.renders.get(&p).map(|r| &r.0) != Some(ask)
-            && self.landing.get(&p) != Some(ask)
+            && !self.landing.contains(ask)
             && self.broken.get(&p) != Some(ask)
+    }
+
+    /// What it has paid for, as asked: its rasters held, landing, sent
+    /// and superseded till answered (R228-01: old and new together, from
+    /// the send until let go of).
+    fn spent(&self) -> u64 {
+        let held = self.rasters.values().map(|h| h.ask.bytes());
+        let sent = self.renders.values().map(|r| r.0.bytes());
+        let superseded = self.superseded.iter().map(|r| r.0.bytes());
+        held.chain(sent).chain(superseded).chain(self.landing.iter().map(Ask::bytes)).sum()
     }
 
     /// Off screen: what it asked for and hasn't had, and every raster it
     /// holds, let go of (its column and place kept).
-    fn let_go(&mut self, gone: &mut Vec<Arc<RenderImage>>) {
-        self.renders.clear();
+    fn let_go(&mut self, gone: &mut Vec<Gone>) {
+        for (_, (_, sent, _)) in self.renders.drain() {
+            sent.close();
+        }
+        self.superseded.clear();
         self.landing.clear();
         self.plan.clear();
         self.broken.clear();
-        gone.extend(self.rasters.drain().map(|(_, h)| h.image));
+        gone.extend(self.rasters.drain().map(|(_, h)| (h.image, Some(h.paid))));
     }
 
-    /// What it holds past its plan goes; then, while it holds more than
-    /// its share, the rasters held at a scale its plan no longer asks for
-    /// (the plan's own fit its share: [`Column::rasters`]).
-    fn trim(&mut self, gone: &mut Vec<Arc<RenderImage>>) {
+    /// What it holds past its plan goes; then, while what it has paid for
+    /// and `need` more pass its share, the rasters held at a scale its plan
+    /// no longer asks for, first pages first, if letting them go makes the
+    /// room (else they're kept, drawn stretched, while it waits: the plan's
+    /// own fit its share, [`Column::rasters`]). Whether `need` has room.
+    fn room(&mut self, need: u64, gone: &mut Vec<Gone>) -> bool {
         let plan: HashMap<usize, Ask> = self.plan.iter().map(|a| (a.page, *a)).collect();
         let mut pages: Vec<usize> = self.rasters.keys().copied().collect();
         pages.sort_unstable();
-        let mut held: u64 = 0;
         for &p in &pages {
-            match plan.get(&p) {
-                Some(_) => held += self.rasters[&p].ask.bytes(),
-                None => gone.extend(self.rasters.remove(&p).map(|h| h.image)),
+            if !plan.contains_key(&p) {
+                gone.extend(self.rasters.remove(&p).map(|h| (h.image, Some(h.paid))));
             }
         }
+        let stale: u64 = self.rasters.iter().filter(|(p, h)| plan.get(p) != Some(&h.ask)).map(|(_, h)| h.ask.bytes()).sum();
+        if self.spent() + need > self.share + stale {
+            return false;
+        }
         for p in pages {
-            if held <= self.share {
+            if self.spent() + need <= self.share {
                 break;
             }
             let stale = self.rasters.get(&p).is_some_and(|h| plan.get(&p) != Some(&h.ask));
             if stale && let Some(h) = self.rasters.remove(&p) {
-                held -= h.ask.bytes();
-                gone.push(h.image);
+                gone.push((h.image, Some(h.paid)));
             }
         }
+        self.spent() + need <= self.share
     }
 }
 
 /// A page's raster, held to be drawn: as it was asked for, its image
-/// (BGRA, as GPUI draws it), and its charge on the helpers' rasters'
-/// budget while it's held.
+/// (BGRA, as GPUI draws it), and what paid for it on its window's viewers'
+/// budget ([`crate::images::VIEWER_BYTES`]), reserved as it was sent, let
+/// go of with its image (R228-01).
 pub(crate) struct Held {
     pub(crate) ask: Ask,
     pub(crate) image: Arc<RenderImage>,
-    _charge: Charge,
+    paid: Charge,
 }
 
 /// Where a viewer with a column rests, as its last frame drew it: its
@@ -162,6 +193,10 @@ pub(crate) struct Place {
     pub(crate) spot: Spot,
     pub(crate) port: (f32, f32),
     pub(crate) pinch: Option<(f32, f32)>,
+    /// Its scale moved and hasn't settled ([`crate::zoom::SETTLE`]): its
+    /// rasters drawn as they are, stretched, nothing new asked for till it
+    /// has (R228-03: one plan a zoom, not one a frame).
+    pub(crate) settling: bool,
 }
 
 /// What a view's answers need done off the UI thread ([`land`]).
@@ -210,8 +245,11 @@ pub(crate) struct Pdfs {
     start: Start,
     /// Answers taken that need work off the UI thread ([`land`]).
     landing: Vec<Landing>,
-    /// Rasters let go of, to leave the atlas.
-    gone: Vec<Arc<RenderImage>>,
+    /// Rasters let go of, to leave the atlas, and what paid for them.
+    gone: Vec<Gone>,
+    /// Tests: renders sent.
+    #[cfg(test)]
+    asked: u64,
 }
 
 /// A window that starts no helper: one `main` didn't give the real one
@@ -236,15 +274,19 @@ impl Pdfs {
             start: Box::new(start),
             landing: Vec::new(),
             gone: Vec::new(),
+            #[cfg(test)]
+            asked: 0,
         }
     }
 
     /// The window's file tabs holding a valid PDF
     /// ([`crate::openfiles::OpenFiles::pdf_tabs`]): views of tabs gone or
     /// now of another source close, a source's Close with its last; hidden
-    /// ones are bumped; shown ones ask for what they lack. A view is made
-    /// only by its tab's drawing ([`Pdfs::show`]).
-    pub(crate) fn frame(&mut self, tabs: &[(u64, SourceId, bool)], store: &mut SourceStore, work: &Work<FileJob>) {
+    /// ones are bumped; shown ones, each its `share` of the viewers' bytes
+    /// now, let go of what it takes to be within it before any is drawn
+    /// (R228-01), and ask for what they lack. A view is made only by its
+    /// tab's drawing ([`Pdfs::show`]).
+    pub(crate) fn frame(&mut self, tabs: &[(u64, SourceId, bool)], share: u64, store: &mut SourceStore, work: &Work<FileJob>) {
         let live: HashMap<u64, SourceId> = tabs.iter().map(|&(t, s, _)| (t, s)).collect();
         let mut closed = Vec::new();
         let gone = &mut self.gone;
@@ -263,6 +305,8 @@ impl Pdfs {
             let Some(v) = self.viewers.get_mut(&tab) else { continue };
             if shown {
                 v.shown = true;
+                v.share = share;
+                v.room(0, &mut self.gone);
                 self.ask(tab, store, work);
             } else if v.shown {
                 v.shown = false;
@@ -358,10 +402,18 @@ impl Pdfs {
                     Got::Waiting(a) => v.open = Some(a),
                 }
             }
-            for (page, (ask, a)) in std::mem::take(&mut v.renders) {
+            // The superseded, answered (unrun, or run and discarded): what
+            // paid for them is let go of.
+            for (ask, a) in std::mem::take(&mut v.superseded) {
+                match a.take() {
+                    Got::Waiting(a) => v.superseded.push((ask, a)),
+                    _ => any = true,
+                }
+            }
+            for (page, (ask, sent, a)) in std::mem::take(&mut v.renders) {
                 match a.take() {
                     Got::Ready(Ok(raster)) => {
-                        v.landing.insert(page, ask);
+                        v.landing.push(ask);
                         landing.push(Landing::Page { tab, view: v.view.id(), ask, raster });
                         any = true;
                     }
@@ -371,7 +423,7 @@ impl Pdfs {
                     }
                     Got::Discarded => any = true,
                     Got::Waiting(a) => {
-                        v.renders.insert(page, (ask, a));
+                        v.renders.insert(page, (ask, sent, a));
                     }
                 }
             }
@@ -382,7 +434,7 @@ impl Pdfs {
     /// A view on screen lacks its document with nothing asked for, or a
     /// raster its last frame wanted (the table had no room), and the table
     /// has room now (its service not failed).
-    fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         self.failed.is_none()
             && self.jobs.outstanding() < PDF_JOBS_MAX
             && self.viewers.values().any(|v| v.shown && ((v.doc.is_none() && v.open.is_none()) || v.plan.iter().any(|a| v.lacks(a))))
@@ -406,17 +458,17 @@ impl Pdfs {
             }
             Landed::Page { tab, view, ask, image } => {
                 let Some(v) = self.viewers.get_mut(&tab).filter(|v| v.view.id() == view) else { return false };
-                if v.landing.get(&ask.page) == Some(&ask) {
-                    v.landing.remove(&ask.page);
+                if let Some(k) = v.landing.iter().position(|a| *a == ask) {
+                    v.landing.swap_remove(k);
                 }
                 if !v.plan.contains(&ask) {
                     return false;
                 }
                 match image {
                     Some((image, charge)) => {
-                        let old = v.rasters.insert(ask.page, Held { ask, image, _charge: charge });
-                        self.gone.extend(old.map(|h| h.image));
-                        v.trim(&mut self.gone);
+                        let old = v.rasters.insert(ask.page, Held { ask, image, paid: charge });
+                        self.gone.extend(old.map(|h| (h.image, Some(h.paid))));
+                        v.room(0, &mut self.gone);
                     }
                     None => {
                         v.broken.insert(ask.page, ask);
@@ -428,31 +480,45 @@ impl Pdfs {
     }
 
     /// Tab `tab` drawn, wanting rasters `plan` (at most `share` bytes
-    /// together; [`Column::rasters`]): the plan kept; a render in flight
-    /// that the plan asks for otherwise superseded, with every one in
-    /// flight (its view bumped); what it holds trimmed to its plan and
-    /// share; pages broken as the plan no longer asks forgotten; then each
-    /// raster the plan asks for that it lacks sent, as the table has room.
-    pub(crate) fn want(&mut self, tab: u64, plan: Vec<Ask>, share: u64, store: &mut SourceStore) {
+    /// together; [`Column::rasters`]), each paid from `paid` (its window's
+    /// viewers' budget, [`crate::images::VIEWER_BYTES`]): the plan kept;
+    /// each render in flight that it doesn't ask for superseded, alone
+    /// (R228-02: its view closed, so it's answered unrun if it hasn't
+    /// run, and those it still asks for keep their places); what it holds
+    /// past its plan let go of; pages broken as it no longer asks
+    /// forgotten; then each raster it asks for that it lacks sent, in its
+    /// order, while there's room: in its share, what it has paid for and
+    /// this together, old rasters let go of as it takes (R228-01); in the
+    /// budget; and in the table. The rest wait.
+    pub(crate) fn want(&mut self, tab: u64, plan: Vec<Ask>, share: u64, store: &mut SourceStore, paid: &Arc<Budget>) {
         let Pdfs { svc, jobs, viewers, gone, .. } = self;
         let (Some(svc), Some(v)) = (svc.as_ref(), viewers.get_mut(&tab)) else { return };
-        if v.renders.iter().any(|(p, (a, _))| plan.iter().any(|b| b.page == *p && b != a)) {
-            v.view.bump();
-            v.renders.clear();
-        }
+        let (keep, gone_by): (HashMap<_, _>, HashMap<_, _>) =
+            std::mem::take(&mut v.renders).into_iter().partition(|(_, r)| plan.contains(&r.0));
+        v.renders = keep;
+        v.superseded.extend(gone_by.into_values().map(|(ask, sent, a)| {
+            sent.close();
+            (ask, a)
+        }));
         v.plan = plan;
         v.share = share;
-        v.trim(gone);
-        let plan = std::mem::take(&mut v.plan);
-        v.broken.retain(|_, a| plan.contains(a));
-        // Until the table is full (the rest wait).
-        let lacking: Vec<Ask> = plan.iter().filter(|a| v.lacks(a)).copied().collect();
+        v.room(0, gone);
+        v.broken.retain(|_, a| v.plan.contains(a));
+        let lacking: Vec<Ask> = v.plan.iter().filter(|a| v.lacks(a)).copied().collect();
         for ask in &lacking {
+            if !v.room(ask.bytes(), gone) {
+                break;
+            }
+            let Some(charge) = paid.take(ask.bytes()) else { break };
             let Some((d, reach)) = store.pdf_job(v.source, svc) else { break };
-            let Ok(a) = jobs.render(svc, &v.view, reach, d, ask.page as u32, ask.scale, ask.box_w, ask.box_h) else { break };
-            v.renders.insert(ask.page, (*ask, a));
+            let sent = jobs.view();
+            let Ok(a) = jobs.render(svc, &sent, reach, d, ask.page as u32, ask.scale, ask.box_w, ask.box_h, charge) else { break };
+            v.renders.insert(ask.page, (*ask, sent, a));
+            #[cfg(test)]
+            {
+                self.asked += 1;
+            }
         }
-        v.plan = plan;
     }
 
     /// Tab `tab`'s place in viewport `port` (logical px), its column made:
@@ -461,9 +527,17 @@ impl Pdfs {
     pub(crate) fn place(&mut self, tab: u64, port: (f32, f32)) -> Option<Place> {
         let v = self.viewers.get_mut(&tab)?;
         let column = v.column.clone()?;
-        let pl = v.place.get_or_insert_with(|| Place { spot: column.opened(port), column, port, pinch: None });
+        let pl = v.place.get_or_insert_with(|| Place { spot: column.opened(port), column, port, pinch: None, settling: false });
         pl.port = port;
         Some(pl.clone())
+    }
+
+    /// Every view's zoom has settled ([`crate::app::AppView::zoom_settled`]):
+    /// each asks for its scale's rasters as it's drawn.
+    pub(crate) fn settled(&mut self) {
+        for pl in self.viewers.values_mut().filter_map(|v| v.place.as_mut()) {
+            pl.settling = false;
+        }
     }
 
     /// Tab `tab`'s place, to move it (input).
@@ -477,7 +551,7 @@ impl Pdfs {
     }
 
     /// Rasters let go of since the last take: out of the atlas.
-    pub(crate) fn take_gone(&mut self) -> Vec<Arc<RenderImage>> {
+    pub(crate) fn take_gone(&mut self) -> Vec<Gone> {
         std::mem::take(&mut self.gone)
     }
 
@@ -550,6 +624,26 @@ impl Pdfs {
         self.gone.len()
     }
 
+    /// Tests: what tab `tab`'s view has paid for ([`Viewer::spent`]), and
+    /// its renders superseded and not yet answered.
+    #[cfg(test)]
+    pub(crate) fn spent(&self, tab: u64) -> (u64, usize) {
+        self.viewers.get(&tab).map_or((0, 0), |v| (v.spent(), v.superseded.len()))
+    }
+
+    /// Tests: renders sent, by every view.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked
+    }
+
+    /// Tests: what its rasters let go of, not yet out of the atlas, still
+    /// hold of the viewers' bytes.
+    #[cfg(test)]
+    pub(crate) fn gone_bytes(&self) -> u64 {
+        self.gone.iter().filter_map(|g| g.1.as_ref()).map(Charge::bytes).sum()
+    }
+
     /// Tests: a view's id and seq (`None`: none).
     #[cfg(test)]
     pub(crate) fn view(&self, tab: u64) -> Option<(u64, u64)> {
@@ -565,8 +659,11 @@ fn no_helper(_: Reserve) -> io::Result<Service> {
 /// A window's own service: the desk re-executed as its helper, under the
 /// app's budgets. The app's window's (`main`).
 pub(crate) fn own_service(reserve: Reserve) -> io::Result<Service> {
-    let (helpers, rasters) = pdf_host::budgets();
-    Service::start_with(pdf_host::Config::linux(), PDF_IDLE, Reaper::global(), helpers, rasters, reserve)
+    // Every raster it renders is paid from its window's viewers' budget,
+    // reserved as it's sent ([`Pdfs::want`]); the service's own has none
+    // (R228-01: the P3a stand-in isn't the app's).
+    let (helpers, _) = pdf_host::budgets();
+    Service::start_with(pdf_host::Config::linux(), PDF_IDLE, Reaper::global(), helpers, Budget::new(0), reserve)
 }
 
 #[cfg(test)]

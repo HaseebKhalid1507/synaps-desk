@@ -1067,16 +1067,20 @@ impl AppView {
             self.file_views.releases = true;
             self.listen_for_releases(cx);
         }
+        // A PDF viewer's share of the viewers' bytes now (R228-01).
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        let share = self.pdf_share();
         let of = &mut self.model.open_files;
         let fv = &mut self.file_views;
         // PDFs let go of since the last frame: their documents say so
         // (bounded: each died once since the last look).
         of.wire.settle_pdfs();
-        // Their viewers follow their tabs (P3b-1c).
+        // Their viewers follow their tabs (P3b-1c), each within its share
+        // before any is drawn.
         #[cfg(all(feature = "pdf", target_os = "linux"))]
         {
             let tabs = of.pdf_tabs();
-            fv.pdfs.frame(&tabs, &mut of.wire.store, &of.wire.work);
+            fv.pdfs.frame(&tabs, share, &mut of.wire.store, &of.wire.work);
         }
         of.views.set_shown(std::mem::take(&mut fv.drawn));
         fv.scroll.retain(|t, _| tabs.iter().any(|(id, _)| id == t));
@@ -1154,7 +1158,8 @@ impl AppView {
                         any |= v.file_views.pdfs.landed(l);
                     }
                     v.pdf_gone(None, cx);
-                    if any {
+                    // A landing let go of pays for what waits (R228-01).
+                    if any || v.file_views.pdfs.waiting() {
                         cx.notify();
                     }
                 });

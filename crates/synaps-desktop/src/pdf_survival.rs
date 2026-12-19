@@ -128,7 +128,7 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 for page in 0..pages.min(info.sizes.len() as u32) {
                     let t = Instant::now();
                     let (tx, rx) = mpsc::channel();
-                    svc.send(Job::Render { doc: job(), page, scale, box_w: box_px, box_h: box_px, reply: tx });
+                    svc.send(Job::Render { doc: job(), page, scale, box_w: box_px, box_h: box_px, reply: tx, charge: None });
                     let Ok(r) = rx.recv() else { return 1 };
                     max_ms = max_ms.max(t.elapsed().as_secs_f64() * 1e3);
                     match r {

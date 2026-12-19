@@ -197,8 +197,10 @@ fn sleep() -> ! {
 }
 
 /// A fake's Doc reply's pages: `pages_N`, N of 612 × 792; `slivers_N`, N
-/// of 612 × 1 (a viewport holds hundreds); else one 612 × 792.
+/// of 612 × 1 (a viewport holds hundreds); else one 612 × 792. `full_`
+/// first: its Pixels fill the box asked (a real raster's bytes).
 fn fake_pages(case: &str) -> Vec<(f32, f32)> {
+    let case = case.strip_prefix("full_").unwrap_or(case);
     let n = |p: &str| case.strip_prefix(p).and_then(|n| n.parse::<usize>().ok());
     match (n("pages_"), n("slivers_")) {
         (Some(n), _) => vec![(612., 792.); n],
@@ -209,7 +211,7 @@ fn fake_pages(case: &str) -> Vec<(f32, f32)> {
 
 /// A scripted helper: a Hello (wrong in the `h_` cases), then the case's
 /// behaviour. Doc replies are one 612 × 792 page unless the case says
-/// ([`fake_pages`]); Pixels 2 × 2.
+/// ([`fake_pages`]); Pixels 2 × 2, or the box (`full_`).
 fn fake(case: &str) -> i32 {
     // SAFETY: the parent's pipes, for the life of the process.
     let mut r = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
@@ -408,6 +410,7 @@ fn fake(case: &str) -> i32 {
                 let (pw, ph) = match case {
                     "pixels_zero_wide" => (0, 2),
                     "pixels_wide" => (rq.box_w + 1, 2),
+                    _ if case.starts_with("full_") => (rq.box_w, rq.box_h),
                     _ => (2, 2),
                 };
                 let mut f = proto::pixels_head(&rq, pw, ph, 0);
