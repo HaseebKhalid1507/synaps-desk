@@ -75,7 +75,8 @@
 //! (off in every build the app ships; this crate's tests and the desk's
 //! turn it on, as dev-dependencies): a test holds a disposer's thread
 //! ([`Disposer::hold`]: it drops nothing more until a [`Hold::step`] or
-//! the hold goes), waits for it ([`Disposer::flush`]), makes one whose
+//! the hold goes), holds it between a drop and its uncharge
+//! ([`Disposer::hold_charge`]), waits for it ([`Disposer::flush`]), makes one whose
 //! thread did not start ([`Disposer::failed`]), and watches this thread's
 //! drops in place and hand-overs ([`on_in_place`], [`on_handed`]).
 
@@ -145,6 +146,10 @@ struct Shared {
 struct Pause {
     holds: usize,
     steps: usize,
+    /// Holds of the uncharge ([`Disposer::hold_charge`]), and the thread
+    /// waiting there.
+    charges: usize,
+    at_charge: bool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -179,6 +184,22 @@ impl Shared {
         p.steps = p.steps.saturating_sub(1);
     }
 
+    /// An item dropped, its charge not yet: the thread waits here while a
+    /// test holds the uncharge.
+    #[cfg(any(test, feature = "test-support"))]
+    fn wait_charge(&self) {
+        let mut p = locked(&self.pause);
+        if p.charges == 0 {
+            return;
+        }
+        p.at_charge = true;
+        self.turn.notify_all();
+        while p.charges > 0 {
+            p = self.turn.wait(p).unwrap_or_else(PoisonError::into_inner);
+        }
+        p.at_charge = false;
+    }
+
     fn backlog(&self) -> Backlog {
         Backlog {
             items: self.items.load(Ordering::Acquire),
@@ -206,6 +227,8 @@ fn run(s: Arc<Shared>, rx: Receiver<Msg>, done: SyncSender<()>) {
                 s.wait_turn();
                 drop(garbage);
                 count(elements);
+                #[cfg(any(test, feature = "test-support"))]
+                s.wait_charge();
                 drop(charge);
                 s.elements.fetch_sub(elements, Ordering::AcqRel);
                 s.items.fetch_sub(1, Ordering::AcqRel);
@@ -520,6 +543,15 @@ impl Disposer {
         Hold(s)
     }
 
+    /// Tests: its thread drops the next item, then keeps its charge and
+    /// count until the hold goes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_charge(&self) -> HoldCharge {
+        let s = self.bin.0.clone().expect("a disposer's bin");
+        locked(&s.pause).charges += 1;
+        HoldCharge(s)
+    }
+
     /// Tests: waits until its thread dropped and uncharged all it was
     /// handed before (from any thread). A hold standing, it waits for the
     /// hold to go: drop holds first.
@@ -587,6 +619,31 @@ impl Drop for Hold {
         if p.holds == 0 {
             p.steps = 0;
         }
+        self.0.turn.notify_all();
+    }
+}
+
+/// A test's hold of a disposer's uncharge ([`Disposer::hold_charge`]).
+#[cfg(any(test, feature = "test-support"))]
+pub struct HoldCharge(Arc<Shared>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl HoldCharge {
+    /// Waits until the thread dropped an item and waits to uncharge it
+    /// (10 s at most: then it panics).
+    pub fn reached(&self) {
+        let s = &self.0;
+        let p = locked(&s.pause);
+        let (p, wait) = s.turn.wait_timeout_while(p, Duration::from_secs(10), |p| !p.at_charge).unwrap_or_else(PoisonError::into_inner);
+        assert!(!wait.timed_out(), "the disposer dropped nothing in 10 s");
+        drop(p);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for HoldCharge {
+    fn drop(&mut self) {
+        locked(&self.0.pause).charges -= 1;
         self.0.turn.notify_all();
     }
 }
