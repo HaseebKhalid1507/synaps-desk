@@ -1856,6 +1856,62 @@ fn the_stream_buffer_is_refused_before_anything_is_written() {
     s.shutdown();
 }
 
+/// Shady #214 (R214-01): a document the helper has open needs no stream
+/// buffer. With its window's work budget all taken, its Open and Render
+/// still answer from the helper, touching the LRU, streaming nothing. A
+/// new document, another generation, one the helper closed and one after
+/// the helper retired are each refused `NoWork` before the helper is
+/// touched: no request, no spawn, its open set as it was.
+#[test]
+fn a_document_the_helper_has_open_needs_no_stream_buffer() {
+    let (mut s, work) = sup_work(config("fake:ok"), FILE_WORK_BYTES);
+    let w = work.witness();
+    let (a, _) = wire(1, &roles::pattern(1000));
+    let (b, _) = wire(2, &roles::pattern(1000));
+    s.open(&a).unwrap();
+    s.open(&b).unwrap();
+    let open = |s: &Supervisor| s.helper().map(|h| h.open.clone()).unwrap_or_default();
+    let reqs = |s: &Supervisor| s.helper().map_or(0, |h| h.req);
+    assert_eq!((open(&s), w.held()), (vec![(1, 1), (2, 1)], 0));
+    let all = work.guard(FILE_WORK_BYTES).expect("the whole budget");
+    // Open needs no exchange; Render needs its own.
+    let r0 = reqs(&s);
+    assert_eq!(s.open(&a).map(|i| i.sizes.len()), Ok(1), "a cached Open");
+    assert_eq!((open(&s), reqs(&s)), (vec![(2, 1), (1, 1)], r0), "touched; nothing sent");
+    assert!(s.render(&b, 0, 1.0, 10, 10).is_ok(), "a cached Render");
+    assert_eq!((open(&s), reqs(&s)), (vec![(1, 1), (2, 1)], r0 + 1), "touched; the Render alone");
+    assert_eq!((w.held(), w.peak()), (FILE_WORK_BYTES, FILE_WORK_BYTES), "no buffer reserved");
+    let still = |s: &Supervisor, case: &str, set: Vec<(u32, u32)>, r: u32| {
+        assert_eq!((open(s), s.doc_infos(), reqs(s), s.spawns), (set.clone(), set, r, 1), "{case}: untouched");
+    };
+    let (c, _) = wire(3, &roles::pattern(1000));
+    assert_eq!(s.open(&c), Err(PdfError::NoWork), "a new document");
+    assert_eq!(s.render(&c, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "a new document's Render");
+    still(&s, "new", vec![(1, 1), (2, 1)], r0 + 1);
+    let (mut a2, _) = wire(1, &roles::pattern(1000));
+    a2.gen_ = 2;
+    assert_eq!(s.open(&a2), Err(PdfError::NoWork), "another generation");
+    assert_eq!(s.render(&a2, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "another generation's Render");
+    still(&s, "generation", vec![(1, 1), (2, 1)], r0 + 1);
+    s.close(2, 1);
+    let r1 = reqs(&s);
+    assert_eq!(s.open(&b), Err(PdfError::NoWork), "closed in the helper");
+    assert_eq!(s.render(&b, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "closed in the helper: its Render");
+    still(&s, "closed", vec![(1, 1)], r1);
+    s.retire();
+    assert_eq!(s.open(&a), Err(PdfError::NoWork), "the helper retired");
+    assert_eq!(s.render(&a, 0, 1.0, 10, 10).err(), Some(PdfError::NoWork), "the helper retired: its Render");
+    assert_eq!((s.helper().is_none(), s.doc_infos(), s.spawns), (true, vec![], 1), "nothing spawned");
+    drop(all);
+    assert_eq!(w.held(), 0, "the budget back");
+    // Never remembered: with room, each goes.
+    for d in [&a, &b, &c, &a2] {
+        assert!(s.render(d, 0, 1.0, 10, 10).is_ok(), "doc {} gen {}", d.doc, d.gen_);
+    }
+    assert_eq!(w.held(), 0);
+    s.shutdown();
+}
+
 /// §5: one deadline for the whole Open, set before the first pull and
 /// never reset by one; a cancel between pulls ends it too.
 #[test]
