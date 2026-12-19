@@ -175,6 +175,12 @@ pub(crate) struct Lane {
     pub(crate) seqs: Vec<u64>,
     /// What the tripwire dropped in the turn or the events under way.
     pub(crate) tripped: u64,
+    /// The navigation path is committing (§4.4 R3-2): the reconcile it
+    /// reuses attaches by [`AppView::attach_agent`], never `attach_tab`'s
+    /// gate, fallback or open by name.
+    pub(crate) navigating: bool,
+    /// Each agent-origin attach: its seq, and the pane and tab it is for.
+    pub(crate) sent: Vec<(u64, PaneId, Option<u64>)>,
     pub(crate) pointer: Option<Pointer>,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
@@ -220,6 +226,15 @@ impl Lane {
     /// The root saw the pointer at `at`, a button held or not.
     pub(crate) fn pointer_at(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>, pressed: bool) {
         self.pointer = Some(Pointer { at: (f32::from(at.x), f32::from(at.y)), moved: Instant::now(), pressed });
+    }
+
+    /// `seq` was sent by the navigation path, for pane `pane`'s tab `tab`:
+    /// agent-origin, remembered with what it is for.
+    pub(crate) fn sent(&mut self, seq: u64, pane: PaneId, tab: Option<u64>) {
+        if !self.seqs.contains(&seq) {
+            self.seqs.push(seq);
+        }
+        self.sent.push((seq, pane, tab));
     }
 
     /// `seq` was released: in an agent-origin turn or event, remembered.
@@ -271,6 +286,10 @@ impl AppView {
             return Ok(Receipt { cmd: verb.id(), effects: Effects::SCROLL, pane: None, tab: None, already_open: false, rev: self.rev() });
         }
         let cmd = verb.id();
+        // Open already (§3.3): its pane and tab answer, and nothing changes.
+        if let Some((pane, tab)) = self.open_already(&verb) {
+            return Ok(Receipt { cmd, effects: Effects::NONE, pane, tab, already_open: true, rev: self.rev() });
+        }
         let scale = window.scale_factor();
         let plan = self.plan(&verb, scale)?;
         policy::admit(&self.world(window, cx), &plan)?;
@@ -281,11 +300,11 @@ impl AppView {
             assert!(plan.effects.within(bound), "{}: {:?} past its Spec's {:?}", spec.id, plan.effects.names(), bound.names());
             self.panes.iter().map(|p| p.id).collect()
         };
-        let pane = self.commit(verb, &plan, window, cx);
+        let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
         self.oracle(&plan, &was, scale);
         cx.notify();
-        Ok(Receipt { cmd, effects: plan.effects, pane, tab: None, already_open: false, rev: self.rev() })
+        Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
     }
 
     /// Tests: the commit did what its plan says (§6's oracle): the
@@ -561,9 +580,39 @@ impl AppView {
                 }
                 Ok(Plan { scroll: vec![pane], ..Plan::over(Effects::SCROLL, before) })
             }
-            // D2b-2's red: admitted, and nothing changes.
-            Verb::SessionOpen { .. } | Verb::TabShow { .. } | Verb::TabClose { .. } | Verb::ViewOpen { .. } => {
-                Ok(Plan::over(Effects::NONE, before))
+            Verb::SessionOpen { ref session, pane } => {
+                let p = self.open_pane(pane)?;
+                let effects = self.show_effects(p, Some(session))?;
+                Ok(Plan { show: vec![pane], ..Plan::over(effects, before) })
+            }
+            Verb::TabShow { pane, tab } => {
+                let p = self.open_pane(pane)?;
+                let t = self.tabs_of(p).iter().find(|t| t.id == tab).ok_or(NO_TAB)?;
+                let effects = self.show_effects(p, t.session.as_deref())?;
+                Ok(Plan { show: vec![pane], ..Plan::over(effects, before) })
+            }
+            Verb::TabClose { pane, tab } => {
+                let p = self.open_pane(pane)?;
+                let tabs = self.tabs_of(p);
+                let ix = tabs.iter().position(|t| t.id == tab).ok_or(NO_TAB)?;
+                if tabs.len() == 1 {
+                    // The last tab: `pane.close`'s plan.
+                    return self.plan(&Verb::PaneClose { pane }, scale);
+                }
+                let shown = tabs.active() == Some(ix);
+                if !shown {
+                    return Ok(Plan { remove: vec![pane], ..Plan::over(Effects::REMOVE.and(Effects::PERSIST), before) });
+                }
+                // What `Tabs::close` reveals: the right neighbour, else the left.
+                let reveal = tabs.iter().nth(ix + 1).or_else(|| ix.checked_sub(1).and_then(|l| tabs.iter().nth(l)));
+                let fx = self
+                    .show_effects(p, reveal.and_then(|t| t.session.as_deref()))
+                    .map_err(|r| if r == NOT_LIVE { REVEALS_NOT_LIVE } else { r })?;
+                Ok(Plan { remove: vec![pane], show: vec![pane], ..Plan::over(Effects::REMOVE.and(fx), before) })
+            }
+            Verb::ViewOpen { pane, .. } => {
+                self.open_pane(pane)?;
+                Ok(Plan { show: vec![pane], ..Plan::over(Effects::SHOW, before) })
             }
             #[cfg(test)]
             Verb::Misbehave { .. } => Ok(Plan::over(Effects::SCROLL, before)),
@@ -607,15 +656,16 @@ impl AppView {
     // ── Commits ────────────────────────────────────────────────────────
 
     /// `verb`'s agent variant, as `plan` planned it, and the cut over the
-    /// regions it changes. The pane a split made.
-    fn commit(&mut self, verb: Verb, plan: &Plan, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
+    /// regions it changes. The pane a split made; the tab `session.open`
+    /// opened.
+    fn commit(&mut self, verb: Verb, plan: &Plan, window: &mut Window, cx: &mut Context<Self>) -> (Option<PaneId>, Option<u64>) {
         let d = policy::delta(&plan.before, &plan.after);
         let panels = d.changes;
-        match verb {
+        let pane = match verb {
             Verb::PaneSplit { pane, side } => {
                 // An empty pane, nothing focused (Shady #216: never the
                 // user's handler unchanged).
-                let new = self.split_into(pane, side, None, window, cx).ok()?;
+                let Ok(new) = self.split_into(pane, side, None, window, cx) else { return (None, None) };
                 // Its tabs and column too: an empty pane's are drawn as
                 // they'll be (Shady #216).
                 self.cut(Cut { layout: true, panels, tabs: vec![new], ..Cut::default() });
@@ -650,9 +700,119 @@ impl AppView {
                 self.cut(Cut { scroll: vec![pane], ..Cut::default() });
                 None
             }
-            Verb::SessionOpen { .. } | Verb::TabShow { .. } | Verb::TabClose { .. } | Verb::ViewOpen { .. } => None,
+            Verb::SessionOpen { session, pane } => {
+                let label = self.model.sessions.iter().find(|s| s.id == session).map_or_else(|| session.clone(), |s| s.label());
+                let tab = self
+                    .in_pane(pane, |v| {
+                        v.model.tabs.open(&session, &label, crate::tabs::Place::New);
+                        v.model.rail_gen += 1;
+                        v.reconcile_agent();
+                        v.model.tabs.current().map(|t| t.id)
+                    })
+                    .flatten();
+                self.cut(Cut { tabs: vec![pane], ..Cut::default() });
+                return (None, tab);
+            }
+            Verb::TabShow { pane, tab } => {
+                self.in_pane(pane, |v| {
+                    let ix = v.model.tabs.iter().position(|t| t.id == tab);
+                    if let Some(ix) = ix {
+                        v.model.tabs.focus(ix);
+                        v.model.rail_gen += 1;
+                        v.reconcile_agent();
+                    }
+                });
+                self.cut(Cut { tabs: vec![pane], ..Cut::default() });
+                None
+            }
+            Verb::TabClose { pane, tab } => {
+                let last = self.panes.get(pane).is_some_and(|p| self.tabs_of(p).len() == 1);
+                self.in_pane(pane, |v| {
+                    let ix = v.model.tabs.iter().position(|t| t.id == tab);
+                    if let Some(ix) = ix {
+                        v.model.tabs.close(ix);
+                        v.model.rail_gen += 1;
+                        v.reconcile_agent();
+                    }
+                });
+                self.cut(Cut { layout: last, panels, tabs: if last { vec![] } else { vec![pane] }, ..Cut::default() });
+                None
+            }
+            Verb::ViewOpen { kind, pane } => {
+                self.in_pane(pane, |v| {
+                    if v.model.tabs.open_view(kind) {
+                        v.model.rail_gen += 1;
+                        v.reconcile_agent();
+                    }
+                });
+                self.cut(Cut { tabs: vec![pane], ..Cut::default() });
+                None
+            }
             #[cfg(test)]
             Verb::Misbehave { .. } => None,
+        };
+        (pane, None)
+    }
+
+    // ── The navigation path (§4.4 R3-2) ────────────────────────────────
+
+    /// The pane acted on brought to its visible tab as `reconcile` does
+    /// (the session shown goes to the cache, the visible one's comes in),
+    /// its attach by [`AppView::attach_agent`]: never `reconcile(None)`'s
+    /// gate, fallback or open by name (F24).
+    pub(crate) fn reconcile_agent(&mut self) {
+        let was = std::mem::replace(&mut self.lane.navigating, true);
+        self.reconcile(None);
+        self.lane.navigating = was;
+    }
+
+    /// G6: chat `s` is live in the latest list.
+    fn live(&self, s: &str) -> bool {
+        self.model.sessions.iter().any(|m| m.id == s && m.lifecycle == "live")
+    }
+
+    /// What a SHOW of `target` (a session tab's chat; `None`: a view, an
+    /// empty tab) in pane `p` brings with it (§3.2): nothing more if `p`'s
+    /// store has it; else its attach, unless another pane's store has it
+    /// (shown from there). The chat `p` leaves is released when no other
+    /// pane shows its store. G6 refuses a chat that is neither live nor on
+    /// a store.
+    fn show_effects(&self, p: &Pane, target: Option<&str>) -> Result<Effects, Refusal> {
+        let store = &self.model.lives[p.live];
+        let fx = Effects::SHOW.and(Effects::PERSIST);
+        if target.is_some_and(|s| store.is_active(s) || store.is_wanted(s)) {
+            return Ok(fx);
+        }
+        let mut fx = fx;
+        if let Some(s) = target
+            && self.model.lives.of_session(s, p.live).is_none()
+        {
+            if !self.live(s) {
+                return Err(NOT_LIVE);
+            }
+            fx = fx.and(Effects::ATTACH);
+        }
+        if self.panes.showing_open(p.live) == 1 && (store.held.is_some() || store.wanted.is_some()) {
+            fx = fx.and(Effects::DETACH);
+        }
+        if (fx.has(Effects::ATTACH) || fx.has(Effects::DETACH)) && self.lane.seqs.len() >= SEQS_MAX {
+            return Err(FULL_ATTACHMENTS);
+        }
+        Ok(fx)
+    }
+
+    /// `session.open` of a chat with a session tab in any pane, `view.open`
+    /// of a view open in any pane: that pane and tab (§3.3).
+    fn open_already(&self, verb: &Verb) -> Option<(Option<PaneId>, Option<u64>)> {
+        let find = |f: &dyn Fn(&crate::tabs::Tab) -> bool| {
+            self.panes.iter().find_map(|p| self.tabs_of(p).iter().find(|t| f(t)).map(|t| (Some(p.id), Some(t.id))))
+        };
+        match verb {
+            Verb::SessionOpen { session, .. } => {
+                find(&|t| t.kind == crate::tabs::Kind::Session && t.session.as_deref() == Some(session.as_str()))
+            }
+            Verb::ViewOpen { kind, .. } => find(&|t| t.kind == *kind),
+            _ => None,
         }
     }
 }
