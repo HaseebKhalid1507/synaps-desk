@@ -577,13 +577,20 @@ fn a_line_is_read_to_a_frame_and_no_further() {
 /// A relay that doesn't read: replies queue to the desk's bound of 4 MiB,
 /// then each is `overloaded` for its own id instead; once it reads, every
 /// one arrives, in order.
+///
+/// The interleaving CI found (attempt 1 of 50475536001 and 50482231031),
+/// forced: the first replies past the bound are taken in one pass, the
+/// socket takes some of those lines, and only then do the rest arrive.
 #[test]
 fn a_relay_not_reading_gets_its_replies_then_overloaded() {
     let t = start();
     let mut p = t.connected();
     let pad = "x".repeat(64 * 1024);
     let n = PENDING_DESK_MAX / pad.len() + 16;
-    for id in 0..n as u64 {
+    let first = PENDING_DESK_MAX / pad.len() + 4;
+    burst(&t, 0..first as u64, &pad);
+    until("the first pass taken and the socket holding a line", || t.lane.taken() == first as u64 && readable(&p) > pad.len() + 4096);
+    for id in first as u64..n as u64 {
         t.lane.reply(Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None });
     }
     std::thread::sleep(Duration::from_millis(500));
@@ -600,6 +607,32 @@ fn a_relay_not_reading_gets_its_replies_then_overloaded() {
     }
     assert!(full >= PENDING_DESK_MAX / pad.len() - 1 && full < n, "{full} of {n} whole");
     assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+}
+
+/// Replies for `ids`, each `pad` long, put where the thread takes them in
+/// one go: they all arrive between two of its passes.
+fn burst(t: &T, ids: std::ops::Range<u64>, pad: &str) {
+    t.lane.sh.out.lock().unwrap().extend(ids.map(|id| Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None }));
+    t.lane.poke();
+}
+
+/// The bytes the desk's socket holds for the relay to read.
+fn readable(p: &Peer) -> usize {
+    use std::os::fd::AsRawFd as _;
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int, ours, for a socket we hold open.
+    let r = unsafe { libc::ioctl(p.w.as_raw_fd(), libc::FIONREAD, &mut n) };
+    assert_eq!(r, 0, "FIONREAD");
+    n as usize
+}
+
+/// Waits (3 s at most) until `f` holds.
+fn until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !f() {
+        assert!(Instant::now() < end, "{what}: not within 3 s");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// A relay that never reads: once even an `overloaded` line won't fit in
