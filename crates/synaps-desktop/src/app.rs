@@ -2721,6 +2721,8 @@ pub struct AppView {
     pub(crate) cuts: crate::cut::Cuts,
     /// app-control's agent-origin state ([`crate::control::Lane`]).
     pub(crate) lane: crate::control::Lane,
+    /// app-control's change marks ([`crate::mark`]).
+    pub(crate) marks: crate::mark::Marks,
     /// Answered prompts' receipts, by session ([`crate::authorize::Receipt`]).
     pub(crate) receipts: HashMap<String, Vec<crate::authorize::Receipt>>,
     /// The answer this window sent to the card, until its prompt resolves.
@@ -3531,6 +3533,7 @@ impl AppView {
             ctl_names: Default::default(),
             cuts: Default::default(),
             lane: Default::default(),
+            marks: Default::default(),
             receipts: HashMap::new(),
             sent: None,
             halted: None,
@@ -3707,13 +3710,16 @@ impl AppView {
         if let Some((seq, _)) = agent {
             self.agent_events(seq, true, false);
         }
-        self.apply_event_now(ev);
+        // An agent's attach fills only the tab it was for (§5.5).
+        if self.agent_landing(&ev) {
+            self.apply_event_now(ev);
+        }
         if let Some((seq, gone)) = agent {
             self.agent_events(seq, false, gone);
         }
     }
 
-    fn apply_event_now(&mut self, ev: Event) {
+    pub(crate) fn apply_event_now(&mut self, ev: Event) {
         {
             // A worker's menu, the workers menu, or a cancel armed
             // from the tray, means nothing across a reconnect (a
@@ -4715,6 +4721,11 @@ impl AppView {
     /// gate says: a burst of switches, or a held tab key, attaches once,
     /// after the last ([`crate::tabs::AttachGate`]).
     fn attach_tab(&mut self, session: String, hint: Option<(Option<ResumeRequest>, bool)>) {
+        // The agent's navigation path (app-control §4.4 R3-2): its own
+        // attach, never the gate's, a fallback's or an open by name.
+        if self.lane.navigating {
+            return self.attach_agent(session);
+        }
         let (fallback, open) = hint.unwrap_or_else(|| (self.model.tab_fallback(&session), false));
         self.panes.cur.attach_wait = None;
         let restoring = self.model.tabs.current().is_some_and(|t| self.model.tabs.restoring(t.id));
@@ -4750,6 +4761,30 @@ impl AppView {
     fn detach_held(&mut self) {
         if let Some(seq) = self.model.lives[self.panes.cur.live].held.take() {
             self.detach_seq(seq);
+        }
+    }
+
+    /// app-control's `attach_agent` (DESIGN v4.1 §4.4 R3-2, step 2): the
+    /// pane's visible tab's session attached in this turn, in `Mirror`,
+    /// beside the other stores' attachments. No [`crate::tabs::AttachGate`]
+    /// (no deferred continuation exists for it), no fallback and no open by
+    /// name (the `named.attaching` slot holds nothing that could resume).
+    /// Its seq is agent-origin: its events, its landing first, run under
+    /// the read hold and the tripwire ([`crate::control::Lane::sent`]).
+    pub(crate) fn attach_agent(&mut self, session: String) {
+        self.panes.cur.attach_wait = None;
+        if self.client.is_some() {
+            self.detach_held();
+        }
+        let seq = self.client.as_ref().and_then(|c| c.attach_more(session.clone(), AttachMode::Mirror).ok());
+        match seq {
+            Some(seq) => {
+                self.model.attaching(self.panes.cur.live, seq, None, false);
+                self.model.asked_for(self.panes.cur.live, &session);
+                let tab = self.model.tabs.current().map(|t| t.id);
+                self.lane.sent(seq, self.panes.cur.id, tab);
+            }
+            None => self.model.showing(self.panes.cur.live, &session),
         }
     }
 
@@ -11076,6 +11111,8 @@ impl Render for AppView {
         self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.app_tick());
         // This frame's cut: what changes armed since the last ([`crate::cut`]).
         self.cuts.frame();
+        // And its change marks ([`crate::mark`]): none, nothing done.
+        let marks = self.marks_frame(window.scale_factor(), cx);
         self.fx.set_scale(window.scale_factor());
         // The rail lays its notes out as the window's text system does.
         if self.agent_rail.text.as_ref().is_none_or(|t| !Rc::ptr_eq(t, window.text_system())) {
@@ -12024,6 +12061,9 @@ impl Render for AppView {
             )
             // Drag and drop's targets and preview (split panes step 4).
             .children(drop_layer.into_iter().map(crate::views::over_panes))
+            // The change marks, over the panes and the sides, under the
+            // menus, the popups and the palette.
+            .children(marks)
             .children(retired)
             .when(self.gear_menu || self.gear_leaving.is_some(), |d| {
                 d.child(deferred(self.render_gear_menu(rail == Side::Strip, &p, cx)).with_priority(crate::beat::z::GEAR))

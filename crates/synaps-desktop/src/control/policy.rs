@@ -16,7 +16,10 @@
 //!   menu, the palette, a naming row, a layout or panel flight; a restore
 //!   not settled. The lane waits it out (`--wait`) and answers `busy`.
 //! - **G5, the lease:** the pointer over a region the plan changes.
-//! - **G6, live only** is the navigation path's (D2b-2).
+//! - **G6, live only:** a SHOW reveals only a chat live in the latest
+//!   list, or attached in another pane (the navigation path's plans,
+//!   [`crate::app::AppView::plan`]: `unsupported: not_live`, or
+//!   `reveals_not_live` for a tab's close).
 //! - **G7, the fold:** a plan that folds or unfolds the split, or changes
 //!   which panes are drawn.
 //!
@@ -93,6 +96,13 @@ pub(crate) enum Why {
     Pane,
     /// `not_found`: the transcript item.
     Item,
+    /// `not_found`: the tab.
+    Tab,
+    /// `unsupported` (G6): the chat isn't live in the latest list, nor
+    /// attached in another pane.
+    NotLive,
+    /// `unsupported` (G6): a tab's close would reveal such a chat.
+    RevealsNotLive,
     /// `unsupported`: split panes are off in this window.
     SplitOff,
     /// `bad_params`: `panel.set` named neither side.
@@ -117,6 +127,9 @@ impl Why {
             Why::Attachments => "attachments",
             Why::Pane => "pane",
             Why::Item => "item",
+            Why::Tab => "tab",
+            Why::NotLive => "not_live",
+            Why::RevealsNotLive => "reveals_not_live",
             Why::SplitOff => "split_off",
             Why::RailOrRight => "rail_or_right",
             Why::Tripwire => "tripwire",
@@ -248,7 +261,7 @@ pub(crate) fn delta(before: &Layout, after: &Layout) -> Delta {
 }
 
 /// Where a side is drawn in `l` (none: not drawn).
-fn side_rect(l: &Layout, side: usize, (width, height, top): (f32, f32, f32)) -> Option<Rect> {
+pub(crate) fn side_rect(l: &Layout, side: usize, (width, height, top): (f32, f32, f32)) -> Option<Rect> {
     let s = shown(l, side)?;
     let (x, w) = match side {
         RAIL => (crate::chrome::MARK, s.width()),
@@ -261,18 +274,25 @@ fn contains(r: &Rect, (x, y): (f32, f32)) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
-/// The regions `p` changes (§3.2: each pane, the rail, the right panel),
-/// before and after: their rectangles in the window.
-pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
+/// The regions `p` changes (§3.2: each pane, the rail, the right panel):
+/// the panes it touches or moves, and whether it changes each side. A
+/// detach or an attach changes the rail's rows.
+pub(crate) fn changed(p: &Plan, d: &Delta) -> (Vec<PaneId>, [bool; 2]) {
     let mut panes: Vec<PaneId> = p.touched().copied().chain(d.moved.iter().copied()).collect();
     panes.dedup();
+    let rows = p.effects.has(Effects::ATTACH) || p.effects.has(Effects::DETACH);
+    (panes, [d.changes[RAIL] || rows, d.changes[RIGHT]])
+}
+
+/// The regions `p` changes ([`changed`]), before and after: their
+/// rectangles in the window.
+pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
+    let (panes, sides) = changed(p, d);
     let mut out = Vec::new();
     for l in [&p.before, &p.after] {
         out.extend(l.panes.iter().filter(|q| panes.contains(&q.id)).map(|q| q.rect));
-        // A detach or an attach changes the rail's rows (§3.2).
-        let rows = p.effects.has(Effects::ATTACH) || p.effects.has(Effects::DETACH);
         for side in [RAIL, RIGHT] {
-            if d.changes[side] || (side == RAIL && rows) {
+            if sides[side] {
                 out.extend(side_rect(l, side, w.window));
             }
         }

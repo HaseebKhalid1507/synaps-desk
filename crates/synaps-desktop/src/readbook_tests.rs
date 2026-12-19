@@ -121,3 +121,40 @@ fn the_prune_keeps_what_is_listed() {
     book.prune(|_| false);
     assert!(book.no_unread());
 }
+
+/// `agent_shown` (§4.4 step 3): a chat an agent brought on screen is no
+/// baseline of the user's: `saw` skips it, and the poll judges it as if
+/// it were off screen. A human selecting it, or it leaving the screen,
+/// ends that; then it is on screen as ever.
+#[test]
+fn agent_shown_is_judged_off_screen_until_a_human_selects_it() {
+    const ON: fn(&str) -> bool = |id| id == "s";
+    let mut book = ReadBook::default();
+    book.polled(&polled(false, 2, false), OFF);
+    book.agent_show("s");
+    book.saw("s", (9, false));
+    assert_eq!(book.seen_of("s"), Some((2, false)), "saw skips it: the last poll's baseline stands");
+    book.polled(&polled(false, 3, false), ON);
+    assert!(book.is_unread("s") && book.is_unread("j"), "on screen, by the agent's account: judged as off screen");
+    assert_eq!(book.seen_of("s"), Some((3, false)), "and its baseline is the poll's");
+    book.polled(&polled(false, 4, false), ON);
+    assert!(book.is_agent_shown("s"), "still on screen: still the agent's");
+
+    book.human_selected("s");
+    assert!(!book.is_agent_shown("s"));
+    book.saw("s", (5, false));
+    assert_eq!(book.seen_of("s"), Some((5, false)), "the user's again: saw is its baseline");
+    let mut book = ReadBook::default();
+    book.polled(&polled(false, 2, false), OFF);
+    book.agent_show("s");
+    book.polled(&polled(false, 2, false), OFF);
+    assert!(!book.is_agent_shown("s"), "off screen: forgotten at the poll");
+    book.polled(&polled(false, 3, false), ON);
+    assert!(!book.is_unread("s"), "then on screen as ever: no news");
+    let mut book = ReadBook::default();
+    book.polled(&polled(false, 2, false), OFF);
+    book.agent_show("s");
+    book.agent_show("b");
+    book.human_selected("b");
+    assert!(book.is_agent_shown("s") && !book.is_agent_shown("b"), "one session's selection is its own");
+}
