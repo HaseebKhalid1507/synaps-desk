@@ -43,6 +43,9 @@ use crate::control_state::Names;
 pub(crate) const LIT: Duration = Duration::from_secs(20);
 /// A read's dot on the chip.
 pub(crate) const READ_DOT: Duration = Duration::from_secs(10);
+/// The timer's least wait: whatever it is armed for, it never fires at
+/// once (a timer for now would arm another, for ever).
+const WAKE_MIN: Duration = Duration::from_millis(1);
 /// The audit file, beside the settings file; at this size it becomes
 /// the previous generation (`.1`), and a new one starts.
 pub(crate) const AUDIT_FILE: &str = "control-audit.jsonl";
@@ -101,6 +104,9 @@ pub(crate) struct Ctl {
     pub(crate) kept: Vec<Reply>,
     #[cfg(test)]
     pub(crate) inject: Option<SyncSender<ToDesk>>,
+    /// Tests: how many times the timer has fired.
+    #[cfg(test)]
+    pub(crate) woke: u32,
 }
 
 impl Ctl {
@@ -126,6 +132,8 @@ impl Ctl {
             kept: Vec::new(),
             #[cfg(test)]
             inject: None,
+            #[cfg(test)]
+            woke: 0,
         }
     }
 
@@ -394,10 +402,7 @@ impl AppView {
     /// left to expire.
     fn control_settle(&mut self, cx: &mut Context<Self>) {
         let showing: Vec<Chat> = if self.control_on() {
-            self.panes
-                .iter()
-                .filter_map(|p| crate::control_state::tabs_of(self, p).current()?.session.as_deref().and_then(Chat::parse))
-                .collect()
+            self.panes.iter().filter_map(|p| self.tabs_of(p).current()?.session.as_deref().and_then(Chat::parse)).collect()
         } else {
             Vec::new()
         };
@@ -432,8 +437,12 @@ impl AppView {
         match next {
             Some(at) => {
                 c.timer = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(at.saturating_duration_since(now)).await;
+                    cx.background_executor().timer(at.saturating_duration_since(now).max(WAKE_MIN)).await;
                     let _ = this.update(cx, |v, cx| {
+                        #[cfg(test)]
+                        if let Some(c) = v.ctl.as_mut() {
+                            c.woke += 1;
+                        }
                         v.control_timer(cx);
                         cx.notify();
                     });
@@ -639,12 +648,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall, Failure};
-    use cards_spec::control::{BootTag, Clock, Code, DeskId, Fault, GrantId, RelayBoot, RequestId, Why, WindowId};
+    use cards_spec::control::frame::{BOOT_ID_MAX, Cmd, DaemonLife, DeskCall, Failure, WINDOWS_MAX, reply};
+    use cards_spec::control::{BootTag, Clock, Code, DeskId, Fault, GrantId, RelayBoot, RequestId, STATE_MAX, Why, WindowId};
     use serde_json::{Map, Value, json};
     use synaps_client::control::{Desk, Fences, Known, Reads, ToDesk};
 
     use crate::commands::{AgentVariant, Effects, Spec};
+    use crate::control_state::ROOM;
 
     struct Registry;
 
@@ -668,6 +678,63 @@ mod tests {
         fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
             super::verbatim(cmd, arg, value)
         }
+    }
+
+    /// A window whose `state` is a string exactly [`ROOM`] long, its
+    /// `rev` the largest there is.
+    struct AtRoom;
+
+    impl Reads for AtRoom {
+        fn known(&self, cmd: &str) -> Known {
+            super::known(cmd)
+        }
+
+        fn rev(&mut self, _: WindowId) -> u64 {
+            u64::MAX
+        }
+
+        fn state(&self, _: WindowId, _: &Map<String, Value>) -> Result<Value, Failure> {
+            Ok(Value::String("x".repeat(ROOM - 2)))
+        }
+
+        fn commands(&self, _: WindowId, all: bool) -> Value {
+            super::commands(all)
+        }
+
+        fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+            super::verbatim(cmd, arg, value)
+        }
+    }
+
+    /// A state at its room, in the widest frame the desk puts round it
+    /// (every id, count and the daemon's boot id at their longest, the
+    /// last window the desk takes), is a
+    /// reply line within `STATE_MAX`, its newline included.
+    #[test]
+    fn a_state_at_its_room_is_a_reply_within_state_max() {
+        let base = Instant::now();
+        let life = DaemonLife { boot_id: "b".repeat(BOOT_ID_MAX), generation: u64::MAX, pid: u32::MAX };
+        let mut desk = Desk::new(DeskId::mint([7; 16]), life, Arc::new(Fences::new()), base);
+        let w = WindowId::new(WINDOWS_MAX as u64).unwrap();
+        let grant: GrantId = desk.enable(w, [3; 8]).unwrap();
+        let call = DeskCall {
+            request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: u64::MAX }, [1; 16]),
+            target: None,
+            cmd: Cmd::parse("state").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 1_000,
+            window: w,
+            grant,
+            peer_pid: None,
+        };
+        let msg = ToDesk::Call { conn: u64::MAX, id: u64::MAX, call: Box::new(call), relay_boot: RelayBoot::mint([2; 16]) };
+        let r = desk.turn(base + Duration::from_millis(1), msg, &mut AtRoom).unwrap();
+        let out = r.outcome.unwrap();
+        assert_eq!(serde_json::to_string(&out["result"]).unwrap().len(), ROOM);
+        let line = reply(r.id, Ok(&out));
+        assert!(line.len() <= STATE_MAX, "{} bytes", line.len());
     }
 
     /// A fresh directory of this test's own.

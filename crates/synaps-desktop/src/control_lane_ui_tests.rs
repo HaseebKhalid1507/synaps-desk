@@ -499,9 +499,15 @@ fn a_turn_reads_the_window(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     let g = any(cx, w, &view);
     let r0 = view.read_with(cx, |v, _| v.rev());
-    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
-    settle(cx, w, 8);
-    let now = r0 + 1;
+    let toggle = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
+        settle(cx, w, 8);
+    };
+    // Changed, computed, changed back: two on.
+    toggle(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.rev()), r0 + 1);
+    toggle(cx);
+    let now = r0 + 2;
     turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1));
     turn(cx, w, &view, call("pane.split", json!({ "side": "down" }), g, 2));
     let listing = turn(cx, w, &view, call("commands", json!({}), g, 3)).unwrap().outcome.expect("commands");
@@ -723,25 +729,74 @@ fn state_says_the_windows_facts(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().names.named()), named);
 }
 
-/// The signature is the split tree to 1 %: its axis and its shares count,
-/// a smaller drag doesn't.
+/// §2.1: each pane and each tab has a name of its own, and a name gone is
+/// gone for good. A pane split off is `p2`, and any tab in it is named
+/// anew; closed and split again (its `PaneId` reused), the new pane is
+/// `p3`.
 #[gpui_kit::test]
-fn the_signature_is_the_split_tree_to_1_percent(cx: &mut TestAppContext) {
-    use crate::split::{Axis, Node};
-    let (_w, view) = window(cx);
-    view.update(cx, |v, _| {
-        let id = v.panes.focused;
-        let keep = std::mem::replace(&mut v.panes.tree, Node::Leaf(id));
-        let leaf = v.signature();
-        let mut at = |axis: Axis, r: f32| {
-            v.panes.tree = Node::Split { axis, kids: vec![Node::Leaf(id), Node::Leaf(id)], ratios: vec![r, 1. - r] };
-            v.signature()
-        };
-        let (half, near, far, column) = (at(Axis::Row, 0.5), at(Axis::Row, 0.504), at(Axis::Row, 0.55), at(Axis::Column, 0.5));
-        assert_eq!(half, near, "under 1 %: the same");
-        assert!(half != far && half != column && half != leaf);
-        v.panes.tree = keep;
+fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    // Two tabs in the first pane, and splits on.
+    view.update(cx, |v, cx| {
+        v.model.tabs.open_view(crate::tabs::Kind::Settings);
+        v.app_settings.split = true;
+        cx.notify();
     });
+    settle(cx, w, 8);
+    let split = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(None, window, cx))).unwrap();
+        wait(cx, w, &view, 1_000);
+    };
+    let n = std::cell::Cell::new(0u8);
+    // The panes' names, sorted, and every tab's, in order.
+    let names = |cx: &mut TestAppContext| {
+        n.set(n.get() + 1);
+        let st = turn(cx, w, &view, call("state", json!({}), g, n.get())).unwrap().outcome.expect("state")["result"].clone();
+        let panes = st["panes"].as_array().unwrap().clone();
+        let mut ids: Vec<String> = panes.iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        let tabs: Vec<String> = panes
+            .iter()
+            .flat_map(|p| p["tabs"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect::<Vec<_>>())
+            .collect();
+        (ids, tabs)
+    };
+    let distinct = |t: &[String]| t.iter().collect::<std::collections::HashSet<_>>().len() == t.len();
+    let (panes, one) = names(cx);
+    assert_eq!(panes, ["p1"]);
+    assert!(one.len() > 1 && distinct(&one), "{one:?}");
+    split(cx);
+    let (panes, two) = names(cx);
+    assert_eq!(panes, ["p1", "p2"]);
+    assert!(two.len() >= one.len() && distinct(&two), "{two:?}");
+    view.update(cx, |v, cx| {
+        v.close_pane();
+        cx.notify();
+    });
+    wait(cx, w, &view, 1_000);
+    assert_eq!(names(cx), (vec!["p1".to_string()], one.clone()), "p1's names kept");
+    split(cx);
+    let (panes, three) = names(cx);
+    assert_eq!(panes, ["p1", "p3"], "p2's name gone with it");
+    let new: Vec<&String> = three.iter().filter(|t| !one.contains(t)).collect();
+    assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
+}
+
+/// The timer fires once for each deadline: the dot's going out, then the
+/// light's, never again for one that's due now.
+#[gpui_kit::test]
+fn the_timer_fires_once_a_deadline(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    turn(cx, w, &view, call("state", json!({}), g, 1));
+    turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2));
+    let woke = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().woke);
+    let at = woke(cx);
+    wait(cx, w, &view, READ_DOT.as_millis() as u64 + 5);
+    assert_eq!(woke(cx) - at, 1, "the dot's");
+    wait(cx, w, &view, (LIT - READ_DOT).as_millis() as u64);
+    assert_eq!(woke(cx) - at, 2, "then the light's");
 }
 
 /// A read's dot goes out on its own timer, 10 s on.

@@ -1,12 +1,9 @@
-//! App control's reads of the window (D2a-2): `rev` and the layout
-//! signature it is over (§2.2), the wire's names for panes and tabs
-//! (§2.1), and `state` (§3.4) built as an export (§4.6).
+//! App control's reads of the window (D2a-2): the wire's names for panes
+//! and tabs (§2.1), and `state` (§3.4) built as an export (§4.6).
 //!
-//! - **`rev`** is the view's ([`AppView::rev`]): the signature computed on
-//!   demand, in the turn that needs it (an admission, right after a
-//!   commit, every read), one more whenever it differs from the last one
-//!   computed. Nothing is tracked on the user's actions: their changes are
-//!   found the same way. (D2b's verbs read the same `rev`.)
+//! - **`rev`** is D2b-1's ([`AppView::rev`], `crate::control`): the
+//!   layout signature computed on demand. `state` and every read's answer
+//!   carry it.
 //! - **Names.** A `PaneId` is the lowest free one, so it is reused (F2):
 //!   the wire's `p1`, `p2`, … name a pane's incarnation, its composer's
 //!   entity, and are never reused. A tab's `t1`, `t2`, … name a tab id in
@@ -19,9 +16,6 @@
 //!   settings path have no way in. At most 64 KiB, truncation stated.
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
-use std::cell::Cell;
-use std::hash::{Hash, Hasher};
-
 use cards_spec::control::frame::Failure;
 use cards_spec::control::{Code, Fault, GrantId, LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
 use gpui_kit::*;
@@ -30,29 +24,9 @@ use serde_json::{Map, Value};
 
 use crate::app::{AppView, Side};
 use crate::pane::{Pane, PaneId};
-use crate::rail::State;
 
 /// The chat list's page (`state --sessions`).
 pub(crate) const SESSIONS_PAGE: usize = 100;
-
-/// A window's `rev` (§2.2): one more each time the layout signature
-/// computed differs from the last one computed. The first computed is 0.
-/// A `Cell`: reads compute it through a shared borrow.
-#[derive(Debug, Default)]
-pub(crate) struct Rev {
-    rev: Cell<u64>,
-    last: Cell<Option<u64>>,
-}
-
-impl Rev {
-    /// The `rev` for signature `sig`, computed now.
-    pub(crate) fn at(&self, sig: u64) -> u64 {
-        if self.last.replace(Some(sig)).is_some_and(|last| last != sig) {
-            self.rev.set(self.rev.get() + 1);
-        }
-        self.rev.get()
-    }
-}
 
 /// The wire's names (§2.1), never reused within the process.
 #[derive(Debug, Default)]
@@ -80,7 +54,7 @@ impl Names {
         let mut tabs = Vec::new();
         for p in v.panes.iter() {
             let n = self.pane(p).map_or(0, Pid::get);
-            tabs.extend(tabs_of(v, p).iter().map(|t| (n, t.id)));
+            tabs.extend(v.tabs_of(p).iter().map(|t| (n, t.id)));
         }
         self.tabs.retain(|(n, id, _)| tabs.contains(&(*n, *id)));
         for (n, id) in tabs {
@@ -116,63 +90,7 @@ impl Names {
     }
 }
 
-/// Pane `p`'s tabs: the model's for the pane acted on, its parked ones
-/// otherwise.
-pub(crate) fn tabs_of<'a>(v: &'a AppView, p: &'a Pane) -> &'a crate::tabs::Tabs {
-    if p.id == v.panes.cur.id { &v.model.tabs } else { &p.parked.tabs }
-}
-
 impl AppView {
-    /// The window's `rev` (§2.2), computed now.
-    pub(crate) fn rev(&self) -> u64 {
-        self.ctl_rev.at(self.signature())
-    }
-
-    /// The layout signature (§2.2): the split tree, its shares to 1 %;
-    /// each pane in tree order with its tabs (ids, kinds, order, current)
-    /// and whether its Find is open; the focused pane; the effective sides
-    /// (open or a strip, and whether the right one is drawn, not widths)
-    /// and the fold. Not the window's size, scroll, theme, text size or
-    /// attention, unless they change the sides or the fold. Linear in
-    /// tabs.
-    pub(crate) fn signature(&self) -> u64 {
-        fn node(n: &crate::split::Node, h: &mut std::hash::DefaultHasher) {
-            match n {
-                crate::split::Node::Leaf(id) => (0u8, id).hash(h),
-                crate::split::Node::Split { axis, kids, ratios } => {
-                    (1u8, matches!(axis, crate::split::Axis::Row), kids.len()).hash(h);
-                    // Shares to 1 % (a smaller drag compares equal).
-                    ratios.iter().for_each(|r| ((r * 100.).round() as i32).hash(h));
-                    kids.iter().for_each(|k| node(k, h));
-                }
-            }
-        }
-        let mut h = std::hash::DefaultHasher::new();
-        node(&self.panes.tree, &mut h);
-        for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
-            let tabs = tabs_of(self, p);
-            (p.id, tabs.current().map(|t| t.id), p.search.open).hash(&mut h);
-            tabs.iter().for_each(|t| (t.id, t.kind as u8).hash(&mut h));
-        }
-        self.panes.focused.hash(&mut h);
-        // The sides and the fold don't depend on the scale.
-        let l = crate::layout::effective(&self.layout_in(1.));
-        (matches!(l.rail, Side::Open(_)), matches!(l.right, Side::Open(_)), l.right_drawn, l.folded).hash(&mut h);
-        h.finish()
-    }
-
-    /// Session `id` is NEEDS YOU or ASKED.
-    fn control_asks(&self, id: &str) -> bool {
-        self.model.sessions.iter().find(|s| s.id == id).is_some_and(|s| matches!(self.model.fact(s), State::NeedsYou | State::Asked))
-    }
-
-    /// Pane `p` is frozen: any of its tabs needs you, or its store has a
-    /// prompt waiting.
-    fn control_frozen(&self, p: &Pane) -> bool {
-        !self.model.lives[p.live].transcript.pending_prompts().is_empty()
-            || tabs_of(self, p).iter().filter_map(|t| t.session.as_deref()).any(|s| self.control_asks(s))
-    }
-
     /// The kind of element that has the keys, never its content.
     fn focus_kind(&self, window: &Window, cx: &App) -> &'static str {
         if self.palette.is_some() {
@@ -234,7 +152,7 @@ impl AppView {
         let mut panes = Vec::new();
         for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
             let Some(n) = names.pane(p) else { continue };
-            let tabs = tabs_of(self, p);
+            let tabs = self.tabs_of(p);
             let current = tabs.current().map(|t| t.id);
             let drafts = if p.id == self.panes.cur.id { &self.drafts } else { &p.parked.drafts };
             let composer = !p.composer.read(cx).value().is_empty() || !p.secret_input.read(cx).value().is_empty();
@@ -252,7 +170,7 @@ impl AppView {
                         worker: t.worker.as_ref().map(|w| Text::label(&w.name)),
                         path: t.file.as_ref().and_then(|f| f.path()).map(|k| Text::path(k.as_str())),
                         current: is_current,
-                        needs_you: t.session.as_deref().is_some_and(|s| self.control_asks(s)),
+                        needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
                         has_unsent: t.session.as_deref().is_some_and(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
                             || (is_current && composer),
                     })
@@ -261,7 +179,7 @@ impl AppView {
             panes.push(PaneOut {
                 id: n,
                 focused: p.id == self.panes.focused,
-                frozen: self.control_frozen(p),
+                frozen: self.frozen(p),
                 find: p.search.open.then_some(FindOut { query: None, by: "user" }),
                 scroll: ScrollOut { top: p.list.logical_scroll_top().item_ix },
                 tabs: list,
@@ -277,7 +195,7 @@ impl AppView {
                 rail: side(l.rail),
                 right: if l.right_drawn { side(l.right) } else { "none" },
                 folded: l.folded,
-                attention: Attention { rail: self.model.sessions.iter().any(|s| self.control_asks(&s.id)), right: right_attention },
+                attention: Attention { rail: self.model.sessions.iter().any(|s| self.asks(&s.id)), right: right_attention },
                 theme: Text::word(&choice.theme),
                 text_size: choice.text,
                 focused,
@@ -324,11 +242,7 @@ pub(crate) struct Text(String);
 
 impl Text {
     fn capped(s: &str, max: usize) -> Text {
-        let mut end = s.len().min(max);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        Text(s[..end].to_string())
+        Text(s[..s.floor_char_boundary(max)].to_string())
     }
 
     /// A chat's id (daemon data).
@@ -495,7 +409,7 @@ struct Truncated {
 }
 
 /// `state`'s room: [`STATE_MAX`] less the reply's frame around it.
-const ROOM: usize = STATE_MAX - 4 * 1024;
+pub(crate) const ROOM: usize = STATE_MAX - 4 * 1024;
 
 impl Export {
     fn size(&self) -> usize {
@@ -522,9 +436,13 @@ impl Export {
             s.chats.truncate(keep);
             cut.chats = Some(keep);
         }
-        let mut per = self.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
-        while self.over() && per > 1 {
-            per /= 2;
+        // The count halved from the most any pane has down to 1: a bounded
+        // run, stopped once it fits.
+        let most = self.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
+        for per in std::iter::successors(Some(most), |p| (*p > 1).then_some(p / 2)).skip(1) {
+            if !self.over() {
+                break;
+            }
             for p in &mut self.panes {
                 p.keep(per);
             }
@@ -536,10 +454,10 @@ impl Export {
 
 #[cfg(test)]
 mod tests {
-    use cards_spec::control::{LABEL_MAX, PATH_MAX, PaneId as Pid, TabId as Tid};
+    use cards_spec::control::{LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
     use serde_json::Value;
 
-    use super::{Attention, Export, PaneOut, ROOM, Rev, SESSIONS_PAGE, ScrollOut, Sessions, TabOut, Text, Truncated, WindowOut, kind};
+    use super::{Attention, Export, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, TabOut, Text, Truncated, WindowOut, kind};
 
     fn tab(n: u64, current: bool, path: usize) -> TabOut {
         TabOut {
@@ -607,7 +525,12 @@ mod tests {
     /// One pane whose export is `extra` bytes past its room (0: exactly at it).
     fn exact(extra: usize) -> Export {
         let mut e = export(1, 1, 0, 0);
-        while ROOM - e.size() > 2 * PATH_MAX {
+        // At most a tab per PATH_MAX of the room (each adds more), so a
+        // wrong size ends it too.
+        for _ in 0..STATE_MAX / PATH_MAX {
+            if e.size() + 2 * PATH_MAX >= ROOM {
+                break;
+            }
             let next = e.panes[0].tabs.len() as u64 + 2;
             e.panes[0].tabs.insert(0, tab(next, false, PATH_MAX));
         }
@@ -727,13 +650,5 @@ mod tests {
         let words: Vec<&str> =
             [Kind::Session, Kind::Settings, Kind::Usage, Kind::Worker, Kind::Image, Kind::File].into_iter().map(kind).collect();
         assert_eq!(words, ["chat", "settings", "usage", "worker", "image", "file"]);
-    }
-
-    /// `rev`: the first computed is 0; one more each time it differs from
-    /// the last computed; the same again, the same.
-    #[test]
-    fn rev_counts_changes_of_the_signature() {
-        let r = Rev::default();
-        assert_eq!([r.at(5), r.at(5), r.at(6), r.at(6), r.at(5), r.at(7)], [0, 0, 1, 1, 2, 3]);
     }
 }

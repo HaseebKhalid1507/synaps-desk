@@ -2711,9 +2711,6 @@ pub struct AppView {
     /// App control (D2a-2): none until this window's Any is first
     /// switched on, and none again once the last of it expires (§1.7).
     pub(crate) ctl: Option<Box<crate::control_lane::Ctl>>,
-    /// The window's `rev` (§2.2), over its layout signature.
-    #[cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
-    pub(crate) ctl_rev: crate::control_state::Rev,
     /// app-control's cuts: armed by a change, drawn by the next frame
     /// ([`crate::cut`]).
     pub(crate) cuts: crate::cut::Cuts,
@@ -3522,7 +3519,6 @@ impl AppView {
             visible: i.visible,
             fx: Rc::default(),
             ctl: None,
-            ctl_rev: Default::default(),
             cuts: Default::default(),
             lane: Default::default(),
             receipts: HashMap::new(),

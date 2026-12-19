@@ -2729,7 +2729,14 @@ mod bar_tests {
     #[test]
     fn a_barred_client_sends_no_input_and_starts_nothing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let c = Client { tx, seq: Arc::new(Mutex::new(0)), features: Arc::default(), reqs: Arc::default(), bar: Arc::default(), instance: "desktop-0".into() };
+        let c = Client {
+            tx,
+            seq: Arc::new(Mutex::new(0)),
+            features: Arc::default(),
+            reqs: Arc::default(),
+            bar: Arc::default(),
+            instance: "desktop-0".into(),
+        };
         let other = c.clone();
         let sent = |rx: &mut mpsc::UnboundedReceiver<Msg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
         let s = c.on(1);
