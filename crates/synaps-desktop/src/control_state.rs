@@ -25,6 +25,12 @@ use serde_json::{Map, Value};
 use crate::app::{AppView, Side};
 use crate::pane::{Pane, PaneId};
 
+/// The provenance probe (§4.6 "Tests"): CI's compile-fail step builds it,
+/// and the compiler must refuse each of its lines. Never in a build.
+#[cfg(feature = "provenance-probe")]
+#[path = "control_state/probe.rs"]
+mod probe;
+
 /// The chat list's page (`state --sessions`).
 pub(crate) const SESSIONS_PAGE: usize = 100;
 
@@ -639,6 +645,53 @@ mod tests {
         let mut odd = chats(3);
         odd[1].id = "not a chat".into();
         assert_eq!(at(&Sessions::page(&odd, 0)), [0, 2]);
+    }
+
+    /// §4.6, provenance is a type: every type `state` serializes holds a
+    /// string only as a [`Text`] (`text.rs`, the one way to make one) or
+    /// as the app's own `&'static str` word: no `String`, no
+    /// `serde_json::Value` (it holds any string), no borrowed `&str`.
+    /// CI's provenance probe proves the compiler keeps `Text`'s side.
+    #[test]
+    fn no_export_type_holds_a_raw_string() {
+        let src = include_str!("control_state.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").expect("the tests' module")];
+        let (mut checked, mut bad) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        while let Some(i) = src[at..].find("#[derive(") {
+            let item = &src[at + i..];
+            at += i + 1;
+            if !item[..item.find(")]").expect("a derive's end")].contains("Serialize") {
+                continue;
+            }
+            // A tuple or unit struct ends at its `;`, any other at its
+            // body's closing brace.
+            let (semi, open) = (item.find(';').unwrap_or(usize::MAX), item.find('{').expect("an item"));
+            let end = if semi < open {
+                semi
+            } else {
+                let mut depth = 0;
+                open + item[open..]
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        depth += i32::from(c == '{') - i32::from(c == '}');
+                        depth == 0
+                    })
+                    .expect("its body's end")
+                    .0
+            };
+            let text = &item[..=end];
+            let head = text.lines().map(str::trim).find(|l| l.contains("struct ") || l.contains("enum ")).unwrap_or_default();
+            for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//") && !l.starts_with("#[")) {
+                let bare = line.replace("&'static str", "");
+                if bare.contains("String") || bare.contains("Value") || bare.contains("&str") {
+                    bad.push(format!("{head} has {line}"));
+                }
+            }
+            checked.push(head.to_string());
+        }
+        assert_eq!(bad, Vec::<String>::new(), "a raw string in an export type");
+        assert_eq!(checked.len(), 11, "every export type: {checked:#?}");
     }
 
     /// An export's strings: capped on a character's boundary; a chat is the
