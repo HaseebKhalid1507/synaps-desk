@@ -79,7 +79,7 @@ pub(crate) enum Found {
 pub(crate) struct Ctl {
     pub(crate) desk: Desk,
     me: DeskId,
-    daemon: DaemonLife,
+    pub(crate) daemon: DaemonLife,
     /// The daemon's host, as the row and the chip name it.
     pub(crate) host: SharedString,
     pub(crate) found: Found,

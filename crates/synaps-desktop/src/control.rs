@@ -1055,3 +1055,7 @@ mod segments_tests;
 #[cfg(all(test, unix))]
 #[path = "control_trace_tests.rs"]
 mod trace_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_route_nav_tests.rs"]
+mod route_nav_tests;

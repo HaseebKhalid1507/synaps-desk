@@ -41,7 +41,7 @@ mod control_lane_ui_tests;
 mod control_live_ui_tests;
 #[cfg(unix)]
 #[path = "control_route_ui_tests.rs"]
-mod control_route_ui_tests;
+pub(crate) mod control_route_ui_tests;
 #[cfg(unix)]
 #[path = "control_sentinel_ui_tests.rs"]
 mod control_sentinel_ui_tests;

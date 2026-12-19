@@ -1,5 +1,5 @@
-//! App control's verbs from the lane (D2a-3, DESIGN v4.1 §2.2, §2.3,
-//! §3.3, §3.5, §3.6): each routed verb runs in the window's turn and
+//! App control's verbs from the lane (D2a-3, D2a-4, DESIGN v4.1 §2.2,
+//! §2.3, §3.3, §3.5, §3.6): each verb runs in the window's turn and
 //! answers its receipt, with the view's `rev`; `--if-rev` is a
 //! compare-and-set; a refusal says what the wire says; a replay answers
 //! the first receipt and runs nothing; and, over a relay on a real
@@ -196,8 +196,8 @@ fn if_rev_is_a_compare_and_set(cx: &mut TestAppContext) {
 
 /// §3.5: what the desk refuses, the wire says: split panes off is
 /// `unsupported: split_off`; args the Spec doesn't take are
-/// `bad_params`; a verb not routed yet is `unsupported: phase`. Each is
-/// a refused entry: its retry is judged afresh.
+/// `bad_params`; a chat that isn't live is D2b-2's `unsupported: not_live`
+/// (D2a-4). Each is a refused entry: its retry is judged afresh.
 #[gpui_kit::test]
 fn a_refusal_says_what_the_wire_says(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
@@ -209,7 +209,8 @@ fn a_refusal_says_what_the_wire_says(cx: &mut TestAppContext) {
     let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "left" }), g, 2)));
     assert_eq!((f.fault, f.message.as_str()), (Fault::plain(Code::BadParams), "side: right or down"));
     let f = err(turn(cx, w, &view, call("session.open", json!({ "_": ["20261101-000000-ab12"] }), g, 3)));
-    assert_eq!(f.fault, Fault::with(Code::Unsupported, Why::Phase));
+    assert_eq!(f.fault, Fault::with(Code::Unsupported, Why::NotLive));
+    assert_eq!(f.to_json()["why"], "not_live");
     let held = |cx: &mut TestAppContext, n: u8| {
         let ToDesk::Call { call: c, .. } = call("pane.split", json!({}), g, n) else { unreachable!() };
         view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.table().held(&c.request_id).map(|h| h.is))
@@ -252,21 +253,85 @@ fn a_replay_answers_the_first_receipt_and_runs_nothing(cx: &mut TestAppContext) 
 
 /// A relay on a real socket (the desk dials it): frames written, and the
 /// desk's lines read, each whole.
-struct Relay {
+pub(crate) struct Relay {
     r: std::io::BufReader<std::os::unix::net::UnixStream>,
     w: std::os::unix::net::UnixStream,
     line: String,
+    /// The socket's folder, gone with the relay.
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A relay on a real socket at the window's `--control-socket`, the
+/// window's Any switched on (its grant) and the lane dialed, its hello
+/// answered; the window's turns taken by hand ([`Relay::reply`]): the test
+/// scheduler takes no wake from the lane's thread.
+pub(crate) fn lane_up(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, name: &str) -> (Relay, GrantId) {
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("synaps-control-{name}-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.sock");
+    let l = UnixListener::bind(&path).unwrap();
+    l.set_nonblocking(true).unwrap();
+    view.update(cx, |v, _| v.dash.launch.control_flag = Some(path.display().to_string()));
+    let g = any(cx, w, view);
+    cx.run_until_parked();
+    let by = Instant::now() + Duration::from_secs(5);
+    let s = loop {
+        match l.accept() {
+            Ok((s, _)) => break s,
+            Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("never dialed: {e}"),
+        }
+    };
+    s.set_nonblocking(false).unwrap();
+    view.update(cx, |v, _| v.control_by_hand());
+    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new(), dir };
+    assert_eq!(relay.next(5_000).unwrap()["method"], "hello");
+    // The desk's own daemon: the relay serves it.
+    let daemon = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").daemon.clone());
+    relay.send(json!({ "id": 0, "result": {
+        "relay_boot": RelayBoot::mint([5; 16]), "features": [],
+        "daemon": { "pid": daemon.pid, "generation": daemon.generation, "boot_id": daemon.boot_id, "profile": null },
+    } }));
+    assert_eq!(relay.next(5_000).unwrap()["method"], "desk.hello");
+    relay.send(json!({ "id": 1, "result": {} }));
+    (relay, g)
+}
+
+/// A `desk.call` of `cmd` with `args`, aimed at `target`, routed under
+/// `grant`: its id the `n`th.
+pub(crate) fn desk_call(cmd: &str, args: Value, target: Value, grant: GrantId, n: u8) -> DeskCall {
+    DeskCall {
+        request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 40 + u64::from(n) }, [n; 16]),
+        target: (!target.is_null()).then(|| serde_json::from_value::<Target>(target).expect("a target")),
+        cmd: Cmd::parse(cmd).unwrap(),
+        args: args.as_object().unwrap().clone(),
+        if_rev: None,
+        wait_ms: 0,
+        deadline_ms: 10_000,
+        window: w1(),
+        grant,
+        peer_pid: None,
+    }
 }
 
 impl Relay {
-    fn send(&mut self, v: Value) {
+    pub(crate) fn send(&mut self, v: Value) {
         use std::io::Write as _;
         self.w.write_all(format!("{v}\n").as_bytes()).unwrap();
     }
 
     /// The desk's next line within `ms`: `Err(true)` if the desk closed
     /// the lane, `Err(false)` if nothing came.
-    fn next(&mut self, ms: u64) -> Result<Value, bool> {
+    pub(crate) fn next(&mut self, ms: u64) -> Result<Value, bool> {
         use std::io::BufRead as _;
         self.r.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(ms))).unwrap();
         match self.r.read_line(&mut self.line) {
@@ -282,7 +347,7 @@ impl Relay {
 
     /// The reply to frame `id`, the window taking its turns meanwhile
     /// (summaries passed over); 5 s at most.
-    fn reply(&mut self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: u64) -> Value {
+    pub(crate) fn reply(&mut self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: u64) -> Value {
         let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();
@@ -302,52 +367,11 @@ impl Relay {
 /// keeps what committed.
 #[gpui_kit::test]
 fn a_verb_over_the_lane_commits_once_and_stop_ends_it(cx: &mut TestAppContext) {
-    use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
     let (w, view) = window(cx);
-    let dir = std::env::temp_dir().join(format!("synaps-control-route-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("c.sock");
-    let l = UnixListener::bind(&path).unwrap();
-    l.set_nonblocking(true).unwrap();
-    view.update(cx, |v, _| v.dash.launch.control_flag = Some(path.display().to_string()));
     split_on(cx, &view, true);
-    let g = any(cx, w, &view);
-    cx.run_until_parked();
-    let by = Instant::now() + Duration::from_secs(5);
-    let s = loop {
-        match l.accept() {
-            Ok((s, _)) => break s,
-            Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => panic!("never dialed: {e}"),
-        }
-    };
-    s.set_nonblocking(false).unwrap();
-    // The window's turns are taken by hand ([`Relay::reply`]): the test
-    // scheduler takes no wake from the lane's thread.
-    view.update(cx, |v, _| v.control_by_hand());
-    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new() };
-    assert_eq!(relay.next(5_000).unwrap()["method"], "hello");
-    let daemon = crate::control_lane::test_daemon::life("b-test");
-    relay.send(json!({ "id": 0, "result": {
-        "relay_boot": RelayBoot::mint([5; 16]), "features": [],
-        "daemon": { "pid": daemon.pid, "generation": daemon.generation, "boot_id": daemon.boot_id, "profile": null },
-    } }));
-    assert_eq!(relay.next(5_000).unwrap()["method"], "desk.hello");
-    relay.send(json!({ "id": 1, "result": {} }));
-    let split = DeskCall {
-        request_id: RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 41 }, [9; 16]),
-        target: None,
-        cmd: Cmd::parse("pane.split").unwrap(),
-        args: json!({ "side": "right" }).as_object().unwrap().clone(),
-        if_rev: None,
-        wait_ms: 0,
-        deadline_ms: 10_000,
-        window: w1(),
-        grant: g,
-        peer_pid: None,
-    };
+    let (mut relay, g) = lane_up(cx, w, &view, "route");
+    let split = desk_call("pane.split", json!({ "side": "right" }), Value::Null, g, 9);
     relay.send(json!({ "id": 7, "method": "desk.call", "params": split }));
     let first = relay.reply(cx, w, &view, 7);
     let got = &first["result"];
@@ -376,5 +400,4 @@ fn a_verb_over_the_lane_commits_once_and_stop_ends_it(cx: &mut TestAppContext) {
         assert_eq!(c.desk.table().held(&split.request_id).map(|h| h.is), Some(EntryState::Committed), "committed stays committed");
         assert_eq!(v.panes.iter().count(), 2, "what committed is the user's layout");
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,14 +1,15 @@
-//! `control_route`'s reading of a call and its refusals (D2a-3): each
-//! routed verb's args as its Spec takes them, what's `bad_params` and
-//! why, the verbs not routed yet, and every refusal of the desk's as the
-//! wire says it.
+//! `control_route`'s reading of a call and its refusals (D2a-3, D2a-4):
+//! each verb's args as its Spec takes them, what's `bad_params` and why, a
+//! relative tab found from the visible one, and every refusal of the
+//! desk's as the wire says it.
 
 use cards_spec::control::frame::{Cmd, DeskCall, Failure};
+use cards_spec::control::target::TabSel;
 use cards_spec::control::target::Target;
-use cards_spec::control::{BootTag, Clock, Code, Fault, GrantId, PaneId as Pid, RequestId, Why};
+use cards_spec::control::{BootTag, Clock, Code, Fault, GrantId, PaneId as Pid, RequestId, TabId as Tid};
 use serde_json::{Value, json};
 
-use super::{Asked, OPEN, SIDES, asked, refused};
+use super::{Asked, NTH_MAX, OPEN, SIDES, VIEWS, asked, refused, relative};
 use crate::commands::{Kind, SPECS};
 use crate::control::policy::{self, Refusal};
 use crate::control::{self as desk, To};
@@ -16,6 +17,10 @@ use crate::split::Side;
 
 fn p(n: u64) -> Pid {
     Pid::new(n).unwrap()
+}
+
+fn t(n: u64) -> Tid {
+    Tid::new(n).unwrap()
 }
 
 /// A call of `cmd` with `args`, aimed at `target`.
@@ -61,6 +66,47 @@ fn each_routed_verb_reads_its_spec() {
         ("scroll.to", json!({ "_": [format!("item:{}", u64::MAX)] }), none.clone(), Asked::ScrollTo { pane: None, to: To::Item(u64::MAX) }),
         // `--showing` is the relay's: the desk and window it picked.
         ("panel.set", json!({ "rail": "open" }), json!({ "showing": "zero-17664" }), Asked::PanelSet { rail: Some(true), right: None }),
+        // D2a-4: the navigation path's.
+        (
+            "session.open",
+            json!({ "_": ["zero-17664"] }),
+            none.clone(),
+            Asked::SessionOpen { chat: "zero-17664".into(), pane: None, split: None },
+        ),
+        (
+            "session.open",
+            json!({ "chat": "20261101-000000-ab12" }),
+            pane("p2"),
+            Asked::SessionOpen { chat: "20261101-000000-ab12".into(), pane: Some(p(2)), split: None },
+        ),
+        (
+            "session.open",
+            json!({ "_": ["zero-17664"], "split": "right" }),
+            none.clone(),
+            Asked::SessionOpen { chat: "zero-17664".into(), pane: None, split: Some(Side::Right) },
+        ),
+        (
+            "session.open",
+            json!({ "_": ["zero-17664"], "split": "down", "pane": "p3" }),
+            none.clone(),
+            Asked::SessionOpen { chat: "zero-17664".into(), pane: Some(p(3)), split: Some(Side::Down) },
+        ),
+        ("tab.show", json!({ "_": ["t7"] }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Id(t(7)) }),
+        ("tab.show", json!({ "tab": "t7" }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Id(t(7)) }),
+        ("tab.show", json!({}), json!({ "tab": "t7" }), Asked::TabShow { pane: None, tab: TabSel::Id(t(7)) }),
+        ("tab.show", json!({ "_": ["t7"] }), json!({ "tab": "t7" }), Asked::TabShow { pane: None, tab: TabSel::Id(t(7)) }),
+        ("tab.show", json!({}), json!({ "pane": "p2", "tab": "next" }), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Next }),
+        ("tab.show", json!({ "next": true }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Next }),
+        ("tab.show", json!({ "prev": "true" }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Prev }),
+        ("tab.show", json!({ "last": true, "next": false }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Last }),
+        ("tab.show", json!({ "nth": "3" }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Nth(3) }),
+        ("tab.show", json!({ "nth": 1 }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Nth(1) }),
+        ("tab.show", json!({ "nth": NTH_MAX }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Nth(8) }),
+        ("tab.show", json!({}), json!({ "tab": "nth:12" }), Asked::TabShow { pane: None, tab: TabSel::Nth(12) }),
+        ("tab.close", json!({ "_": ["t7"] }), none.clone(), Asked::TabClose { tab: t(7) }),
+        ("tab.close", json!({}), json!({ "tab": "t7" }), Asked::TabClose { tab: t(7) }),
+        ("view.open", json!({ "_": ["usage"] }), none.clone(), Asked::ViewOpen { view: crate::tabs::Kind::Usage, pane: None }),
+        ("view.open", json!({ "view": "settings" }), pane("p2"), Asked::ViewOpen { view: crate::tabs::Kind::Settings, pane: Some(p(2)) }),
     ];
     for (cmd, args, target, want) in cases {
         let got = asked(&of(cmd, args.clone(), target.clone()));
@@ -95,6 +141,30 @@ fn bad_params_say_what_to_fix() {
         ("scroll.to", json!({ "_": ["item:1x"] }), none.clone(), "to: top, bottom or item:<id>"),
         ("scroll.to", json!({ "_": ["item:18446744073709551616"] }), none.clone(), "to: top, bottom or item:<id>"),
         ("scroll.to", json!({ "_": ["Top"] }), none.clone(), "to: top, bottom or item:<id>"),
+        // D2a-4: the navigation path's.
+        ("session.open", json!({}), none.clone(), "session.open takes <chat>"),
+        ("session.open", json!({ "_": ["no spaces"] }), none.clone(), "chat: \"no spaces\" isn't a chat's id or name"),
+        ("session.open", json!({ "_": ["a"], "split": "left" }), none.clone(), "split: right or down"),
+        ("session.open", json!({ "_": ["a"] }), json!({ "tab": "t1" }), "session.open takes no --tab"),
+        ("tab.show", json!({}), json!({ "pane": "p2" }), "tab.show takes <tab>, --nth, --next, --prev or --last"),
+        ("tab.show", json!({ "next": false }), json!({ "pane": "p2" }), "tab.show takes <tab>, --nth, --next, --prev or --last"),
+        ("tab.show", json!({ "next": true, "prev": true }), none.clone(), "tab.show takes one of <tab>, --nth, --next, --prev and --last"),
+        ("tab.show", json!({ "_": ["t7"], "last": true }), none.clone(), "tab.show takes one of <tab>, --nth, --next, --prev and --last"),
+        ("tab.show", json!({ "nth": 2 }), json!({ "tab": "next" }), "tab.show takes one of <tab>, --nth, --next, --prev and --last"),
+        ("tab.show", json!({ "_": ["t7"] }), json!({ "tab": "t8" }), "tab: given twice, as two tabs"),
+        ("tab.show", json!({ "_": ["7"] }), none.clone(), "tab: \"7\" isn't a tab (t<n>, next, prev, last or nth:<n>)"),
+        ("tab.show", json!({ "next": "t7" }), none.clone(), "next: a flag, true or false"),
+        ("tab.show", json!({ "next": 1 }), none.clone(), "next: a flag, true or false"),
+        ("tab.show", json!({ "nth": 0 }), none.clone(), "nth: a whole number from 1 to 8"),
+        ("tab.show", json!({ "nth": "9" }), none.clone(), "nth: a whole number from 1 to 8"),
+        ("tab.show", json!({ "nth": "-1" }), none.clone(), "nth: a whole number from 1 to 8"),
+        ("tab.show", json!({ "nth": "" }), none.clone(), "nth: a whole number from 1 to 8"),
+        ("tab.show", json!({ "nth": 2.5 }), none.clone(), "nth: a whole number from 1 to 8"),
+        ("tab.close", json!({}), none.clone(), "tab.close takes <tab>"),
+        ("tab.close", json!({}), json!({ "tab": "next" }), "tab: \"next\" isn't a tab's name (t<n>: state names them)"),
+        ("tab.close", json!({ "_": ["t7"] }), json!({ "pane": "p2" }), "tab.close takes no --pane"),
+        ("view.open", json!({}), none.clone(), "view.open takes <view>"),
+        ("view.open", json!({ "_": ["logs"] }), none.clone(), "view: settings or usage"),
     ];
     for (cmd, args, target, message) in cases {
         let got = asked(&of(cmd, args.clone(), target.clone()));
@@ -102,22 +172,34 @@ fn bad_params_say_what_to_fix() {
     }
 }
 
-/// The navigation path's verbs wait for D2b-2: each, its args as its Spec
-/// takes them, is `unsupported: phase`.
+/// A tab given relatively is found from the visible one, wrapping as
+/// Ctrl+Tab does; with none visible, `--next` is the first and `--prev`
+/// the last; past the strip, or in an empty one, there is none.
 #[test]
-fn the_navigation_verbs_wait_for_their_phase() {
-    for (cmd, args) in [
-        ("session.open", json!({ "_": ["zero-17664"] })),
-        ("tab.show", json!({ "next": true })),
-        ("tab.close", json!({ "_": ["t7"] })),
-        ("view.open", json!({ "_": ["usage"] })),
-    ] {
-        let got = asked(&of(cmd, args, Value::Null)).unwrap_err();
-        assert_eq!(
-            (got.fault, got.message),
-            (Fault::with(Code::Unsupported, Why::Phase), format!("{cmd} comes in a later phase of the desk"))
-        );
+fn a_relative_tab_is_found_from_the_visible_one() {
+    let mut tabs = crate::tabs::Tabs::default();
+    assert_eq!(relative(&tabs, TabSel::Next), None, "an empty strip");
+    for s in ["a", "b", "c", "d"] {
+        tabs.open(s, s, crate::tabs::Place::New);
     }
+    let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
+    let at = |tabs: &mut crate::tabs::Tabs, ix: usize| {
+        tabs.focus(ix);
+        assert_eq!(tabs.active(), Some(ix));
+    };
+    at(&mut tabs, 1);
+    assert_eq!(relative(&tabs, TabSel::Next), Some(ids[2]));
+    assert_eq!(relative(&tabs, TabSel::Prev), Some(ids[0]));
+    assert_eq!(relative(&tabs, TabSel::Last), Some(ids[3]));
+    assert_eq!(relative(&tabs, TabSel::Nth(1)), Some(ids[0]));
+    assert_eq!(relative(&tabs, TabSel::Nth(4)), Some(ids[3]));
+    assert_eq!(relative(&tabs, TabSel::Nth(5)), None, "past the strip");
+    assert_eq!(relative(&tabs, TabSel::Nth(0)), None);
+    assert_eq!(relative(&tabs, TabSel::Id(t(1))), None, "by name: not relative");
+    at(&mut tabs, 3);
+    assert_eq!(relative(&tabs, TabSel::Next), Some(ids[0]), "wraps");
+    at(&mut tabs, 0);
+    assert_eq!(relative(&tabs, TabSel::Prev), Some(ids[3]), "wraps");
 }
 
 /// The words read are the Spec's, so `commands` lists what's taken.
@@ -134,6 +216,10 @@ fn the_words_are_the_specs() {
     assert_eq!(OPEN.map(|(w, _)| w).to_vec(), words("panel.set", "rail"));
     assert_eq!(OPEN.map(|(w, _)| w).to_vec(), words("panel.set", "right"));
     assert_eq!(words("scroll.to", "to"), ["top", "bottom", "item:<id>"]);
+    assert_eq!(SIDES.map(|(w, _)| w).to_vec(), words("session.open", "split"));
+    assert_eq!(VIEWS.map(|(w, _)| w).to_vec(), words("view.open", "view"));
+    let spec = SPECS.iter().find(|s| s.id == "tab.show").unwrap();
+    assert_eq!(spec.args.iter().find(|a| a.name == "nth").unwrap().kind, Kind::Int(1, NTH_MAX));
 }
 
 /// §3.5: every refusal of the desk's, on the wire: its code, its reason

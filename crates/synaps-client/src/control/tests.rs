@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::bucket::Bucket;
 use super::fence::Seal;
-use super::table::{Arrival, Ids, Is, Key, RESERVE_BURST, RESERVE_PER_S, Receipt, Table};
+use super::table::{Arrival, Attach, Failed, Ids, Is, Key, RESERVE_BURST, RESERVE_PER_S, Receipt, Table};
 use super::*;
 
 const BOOT: &str = "9c41d2e0";
@@ -28,7 +28,7 @@ fn clock(ms: u64) -> Clock {
 
 /// A receipt naming no ids.
 fn receipt(rev: u64) -> Receipt {
-    Receipt { rev, target: Ids::default(), ids: Ids::default() }
+    Receipt { rev, ..Receipt::default() }
 }
 
 fn rid(n: u16) -> RequestId {
@@ -935,7 +935,12 @@ impl Reads for Verbs {
             true => {
                 // p1 split: p2 made; the signature after it is the view's.
                 self.rev += 1;
-                Ran::Committed(Receipt { rev: self.rev, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None) })
+                Ran::Committed(Receipt {
+                    rev: self.rev,
+                    target: Ids::new(PaneId::new(1), None),
+                    ids: Ids::new(PaneId::new(2), None),
+                    ..Receipt::default()
+                })
             }
             false => Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way")),
         }
@@ -955,8 +960,110 @@ fn a_receipt_answers_its_ids() {
     ] {
         let ids = Ids::new(pane, tab);
         assert_eq!((ids.pane(), ids.tab()), (pane, tab));
-        assert_eq!(Receipt { rev: 3, target: Ids::default(), ids }.result(), want);
+        assert_eq!(Receipt { rev: 3, ids, ..Receipt::default() }.result(), want);
     }
+}
+
+/// D2a-4: `already_open` and `session.open`'s `attach`, each said only
+/// when it has something to say; `failed: <why>` in the receipt's fixed
+/// words.
+#[test]
+fn a_receipt_says_already_open_and_its_attach() {
+    let ids = Ids::new(PaneId::new(2), TabId::new(5));
+    let said = |already_open, attach| Receipt { rev: 3, ids, already_open, attach, ..Receipt::default() }.result();
+    assert_eq!(said(true, Attach::None), json!({ "pane": "p2", "tab": "t5", "already_open": true }));
+    assert_eq!(said(false, Attach::None), json!({ "pane": "p2", "tab": "t5" }), "nothing to say: nothing said");
+    for (attach, word) in [
+        (Attach::Pending(7), "pending"),
+        (Attach::Landed, "landed"),
+        (Attach::Failed(Failed::Moved), "failed: moved"),
+        (Attach::Failed(Failed::Superseded), "failed: superseded"),
+        (Attach::Failed(Failed::Detached), "failed: detached"),
+    ] {
+        assert_eq!(said(false, attach), json!({ "pane": "p2", "tab": "t5", "attach": word }), "{attach:?}");
+    }
+}
+
+/// §3.5, §3.6: `session.open`'s attach is `pending` in its first answer;
+/// a replay answers it as it is now. A landing tells only the receipts
+/// waiting on its seq, once: committed ones, never a refused entry.
+#[test]
+fn a_replay_answers_the_attach_as_it_is_now() {
+    struct Opens {
+        fake: Fake,
+        ran: u64,
+    }
+    impl Reads for Opens {
+        fn known(&self, cmd: &str) -> Known {
+            match cmd {
+                "session.open" => Known::Agent,
+                _ => self.fake.known(cmd),
+            }
+        }
+        fn rev(&mut self, _: WindowId) -> u64 {
+            9
+        }
+        fn state(&self, w: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+            self.fake.state(w, args)
+        }
+        fn commands(&self, w: WindowId, all: bool) -> Value {
+            self.fake.commands(w, all)
+        }
+        fn verbatim(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
+            self.ran += 1;
+            // The third call is refused: no receipt, nothing to tell.
+            if call.request_id == rid(3) {
+                return Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way"));
+            }
+            // Its attach seq: 40 and on.
+            Ran::Committed(Receipt {
+                rev: 9,
+                target: Ids::new(PaneId::new(2), None),
+                ids: Ids::new(PaneId::new(2), TabId::new(4 + self.ran)),
+                attach: Attach::Pending(40 + self.ran),
+                ..Receipt::default()
+            })
+        }
+    }
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let mut o = Opens { fake: fake(), ran: 0 };
+    let send = |d: &mut D, o: &mut Opens, n: u16| {
+        let call = DeskCall {
+            request_id: rid(n),
+            target: None,
+            cmd: Cmd::parse("session.open").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 5_000,
+            window: w(1),
+            grant,
+            peer_pid: None,
+        };
+        let now = d.now();
+        let r = d.d.turn(now, ToDesk::Call { conn: 3, id: 1, call: Box::new(call), relay_boot: relay(), at: now }, o).unwrap();
+        r.outcome.map(|v| (v["result"]["attach"].clone(), v["replayed"] == json!(true))).map_err(|f| f.fault)
+    };
+    let attach = |s: &str| Ok((json!(s), false));
+    let again = |s: &str| Ok((json!(s), true));
+    assert_eq!(send(&mut d, &mut o, 1), attach("pending"), "seq 41");
+    assert_eq!(send(&mut d, &mut o, 2), attach("pending"), "seq 42");
+    assert_eq!(send(&mut d, &mut o, 3), Err(Fault::with(Code::Busy, Why::Gesture)));
+    assert_eq!(send(&mut d, &mut o, 1), again("pending"), "not landed yet");
+    assert_eq!(d.d.landed(41, Attach::Landed), 1, "the one receipt waiting on 41");
+    assert_eq!(send(&mut d, &mut o, 1), again("landed"));
+    assert_eq!(send(&mut d, &mut o, 2), again("pending"), "42 still on its way");
+    assert_eq!(d.d.landed(41, Attach::Failed(Failed::Detached)), 0, "decided once");
+    assert_eq!(send(&mut d, &mut o, 1), again("landed"));
+    assert_eq!(d.d.landed(43, Attach::Landed), 0, "a seq no receipt waits on");
+    assert_eq!(d.d.landed(42, Attach::Failed(Failed::Moved)), 1);
+    assert_eq!(send(&mut d, &mut o, 2), again("failed: moved"));
+    assert_eq!(d.d.table().get(&rid(3)).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::Gesture)), "untold");
+    assert_eq!(o.ran, 3, "a replay never runs");
 }
 
 /// What a committed answer says, apart from `replayed` and `life`: those
@@ -999,7 +1106,7 @@ fn a_reserved_verb_runs_once_through_the_apps_handler() {
         (json!({ "pane": "p2" }), json!({ "desk": me(), "window": "w1", "pane": "p1" }), json!(8), None),
         "the new pane, the pane split, the rev after"
     );
-    let kept = Receipt { rev: 8, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None) };
+    let kept = Receipt { rev: 8, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None), ..Receipt::default() };
     assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Committed(kept));
     // The user moves the layout: the view's rev is past the commit's.
     v.rev = 12;

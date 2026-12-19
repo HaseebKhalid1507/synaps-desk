@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 
 use super::audit::{self, Audit, Line};
 use super::fence::{Fences, GrantKey, Seal};
-use super::table::{Arrival, Ids, Is, Receipt, Table};
+use super::table::{Arrival, Attach, Ids, Is, Receipt, Table};
 
 /// What the control thread hands the UI, one a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +154,12 @@ impl Desk {
     #[cfg(any(test, feature = "test-support"))]
     pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
+    }
+
+    /// Attach seq `seq` landed as `attach`: the receipts waiting on it say
+    /// so (§3.5), and a replay answers it as it is now.
+    pub fn landed(&mut self, seq: u64, attach: Attach) -> usize {
+        self.table.landed(seq, attach)
     }
 
     pub fn epoch(&self) -> u64 {
