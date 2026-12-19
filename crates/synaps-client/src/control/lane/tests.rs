@@ -576,13 +576,31 @@ fn a_line_is_read_to_a_frame_and_no_further() {
 
 /// A relay that doesn't read: replies queue to the desk's bound of 4 MiB,
 /// then each is `overloaded` for its own id instead; once it reads, every
-/// one arrives, in order.
-///
-/// The interleaving CI found (attempt 1 of 50475536001 and 50482231031),
-/// forced: the first replies past the bound are taken in one pass, the
-/// socket takes some of those lines, and only then do the rest arrive.
+/// one arrives, in order. The replies all arrive between two of the
+/// thread's passes, so one pass judges them all, whatever the socket takes
+/// meanwhile: exactly those that fit in 4 MiB are whole.
 #[test]
 fn a_relay_not_reading_gets_its_replies_then_overloaded() {
+    let t = start();
+    let mut p = t.connected();
+    let pad = "x".repeat(64 * 1024);
+    let n = PENDING_DESK_MAX / pad.len() + 16;
+    burst(&t, 0..n as u64, &pad);
+    until("the pass taken", || t.lane.taken() == n as u64);
+    let fit = fitting(&pad, 0);
+    assert!(fit < n, "{fit} of {n}: some don't fit");
+    let whole = read_all(&mut p, n);
+    assert_eq!(whole, (0..fit).collect::<Vec<_>>(), "the {fit} that fit, whole; the rest overloaded");
+    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+}
+
+/// The interleaving behind that test's flake (CI attempt 1 of 50475536001
+/// and 50482231031): a pass refuses the last of its replies, its write
+/// moves lines into the socket, and a reply arriving after that finds the
+/// room and is whole. Each reply is judged by the room at its time; ids
+/// stay in order.
+#[test]
+fn a_reply_finding_room_the_socket_freed_is_whole() {
     let t = start();
     let mut p = t.connected();
     let pad = "x".repeat(64 * 1024);
@@ -590,23 +608,44 @@ fn a_relay_not_reading_gets_its_replies_then_overloaded() {
     let first = PENDING_DESK_MAX / pad.len() + 4;
     burst(&t, 0..first as u64, &pad);
     until("the first pass taken and the socket holding a line", || t.lane.taken() == first as u64 && readable(&p) > pad.len() + 4096);
-    for id in first as u64..n as u64 {
-        t.lane.reply(Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None });
+    burst(&t, first as u64..n as u64, &pad);
+    until("the rest taken", || t.lane.taken() == n as u64);
+    let fit = fitting(&pad, 0);
+    let whole = read_all(&mut p, n);
+    assert_eq!(whole[..fit], (0..fit).collect::<Vec<_>>()[..], "the first pass: those that fit, whole");
+    assert_eq!(whole.get(fit).copied(), Some(first), "{fit}..{first} refused; then the room the socket freed: {whole:?}");
+    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+}
+
+/// How many of the replies from `from` on, each `pad` long, fit in an
+/// empty output's 4 MiB.
+fn fitting(pad: &str, from: u64) -> usize {
+    let v = json!({ "pad": pad });
+    let (mut held, mut id) = (0, from);
+    loop {
+        let line = frame::reply(id, Ok::<&Value, &Failure>(&v)).len();
+        if held + line > PENDING_DESK_MAX {
+            return (id - from) as usize;
+        }
+        held += line;
+        id += 1;
     }
-    std::thread::sleep(Duration::from_millis(500));
-    let mut full = 0;
-    for id in 0..n as u64 {
+}
+
+/// The relay reads `n` replies at last: each in id order, each whole or
+/// `overloaded`. The ids of the whole ones.
+fn read_all(p: &mut Peer, n: usize) -> Vec<usize> {
+    let mut whole = Vec::new();
+    for id in 0..n {
         let r = p.read();
         assert_eq!(r["id"], json!(id));
         if r.get("result").is_some() {
-            assert_eq!(full, id as usize, "the full ones first");
-            full += 1;
+            whole.push(id);
         } else {
             assert_eq!(r["error"]["code"], json!("overloaded"), "{id}");
         }
     }
-    assert!(full >= PENDING_DESK_MAX / pad.len() - 1 && full < n, "{full} of {n} whole");
-    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
+    whole
 }
 
 /// Replies for `ids`, each `pad` long, put where the thread takes them in
