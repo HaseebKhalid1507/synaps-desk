@@ -5,9 +5,18 @@
 //!
 //! Every case asserts §3.6's exact code, in the CLI's JSON and as its exit
 //! (`Code::exit`), and at most one commit per id; the run ends by checking
-//! that over every id the desks ran. Not here, because no entry waits past
-//! its turn before D2b's G4 waits: a join while Waiting, and two waiters
-//! (one disconnecting, one out of time).
+//! that over every id the desks ran.
+//!
+//! **Open D2 activation gates, not here** (Shady #233: acceptable for a
+//! partial landing, not family-1 completion): a join while Waiting,
+//! `cancelled: disconnected` and its retry, and both two-waiter traces (one
+//! disconnecting, one out of time). `Desk::verb` reserves, runs and
+//! settles a call in one turn, so no entry outlives its turn before D2b's
+//! G4 waits.
+//!
+//! **Older than H on this boot** needs a boot clock older than H. CI runs
+//! the family again in a time namespace with the boot clock 2 h on, and
+//! `DESK_TRACE_REQUIRE_EXPIRY=1`: there the case must run, not be skipped.
 
 mod control_harness;
 
@@ -20,6 +29,8 @@ mod unix {
         daemon(&home);
         let cli = Cli { bin: cli_bin.into(), sock: home.sock(), home: home.dir.clone() };
         let mut run = Run { home, bins: (ext_bin.into(), cli_bin.into()), cli, lines: Vec::new() };
+        // Before the relay starts: its stand-in removes the socket path.
+        run.case("harness_bounds", |r| harness_bounds(&r.home));
         let mut ext = Ext::start(&run.home, &run.bins.0);
         let mut ui = Ui::start(&run.home.sock(), 1);
         ui.ready();
@@ -33,8 +44,7 @@ mod unix {
             let mut c = r.cli.spawn(&args);
             let held = ui.next_call(Duration::from_secs(10));
             // The reply's reader goes before the UI reaches the call.
-            c.kill().unwrap();
-            c.wait().unwrap();
+            c.kill();
             ui.turn(held);
             assert_eq!(ui.win.committed, std::slice::from_ref(&x), "committed, its reply lost");
             let a = r.cli.attempt(&mut ui, &args);
@@ -145,7 +155,14 @@ mod unix {
                         .is("unknown_outcome: expired", "older than H");
                     println!("    older than H: checked");
                 }
-                None => println!("    older than H: not checked (this host booted {} s ago, under H + 1 min)", ms / 1_000),
+                None => {
+                    assert!(
+                        std::env::var_os("DESK_TRACE_REQUIRE_EXPIRY").is_none(),
+                        "older than H: required here, but the boot clock is {} s old, under H + 1 min",
+                        ms / 1_000
+                    );
+                    println!("    older than H: not checked (this host booted {} s ago, under H + 1 min)", ms / 1_000)
+                }
             }
             assert_eq!(ui.desk.table().len(), table, "none reached the desk's table");
         });
@@ -239,7 +256,7 @@ mod unix {
             r.cli.routed(&mut ui, g);
             ui.win.busy = true;
             // Faster than the relay's 20, then 4 a second.
-            let burst: Vec<Child> = (0..40).map(|_| r.cli.spawn(&split(&[]))).collect();
+            let burst: Vec<Proc> = (0..40).map(|_| r.cli.spawn(&split(&[]))).collect();
             let attempts: Vec<Attempt> = burst.into_iter().map(|c| ended(&mut ui, c)).collect();
             let relay = attempts.iter().find(|a| a.said() == "rate_limited" && !a.desk_named()).expect("the relay's rate refused one");
             relay.is("rate_limited", "the relay's rate");

@@ -124,16 +124,6 @@ mod unix {
         g
     }
 
-    /// The process's answer once it ends, the desk taking no turns: the UI
-    /// is in the middle of the case.
-    fn answer(mut c: Child) -> Attempt {
-        let status = within(Duration::from_secs(20), "synaps-desk ended", || c.try_wait().unwrap());
-        let mut s = String::new();
-        c.stdout.take().unwrap().read_to_string(&mut s).unwrap();
-        let out = serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {s:?}"));
-        Attempt { exit: status.code().expect("an exit"), out }
-    }
-
     /// What a call cut off by `i` is answered: the relay's
     /// `unknown_outcome: desk_gone` when the desk's connection went with
     /// the call in flight; the CLI's own `timeout` when the relay went
@@ -173,7 +163,7 @@ mod unix {
                     // call, its reply going nowhere.
                     ui.turn(held);
                 }
-                answer(c).is(cut_off(i), "cut off in flight");
+                answered(c).is(cut_off(i), "cut off in flight");
                 resume(i, &mut ui, r);
                 let a = r.cli.attempt(&mut ui, &args);
                 if i.ends_grant() {
@@ -214,7 +204,7 @@ mod unix {
                         cut_off(i)
                     }
                 };
-                let a = answer(c);
+                let a = answered(c);
                 a.is(want, "a read built, then cut off");
                 assert!(a.out.get("result").is_none(), "never written: {}", a.out);
                 resume(i, &mut ui, r);

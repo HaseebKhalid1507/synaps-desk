@@ -17,8 +17,20 @@
 //! `welcome` (its `boot_id` the desk's daemon lifetime), and `cards-ext` as
 //! this process's child with `control` on. A relay reload is that child
 //! ended and started again.
+//!
+//! **Every wait is bounded** (Shady #233 B2): each step has its deadline,
+//! and a child that outlives it is killed, reaped and named
+//! ([`tree::Proc`]); its output is drained as it comes, so a full pipe
+//! never holds it. A family's whole run has [`tree::FAMILY_S`], as a
+//! [`tree::supervise`]d process tree: its own process group, this process
+//! its subreaper (Linux); however it ends, the whole group is killed and
+//! every process in it reaped. `harness_bounds` (family 1's first case)
+//! checks the step bounds; `supervisor_reaps_the_tree`, which every
+//! family's supervisor runs first, checks the tree's.
 
 pub(crate) mod runner;
 
 #[cfg(unix)]
 pub(crate) mod relay;
+#[cfg(unix)]
+pub(crate) mod tree;

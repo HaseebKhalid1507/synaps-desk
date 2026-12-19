@@ -8,10 +8,12 @@ pub(crate) use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 pub(crate) use std::os::unix::fs::PermissionsExt as _;
 pub(crate) use std::os::unix::net::{UnixListener, UnixStream};
 pub(crate) use std::path::{Path, PathBuf};
-pub(crate) use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+pub(crate) use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 pub(crate) use std::sync::Arc;
-pub(crate) use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+pub(crate) use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 pub(crate) use std::time::{Duration, Instant};
+
+pub(crate) use super::tree::{Proc, gone, panics};
 
 pub(crate) use cards_spec::control::frame::{self, DaemonLife, DeskHello, EntryState, Failure, Held, Method, Seen, Summary};
 pub(crate) use cards_spec::control::{Code, DeskId, Fault, GrantId, HORIZON_MS, PaneId, RelayBoot, Why, WindowId};
@@ -22,6 +24,13 @@ pub(crate) use synaps_client::control::{Desk, Fences, Known, Ran, Reads, ToDesk}
 
 /// The pinned daemon's `boot_id` (`tests/fixtures/pages/welcome.json`).
 pub(crate) const BOOT_ID: &str = "63abd944d0dc4b25";
+
+/// One `synaps-desk` attempt, at most.
+pub(crate) const ATTEMPT: Duration = Duration::from_secs(20);
+/// `synaps-desk request-id`, at most.
+pub(crate) const MINT: Duration = Duration::from_secs(10);
+/// cards-ext's `initialize` answer, at most.
+pub(crate) const INIT: Duration = Duration::from_secs(15);
 
 pub(crate) fn life() -> DaemonLife {
     DaemonLife { boot_id: BOOT_ID.into(), generation: 1, pid: std::process::id() }
@@ -114,24 +123,45 @@ pub(crate) fn daemon(home: &Home) {
 }
 
 /// `cards-ext`, the relay's process.
+/// The last cards-ext started (`harness_bounds` checks it was reaped).
+pub(crate) static LAST_EXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub(crate) struct Ext {
     pub(crate) child: Child,
     pub(crate) stdin: Option<ChildStdin>,
-    pub(crate) stdout: BufReader<ChildStdout>,
+    /// Its messages, read on a thread of their own as they come.
+    msgs: Receiver<Result<Value, String>>,
 }
 
 impl Ext {
     /// In a cleared environment with the host's variables, `initialize`d
-    /// with `control` on; its control socket bound.
+    /// with `control` on (its answer within [`INIT`]); its control
+    /// socket bound. Held from its start: a failed `initialize` still
+    /// ends it ([`Drop`]).
     pub(crate) fn start(home: &Home, exe: &Path) -> Ext {
+        Ext::start_within(home, exe, INIT)
+    }
+
+    pub(crate) fn start_within(home: &Home, exe: &Path, init: Duration) -> Ext {
         let _ = fs::remove_file(home.sock());
         let mut cmd = Command::new(exe);
         cmd.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("LANG", "C.UTF-8").env("TERM", "dumb");
         cmd.env("XDG_RUNTIME_DIR", home.dir.join("xdg")).env("HOME", &home.dir);
         let mut child = cmd.current_dir(&home.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+        LAST_EXT.store(child.id(), std::sync::atomic::Ordering::SeqCst);
         let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut e = Ext { child, stdin, stdout };
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, msgs) = channel();
+        std::thread::spawn(move || {
+            loop {
+                let m = Ext::read(&mut stdout);
+                let end = m.is_err();
+                if tx.send(m).is_err() || end {
+                    return;
+                }
+            }
+        });
+        let mut e = Ext { child, stdin, msgs };
         let plugin = home.dir.join(".synaps-cli/plugins/cards");
         let r = e.request(
             "initialize",
@@ -139,32 +169,50 @@ impl Ext {
                 "synaps_version": "0.13.0", "extension_protocol_version": 1, "plugin_id": "cards", "plugin_root": plugin,
                 "config": { "control": true }, "features": [],
             }),
+            init,
         );
         assert!(r.get("result").is_some(), "initialize: {r}");
         within(Duration::from_secs(15), "the control socket bound", || home.sock().exists().then_some(()));
         e
     }
 
-    pub(crate) fn request(&mut self, method: &str, params: Value) -> Value {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
-        let stdin = self.stdin.as_mut().unwrap();
-        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        stdin.flush().unwrap();
-        let mut len = 0;
+    /// One message off its output: `Err` once that ends or breaks.
+    fn read(r: &mut BufReader<std::process::ChildStdout>) -> Result<Value, String> {
+        let mut len = None;
         loop {
             let mut line = String::new();
-            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "cards-ext closed its output");
+            if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                return Err("cards-ext closed its output".into());
+            }
             let line = line.trim_end();
             if line.is_empty() {
                 break;
             }
             if let Some(n) = line.strip_prefix("Content-Length: ") {
-                len = n.parse().unwrap();
+                len = Some(n.parse::<usize>().map_err(|e| format!("Content-Length: {e}"))?);
             }
         }
-        let mut body = vec![0; len];
-        self.stdout.read_exact(&mut body).unwrap();
-        serde_json::from_slice(&body).unwrap()
+        let mut body = vec![0; len.ok_or("a message with no Content-Length")?];
+        r.read_exact(&mut body).map_err(|e| format!("cards-ext's message cut short: {e}"))?;
+        serde_json::from_slice(&body).map_err(|e| format!("cards-ext's message isn't JSON: {e}"))
+    }
+
+    /// `method`'s answer, within `within`, or a named failure.
+    pub(crate) fn request(&mut self, method: &str, params: Value, within: Duration) -> Value {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+        let stdin = self.stdin.as_mut().unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+        let by = Instant::now() + within;
+        loop {
+            let left = by.saturating_duration_since(Instant::now());
+            match self.msgs.recv_timeout(left) {
+                Ok(Ok(m)) if m["id"] == json!(1) => return m,
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => panic!("cards-ext {method}: {e}"),
+                Err(_) => panic!("cards-ext {method}: no answer within {within:?}"),
+            }
+        }
     }
 
     /// The end of its input, as a reload ends it: it exits, and its
@@ -417,18 +465,23 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
-    pub(crate) fn spawn(&self, args: &[&str]) -> Child {
+    pub(crate) fn spawn(&self, args: &[&str]) -> Proc {
         let mut c = Command::new(&self.bin);
         c.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("HOME", &self.home);
         c.env("SYNAPS_DESK_CONTROL_SOCKET", &self.sock);
-        c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap()
+        c.args(args).stdin(Stdio::null()).stderr(Stdio::inherit());
+        Proc::spawn(format!("synaps-desk {}", args.join(" ")), &mut c)
     }
 
-    /// `synaps-desk request-id`: one id, for resending across processes.
+    /// `synaps-desk request-id`: one id, for resending across processes;
+    /// within [`MINT`].
     pub(crate) fn mint(&self) -> String {
-        let out = Command::new(&self.bin).arg("request-id").env_clear().env("HOME", &self.home).output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
+        let mut c = Command::new(&self.bin);
+        c.arg("request-id").env_clear().env("HOME", &self.home).stdin(Stdio::null()).stderr(Stdio::inherit());
+        let mut p = Proc::spawn("synaps-desk request-id", &mut c);
+        let (status, out) = p.end_within(MINT, || std::thread::sleep(Duration::from_millis(5)));
+        assert!(status.success(), "synaps-desk request-id: {status}");
+        String::from_utf8(out).unwrap().trim().to_string()
     }
 
     /// A process run to its end, the desk taking its turns meanwhile.
@@ -452,19 +505,23 @@ impl Cli {
     }
 }
 
-/// `c` run to its end (at most 20 s), the desk taking its turns.
-pub(crate) fn ended(ui: &mut Ui, mut c: Child) -> Attempt {
-    let by = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = c.try_wait().unwrap() {
-            let mut s = String::new();
-            c.stdout.take().unwrap().read_to_string(&mut s).unwrap();
-            let out = serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {s:?}"));
-            return Attempt { exit: status.code().expect("an exit"), out };
-        }
-        assert!(Instant::now() < by, "synaps-desk never ended");
-        ui.pump(Duration::from_millis(5));
-    }
+/// `c` run to its end (at most [`ATTEMPT`]), the desk taking its turns;
+/// past it, killed, reaped and named.
+pub(crate) fn ended(ui: &mut Ui, c: Proc) -> Attempt {
+    ended_within(c, ATTEMPT, || ui.pump(Duration::from_millis(5)))
+}
+
+pub(crate) fn ended_within(mut c: Proc, within: Duration, meanwhile: impl FnMut()) -> Attempt {
+    let (status, out) = c.end_within(within, meanwhile);
+    let s = String::from_utf8_lossy(&out);
+    let out = serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("{}: not JSON ({e}): {s:?}", c.name));
+    Attempt { exit: status.code().unwrap_or_else(|| panic!("{}: no exit code ({status})", c.name)), out }
+}
+
+/// `c`'s answer once it ends (at most [`ATTEMPT`]), the desk taking no
+/// turns: the UI is in the middle of a case.
+pub(crate) fn answered(c: Proc) -> Attempt {
+    ended_within(c, ATTEMPT, || std::thread::sleep(Duration::from_millis(5)))
 }
 
 // ── a desk played by hand ───────────────────────────────────────────
@@ -556,6 +613,45 @@ impl Run {
         self.lines.push(format!("case {name} ... ok"));
         println!("case {name} ... ok");
     }
+}
+
+/// The harness's own bounds (Shady #233 B2): a hung `synaps-desk`, a
+/// truncated answer and a relay that never answers `initialize` each
+/// fail at their deadline, by name, and leave no process behind.
+pub(crate) fn harness_bounds(home: &Home) {
+    let quick = Duration::from_millis(300);
+    let nap = || std::thread::sleep(Duration::from_millis(5));
+    // Hung.
+    let p = Proc::spawn("a hung synaps-desk", Command::new("sleep").arg("30").stdin(Stdio::null()));
+    let pid = p.id();
+    let t = Instant::now();
+    let said = panics(|| {
+        ended_within(p, quick, nap);
+    });
+    assert_eq!(said.as_deref(), Some("a hung synaps-desk: no end within 300ms (killed and reaped)"));
+    assert!(t.elapsed() < Duration::from_secs(2), "at its deadline: {:?}", t.elapsed());
+    assert!(gone(pid), "reaped");
+    // Truncated.
+    let p = Proc::spawn("a cut synaps-desk", Command::new("sh").args(["-c", r#"printf '{"ok":tr'"#]).stdin(Stdio::null()));
+    let pid = p.id();
+    let said = panics(|| {
+        ended_within(p, Duration::from_secs(10), nap);
+    })
+    .expect("refused");
+    assert!(said.starts_with("a cut synaps-desk: not JSON"), "{said}");
+    assert!(gone(pid), "reaped");
+    // A relay that never answers.
+    let hung = home.dir.join("hung-relay");
+    fs::write(&hung, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&hung, fs::Permissions::from_mode(0o755)).unwrap();
+    let t = Instant::now();
+    let said = panics(|| {
+        Ext::start_within(home, &hung, quick);
+    });
+    assert_eq!(said.as_deref(), Some("cards-ext initialize: no answer within 300ms"));
+    assert!(t.elapsed() < Duration::from_secs(2), "at its deadline: {:?}", t.elapsed());
+    assert!(gone(LAST_EXT.load(std::sync::atomic::Ordering::SeqCst)), "the relay killed and reaped");
+    let _ = fs::remove_file(&hung);
 }
 
 /// The split every case runs, `args` before it.
