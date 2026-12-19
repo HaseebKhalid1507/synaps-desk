@@ -208,6 +208,11 @@ pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
         Why::Attachments => (Some(WireWhy::Attachments), "agents hold as many chats released as they may: wait for them to land".into()),
         Why::Pane => (None, format!("{at} isn't open in this window: read state")),
         Why::Item => (None, format!("that item isn't in {at}'s transcript")),
+        Why::Tab => (None, format!("that tab isn't in {at}: read state")),
+        Why::NotLive => {
+            (Some(WireWhy::NotLive), "that chat isn't live in the daemon's list, nor open in another pane: list sessions".into())
+        }
+        Why::RevealsNotLive => (Some(WireWhy::RevealsNotLive), "closing that tab would show a chat that isn't live".into()),
         Why::SplitOff => (Some(WireWhy::SplitOff), "split panes are off in this window's settings: ask the user".into()),
         Why::RailOrRight => (None, "panel.set takes --rail, --right or both".into()),
         Why::Tripwire => (None, "the desk stopped a command an agent may not send; nothing of it was sent (audited)".into()),

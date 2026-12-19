@@ -144,7 +144,7 @@ fn each_refusal_is_the_wires() {
     use cards_spec::control::Code as C;
     use cards_spec::control::Why as W;
     let busy = |why| Refusal::new(policy::Code::Busy, why);
-    let cases: [(Refusal, Fault, &str); 15] = [
+    let cases: [(Refusal, Fault, &str); 18] = [
         (
             policy::FOCUSED_PANE,
             Fault::with(C::NotAllowed, W::FocusedPane),
@@ -173,6 +173,13 @@ fn each_refusal_is_the_wires() {
         ),
         (desk::NOT_FOUND, Fault::plain(C::NotFound), "p3 isn't open in this window: read state"),
         (desk::NO_ITEM, Fault::plain(C::NotFound), "that item isn't in p3's transcript"),
+        (desk::NO_TAB, Fault::plain(C::NotFound), "that tab isn't in p3: read state"),
+        (
+            desk::NOT_LIVE,
+            Fault::with(C::Unsupported, W::NotLive),
+            "that chat isn't live in the daemon's list, nor open in another pane: list sessions",
+        ),
+        (desk::REVEALS_NOT_LIVE, Fault::with(C::Unsupported, W::RevealsNotLive), "closing that tab would show a chat that isn't live"),
         (desk::SPLIT_OFF, Fault::with(C::Unsupported, W::SplitOff), "split panes are off in this window's settings: ask the user"),
         (desk::NO_SIDE, Fault::plain(C::BadParams), "panel.set takes --rail, --right or both"),
         (desk::INTERNAL, Fault::plain(C::Internal), "the desk stopped a command an agent may not send; nothing of it was sent (audited)"),
