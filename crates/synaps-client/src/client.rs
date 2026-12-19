@@ -904,12 +904,16 @@ pub struct Client {
     /// The last `attach_seq`. Held across the send, so clones on several
     /// threads enqueue attaches in `attach_seq` order.
     seq: Arc<Mutex<u64>>,
-    /// The control connection's `Welcome.features`; `None` while it is down.
+    /// The control connection's `Welcome`: its features and its daemon
+    /// lifetime; `None` while it is down.
     features: Features,
     /// The last `CatalogPage.req` handed out.
     reqs: Arc<AtomicU64>,
     /// The desk's app-control tripwire ([`Client::bar`]).
     bar: Arc<Bar>,
+    /// This client's instance (`desktop-<32 hex>`, F18), as its `Hello`
+    /// says it.
+    instance: Arc<str>,
 }
 
 /// While `on`, only [`Bar::passes`]' commands are sent; each other one is
@@ -953,7 +957,14 @@ impl Bar {
     }
 }
 
-type Features = Arc<Mutex<Option<Vec<String>>>>;
+/// What the control connection's `Welcome` said, while it is up.
+#[derive(Clone, Debug)]
+struct Welcomed {
+    features: Vec<String>,
+    life: DaemonLife,
+}
+
+type Features = Arc<Mutex<Option<Welcomed>>>;
 
 impl Client {
     /// Start the connection thread. Fails only if the thread or its runtime
@@ -964,8 +975,9 @@ impl Client {
         let (etx, erx) = async_channel::unbounded();
         let features: Features = Arc::default();
         let f2 = features.clone();
+        let instance: Arc<str> = options.identity.instance().into();
         std::thread::Builder::new().name("synaps-conn".into()).spawn(move || rt.block_on(run(options, rx, etx, f2)))?;
-        Ok((Client { tx, seq: Arc::new(Mutex::new(0)), features, reqs: Arc::default(), bar: Arc::default() }, erx))
+        Ok((Client { tx, seq: Arc::new(Mutex::new(0)), features, reqs: Arc::default(), bar: Arc::default(), instance }, erx))
     }
 
     /// Discover the daemon for `profile` (`None`: `$SYNAPS_PROFILE`, else
@@ -1079,7 +1091,18 @@ impl Client {
     /// The connected daemon's `Welcome.features`; `None` while the control
     /// connection is down.
     pub fn features(&self) -> Option<Vec<String>> {
-        self.features.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.features.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.features.clone())
+    }
+
+    /// The connected daemon's lifetime, as its `Welcome` says it (F18);
+    /// `None` while the control connection is down.
+    pub fn life(&self) -> Option<DaemonLife> {
+        self.features.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and(None::<&Welcomed>).map(|w| w.life.clone())
+    }
+
+    /// This client's instance, `desktop-<32 hex>` (F18): the desk's id.
+    pub fn instance(&self) -> &str {
+        &self.instance
     }
 
     /// Whether the connected daemon lists `feature`.
@@ -1596,7 +1619,7 @@ async fn until_shutdown<F: Future>(ctl: &mut mpsc::UnboundedReceiver<Ctl>, event
 
 async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: Option<Duration>, features: Features) {
     let events = &sh.events;
-    let set_features = |f: Option<Vec<String>>| *features.lock().unwrap_or_else(|e| e.into_inner()) = f;
+    let set_features = |f: Option<Welcomed>| *features.lock().unwrap_or_else(|e| e.into_inner()) = f;
     let mut backoff = Backoff::default();
     emit(events, Event::Status(Status::Connecting));
     loop {
@@ -1627,7 +1650,7 @@ async fn control_loop(sh: Shared, mut ctl: mpsc::UnboundedReceiver<Ctl>, poll: O
         };
         let up_at = Instant::now();
         let w = &c.welcome;
-        set_features(Some(w.features.clone()));
+        set_features(Some(Welcomed { features: w.features.clone(), life: w.life() }));
         let saved_ok = w.features.iter().any(|f| f == FEATURE_SAVED_SESSIONS);
         let page_ok = w.features.iter().any(|f| f == FEATURE_SESSION_PAGE);
         emit(
@@ -2706,7 +2729,7 @@ mod bar_tests {
     #[test]
     fn a_barred_client_sends_no_input_and_starts_nothing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let c = Client { tx, seq: Arc::new(Mutex::new(0)), features: Arc::default(), reqs: Arc::default(), bar: Arc::default() };
+        let c = Client { tx, seq: Arc::new(Mutex::new(0)), features: Arc::default(), reqs: Arc::default(), bar: Arc::default(), instance: "desktop-0".into() };
         let other = c.clone();
         let sent = |rx: &mut mpsc::UnboundedReceiver<Msg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
         let s = c.on(1);

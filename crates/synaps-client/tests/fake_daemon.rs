@@ -1584,6 +1584,29 @@ async fn without_the_feature_no_saved_sessions_frame_is_sent() {
     assert_eq!(fake.next_control().await["type"], "bye");
 }
 
+/// App control's desk side reads who it is and its daemon's lifetime off
+/// the client: `instance()` is the `Hello`'s, `life()` the control
+/// connection's `Welcome` (F18), `None` before it.
+#[tokio::test]
+async fn the_client_says_its_instance_and_its_daemons_lifetime() {
+    let fake = Fake::start("client-life").await;
+    *fake.life.lock().unwrap() = ("b-7".into(), 4, 77);
+    let id = Identity::new("tester").unwrap();
+    let instance = id.instance().to_string();
+    let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(fake.path.clone()), id)).unwrap();
+    assert_eq!(client.instance(), instance);
+    connected(&events).await;
+    let l = client.life().expect("welcomed");
+    assert_eq!((l.boot_id.as_str(), l.generation, l.pid), ("b-7", 4, 77));
+    assert_eq!(client.features(), Some(vec!["owned_sessions".to_string()]), "the features, kept beside it");
+    client.shutdown().unwrap();
+    let dir = std::env::temp_dir().join(format!("synaps-fake-{}-nolife", std::process::id()));
+    let (client, _events) =
+        Client::spawn(ClientOptions::new(Endpoint::Socket(dir.join("none.sock")), Identity::new("tester").unwrap())).unwrap();
+    assert!(client.life().is_none(), "no Welcome, no lifetime");
+    client.shutdown().unwrap();
+}
+
 /// Before the control connection is up the features are unknown:
 /// `NotConnected`, nothing queued.
 #[tokio::test]

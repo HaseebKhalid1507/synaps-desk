@@ -961,7 +961,7 @@ dependencies = [
 [[package]]
 name = "cards-spec"
 version = "0.1.1"
-source = "git+https://github.com/HaseebKhalid1507/synaps-cards?rev=d8a95441f5721ba48f9c75f0115eb62bdc1e8055#d8a95441f5721ba48f9c75f0115eb62bdc1e8055"
+source = "git+https://github.com/HaseebKhalid1507/synaps-cards?rev=e7648038a13cf356183a85d94d1d2ea5ba53af60#e7648038a13cf356183a85d94d1d2ea5ba53af60"
 dependencies = [
  "serde",
  "serde_json",

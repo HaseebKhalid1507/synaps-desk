@@ -776,6 +776,15 @@ fn the_ring_keeps_the_last_512_lines() {
     let all = a.log(w(1), audit::RING, None);
     assert_eq!(all["entries"][0]["at_ms"], json!(3), "the oldest three went");
     assert_eq!(all["entries"][0]["caller"], json!("caller not authenticated"));
+    // The audit file's view: every line ever pushed is counted, and those
+    // after what it has are the ring's newest; past the ring, what it holds.
+    let at = |seen: u64| a.since(seen).map(|l| l.at_ms).collect::<Vec<_>>();
+    assert_eq!(a.pushed(), audit::RING as u64 + 3);
+    assert_eq!(at(a.pushed()), Vec::<u64>::new());
+    assert_eq!(at(a.pushed() - 2), [audit::RING as u64 + 1, audit::RING as u64 + 2]);
+    assert_eq!(at(3).len(), audit::RING);
+    assert_eq!((at(0).len(), at(0)[0]), (audit::RING, 3), "lost to the ring: what it holds");
+    assert_eq!(at(a.pushed() + 5), Vec::<u64>::new(), "ahead of it: nothing");
 }
 
 #[test]

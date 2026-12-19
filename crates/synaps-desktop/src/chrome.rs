@@ -89,6 +89,8 @@ pub(crate) fn top_words(window: &Window) -> crate::fit::TopWords {
         cell: cell(size::META),
         cell_conn: cell(size::META),
         cell_badge: cell(size::META),
+        any: display(label::ANY_CALLER, size::D_S),
+        stop: display(label::STOP, size::D_S),
     }
 }
 
@@ -880,6 +882,7 @@ impl AppView {
             conn: conn.chars().count(),
             badge: if subagents > 9 { subagents.ilog10() as usize + 1 } else { 1 },
             clock: crate::clock_view::mode(cx).chars(),
+            chip: self.control_on(),
         };
         let fit = self.top_words.map(|w| crate::fit::fit_top(&w, &input)).unwrap_or(crate::fit::TopFit {
             brand: input.brand,
@@ -890,6 +893,7 @@ impl AppView {
             conn: 0.,
             systems: true,
             clock: false,
+            chip: if input.chip { 1. } else { 0. },
         });
         // Fitted: every part flex_none at its width, nothing overlaps.
         let cut = |d: Div, w: f32| d.flex_none().max_w(px(w)).overflow_hidden().text_ellipsis();
@@ -971,6 +975,11 @@ impl AppView {
                     )
                     .when(fit.word2, |d| d.child(display(label::WORD_2, size::D_M, p.dim_ch))),
             )
+            // App control's chip, in the slot layout never gives away
+            // (§4.5): before anything else of the bar's, after the brand.
+            .when_some(self.render_chip(p, self.top_words.is_some_and(|w| fit.chip < w.chip_full()), cx), |d, chip| {
+                d.child(chip.ml(px(crate::fit::CHIP_SPACE)))
+            })
             .child(div().flex_1().min_w(px(16.)))
             .child(ticker)
             .child(div().flex_1().min_w(px(16.)))

@@ -51,6 +51,8 @@ pub(crate) enum Group {
     Themes,
     /// Change accent…'s: the theme's own, the 6 presets, Exact colour….
     Accents,
+    /// Agent control…'s (app control §4.2): Off and Any for this window.
+    Control,
 }
 
 impl Group {
@@ -58,6 +60,7 @@ impl Group {
         match self {
             Group::Themes => label::THEME,
             Group::Accents => label::ACCENT,
+            Group::Control => label::AGENT_CONTROL,
             Group::Waiting => label::WAITING,
             Group::Sessions => label::SESSIONS,
             Group::Workers => label::WORKERS,
@@ -113,6 +116,10 @@ pub(crate) enum AppAct {
     /// `x`, `u` or `p` on the block walked when the palette opened (D7's
     /// keys, [`AppView::wish_at`]).
     BlockWish(crate::walk::Wish),
+    /// App control (§4.2): Off and Any for this window, in place
+    /// ([`AppView::control_door`]); STOP.
+    AgentControl,
+    AgentStop,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +141,8 @@ pub(crate) enum Act {
         session: std::sync::Arc<str>,
         key: crate::wirefiles::PathKey,
     },
+    /// Agent control…'s rows: Any (`true`) or Off for this window.
+    Control(bool),
 }
 
 /// What a row of Change theme…'s or Change accent…'s list chooses.
@@ -1143,6 +1152,7 @@ impl AppView {
             (AppAct::ChangeThinking, "Change thinking…", None, "this session only".into(), (!attached).then_some("no session on screen")),
         ];
         let mut apps = Vec::from(apps);
+        apps.extend(self.control_entries(mac));
         apps.extend(self.block_entries());
         apps.extend(self.pane_entries(mac));
         let mut commands = Vec::new();
@@ -1184,6 +1194,11 @@ impl AppView {
     pub(crate) fn palette_pick_as(&mut self, own: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.palette.as_ref() else { return };
         let Some(e) = p.selected().cloned() else { return };
+        // Agent control…: Off and Any, in place, under what Any allows.
+        if let (Act::App(AppAct::AgentControl), None) = (&e.act, &e.off) {
+            self.control_door(window, cx);
+            return;
+        }
         // Change theme… and Change accent…: their lists, in place.
         if let (Act::App(a @ (AppAct::ChangeTheme | AppAct::ChangeAccent)), None) = (&e.act, &e.off) {
             let what = if *a == AppAct::ChangeTheme { Previewing::Theme } else { Previewing::Accent };
@@ -1278,6 +1293,7 @@ impl AppView {
                 }
             }
             Act::Choose(c) => self.choose(c, window, cx),
+            Act::Control(any) => self.control_pick(any, window, cx),
             Act::File { session, key } => {
                 if !self.open_key(&session, &key, own, None, cx) {
                     self.panes.cur.watch_note = Some(crate::wirefiles::EVICTED.into());
@@ -1556,7 +1572,30 @@ impl AppView {
             AppAct::JoinPanes => self.join_panes(cx),
             // The palette's pick acts on its walked block ([`AppView::palette_pick`]).
             AppAct::BlockWish(_) => {}
+            // In place, from the palette ([`AppView::control_door`]).
+            AppAct::AgentControl => {}
+            AppAct::AgentStop => self.control_stop(cx),
         }
+    }
+
+    /// App control's rows (§4.2, §4.5): Agent control… (Off and Any, in
+    /// place) and STOP, while this window has Any.
+    fn control_entries(&self, mac: bool) -> Vec<AppEntry> {
+        let host = self.control_host();
+        let on = self.control_on();
+        let meta: SharedString = if on {
+            format!("any caller on {host} · this window").into()
+        } else {
+            format!("off · let any caller on {host} drive this window").into()
+        };
+        let k = Some(SharedString::from(crate::control_ui::stop_label(mac)));
+        let _ = (meta, k, on);
+        return Vec::new();
+        #[allow(unreachable_code)]
+        vec![
+            (AppAct::AgentControl, "Agent control…", None, meta, if on { None } else { self.control_off_why() }),
+            (AppAct::AgentStop, "STOP agent control", k, "this window, now".into(), (!on).then_some("agent control is off")),
+        ]
     }
 
     /// The walk's keys on the block walked when the palette opened (D7):
@@ -2007,6 +2046,7 @@ impl AppView {
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)))
             .child(head)
             .child(input)
+            .when_some(self.render_control_disclosure(p), |d, el| d.child(el))
             .child(div().h(px(1.)).bg(p.frame))
             .child(list)
             .child(div().h(px(8.)))

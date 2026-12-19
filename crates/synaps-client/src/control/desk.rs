@@ -303,7 +303,7 @@ impl Desk {
         let Some((g, key)) = slot(w).and_then(|i| self.grants[i]) else {
             return Err(Failure::new(
                 Fault::with(Code::NotAllowed, Why::Off),
-                "agents can't drive this window: the user hasn't switched on Let agents drive this window",
+                "agents can't drive this window: the user hasn't let any caller control it (Ctrl+K, Agent control…)",
             ));
         };
         if g != call.grant {

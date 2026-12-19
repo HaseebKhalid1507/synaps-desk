@@ -429,7 +429,9 @@ actions!(
         FocusNextPane,
         FocusPrevPane,
         MoveTabNextPane,
-        MoveTabPrevPane
+        MoveTabPrevPane,
+        // App control's STOP (§4.5), caught at the root.
+        ControlStop
     ]
 );
 
@@ -632,6 +634,10 @@ pub fn bind_keys(cx: &mut App) {
         });
     }
     crate::find_view::bind(&mut keys, mac);
+    // App control's STOP: Unix only, as the lane is (D6 brings Windows').
+    if cfg!(unix) {
+        keys.push(KeyBinding::new(crate::control_ui::stop_key(mac), ControlStop, None));
+    }
     cx.bind_keys(keys);
 }
 
@@ -2702,6 +2708,11 @@ pub struct AppView {
     /// The window's motion (motion.md): the frame's clock, what animates,
     /// the one timer.
     pub(crate) fx: Rc<crate::motion::Motion>,
+    /// App control (D2a-2): none until this window's Any is first
+    /// switched on, and none again once the last of it expires (§1.7).
+    pub(crate) ctl: Option<Box<crate::control_lane::Ctl>>,
+    /// The window's `rev` (§2.2), over its layout signature.
+    pub(crate) ctl_rev: crate::control_state::Rev,
     /// app-control's cuts: armed by a change, drawn by the next frame
     /// ([`crate::cut`]).
     pub(crate) cuts: crate::cut::Cuts,
@@ -3509,6 +3520,8 @@ impl AppView {
             usage_tick: None,
             visible: i.visible,
             fx: Rc::default(),
+            ctl: None,
+            ctl_rev: Default::default(),
             cuts: Default::default(),
             lane: Default::default(),
             receipts: HashMap::new(),
@@ -6770,7 +6783,7 @@ impl AppView {
     /// L1) or its split's share clips it (#53 R3-L1): its buttons and keys
     /// arm from the frame they are first drawn whole. Not in a pane the
     /// fold hides (#53 R3-L2): it waits again when widening shows it.
-    fn card_up(&self) -> bool {
+    pub(crate) fn card_up(&self) -> bool {
         !self.panes.cur.hold_rows
             && !self.panes.cur.clipped
             && (!self.panes.folded || self.panes.cur.id == self.panes.focused)
@@ -11614,6 +11627,8 @@ impl Render for AppView {
             // The kit's `Escape` (the key bindings run before any key
             // listener) ends an IME composition: whether there was one is
             // read here first, for HALT's Esc below.
+            // STOP (§4.5): before any focused element sees the key.
+            .capture_action(cx.listener(|this, _: &ControlStop, _, cx| this.control_stop(cx)))
             .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
                 // Settings' find composing: the change the kit's `Escape`
                 // queues for the text it commits is the IME's

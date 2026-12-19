@@ -1,7 +1,7 @@
 //! Synaps Desktop (GPUI spike): a thin client for the Synaps daemon.
 //!
 //! ```text
-//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
+//! synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--control-socket PATH] [--dash URL|FILE] [--motion full|reduced|off]
 //! synaps-desktop --bench [--profile P --prompt TEXT] [--refresh-hz HZ]
 //! synaps-desktop --bench-tabs [--bench-history FILE] [--refresh-hz HZ]
 //! synaps-desktop --bench-motion [--refresh-hz HZ]
@@ -23,6 +23,9 @@
 //! `--telemetry-socket PATH`: the daemon's synaps-dash socket where it is
 //! not in this machine's run dir, a forward (also `$SYNAPS_TELEMETRY_SOCKET`:
 //! `scripts/synaps-desktop-remote` sets it) ([`telemetry`]).
+//! `--control-socket PATH`: app control's relay where it is not in this
+//! machine's run dir, a forward (also `$SYNAPS_DESK_CONTROL_SOCKET`), dialed
+//! only while a window lets any caller control it ([`control_lane`]).
 //! Motion ([`motion`]): `$SYNAPS_NO_BOOT_FX` set turns it off, else
 //! `--motion` for this run, else the settings file, else the OS's.
 //! The spinner style ([`spinner`]): `$SYNAPS_DESK_SPINNER` for this run,
@@ -81,6 +84,8 @@ mod commands;
 mod contents;
 mod control;
 mod control_lane;
+mod control_state;
+mod control_ui;
 mod cut;
 mod dash;
 mod deliver;
@@ -305,6 +310,7 @@ fn main() {
     let mut window_size: Option<(f32, f32)> = None;
     let mut dash_flag: Option<String> = None;
     let mut telemetry_flag: Option<String> = None;
+    let mut control_flag: Option<String> = None;
     let mut motion_flag: Option<String> = None;
     let mut args = std::env::args().skip(1);
     // A flag's value; another flag in its place is a usage error, not the value.
@@ -366,6 +372,8 @@ fn main() {
             }
             // The daemon's synaps-dash socket, forwarded (`telemetry::candidate`).
             "--telemetry-socket" => telemetry_flag = Some(value(&mut args, "--telemetry-socket")),
+            // App control's relay, forwarded (`synaps_client::control::candidate`).
+            "--control-socket" => control_flag = Some(value(&mut args, "--control-socket")),
             "--size" => {
                 let v = value(&mut args, "--size");
                 let parsed = v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
@@ -380,7 +388,7 @@ fn main() {
             "-h" | "--help" => {
                 let names: Vec<&str> = palettes::THEMES.iter().map(|t| t.0).collect();
                 println!(
-                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
+                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--control-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
                      theme: --theme, else ${}, else the app's settings file ({}), else `theme =` in the Synaps config, else {}\n\
                      themes: {}\n\
                      accent (overrides the theme's \"you\" and focus colours): --accent, else ${}, else the settings file, else none",
@@ -469,7 +477,7 @@ fn main() {
     let mut tabs_key = (offline && !bench).then(|| "offline".to_string());
     let mut legacy_key = None;
     // How Settings and Usage find the daemon's synaps-dash (`views::Launch`).
-    let mut launch = views::Launch { dash_flag, telemetry_flag, ..Default::default() };
+    let mut launch = views::Launch { dash_flag, telemetry_flag, control_flag, ..Default::default() };
     // No --profile: `$SYNAPS_PROFILE`, else the default daemon (as the TUI).
     let client = if connect {
         let endpoint = match socket {
