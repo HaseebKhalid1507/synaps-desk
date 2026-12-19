@@ -1,0 +1,998 @@
+//! The desk side's tests (D2a): where it looks; the bucket; the fences; the
+//! replay table's lookup, bounds and lifecycles (§3.6), row by row; the UI
+//! part's grants, STOP and reads; the audit and its redaction. The control
+//! thread against a relay of the test's own is `lane/tests.rs`.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall, DeskCancel, DeskSeen, EntryState, Failure, Held};
+use cards_spec::control::target::Chat;
+use cards_spec::control::{
+    BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, LOG_LAST_MAX, Op, PaneId, RelayBoot, RequestId, TabId, Target,
+    WAITERS_MAX, WAITING_PER_DESK, WAITING_PER_WINDOW, Why, WindowId,
+};
+use serde_json::{Map, Value, json};
+
+use super::bucket::Bucket;
+use super::fence::Seal;
+use super::table::{Arrival, Ids, Is, Key, Receipt, Table};
+use super::*;
+
+const BOOT: &str = "9c41d2e0";
+
+fn clock(ms: u64) -> Clock {
+    Clock { boot: BootTag::parse(BOOT).unwrap(), ms }
+}
+
+/// A receipt naming no ids.
+fn receipt(rev: u64) -> Receipt {
+    Receipt { rev, target: Ids::default(), ids: Ids::default() }
+}
+
+fn rid(n: u16) -> RequestId {
+    let mut r = [0u8; 16];
+    r[..2].copy_from_slice(&n.to_be_bytes());
+    r[15] = 1;
+    RequestId::mint(clock(1_000 + u64::from(n)), r)
+}
+
+fn w(n: u64) -> WindowId {
+    WindowId::new(n).unwrap()
+}
+
+fn g(n: u8) -> GrantId {
+    GrantId::mint([n; 8])
+}
+
+fn op(n: u64) -> Op {
+    Op::of("pane.split", &Map::new(), Some(n), &Target::default())
+}
+
+fn code(a: &Arrival) -> (Code, Option<Why>) {
+    match a {
+        Arrival::Refuse(f) => (f.fault.code(), f.fault.why()),
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+// ---- where it looks ----
+
+#[cfg(unix)]
+#[test]
+fn it_looks_in_pages_order_and_no_other() {
+    let run = Path::new("/run/u");
+    let at = |local, flag, env| candidate(local, run, None, flag, env);
+    assert_eq!(at(true, Some("/f.sock"), Some("/e.sock")), Some(("/f.sock".into(), Via::Flag)));
+    assert_eq!(at(true, None, Some("/e.sock")), Some((run.join("synaps-desk-control.sock"), Via::RunDir)), "local: the env is never read");
+    assert_eq!(at(false, None, Some("/e.sock")), Some(("/e.sock".into(), Via::Env)));
+    assert_eq!(at(false, None, None), None, "remote with no forward: none, never this machine's own");
+    assert_eq!(at(false, Some("  "), Some(" ")), None, "blank is not given");
+    assert_eq!(socket_file(run, Some("work")), run.join("synaps-desk-control-work.sock"));
+    assert_eq!(socket_file(run, Some("")), run.join("synaps-desk-control.sock"));
+}
+
+/// Windows has no lane before D6: nowhere to look, whatever is given.
+#[cfg(not(unix))]
+#[test]
+fn off_unix_it_looks_nowhere() {
+    let run = Path::new("C:/run");
+    for local in [true, false] {
+        assert_eq!(candidate(local, run, None, Some("/f.sock"), Some("/e.sock")), None);
+    }
+}
+
+// ---- the bucket ----
+
+#[test]
+fn a_bucket_bursts_then_refills_at_its_rate() {
+    let mut b = Bucket::new(3, 2);
+    for _ in 0..3 {
+        assert_eq!(b.take(0), Ok(()));
+    }
+    assert_eq!(b.take(0), Err(500), "2 a second: one in 500 ms");
+    assert_eq!(b.take(499), Err(1));
+    assert_eq!(b.take(500), Ok(()));
+    assert_eq!(b.take(500), Err(500));
+    assert_eq!(b.take(10_000), Ok(()), "refilled to its burst, no more");
+    assert_eq!(b.take(10_000), Ok(()));
+    assert_eq!(b.take(10_000), Ok(()));
+    assert_eq!(b.take(10_000), Err(500));
+    assert_eq!(b.take(9_000), Err(500), "a clock that steps back refills nothing");
+}
+
+// ---- the fences ----
+
+#[test]
+fn a_seal_holds_until_its_grant_or_the_epoch_moves() {
+    let f = Fences::new();
+    assert_eq!(f.grant(w(1)), None);
+    f.set(w(1), Some(5));
+    let seal = Seal { window: w(1), grant: 5, epoch: 0 };
+    assert_eq!(f.check(&seal), Ok(()));
+    f.set(w(1), Some(6));
+    assert_eq!(f.check(&seal), Err(Why::GrantEnded), "switched off and on: another grant");
+    f.set(w(1), None);
+    assert_eq!(f.check(&seal), Err(Why::GrantEnded));
+    f.set(w(1), Some(5));
+    f.stop();
+    assert_eq!((f.epoch(), f.grant(w(1))), (1, None));
+    assert_eq!(f.check(&seal), Err(Why::Stopped), "STOP moved the epoch");
+    assert_eq!(f.check(&Seal { epoch: 1, ..seal }), Err(Why::GrantEnded));
+    f.set(w(9), Some(1));
+    assert_eq!(f.grant(w(9)), None, "past the windows a summary holds: no slot");
+    f.set(w(8), Some(1));
+    assert_eq!(f.grant(w(8)), Some(1));
+}
+
+// ---- the replay table ----
+
+const OFF: Option<GrantId> = None;
+
+fn reserve(t: &mut Table, at: u64, n: u16, o: Op, live: Option<GrantId>) -> Arrival {
+    t.arrive(at, &rid(n), o, w(1), g(1), live, at + 5_000)
+}
+
+#[test]
+fn nothing_found_reserves_under_a_live_grant_and_dies_under_another() {
+    let mut t = Table::new();
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+    let e = *t.get(&rid(1)).unwrap();
+    assert_eq!((e.is, e.waiters, e.grant, e.window, e.deadline_ms, e.expires_ms), (Is::Waiting, 1, g(1), w(1), 5_000, ENTRY_MS));
+    // The relay pinned g1; the window's grant is g2, or none.
+    for (n, live) in [(2, Some(g(2))), (3, OFF)] {
+        let a = reserve(&mut t, 0, n, op(1), live);
+        assert_eq!(code(&a), (Code::Cancelled, Some(Why::GrantEnded)));
+        assert_eq!(t.get(&rid(n)).unwrap().is, Is::Dead(Why::GrantEnded, None), "the entry is made terminal");
+    }
+}
+
+#[test]
+fn a_waiting_entry_is_joined_by_its_own_op_alone() {
+    let mut t = Table::new();
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+    assert_eq!(code(&reserve(&mut t, 10, 1, op(2), Some(g(1)))), (Code::Conflict, None));
+    assert_eq!(t.arrive(10, &rid(1), op(1), w(1), g(1), Some(g(1)), 9_000), Arrival::Joined);
+    assert_eq!(t.arrive(10, &rid(1), op(1), w(1), g(1), Some(g(1)), 7_000), Arrival::Joined);
+    let e = t.get(&rid(1)).unwrap();
+    assert_eq!((e.waiters, e.deadline_ms), (3, 9_000), "the entry's deadline is its latest waiter's");
+    for _ in 3..WAITERS_MAX {
+        assert_eq!(reserve(&mut t, 10, 1, op(1), Some(g(1))), Arrival::Joined);
+    }
+    assert_eq!(t.get(&rid(1)).unwrap().waiters as usize, WAITERS_MAX);
+    assert_eq!(code(&reserve(&mut t, 10, 1, op(1), Some(g(1)))), (Code::Overloaded, None), "8 waiters an entry");
+    assert_eq!(t.get(&rid(1)).unwrap().waiters as usize, WAITERS_MAX);
+}
+
+/// One entry under g1, put in `is` the ways the desk puts it there.
+fn made(is: Is) -> Table {
+    let mut t = Table::new();
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+    match is {
+        Is::Waiting => {}
+        Is::Cancelled(why) => assert!(t.leave(&rid(1), why)),
+        Is::Dead(why, before) => {
+            if let Some(f) = before {
+                t.settle(&rid(1), Is::Refused(f));
+            }
+            t.end(Some(g(1)), why);
+        }
+        other => t.settle(&rid(1), other),
+    }
+    assert_eq!(t.get(&rid(1)).unwrap().is, is, "made as asked");
+    t
+}
+
+/// Each state a found entry can be in, and what the same op and another
+/// get, with the window's grant live, another, and none (§3.6's table).
+#[test]
+fn the_lookup_table_row_by_row() {
+    let busy = Fault::with(Code::Busy, Why::NeedsYou);
+    let receipt = receipt(41);
+    let states = [
+        Is::Refused(busy),
+        Is::Cancelled(Why::Deadline),
+        Is::Cancelled(Why::Disconnected),
+        Is::Committed(receipt),
+        Is::Dead(Why::Stopped, Some(busy)),
+        Is::Dead(Why::GrantEnded, None),
+    ];
+    for was in states {
+        for live in [Some(g(1)), Some(g(2)), OFF] {
+            let mut t = made(was);
+            assert_eq!(code(&reserve(&mut t, 1, 1, op(2), live)), (Code::Conflict, None), "{was:?} {live:?}: another op");
+            assert_eq!(t.get(&rid(1)).unwrap().is, was, "a conflict changes nothing");
+            let a = reserve(&mut t, 1, 1, op(1), live);
+            let now = t.get(&rid(1)).unwrap().is;
+            match was {
+                Is::Refused(_) | Is::Cancelled(_) if live == Some(g(1)) => {
+                    assert_eq!((a, now), (Arrival::Run, Is::Waiting), "{was:?}: judged afresh");
+                }
+                Is::Refused(_) | Is::Cancelled(_) => {
+                    let before = match was {
+                        Is::Refused(f) => f,
+                        Is::Cancelled(why) => Fault::with(Code::Cancelled, why),
+                        _ => unreachable!(),
+                    };
+                    let Arrival::Refuse(f) = &a else { panic!("{a:?}") };
+                    assert_eq!((f.fault.code(), f.fault.why()), (Code::Cancelled, Some(Why::GrantEnded)), "{was:?} {live:?}");
+                    assert_eq!(f.extra["detail"], json!({ "outcome": before.to_string() }));
+                    assert_eq!(now, Is::Dead(Why::GrantEnded, Some(before)));
+                }
+                Is::Committed(r) => assert_eq!((a, now), (Arrival::Replay(r), was), "replayed, live or not"),
+                Is::Dead(why, before) => {
+                    let Arrival::Refuse(f) = &a else { panic!("{a:?}") };
+                    assert_eq!((f.fault.code(), f.fault.why()), (Code::Cancelled, Some(why)), "dead again, live or not");
+                    assert_eq!(f.extra.get("detail").cloned(), before.map(|b| json!({ "outcome": b.to_string() })));
+                    assert_eq!(now, was);
+                }
+                Is::Waiting => unreachable!(),
+            }
+        }
+    }
+    assert_eq!(Fault::with(Code::Busy, Why::NeedsYou).to_string(), "busy: needs_you", "detail.outcome's spelling");
+}
+
+#[test]
+fn the_cap_refuses_a_new_id_with_no_entry() {
+    let mut t = Table::new();
+    let e = table::Entry {
+        op: op(1),
+        grant: g(1),
+        window: w(1),
+        is: Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)),
+        waiters: 0,
+        deadline_ms: 0,
+        expires_ms: u64::MAX,
+    };
+    t.fill(ENTRIES_MAX - 1, e);
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run, "one under the cap");
+    assert_eq!(t.len(), ENTRIES_MAX);
+    assert_eq!(code(&reserve(&mut t, 0, 2, op(1), Some(g(1)))), (Code::Overloaded, None));
+    assert_eq!(code(&reserve(&mut t, 0, 3, op(1), None)), (Code::Overloaded, None), "not even a Dead one");
+    assert_eq!(t.len(), ENTRIES_MAX);
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Joined, "a held id is still found");
+}
+
+#[test]
+fn new_ids_are_charged_to_the_reservation_bucket_alone() {
+    let mut t = Table::new();
+    for n in 0..table::RESERVE_BURST as u16 {
+        assert_eq!(reserve(&mut t, 0, n, op(1), None), Arrival::Refuse(table::dead(Why::GrantEnded, None)), "Dead ones are charged too");
+    }
+    let a = reserve(&mut t, 0, 100, op(1), Some(g(1)));
+    assert_eq!(code(&a), (Code::RateLimited, None));
+    let Arrival::Refuse(f) = &a else { unreachable!() };
+    assert_eq!(f.extra["retry_ms"], json!(500));
+    assert!(t.get(&rid(100)).is_none(), "no entry");
+    assert_eq!(code(&reserve(&mut t, 0, 0, op(2), Some(g(1)))), (Code::Conflict, None), "a found id costs nothing");
+    let a = reserve(&mut t, 499, 101, op(1), None);
+    let Arrival::Refuse(f) = &a else { panic!("{a:?}") };
+    assert_eq!((f.fault.code(), f.extra["retry_ms"].clone()), (Code::RateLimited, json!(1)), "1 ms short");
+    assert_eq!(reserve(&mut t, 500, 101, op(1), None), Arrival::Refuse(table::dead(Why::GrantEnded, None)), "2 a second");
+    assert_eq!(code(&reserve(&mut t, 500, 102, op(1), None)), (Code::RateLimited, None));
+}
+
+#[test]
+fn waiting_is_bounded_per_window_and_per_desk() {
+    let mut t = Table::new();
+    let mut at = 0;
+    let mut n = 0u16;
+    let mut next = |t: &mut Table, win: u64| {
+        n += 1;
+        at += 500;
+        t.arrive(at, &rid(n), op(1), w(win), g(win as u8), Some(g(win as u8)), at + 60_000)
+    };
+    for _ in 0..WAITING_PER_WINDOW {
+        assert_eq!(next(&mut t, 1), Arrival::Run);
+    }
+    assert_eq!(code(&next(&mut t, 1)), (Code::Overloaded, None), "8 a window");
+    assert_eq!(t.len(), WAITING_PER_WINDOW, "and no entry for it");
+    for win in 2..=4 {
+        for _ in 0..WAITING_PER_WINDOW {
+            assert_eq!(next(&mut t, win), Arrival::Run);
+        }
+    }
+    assert_eq!(t.len(), WAITING_PER_DESK);
+    assert_eq!(code(&next(&mut t, 5)), (Code::Overloaded, None), "32 a desk");
+    // A refused entry waits again only with room.
+    let held = rid(1);
+    t.settle(&held, Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)));
+    assert_eq!(t.arrive(at, &rid(1_000), op(1), w(5), g(5), Some(g(5)), at), Arrival::Run, "room again: one left");
+    assert_eq!(code(&t.arrive(at, &held, op(1), w(1), g(1), Some(g(1)), at)), (Code::Overloaded, None));
+    assert_eq!(t.get(&held).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)), "left as it was");
+}
+
+#[test]
+fn entries_live_h_plus_two_minutes_from_reservation() {
+    let mut t = Table::new();
+    assert_eq!(t.next_expiry(), None, "none while empty: no timer");
+    assert_eq!(reserve(&mut t, 1_000, 1, op(1), Some(g(1))), Arrival::Run);
+    assert_eq!(reserve(&mut t, 2_000, 2, op(1), None), Arrival::Refuse(table::dead(Why::GrantEnded, None)));
+    assert_eq!(t.next_expiry(), Some(1_000 + ENTRY_MS));
+    t.expire(1_000 + ENTRY_MS - 1);
+    assert_eq!(t.len(), 2);
+    t.expire(1_000 + ENTRY_MS);
+    assert!(t.get(&rid(1)).is_none());
+    assert_eq!(t.next_expiry(), Some(2_000 + ENTRY_MS));
+    // A lookup expires first: a gone id is new again.
+    assert_eq!(reserve(&mut t, 2_000 + ENTRY_MS, 2, op(1), Some(g(1))), Arrival::Run);
+}
+
+#[test]
+fn a_grant_ending_kills_its_waiting_and_refused_entries_alone() {
+    let busy = Fault::with(Code::Busy, Why::Gesture);
+    let mut t = Table::new();
+    let mut at = 0;
+    let mut put = |t: &mut Table, n: u16, grant: u8, is: Option<Is>| {
+        at += 500;
+        assert_eq!(t.arrive(at, &rid(n), op(1), w(1), g(grant), Some(g(grant)), at), Arrival::Run);
+        if let Some(is) = is {
+            t.settle(&rid(n), is);
+        }
+    };
+    put(&mut t, 1, 1, None);
+    put(&mut t, 2, 1, Some(Is::Refused(busy)));
+    put(&mut t, 3, 1, Some(Is::Committed(receipt(3))));
+    put(&mut t, 4, 1, Some(Is::Cancelled(Why::Deadline)));
+    put(&mut t, 5, 2, None);
+    t.end(Some(g(1)), Why::GrantEnded);
+    let is = |t: &Table, n| t.get(&rid(n)).unwrap().is;
+    assert_eq!(is(&t, 1), Is::Dead(Why::GrantEnded, None));
+    assert_eq!(is(&t, 2), Is::Dead(Why::GrantEnded, Some(busy)));
+    assert_eq!(is(&t, 3), Is::Committed(receipt(3)), "committed stays committed");
+    assert_eq!(is(&t, 4), Is::Cancelled(Why::Deadline), "dies at its next lookup");
+    assert_eq!(is(&t, 5), Is::Waiting, "another grant's");
+    assert_eq!(t.get(&rid(1)).unwrap().waiters, 0);
+    t.end(None, Why::Stopped);
+    assert_eq!(is(&t, 5), Is::Dead(Why::Stopped, None), "STOP: every grant");
+    assert_eq!(is(&t, 1), Is::Dead(Why::GrantEnded, None), "dead stays as it died");
+}
+
+#[test]
+fn the_last_waiter_leaving_cancels_and_a_closed_desk_cancels_all() {
+    let mut t = Table::new();
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Joined);
+    assert!(!t.leave(&rid(1), Why::Disconnected), "one waiter is left: the attempt lives");
+    assert_eq!(t.get(&rid(1)).unwrap().is, Is::Waiting);
+    assert!(t.leave(&rid(1), Why::Deadline));
+    assert_eq!(t.get(&rid(1)).unwrap().is, Is::Cancelled(Why::Deadline));
+    assert!(!t.leave(&rid(1), Why::Disconnected), "not Waiting: nothing");
+    assert!(!t.leave(&rid(9), Why::Disconnected));
+    assert_eq!(reserve(&mut t, 500, 1, op(1), Some(g(1))), Arrival::Run, "retryable");
+    assert_eq!(reserve(&mut t, 500, 2, op(1), Some(g(1))), Arrival::Run);
+    t.settle(&rid(2), Is::Committed(receipt(1)));
+    t.disconnected();
+    assert_eq!(t.get(&rid(1)).unwrap().is, Is::Cancelled(Why::Disconnected));
+    assert_eq!((t.get(&rid(1)).unwrap().waiters, t.get(&rid(2)).unwrap().is), (0, Is::Committed(receipt(1))));
+}
+
+#[test]
+fn settling_takes_only_a_plans_outcome_and_only_while_waiting() {
+    let mut t = Table::new();
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+    t.settle(&rid(1), Is::Dead(Why::Stopped, None));
+    t.settle(&rid(1), Is::Waiting);
+    assert_eq!(t.get(&rid(1)).unwrap().is, Is::Waiting);
+    t.settle(&rid(1), Is::Refused(Fault::plain(Code::Stale)));
+    assert_eq!((t.get(&rid(1)).unwrap().is, t.get(&rid(1)).unwrap().waiters), (Is::Refused(Fault::plain(Code::Stale)), 0));
+    t.settle(&rid(1), Is::Committed(receipt(1)));
+    assert_eq!(t.get(&rid(1)).unwrap().is, Is::Refused(Fault::plain(Code::Stale)), "an outcome is kept");
+}
+
+#[test]
+fn seen_answers_with_the_entrys_state_window_and_grant() {
+    let mut t = Table::new();
+    assert_eq!(t.held(&rid(1)), None);
+    assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+    let states = [
+        (Is::Waiting, EntryState::Waiting),
+        (Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)), EntryState::Refused),
+        (Is::Committed(receipt(1)), EntryState::Committed),
+        (Is::Cancelled(Why::Deadline), EntryState::Cancelled),
+        (Is::Dead(Why::Stopped, None), EntryState::Dead),
+    ];
+    for (is, state) in states {
+        let mut t = Table::new();
+        assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run);
+        match is {
+            Is::Dead(..) => t.end(None, Why::Stopped),
+            Is::Waiting => {}
+            other => t.settle(&rid(1), other),
+        }
+        assert_eq!(t.held(&rid(1)), Some(Held { is: state, window: w(1), grant: g(1) }));
+    }
+}
+
+#[test]
+fn a_key_is_the_ids_whole_text() {
+    let a = RequestId::parse("r1-9c41d2e0-5-0000000000000000ffffffffffffffff").unwrap();
+    let b = RequestId::parse("r1-9c41d2e0-5-ffffffffffffffff").unwrap();
+    let c = RequestId::parse("r1-9c41d2e1-5-ffffffffffffffff").unwrap();
+    let d = RequestId::parse("r1-9c41d2e0-6-ffffffffffffffff").unwrap();
+    let keys = [Key::of(&a), Key::of(&b), Key::of(&c), Key::of(&d)];
+    for (i, x) in keys.iter().enumerate() {
+        for (j, y) in keys.iter().enumerate() {
+            assert_eq!(x == y, i == j, "{i} {j}");
+        }
+    }
+    assert_eq!(Key::of(&b), Key::of(&RequestId::parse("r1-9c41d2e0-5-ffffffffffffffff").unwrap()));
+    assert!(std::mem::size_of::<table::Entry>() + std::mem::size_of::<Key>() <= 256, "a fixed record of 256 B at most");
+}
+
+// ---- the UI part ----
+
+struct Fake {
+    state: Value,
+}
+
+impl Reads for Fake {
+    fn known(&self, cmd: &str) -> Known {
+        match cmd {
+            "pane.split" | "tab.show" => Known::Agent,
+            "chat.send" => Known::UserOnly,
+            _ => Known::Unknown,
+        }
+    }
+
+    fn rev(&mut self, _: WindowId) -> u64 {
+        7
+    }
+
+    fn state(&self, _: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+        match args.is_empty() {
+            true => Ok(self.state.clone()),
+            false => Err(Failure::new(Fault::plain(Code::BadParams), "no args here")),
+        }
+    }
+
+    fn commands(&self, _: WindowId, all: bool) -> Value {
+        json!({ "all": all })
+    }
+
+    fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+        cmd == "pane.split" && arg == "side" && value == "right"
+    }
+}
+
+const SENTINEL: &str = "SENTINEL-7f3a";
+
+fn fake() -> Fake {
+    Fake { state: json!({ "panes": [] }) }
+}
+
+fn life() -> DaemonLife {
+    DaemonLife { boot_id: "b-1".into(), generation: 2, pid: 41 }
+}
+
+fn me() -> DeskId {
+    DeskId::mint([7; 16])
+}
+
+fn relay() -> RelayBoot {
+    RelayBoot::mint([3; 16])
+}
+
+struct D {
+    d: Desk,
+    base: Instant,
+    at: u64,
+}
+
+impl D {
+    fn new() -> D {
+        let base = Instant::now();
+        D { d: Desk::new(me(), life(), Arc::new(Fences::new()), base), base, at: 0 }
+    }
+
+    fn now(&mut self) -> Instant {
+        self.at += 500;
+        self.base + Duration::from_millis(self.at)
+    }
+
+    fn call(&mut self, n: u16, cmd: &str, args: Value, grant: GrantId) -> Reply {
+        let call = DeskCall {
+            request_id: rid(n),
+            target: None,
+            cmd: Cmd::parse(cmd).unwrap(),
+            args: args.as_object().unwrap().clone(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 5_000,
+            window: w(1),
+            grant,
+            peer_pid: Some(4242),
+        };
+        let now = self.now();
+        self.d
+            .turn(now, ToDesk::Call { conn: 3, id: u64::from(n), call: Box::new(call), relay_boot: relay() }, &mut fake())
+            .expect("a call is answered")
+    }
+}
+
+fn err(r: &Reply) -> (Code, Option<Why>) {
+    let f = r.outcome.as_ref().expect_err("refused");
+    (f.fault.code(), f.fault.why())
+}
+
+#[test]
+fn a_read_under_any_is_answered_whole_and_sealed() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [9; 8]).unwrap();
+    assert_eq!(grant, GrantId::mint([9; 8]));
+    assert_eq!(d.d.fences().grant(w(1)), Some(u64::from_le_bytes([9; 8])));
+    let r = d.call(1, "state", json!({}), grant);
+    assert_eq!((r.conn, r.id), (3, 1));
+    assert_eq!(
+        r.outcome.clone().unwrap(),
+        json!({
+            "request_id": rid(1), "target": { "desk": me(), "window": "w1" }, "rev": 7, "result": { "panes": [] },
+            "subject": "any", "grant": grant,
+            "life": { "daemon": { "boot_id": "b-1", "generation": 2, "pid": 41 }, "relay_boot": relay(), "desk_epoch": 0 },
+        })
+    );
+    let seal = r.seal.unwrap();
+    assert_eq!(seal, Seal { window: w(1), grant: u64::from_le_bytes([9; 8]), epoch: 0 });
+    assert_eq!(d.d.fences().check(&seal), Ok(()));
+    assert!(d.d.table().is_empty(), "reads are never reserved");
+    let r = d.call(2, "commands", json!({ "all": "true" }), grant);
+    assert_eq!(r.outcome.unwrap()["result"], json!({ "all": true }));
+    let r = d.call(3, "commands", json!({}), grant);
+    assert_eq!(r.outcome.unwrap()["result"], json!({ "all": false }));
+}
+
+#[test]
+fn a_read_needs_the_windows_live_grant() {
+    let mut d = D::new();
+    let r = d.call(1, "state", json!({}), g(1));
+    assert_eq!(err(&r), (Code::NotAllowed, Some(Why::Off)));
+    assert_eq!(r.seal, None);
+    let old = d.d.enable(w(1), [1; 8]).unwrap();
+    d.d.disable(w(1));
+    let new = d.d.enable(w(1), [2; 8]).unwrap();
+    assert_ne!(old, new, "each enabling mints its own");
+    assert_eq!(err(&d.call(2, "state", json!({}), old)), (Code::NotAllowed, Some(Why::GrantEnded)));
+    assert!(d.call(3, "state", json!({}), new).outcome.is_ok());
+}
+
+#[test]
+fn stop_ends_every_grant_and_moves_the_epoch() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let other = d.d.enable(w(2), [2; 8]).unwrap();
+    let r = d.call(1, "state", json!({}), grant);
+    let seal = r.seal.unwrap();
+    d.d.stop();
+    assert_eq!((d.d.epoch(), d.d.grant(w(1)), d.d.grant(w(2)), d.d.any()), (1, None, None, false));
+    assert_eq!(d.d.fences().check(&seal), Err(Why::Stopped), "the read built before STOP is dropped at the write");
+    let again = d.d.enable(w(1), [1; 8]).unwrap();
+    assert_eq!(again, grant, "the same random bytes mint the same text; the epoch still tells them apart");
+    assert_eq!(d.d.fences().check(&seal), Err(Why::Stopped));
+    let r = d.call(2, "state", json!({}), again);
+    assert_eq!(r.outcome.unwrap()["life"]["desk_epoch"], json!(1));
+    d.d.stop();
+    assert_eq!(d.d.epoch(), 2, "each STOP moves it");
+    let _ = other;
+}
+
+#[test]
+fn enabling_is_idempotent_and_a_grant_is_never_zero() {
+    let mut d = D::new();
+    assert!(!d.d.any());
+    let gz = d.d.enable(w(1), [0; 8]).unwrap();
+    assert_ne!(d.d.fences().grant(w(1)), None, "an all-zero draw still stores a grant");
+    assert_eq!(d.d.enable(w(1), [5; 8]), Some(gz), "already on: its grant");
+    assert!(d.d.any());
+    assert_eq!(d.d.enable(w(9), [5; 8]), None, "no such window");
+    d.d.disable(w(9));
+    d.d.disable(w(1));
+    assert!(!d.d.any());
+    assert_eq!(d.d.fences().grant(w(1)), None);
+}
+
+#[test]
+fn a_verb_is_reserved_then_refused_in_this_phase() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let r = d.call(1, "pane.split", json!({ "side": "right" }), grant);
+    assert_eq!(err(&r), (Code::Unsupported, Some(Why::Phase)));
+    assert_eq!(r.seal, None);
+    let e = *d.d.table().get(&rid(1)).unwrap();
+    assert_eq!((e.is, e.grant, e.window), (Is::Refused(Fault::with(Code::Unsupported, Why::Phase)), grant, w(1)));
+    // The same call is judged afresh; another under the id conflicts.
+    assert_eq!(err(&d.call(1, "pane.split", json!({ "side": "right" }), grant)), (Code::Unsupported, Some(Why::Phase)));
+    assert_eq!(err(&d.call(1, "pane.split", json!({ "side": "down" }), grant)), (Code::Conflict, None));
+    assert_eq!(d.d.table().len(), 1);
+    // STOP: dead, with what it said before; never run under a new grant.
+    d.d.stop();
+    let grant = d.d.enable(w(1), [2; 8]).unwrap();
+    let r = d.call(1, "pane.split", json!({ "side": "right" }), grant);
+    assert_eq!(err(&r), (Code::Cancelled, Some(Why::Stopped)));
+    assert_eq!(r.outcome.unwrap_err().extra["detail"], json!({ "outcome": "unsupported: phase" }));
+}
+
+#[test]
+fn switching_off_kills_that_windows_entries() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let _ = d.call(1, "pane.split", json!({}), grant);
+    d.d.disable(w(1));
+    assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Dead(Why::GrantEnded, Some(Fault::with(Code::Unsupported, Why::Phase))));
+}
+
+#[test]
+fn an_id_pinned_under_a_grant_that_isnt_live_never_runs() {
+    let mut d = D::new();
+    let _live = d.d.enable(w(1), [1; 8]).unwrap();
+    let r = d.call(1, "pane.split", json!({}), g(9));
+    assert_eq!(err(&r), (Code::Cancelled, Some(Why::GrantEnded)));
+    assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Dead(Why::GrantEnded, None), "made terminal");
+    let r = d.call(2, "pane.split", json!({}), g(9));
+    assert_eq!(err(&r), (Code::Cancelled, Some(Why::GrantEnded)), "the window Off: the same");
+}
+
+#[test]
+fn user_only_and_unknown_commands_are_refused_before_reservation() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    assert_eq!(err(&d.call(1, "chat.send", json!({ "text": SENTINEL }), grant)), (Code::NotAllowed, Some(Why::UserOnly)));
+    assert_eq!(err(&d.call(2, "pane.melt", json!({}), grant)), (Code::BadParams, None));
+    assert!(d.d.table().is_empty());
+}
+
+#[test]
+fn seen_is_answered_from_the_table() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let _ = d.call(1, "pane.split", json!({}), grant);
+    let now = d.now();
+    let seen = |n| ToDesk::Seen { conn: 3, id: 77, seen: DeskSeen { request_id: rid(n) } };
+    let r = d.d.turn(now, seen(1), &mut fake()).unwrap();
+    assert_eq!((r.conn, r.id, r.seal), (3, 77, None));
+    assert_eq!(r.outcome.unwrap(), json!({ "state": { "is": "refused", "window": "w1", "grant": grant } }));
+    assert_eq!(d.d.turn(now, seen(2), &mut fake()).unwrap().outcome.unwrap(), json!({}));
+    // A cancel or a closed connection finds nothing Waiting here.
+    assert_eq!(d.d.turn(now, ToDesk::Cancel { conn: 3, cancel: DeskCancel { request_id: rid(1), call: 1 } }, &mut fake()), None);
+    assert_eq!(d.d.turn(now, ToDesk::Closed { conn: 3 }, &mut fake()), None);
+    assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Refused(Fault::with(Code::Unsupported, Why::Phase)));
+}
+
+#[test]
+fn tick_expires_entries_and_names_the_next_expiry() {
+    let mut d = D::new();
+    assert_eq!(d.d.tick(d.base), None, "nothing held: no timer");
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let _ = d.call(1, "pane.split", json!({}), grant);
+    let due = d.base + Duration::from_millis(500 + ENTRY_MS);
+    assert_eq!(d.d.tick(d.base), Some(due));
+    assert_eq!(d.d.tick(due - Duration::from_millis(1)), Some(due));
+    assert_eq!(d.d.tick(due), None);
+    assert!(d.d.table().is_empty());
+}
+
+#[test]
+fn the_summary_names_each_window_with_any_and_hides_the_rest() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let chats = |names: &[&str]| names.iter().map(|n| Chat::parse(n).unwrap()).collect::<Vec<_>>();
+    let s = d.d.summary(&[(w(1), chats(&["zero-1", "zero-2"])), (w(2), chats(&["secret-plans"]))]);
+    assert_eq!(
+        serde_json::to_value(&s).unwrap(),
+        json!({ "windows": [
+            { "id": "w1", "any": true, "grant": grant, "showing": ["zero-1", "zero-2"] },
+            { "id": "w2", "any": false, "showing": [] },
+        ] })
+    );
+    assert!(cards_spec::control::frame::Check::check(&s).is_ok(), "as the relay checks it");
+    let many: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    let names: Vec<&str> = many.iter().map(String::as_str).collect();
+    let s = d.d.summary(&[(w(1), chats(&names))]);
+    assert_eq!(s.windows[0].showing.len(), cards_spec::control::frame::SHOWING_MAX);
+    assert!(cards_spec::control::frame::Check::check(&s).is_ok());
+}
+
+// ---- the audit and `log` ----
+
+#[test]
+fn every_call_is_audited_and_log_reads_the_windows_lines() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let _ = d.call(1, "pane.split", json!({ "side": "right", "chat": SENTINEL, "pane": "p3" }), grant);
+    let _ = d.call(2, "chat.send", json!({ "text": SENTINEL, "WEIRD key": 1 }), grant);
+    let _ = d.call(3, "state", json!({}), grant);
+    let r = d.call(4, "log", json!({}), grant);
+    let all = r.outcome.unwrap()["result"].clone();
+    let text = all.to_string();
+    assert!(!text.contains(SENTINEL), "free text never leaves: {text}");
+    let entries = all["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "newest last, the log read not yet in it");
+    assert_eq!(
+        entries[0],
+        json!({
+            "at_ms": 500, "window": "w1", "grant": grant, "epoch": 0, "request_id": rid(1), "subject": "any",
+            "caller": "caller not authenticated; connection pid 4242", "cmd": "pane.split",
+            "args": { "chat": { "len": SENTINEL.len() }, "pane": "p3", "side": "right" },
+            "outcome": "unsupported: phase",
+        })
+    );
+    assert_eq!(entries[1]["args"], json!({ "text": { "len": SENTINEL.len() }, "_more": 1 }));
+    assert_eq!(entries[1]["outcome"], json!("not_allowed: user_only"));
+    assert_eq!((entries[2]["outcome"].clone(), entries[2]["rev"].clone()), (json!("ok"), json!(7)));
+    let r = d.call(5, "log", json!({ "last": "2" }), grant);
+    let e = r.outcome.unwrap()["result"]["entries"].clone();
+    assert_eq!(e.as_array().unwrap().iter().map(|l| l["request_id"].clone()).collect::<Vec<_>>(), vec![json!(rid(3)), json!(rid(4))]);
+    let r = d.call(6, "log", json!({ "request_id": rid(1).as_str(), "last": 200 }), grant);
+    let e = r.outcome.unwrap()["result"]["entries"].clone();
+    assert_eq!(e.as_array().unwrap().len(), 1);
+    assert_eq!(e[0]["request_id"], json!(rid(1)));
+    for bad in
+        [json!({ "last": 0 }), json!({ "last": 201 }), json!({ "last": "x" }), json!({ "request_id": "nope" }), json!({ "query": "x" })]
+    {
+        assert_eq!(err(&d.call(7, "log", bad.clone(), grant)), (Code::BadParams, None), "{bad}");
+    }
+    assert_eq!(err(&d.call(8, "commands", json!({ "all": 3 }), grant)), (Code::BadParams, None));
+    assert_eq!(err(&d.call(9, "state", json!({ "x": 1 }), grant)), (Code::BadParams, None), "state's own check");
+    // Another window's lines aren't this one's.
+    let other = d.d.enable(w(2), [2; 8]).unwrap();
+    let call = DeskCall {
+        request_id: rid(10),
+        target: None,
+        cmd: Cmd::parse("log").unwrap(),
+        args: Map::new(),
+        if_rev: None,
+        wait_ms: 0,
+        deadline_ms: 1_000,
+        window: w(2),
+        grant: other,
+        peer_pid: None,
+    };
+    let now = d.now();
+    let r = d.d.turn(now, ToDesk::Call { conn: 3, id: 10, call: Box::new(call), relay_boot: relay() }, &mut fake()).unwrap();
+    assert_eq!(r.outcome.unwrap()["result"], json!({ "entries": [] }));
+}
+
+#[test]
+fn the_ring_keeps_the_last_512_lines() {
+    let mut a = audit::Audit::new();
+    assert!(a.is_empty());
+    for n in 0..(audit::RING as u16 + 3) {
+        a.push(audit::Line {
+            at_ms: u64::from(n),
+            window: w(1),
+            grant: None,
+            epoch: 0,
+            request_id: rid(n),
+            pid: None,
+            cmd: Cmd::parse("state").unwrap(),
+            args: json!({}),
+            outcome: None,
+            replayed: false,
+            rev: None,
+        });
+    }
+    assert_eq!(a.len(), audit::RING);
+    let all = a.log(w(1), audit::RING, None);
+    assert_eq!(all["entries"][0]["at_ms"], json!(3), "the oldest three went");
+    assert_eq!(all["entries"][0]["caller"], json!("caller not authenticated"));
+}
+
+#[test]
+fn redaction_keeps_ids_numbers_and_enum_words_only() {
+    let verbatim = |arg: &str, v: &str| arg == "side" && v == "right";
+    let args = json!({
+        "side": "right", "split": "left", "n": 3, "on": true, "none": null,
+        "tab": "t7", "desk": format!("desktop-{}", "a".repeat(32)), "rid": rid(1).as_str(),
+        "deep": { "inner": { "x": SENTINEL } }, "list": [SENTINEL, "t1"],
+    });
+    let r = audit::redact(args.as_object().unwrap(), &verbatim);
+    assert_eq!(
+        r,
+        json!({
+            "deep": { "inner": { "len": 1 } }, "desk": format!("desktop-{}", "a".repeat(32)), "list": [{ "len": SENTINEL.len() }, "t1"],
+            "n": 3, "none": null, "on": true, "rid": rid(1).as_str(), "side": "right", "_more": 2,
+        }),
+        "sorted, 8 kept, depth 2"
+    );
+    let long = "t".repeat(audit::ARG_MAX + 1);
+    let r = audit::redact(json!({ "side": long }).as_object().unwrap(), &|_: &str, _: &str| true);
+    assert_eq!(r, json!({ "side": { "len": audit::ARG_MAX + 1 } }), "past 256 B: its length");
+    let many: Map<String, Value> = (0..20).map(|i| (format!("k{i:02}"), json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]))).collect();
+    let r = audit::redact(&many, &verbatim);
+    assert!(r.to_string().len() <= 2_048, "a line's args fit its 2 KiB");
+    assert_eq!(r["k00"].as_array().unwrap().len(), audit::ARGS_MAX + 1);
+}
+
+/// D2b's seam: the app's `run` plans and commits a reserved verb in the
+/// turn; the table keeps what it said. A commit replays its receipt; a
+/// refusal is judged afresh, and runs again. `rev` is the view's: it moves
+/// with the layout, here at each commit and once by the user's hand.
+struct Verbs {
+    fake: Fake,
+    ran: Vec<String>,
+    commit: bool,
+    rev: u64,
+    revs: usize,
+}
+
+impl Reads for Verbs {
+    fn known(&self, cmd: &str) -> Known {
+        self.fake.known(cmd)
+    }
+
+    fn rev(&mut self, _: WindowId) -> u64 {
+        self.revs += 1;
+        self.rev
+    }
+
+    fn state(&self, w: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+        self.fake.state(w, args)
+    }
+
+    fn commands(&self, w: WindowId, all: bool) -> Value {
+        self.fake.commands(w, all)
+    }
+
+    fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+        self.fake.verbatim(cmd, arg, value)
+    }
+
+    fn run(&mut self, window: WindowId, grant: GrantId, call: &DeskCall) -> Ran {
+        self.ran.push(format!("{} {window} {grant}", call.cmd.as_str()));
+        match self.commit {
+            true => {
+                // p1 split: p2 made; the signature after it is the view's.
+                self.rev += 1;
+                Ran::Committed(Receipt { rev: self.rev, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None) })
+            }
+            false => Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way")),
+        }
+    }
+}
+
+/// A receipt's ids come back as they went into its 16 B, and its result
+/// names what the commit made: a pane, a tab, both, or nothing.
+#[test]
+fn a_receipt_answers_its_ids() {
+    let (p, t) = (PaneId::new(4), TabId::new(9));
+    for (pane, tab, want) in [
+        (None, None, json!({})),
+        (p, None, json!({ "pane": "p4" })),
+        (None, t, json!({ "tab": "t9" })),
+        (p, t, json!({ "pane": "p4", "tab": "t9" })),
+    ] {
+        let ids = Ids::new(pane, tab);
+        assert_eq!((ids.pane(), ids.tab()), (pane, tab));
+        assert_eq!(Receipt { rev: 3, target: Ids::default(), ids }.result(), want);
+    }
+}
+
+/// What a committed answer says, apart from `replayed` and `life`: those
+/// two describe this attempt and the transport it came on.
+fn answered(v: &Value) -> Value {
+    let mut v = v.clone();
+    let o = v.as_object_mut().unwrap();
+    o.remove("replayed");
+    assert!(o.remove("life").is_some(), "{v}");
+    v
+}
+
+#[test]
+fn a_reserved_verb_runs_once_through_the_apps_handler() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    let mut v = Verbs { fake: fake(), ran: Vec::new(), commit: false, rev: 7, revs: 0 };
+    let send = |d: &mut D, v: &mut Verbs, n: u16| {
+        let call = DeskCall {
+            request_id: rid(n),
+            target: None,
+            cmd: Cmd::parse("pane.split").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 5_000,
+            window: w(1),
+            grant,
+            peer_pid: None,
+        };
+        let now = d.now();
+        d.d.turn(now, ToDesk::Call { conn: 3, id: 1, call: Box::new(call), relay_boot: relay() }, v).unwrap()
+    };
+    assert_eq!(err(&send(&mut d, &mut v, 1)), (Code::Busy, Some(Why::Gesture)));
+    assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::Gesture)));
+    v.commit = true;
+    let first = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!(
+        (first["result"].clone(), first["target"].clone(), first["rev"].clone(), first.get("replayed").cloned()),
+        (json!({ "pane": "p2" }), json!({ "desk": me(), "window": "w1", "pane": "p1" }), json!(8), None),
+        "the new pane, the pane split, the rev after"
+    );
+    let kept = Receipt { rev: 8, target: Ids::new(PaneId::new(1), None), ids: Ids::new(PaneId::new(2), None) };
+    assert_eq!(d.d.table().get(&rid(1)).unwrap().is, Is::Committed(kept));
+    // The user moves the layout: the view's rev is past the commit's.
+    v.rev = 12;
+    let revs = v.revs;
+    let again = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!(again["replayed"], json!(true));
+    assert_eq!(answered(&again), answered(&first), "the same result, target and rev");
+    // Committed stays committed when the grant ends: Off, then STOP.
+    d.d.disable(w(1));
+    let off = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!((answered(&off), off["replayed"].clone()), (answered(&first), json!(true)), "after Off");
+    d.d.stop();
+    let stopped = send(&mut d, &mut v, 1).outcome.unwrap();
+    assert_eq!((answered(&stopped), stopped["replayed"].clone()), (answered(&first), json!(true)), "after STOP");
+    assert_eq!(v.ran, vec![format!("pane.split w1 {grant}"); 2], "run twice: refused, then committed; never for a replay");
+    assert_eq!(v.revs, revs, "a replay computes no rev: it answers the commit's");
+    let log = d.d.audit().log(w(1), 10, None);
+    let lines = log["entries"].as_array().unwrap();
+    assert_eq!(lines.len(), 5);
+    for l in &lines[2..] {
+        assert_eq!((l["replayed"].clone(), l["rev"].clone()), (json!(true), json!(8)), "{l}");
+    }
+}
+
+/// The reads' args as the CLI sends them (`--all`, `--last 5`: text) and
+/// as `--args` types them, read alike; nothing else guesses a value.
+#[test]
+fn reads_take_the_clis_text_and_typed_values_alike() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    for (n, all, want) in [(1, json!(true), true), (2, json!("true"), true), (3, json!(false), false), (4, json!("false"), false)] {
+        let r = d.call(n, "commands", json!({ "all": all }), grant);
+        assert_eq!(r.outcome.unwrap()["result"], json!({ "all": want }), "{all}");
+    }
+    assert_eq!(d.call(5, "commands", json!({}), grant).outcome.unwrap()["result"], json!({ "all": false }), "absent: false");
+    for (n, all) in [(6, json!("yes")), (7, json!(1)), (8, json!("True"))] {
+        assert_eq!(err(&d.call(n, "commands", json!({ "all": all }), grant)), (Code::BadParams, None), "{all}");
+    }
+    for (n, last, want) in [(10, json!(2), 2), (11, json!("2"), 2), (12, json!("1"), 1)] {
+        let r = d.call(n, "log", json!({ "last": last }), grant);
+        assert_eq!(r.outcome.unwrap()["result"]["entries"].as_array().unwrap().len(), want, "{last}");
+    }
+    for (n, last) in [(13, json!("")), (14, json!("+2")), (15, json!("2x")), (16, json!(0)), (17, json!(LOG_LAST_MAX + 1)), (18, json!(-1))]
+    {
+        assert_eq!(err(&d.call(n, "log", json!({ "last": last }), grant)), (Code::BadParams, None), "{last}");
+    }
+}
+
+/// What a dead id is told: STOP's words for STOP, the grant's for the rest.
+#[test]
+fn a_dead_id_is_told_why_in_words() {
+    let stopped = table::dead(Why::Stopped, None);
+    assert!(stopped.message.starts_with("STOP was pressed"), "{}", stopped.message);
+    let ended = table::dead(Why::GrantEnded, None);
+    assert!(ended.message.starts_with("the grant this id was reserved under has ended"), "{}", ended.message);
+    assert!(ended.message.contains("mint a new id"));
+}
+
+/// Names the registry could spell are kept (lower case, digits, `_` and
+/// `-`, at most 24); any other key is only counted. Inside an arg, two
+/// levels: a list in a list, or a map in a map, is its length only; a list
+/// of exactly 8 keeps all 8.
+#[test]
+fn the_audit_keeps_names_and_two_levels_only() {
+    let keep = |_: &str, _: &str| false;
+    let args = json!({
+        "if_rev": 3, "x-y": 1, "k9": 2, "Bad": 1, "9x": 1, "": 1, "a b": 1,
+        "abcdefghijklmnopqrstuvwx": 1, "abcdefghijklmnopqrstuvwxy": 1,
+    });
+    let r = audit::redact(args.as_object().unwrap(), &keep);
+    assert_eq!(r, json!({ "abcdefghijklmnopqrstuvwx": 1, "if_rev": 3, "k9": 2, "x-y": 1, "_more": 5 }));
+    let r = audit::redact(
+        json!({ "l": [[1, 2], { "a": 1 }, 3], "e": [1, 2, 3, 4, 5, 6, 7, 8], "m": { "n": [1] } }).as_object().unwrap(),
+        &keep,
+    );
+    assert_eq!(r, json!({ "e": [1, 2, 3, 4, 5, 6, 7, 8], "l": [{ "len": 2 }, { "len": 1 }, 3], "m": { "n": { "len": 1 } } }));
+}
+
+/// A table or ring with something in it isn't empty.
+#[test]
+fn held_is_not_empty() {
+    let mut d = D::new();
+    let grant = d.d.enable(w(1), [1; 8]).unwrap();
+    assert!(d.d.table().is_empty() && d.d.audit().is_empty());
+    let _ = d.call(1, "pane.split", json!({}), grant);
+    assert!(!d.d.table().is_empty() && !d.d.audit().is_empty());
+}

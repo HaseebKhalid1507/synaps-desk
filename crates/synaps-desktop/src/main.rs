@@ -79,6 +79,7 @@ mod clock_stills;
 mod clock_view;
 mod commands;
 mod contents;
+mod control_lane;
 mod cut;
 mod dash;
 mod deliver;
