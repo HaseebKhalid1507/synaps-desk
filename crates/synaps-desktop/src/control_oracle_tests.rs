@@ -22,7 +22,7 @@ use std::io::BufRead as _;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::nav_tests::{C, a_and_b_and_more, tab_of};
 use super::policy::{FOCUSED_PANE, Refusal};

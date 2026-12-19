@@ -9,10 +9,10 @@
 //! Each press lands on the mark's own top-left bracket, so a mark that
 //! took the pointer (a hitbox, D-C says none) would change the outcome.
 
-use gpui_kit::{Pixels, Point, TestAppContext, point, px};
+use gpui_kit::{AppContext as _, Pixels, Point, TestAppContext, point, px};
 
 use super::reaim_tests::{drawn_rect, hover, press};
-use super::ui_tests::{P0, P1, a_and_b_with, agent};
+use super::ui_tests::{P0, P1, a_and_b_with};
 use super::*;
 use crate::lease::JUST_MOVED;
 use crate::split_motion_tests::{B, attached, frame};
