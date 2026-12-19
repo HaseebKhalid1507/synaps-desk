@@ -1,0 +1,1 @@
+# P3b-1c-2's claims: none. A survivor or a timeout fails the run.
