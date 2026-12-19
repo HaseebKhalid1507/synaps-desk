@@ -1504,3 +1504,321 @@ fn the_same_session_in_two_restored_panes_attaches_once(cx: &mut TestAppContext)
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
 }
+
+// ── app-control D1c: the scoped cut (DESIGN v4.1 §4.4 R3-4; §6, D1's
+// gates 1–3). Each region's site, cut and not: cut, its first frame drawn
+// is its landed state and nothing moves in the frames after; uncut, the
+// same change moves (each test's control). The level is the user's, and a
+// flight outside the cut flies on.
+
+/// One frame drawn, as the cut tests read it: the layout drawn and its
+/// flight; each side panel's width, motion and tie; the current pane's
+/// tabs (id, width), ghosts and indicator; its column's layer; its list's
+/// offset and whether it scrolls.
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    layout: String,
+    flight: bool,
+    panels: [(f32, bool, bool); 2],
+    tabs: Vec<(u64, f32)>,
+    ghosts: usize,
+    indicator: bool,
+    layer: bool,
+    offset: f32,
+    scrolling: bool,
+}
+
+fn seen(v: &AppView) -> Seen {
+    let p = &v.panes.cur;
+    Seen {
+        layout: format!("{:?}", v.panes.drawn),
+        flight: v.panes.flight.is_some(),
+        panels: [0, 1].map(|i| {
+            let f = &v.panel_fx.sides[i];
+            (f.shown, f.moving, f.tie.is_some())
+        }),
+        tabs: v.tabs_drawn_for_test(),
+        ghosts: p.tab_fx.ghosts_for_test(),
+        indicator: v.indicator_moving_for_test(),
+        layer: p.layer.is_some(),
+        offset: -f32::from(p.list.scroll_px_offset_for_scrollbar().y),
+        scrolling: p.scroller.active(),
+    }
+}
+
+/// Something in `s` moves.
+fn moves(s: &Seen) -> bool {
+    s.flight || s.panels.iter().any(|p| p.1 || p.2) || s.ghosts > 0 || s.indicator || s.layer || s.scrolling
+}
+
+/// 144 Hz frames until nothing has moved for five (at most 400), then 30
+/// more: past `RAPID` (150 ms), so the next column change is no rapid one.
+fn rest(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
+    let mut quiet = 0;
+    for _ in 0..400 {
+        frame_144(cx, window, view);
+        quiet = if moves(&view.read_with(cx, |v, _| seen(v))) { 0 } else { quiet + 1 };
+        if quiet >= 5 {
+            break;
+        }
+    }
+    for _ in 0..30 {
+        frame_144(cx, window, view);
+    }
+    let s = view.read_with(cx, |v, _| seen(v));
+    assert!(!moves(&s), "at rest: {s:?}");
+}
+
+/// `act` in one update of the view (no frame between what it arms and
+/// what it changes), then 144 Hz frames: the first `n` drawn from it on.
+fn after(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    view: &Entity<AppView>,
+    n: usize,
+    act: impl FnOnce(&mut AppView, &mut gpui_kit::Window, &mut gpui_kit::Context<AppView>),
+) -> Vec<Seen> {
+    let log = draws(cx, view, seen);
+    cx.update_window(window, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            act(v, w, cx);
+            cx.notify();
+        })
+    })
+    .expect("the window");
+    for _ in 0..4 * n {
+        if log.borrow().len() >= n {
+            break;
+        }
+        frame_144(cx, window, view);
+    }
+    view.update(cx, |v, _| v.on_draw = None);
+    let log = log.borrow();
+    assert!(log.len() >= n, "{n} frames drawn: {log:?}");
+    log[..n].to_vec()
+}
+
+/// The panels open at their widest (480 / 520), at Full.
+fn open_wide(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        let mut p = v.panels;
+        (p.rail_collapsed, p.right_collapsed) = (false, false);
+        (p.rail_width, p.right_width) = (Some(crate::theme::RAIL_WIDTHS.1), Some(crate::theme::RIGHT_WIDTHS.1));
+        v.panels = p;
+        cx.notify();
+    });
+    frame(cx, window);
+    level(cx, crate::motion::Level::Full);
+    rest(cx, window, view);
+}
+
+/// The level as the window's frame and the user's setting have it.
+fn levels(cx: &mut TestAppContext, view: &Entity<AppView>) -> (crate::motion::Level, crate::motion::Level) {
+    (view.read_with(cx, |v, _| v.fx.level()), cx.update(|cx| crate::motion::Level::current(cx)))
+}
+
+/// Gates 1 and 2, the layout: a cut close or split is drawn landed in its
+/// first frame, and nothing moves after it. Uncut, the split flies.
+#[gpui_kit::test]
+fn a_cut_split_or_close_is_drawn_landed_and_nothing_moves_after(cx: &mut TestAppContext) {
+    use crate::motion::Level::Full;
+    let (window, view, client, _a, _attaches, _events) = on_a_at(cx, "cut-layout", (1600., 900.));
+    level(cx, Full);
+    rest(cx, window, &view);
+    let right = Some(crate::split::Side::Right);
+    let s = after(cx, window, &view, 2, |v, w, cx| v.split_pane(right, w, cx));
+    assert!(s[0].flight, "uncut, the split flies: {s:?}");
+    rest(cx, window, &view);
+    // What the change touches: the layout, the panels it may yield, and
+    // the panes' tabs (a split's new pane, `PaneId(1)`, opens one).
+    let panes = vec![crate::pane::PaneId::FIRST, crate::pane::PaneId::nth(1)];
+    let layout = crate::cut::Cut { layout: true, panels: [true, true], tabs: panes, ..Default::default() };
+    let tree = |cx: &mut TestAppContext| view.read_with(cx, |v, _| format!("{:?}", v.panes.tree));
+    let s = after(cx, window, &view, 3, |v, _, _| {
+        v.cut(layout.clone());
+        let last = *v.reading_order().last().expect("a pane");
+        v.in_pane(last, |v| v.close_pane());
+    });
+    assert!(!s[0].flight && s[0].layout == tree(cx), "a cut close is drawn landed: {s:?}");
+    assert!(!moves(&s[0]) && s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    let s = after(cx, window, &view, 3, |v, w, cx| {
+        v.cut(layout.clone());
+        v.split_pane(right, w, cx);
+    });
+    assert!(!s[0].flight && s[0].layout == tree(cx), "a cut split is drawn landed: {s:?}");
+    assert!(!moves(&s[0]) && s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    assert_eq!(levels(cx, &view), (Full, Full), "the level is the user's");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// Gates 1–3, a panel: a cut toggle is drawn landed in its first frame and
+/// nothing moves after; uncut, it flies. With the user's own toggle of the
+/// rail in the same frame, a cut of the right panel lands the right one
+/// only: the rail flies on (G4 sees it), and the level stays the user's.
+#[gpui_kit::test]
+fn a_cut_panel_lands_and_leaves_the_users_flight(cx: &mut TestAppContext) {
+    use crate::motion::Level::Full;
+    let (window, view, client, _a, _attaches, _events) = on_a_at(cx, "cut-panels", (1920., 1080.));
+    open_wide(cx, window, &view);
+    let s = after(cx, window, &view, 2, |v, _, cx| v.toggle_panel(true, cx));
+    assert!(s[0].panels[0].1, "uncut, the rail flies: {s:?}");
+    rest(cx, window, &view);
+    let rail = crate::cut::Cut { panels: [true, false], ..Default::default() };
+    let s = after(cx, window, &view, 3, |v, _, cx| {
+        v.cut(rail);
+        v.toggle_panel(true, cx);
+    });
+    assert!(!s[0].panels[0].1, "cut, the rail is drawn landed: {s:?}");
+    assert!(!moves(&s[0]) && s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    let wide = view.read_with(cx, |v, _| v.panel_fx.sides[0].shown);
+    let right = crate::cut::Cut { panels: [false, true], ..Default::default() };
+    let s = after(cx, window, &view, 3, |v, _, cx| {
+        v.toggle_panel(true, cx);
+        v.cut(right);
+        v.toggle_panel(false, cx);
+    });
+    assert!(!s[0].panels[1].1 && s[1..].iter().all(|x| x.panels[1] == s[0].panels[1]), "the right is drawn landed: {s:?}");
+    assert!(s.iter().all(|x| x.panels[0].1), "the user's rail flies on: {s:?}");
+    assert!(s[0].panels[0].0 <= wide && s[2].panels[0].0 < s[0].panels[0].0, "and moves frame by frame: {wide} {s:?}");
+    assert!(view.read_with(cx, |v, _| v.panel_fx.moving()), "G4 sees the user's flight");
+    assert_eq!(levels(cx, &view), (Full, Full), "the level is the user's");
+    rest(cx, window, &view);
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// Gate 1, a yield: two panes at 1920 with the panels at their widest (the
+/// right one yields: `split_tests`' `a_yielding_panel_flies_with_the_move_
+/// that_made_it`). Uncut, the rail's fold brings the right back tied to
+/// the rail's flight; its unfold (the user's, uncut) yields it again, and
+/// that yield, cut, is drawn landed and untied in its first frame though
+/// the rail it is tied to flies on.
+#[gpui_kit::test]
+fn a_cut_yield_lands_though_tied_to_a_flight_outside_the_cut(cx: &mut TestAppContext) {
+    let (window, view, client, _a, _attaches, _events) = on_a_at(cx, "cut-tie", (1920., 1080.));
+    open_wide(cx, window, &view);
+    let _ = after(cx, window, &view, 1, |v, w, cx| v.split_pane(Some(crate::split::Side::Right), w, cx));
+    rest(cx, window, &view);
+    let s = after(cx, window, &view, 3, |v, _, cx| v.toggle_panel(true, cx));
+    assert!(s.iter().any(|x| x.panels[1].2), "uncut, the right comes back tied to the rail: {s:?}");
+    rest(cx, window, &view);
+    let right = crate::cut::Cut { panels: [false, true], ..Default::default() };
+    let s = after(cx, window, &view, 3, |v, _, cx| {
+        v.cut(right);
+        v.toggle_panel(true, cx);
+    });
+    assert!(!s[0].panels[1].1 && !s[0].panels[1].2, "the cut yield is drawn landed, untied: {s:?}");
+    assert!(s[0].panels[0].1, "the rail flies: {s:?}");
+    assert!(s[1..].iter().all(|x| x.panels[1] == s[0].panels[1]), "the right moves no more: {s:?}");
+    rest(cx, window, &view);
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// Gates 1 and 2, a tab strip and its column: `view.open`'s tab (Settings)
+/// opens at its width in its first frame, and closing it leaves no ghost,
+/// the indicator where it goes and A's column with no layer; nothing moves
+/// after either. Uncut, the tab opens from 0, and closing it leaves a
+/// ghost and brings A's column in as a layer.
+#[gpui_kit::test]
+fn a_cut_tab_opens_and_closes_at_its_width_and_its_column_arrives_still(cx: &mut TestAppContext) {
+    use crate::app::TabKey;
+    use crate::palette::AppAct;
+    let (window, view, client, _a, _attaches, _events) = on_a_at(cx, "cut-tabs", (1280., 800.));
+    level(cx, crate::motion::Level::Full);
+    rest(cx, window, &view);
+    let a = view.read_with(cx, |v, _| v.model.tabs.iter().next().map(|t| t.id).expect("A's tab"));
+    let new = |x: &Seen| x.tabs.iter().find(|t| t.0 != a).map_or(0., |t| t.1);
+    let s = after(cx, window, &view, 3, |v, w, cx| v.app_act(AppAct::Settings, w, cx));
+    assert!(new(&s[0]) < new(&s[2]), "uncut, the tab opens from 0: {s:?}");
+    rest(cx, window, &view);
+    let s = after(cx, window, &view, 3, |v, _, cx| v.tab_act(TabKey::Close, cx));
+    assert!(s[0].ghosts > 0 && s.iter().any(|x| x.layer), "uncut, a ghost, and A's column as a layer: {s:?}");
+    rest(cx, window, &view);
+    let tabs = crate::cut::Cut { tabs: vec![crate::pane::PaneId::FIRST], ..Default::default() };
+    let s = after(cx, window, &view, 3, |v, w, cx| {
+        v.cut(tabs.clone());
+        v.app_act(AppAct::Settings, w, cx);
+    });
+    assert!(new(&s[0]) > 0. && !moves(&s[0]), "cut, the tab opens at its width: {s:?}");
+    assert!(s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    rest(cx, window, &view);
+    let s = after(cx, window, &view, 3, |v, _, cx| {
+        v.cut(tabs.clone());
+        v.tab_act(TabKey::Close, cx);
+    });
+    assert!(s[0].tabs.len() == 1 && !moves(&s[0]), "cut, no ghost, the indicator there, no layer: {s:?}");
+    assert!(s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// [`on_a_at`] with a long conversation: a list that scrolls.
+fn on_long(
+    cx: &mut TestAppContext,
+    name: &str,
+    (w, h): (f32, f32),
+) -> (AnyWindowHandle, Entity<AppView>, Client, Conn, mpsc::Receiver<Conn>, async_channel::Receiver<Event>) {
+    let (window, view) = open_sized(cx, w, h);
+    let (path, attaches) = start(name);
+    let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(path), Identity::desktop())).expect("a client thread");
+    test_waits::until(&events, "connected", |e| matches!(e, Event::Status(synaps_client::Status::Connected { .. })));
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        v.client = Some(client.clone());
+        v.model.tabs.open(A, "a", crate::tabs::Place::Current);
+        v.reconcile(None);
+        cx.notify();
+    });
+    let mut a = test_waits::recv(&attaches).expect("A's attach at the daemon");
+    let messages = synaps_client::synthetic::history(120, 7);
+    a.send(json!({"type": "attached", "client": 2, "input_owner": 2, "client_input": "shared",
+        "meta": {"id": A, "model": "m", "lifecycle": "live"},
+        "conversation": {"api_messages": messages, "messages_len": messages.len()}, "pending_prompts": []}));
+    test_waits::feed(cx, window, &view, &events, "A attached", |v| v.model.lives[v.panes.cur.live].is_active(A));
+    (window, view, client, a, attaches, events)
+}
+
+/// Gates 1 and 2, a scroll: a cut glide is where it was going in its first
+/// frame, and so is a glide to the end whose end is farther than it was
+/// asked for (a reply landed meanwhile: `Scroller::to_end`); nothing moves
+/// after either. Uncut, the glide is on its way.
+#[gpui_kit::test]
+fn a_cut_scroll_lands_where_its_glide_was_going(cx: &mut TestAppContext) {
+    let (window, view, client, _a, _attaches, _events) = on_long(cx, "cut-scroll", (1280., 800.));
+    level(cx, crate::motion::Level::Full);
+    rest(cx, window, &view);
+    let up = |v: &mut AppView, _: &mut gpui_kit::Window, _: &mut gpui_kit::Context<AppView>| {
+        let h = f32::from(v.panes.cur.list.viewport_bounds().size.height);
+        let cut = v.panes.cur.scroller.jump(-400., false, h, v.fx.clock());
+        assert_eq!(cut, 0., "no pre-cut");
+    };
+    let o0 = view.read_with(cx, |v, _| seen(v).offset);
+    let s = after(cx, window, &view, 2, up);
+    assert!(s[0].scrolling && s[0].offset > o0 - 399., "uncut, the glide is on its way: {o0} {s:?}");
+    rest(cx, window, &view);
+    let o1 = view.read_with(cx, |v, _| seen(v).offset);
+    assert!(o1 < o0 - 300., "it went up: {o0} → {o1}");
+    let scroll = crate::cut::Cut { scroll: vec![crate::pane::PaneId::FIRST], ..Default::default() };
+    let s = after(cx, window, &view, 3, |v, w, cx| {
+        v.cut(scroll.clone());
+        up(v, w, cx);
+    });
+    // Landed, not on its way: up its 400 px (rows coming into view are
+    // measured, so not to the pixel), and still.
+    assert!(!s[0].scrolling && o1 - s[0].offset > 300., "cut, the glide is drawn landed: {o1} {s:?}");
+    assert!(s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    let s = after(cx, window, &view, 3, |v, _, _| {
+        v.cut(scroll.clone());
+        let h = f32::from(v.panes.cur.list.viewport_bounds().size.height);
+        let cut = v.panes.cur.scroller.to_end(400., h, v.fx.clock());
+        assert_eq!(cut, 0., "no pre-cut");
+        v.panes.cur.list.pause_following_tail();
+    });
+    let end = view.read_with(cx, |v, _| v.panes.cur.list.is_scrolled_to_end());
+    assert!(!s[0].scrolling && end == Some(true), "cut, the glide to the end is drawn at the end: {end:?} {s:?}");
+    assert!(s[1..].iter().all(|x| *x == s[0]), "nothing moves after it: {s:?}");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}

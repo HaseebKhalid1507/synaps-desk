@@ -1313,6 +1313,12 @@ pub(crate) struct Motion {
     now: Cell<Instant>,
     frame: Cell<u64>,
     in_frame: Cell<bool>,
+    /// app-control's scoped cut (DESIGN v4.1 §4.4, R3-4): set while a
+    /// region an agent change cut is drawn ([`Motion::cut_scope`]). Its
+    /// springs are at their targets, its spatial one-shots at their ends,
+    /// nothing in it is fluid: Reduced's path for that region alone. The
+    /// level, the user's setting, never changes.
+    cut: Cell<bool>,
     /// The app epoch the beat is phase-locked to.
     epoch: Instant,
     /// A display-rate value is moving: the next frame.
@@ -1724,6 +1730,19 @@ pub(crate) const ROLL_RAIL: u64 = 0x7AD5 << 48;
 #[cfg(test)]
 pub(crate) const ROLL_PROBE: u64 = 0x7AD6 << 48;
 
+/// [`Motion::cut_scope`]'s guard: the scope it found is back when it
+/// drops.
+pub(crate) struct CutScope {
+    fx: Rc<Motion>,
+    was: bool,
+}
+
+impl Drop for CutScope {
+    fn drop(&mut self) {
+        self.fx.cut.set(self.was);
+    }
+}
+
 impl Default for Motion {
     fn default() -> Self {
         // Tests: each window's clock is its own, so is its epoch.
@@ -1762,6 +1781,7 @@ impl Motion {
             now: Cell::new(epoch),
             frame: Cell::new(0),
             in_frame: Cell::new(false),
+            cut: Cell::new(false),
             busy: Cell::new(None),
             epoch,
             display: Cell::new(false),
@@ -1834,7 +1854,28 @@ impl Motion {
     /// Fluid motion the agent causes plays (fluid.md §5): Full, and not in
     /// low power, which stops it (the user's scroll asks [`Motion::level`]).
     pub(crate) fn fluid(&self) -> bool {
-        self.ambient.get()
+        self.ambient.get() && !self.cut.get()
+    }
+
+    /// Spatial motion plays: [`Level::Full`], and not in a cut
+    /// ([`Motion::cut_scope`]).
+    pub(crate) fn full(&self) -> bool {
+        self.level.get() == Level::Full && !self.cut.get()
+    }
+
+    /// Whether a cut is in scope ([`Motion::cut_scope`]).
+    pub(crate) fn cutting(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// A cut while the guard lives, if `on` (or one is in scope already):
+    /// what is drawn meanwhile takes Reduced's path ([`Motion::full`],
+    /// [`Motion::fluid`], a spatial [`Motion::shot`] at its end), and
+    /// nothing drawn outside it does. The guard holds its own handle, so
+    /// the view can be borrowed while it lives.
+    pub(crate) fn cut_scope(fx: &Rc<Motion>, on: bool) -> CutScope {
+        let was = fx.cut.replace(fx.cut.get() || on);
+        CutScope { fx: fx.clone(), was }
     }
 
     /// Row `key`'s height this frame (fluid.md §3.3, §3.4), or none: drawn
@@ -2453,6 +2494,7 @@ impl Motion {
         let Some(since) = since else { return 1. };
         let dur = match (self.level.get(), kind) {
             (Level::Off, _) | (Level::Reduced, Kind::Spatial) => return 1.,
+            (_, Kind::Spatial) if self.cut.get() => return 1.,
             (Level::Reduced, _) => dur.min(QUICK),
             (Level::Full, _) => dur,
         };
@@ -2681,7 +2723,7 @@ impl Motion {
     /// not [`Level::Full`]: at its target. Its value, and whether it moves.
     pub(crate) fn spring(&self, key: u64, from: Option<f32>, target: f32, response: f32) -> (f32, bool) {
         let (frame, now) = (self.frame.get(), self.now());
-        let full = self.level.get() == Level::Full;
+        let full = self.full();
         let mut springs = self.springs.borrow_mut();
         let start = from.filter(|_| full).unwrap_or(target);
         let s = springs.entry(key).or_insert(Sprung { target, x0: start - target, v0: 0., at: now, frame, response });
@@ -2818,7 +2860,7 @@ impl Motion {
     /// Chrome position `key` moves to `target` from wherever it was drawn
     /// last (`at`: there, now), as [`Motion::spring`] will draw it.
     pub(crate) fn spring_jump(&self, key: u64, at: f32, target: f32, response: f32) {
-        if self.level.get() != Level::Full {
+        if !self.full() {
             return;
         }
         let (frame, now) = (self.frame.get(), self.now());
@@ -2845,7 +2887,7 @@ impl Motion {
     /// turns from where it is with its speed (fluid.md §2.1), and the
     /// frame that makes it is already that far on.
     pub(crate) fn spring_jump_moving(&self, key: u64, at: f32, target: f32, velocity: f32, response: f32, since: Instant) {
-        if self.level.get() != Level::Full {
+        if !self.full() {
             return;
         }
         let (frame, now) = (self.frame.get(), self.now());
@@ -4080,6 +4122,53 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// app-control's scoped cut (D1c, DESIGN v4.1 §4.4 R3-4): inside it a
+    /// spring under way lands, a jump starts nothing, a spatial one-shot is
+    /// at its end and a fade isn't, nothing is fluid; a scope inside one
+    /// is cut; outside and after it all is as the level says, and the level
+    /// never changes.
+    #[test]
+    fn a_cut_scope_is_reduced_for_what_it_draws_and_nothing_else() {
+        let t0 = Instant::now();
+        let fx = std::rc::Rc::new(Motion::new(t0));
+        fx.begin_frame(Level::Full, false, t0);
+        assert!(fx.full() && fx.fluid() && !fx.cutting(), "no cut");
+        let shot = |kind| fx.shot(Some(t0), Duration::ZERO, ms(200), &ease::OUT, kind);
+        assert!(shot(Kind::Spatial) < 1., "outside, a spatial shot runs");
+        fx.spring_jump(1, 0., 100., 0.3);
+        let (v, moving) = fx.spring(1, None, 100., 0.3);
+        assert!(moving && v < 100., "outside, a spring moves: {v}");
+        {
+            let _cut = Motion::cut_scope(&fx, true);
+            assert!(fx.cutting() && !fx.full() && !fx.fluid(), "a cut");
+            assert_eq!(fx.level(), Level::Full, "the level is the user's");
+            assert_eq!(fx.spring(1, None, 100., 0.3), (100., false), "a spring under way lands");
+            assert_eq!(fx.spring(5, Some(0.), 50., 0.3), (50., false), "one drawn first is at its target");
+            fx.spring_jump(2, 0., 50., 0.3);
+            fx.spring_jump_moving(3, 0., 50., 10., 0.3, t0);
+            assert_eq!(shot(Kind::Spatial), 1., "a spatial shot is at its end");
+            assert!(shot(Kind::Fade) < 1., "a fade runs");
+            {
+                let _inner = Motion::cut_scope(&fx, false);
+                assert!(fx.cutting(), "a scope inside a cut is cut");
+            }
+            assert!(fx.cutting(), "still cut after the inner one");
+        }
+        assert!(!fx.cutting() && fx.full() && fx.fluid(), "after it, as before");
+        assert_eq!(fx.spring(2, None, 50., 0.3), (50., false), "a jump in the cut started nothing");
+        assert_eq!(fx.spring(3, None, 50., 0.3), (50., false), "nor a moving one");
+        {
+            let _none = Motion::cut_scope(&fx, false);
+            assert!(!fx.cutting(), "not on: no cut");
+        }
+        fx.spring_jump(4, 0., 100., 0.3);
+        assert!(fx.spring(4, None, 100., 0.3).1, "after it, a spring moves");
+        fx.spring_jump_moving(6, 0., 50., 10., 0.3, t0);
+        assert!(fx.spring(6, None, 50., 0.3).1, "and a moving one");
+        fx.begin_frame(Level::Reduced, false, t0 + ms(5));
+        assert!(!fx.full() && !fx.cutting(), "Reduced: not full, and no cut");
     }
 
     /// Shady #120 R3-P2-1: an opaque ground painted over what was drawn

@@ -32,6 +32,28 @@ fn parse(chord: &'static str) -> gpui_kit::Keystroke {
     gpui_kit::Keystroke::parse(chord).unwrap_or_else(|e| panic!("{chord}: {e:?}"))
 }
 
+/// DESIGN §3.3's forms: the `<…>` argument each command takes by place,
+/// and whether it is required (Shady #212 P3: `tab.show <tab>`, which its
+/// flags stand in for, is positional but not required). Every other
+/// argument is a flag, and no flag is required.
+#[test]
+fn each_commands_positional_argument_is_designs() {
+    let want: [(&str, &str, bool); 6] = [
+        ("session.open", "chat", true),
+        ("tab.show", "tab", false),
+        ("tab.close", "tab", true),
+        ("pane.close", "pane", true),
+        ("view.open", "view", true),
+        ("scroll.to", "to", true),
+    ];
+    for s in SPECS.iter() {
+        let got: Vec<(&str, bool)> = s.args.iter().filter(|a| a.positional).map(|a| (a.name, a.required)).collect();
+        let theirs: Vec<(&str, bool)> = want.iter().filter(|w| w.0 == s.id).map(|w| (w.1, w.2)).collect();
+        assert_eq!(got, theirs, "{}: its positional arguments", s.id);
+        assert!(s.args.iter().filter(|a| !a.positional).all(|a| !a.required), "{}: a flag is never required", s.id);
+    }
+}
+
 #[test]
 fn the_registry_is_d2s_commands() {
     let ids: Vec<&str> = SPECS.iter().map(|s| s.id).collect();

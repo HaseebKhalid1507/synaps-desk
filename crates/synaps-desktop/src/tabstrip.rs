@@ -65,6 +65,31 @@ pub(crate) struct TabFx {
     shown: Option<u64>,
 }
 
+#[cfg(test)]
+impl TabFx {
+    /// Tests: the closing tabs' ghosts.
+    pub(crate) fn ghosts_for_test(&self) -> usize {
+        self.ghosts.len()
+    }
+}
+
+#[cfg(test)]
+impl AppView {
+    /// Tests: the current pane's tabs drawn last frame, id and width as
+    /// shown: an opening tab's, its spring's (it is laid out at its final
+    /// width, clipped to that).
+    pub(crate) fn tabs_drawn_for_test(&self) -> Vec<(u64, f32)> {
+        let p = &self.panes.cur;
+        p.tab_fx.drawn.iter().map(|d| (d.0, self.fx.spring_at(p.id.salt(crate::motion::key(OPEN_W, d.0))).unwrap_or(d.1))).collect()
+    }
+
+    /// Tests: the current pane's indicator is on its springs.
+    pub(crate) fn indicator_moving_for_test(&self) -> bool {
+        let (id, now) = (self.panes.cur.id, self.fx.now());
+        [IND_X, IND_W].iter().any(|k| self.fx.spring_velocity_at(id.salt(*k), now).is_some())
+    }
+}
+
 struct Ghost {
     id: u64,
     after: Option<u64>,
@@ -307,9 +332,12 @@ impl AppView {
         self.panes.cur.tab_room = fit;
         // Opens and closes (fluid.md §3.5): a tab not there last frame
         // springs its width from 0; one gone leaves a ghost springing to 0.
+        // Cut ([`crate::cut`]): no tab opens from 0 or closes as a ghost,
+        // and the indicator and the tracer are where they go.
+        let _cut = crate::motion::Motion::cut_scope(&self.fx, self.cuts.now.tabs_of(self.panes.cur.id));
         let snap = crate::motion::SNAP_RESPONSE;
         let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
-        let full = self.fx.level() == crate::motion::Level::Full;
+        let full = self.fx.full();
         let fresh: Vec<u64> = match &self.panes.cur.tab_fx.ids {
             Some(last) if full => ids.iter().filter(|id| !last.contains(id)).copied().collect(),
             _ => Vec::new(),

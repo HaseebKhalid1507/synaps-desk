@@ -1257,6 +1257,9 @@ impl AppView {
         let tied = self.panel_fx.sides.map(|f| f.tie.is_some());
         let order = if tied[0] { [1, 0] } else { [0, 1] };
         for i in order {
+            // Cut ([`crate::cut`]): this side lands in this frame, tied or
+            // not; the other flies on unless it's cut too.
+            let _cut = crate::motion::Motion::cut_scope(&self.fx, self.cuts.now.panels[i]);
             let side = sides[i];
             if let Some(t) = self.panel_fx.sides[i].tie {
                 self.tied_frame(i, t, side, sides[t.by]);
@@ -1311,7 +1314,7 @@ impl AppView {
         if f.response == 0. {
             f.response = crate::motion::SHEET_RESPONSE;
         }
-        if !by.moving {
+        if !by.moving || self.fx.cutting() {
             f.tie = None;
             (f.shown, f.moving) = (self.fx.snap(to), false);
             self.fx.spring_jump(PANEL_W[i], to, to, f.response);

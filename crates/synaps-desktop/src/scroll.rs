@@ -186,6 +186,11 @@ impl Scroller {
         -self.0.borrow().glide.x
     }
 
+    /// It follows the list's end ([`Scroller::to_end`]).
+    pub(crate) fn ends(&self) -> bool {
+        self.0.borrow().end
+    }
+
     /// Something moves: frames are wanted.
     pub(crate) fn active(&self) -> bool {
         let s = self.0.borrow();
