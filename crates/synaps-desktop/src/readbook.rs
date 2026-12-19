@@ -23,6 +23,11 @@ use std::collections::{HashMap, HashSet};
 
 use synaps_client::protocol::SessionMeta;
 
+/// Tests: the read book as family 2 compares it, the unread set and the
+/// baselines, sorted ([`ReadBook::snapshot`]).
+#[cfg(test)]
+pub(crate) type Book = (Vec<String>, Vec<(String, (usize, bool))>);
+
 #[derive(Debug, Default)]
 pub(crate) struct ReadBook {
     /// Sessions (and their journals) whose turn ended, or which got new
@@ -155,7 +160,7 @@ impl ReadBook {
     /// Tests: the unread set and every baseline, sorted (family 2's
     /// "unchanged after every agent step").
     #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> (Vec<String>, Vec<(String, (usize, bool))>) {
+    pub(crate) fn snapshot(&self) -> Book {
         let mut unread: Vec<String> = self.unread.iter().cloned().collect();
         let mut seen: Vec<(String, (usize, bool))> = self.seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
         unread.sort();
