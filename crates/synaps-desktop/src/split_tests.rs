@@ -9135,3 +9135,89 @@ fn a_worker_tabs_menu_moves_it_to_a_new_pane(cx: &mut TestAppContext) {
     view.update(cx, |v, _| v.client = None);
     let _ = client.shutdown();
 }
+
+/// app-control D1 (DESIGN v4.1 §6, `effective()`'s gates 1 and 3 in a
+/// window): what render draws at rest is what [`AppView::effective_now`]
+/// says, one pane, split, yielded, folded, unfolded, and a view alone;
+/// and working it out changes nothing (the clamp, the tree, the fold).
+#[gpui_kit::test]
+fn the_layout_drawn_at_rest_is_the_effective_one(cx: &mut TestAppContext) {
+    use crate::split::Rect;
+    let (window, view, client, _a, _attaches, _events) = on_a(cx, "layout-effective", None);
+    let scale = cx.update_window(window, |_, w, _| w.scale_factor()).expect("the window");
+    let check = |cx: &mut TestAppContext, what: &str| {
+        view.read_with(cx, |v, _| {
+            let state = |v: &AppView| (v.layout_clamp.clone(), v.panes.tree.clone(), v.panes.drawn.clone(), v.panes.folded, v.pane_yield);
+            let before = state(v);
+            let l = v.effective_now(scale);
+            assert_eq!(state(v), before, "{what}: working it out changed nothing");
+            assert_eq!((l.folded, l.yields), (v.panes.folded, v.pane_yield), "{what}: the fold and the yields drawn");
+            let drawn: Vec<_> = l.panes.iter().filter(|p| p.drawn).map(|p| (p.id, p.rect)).collect();
+            let (origin, rects) = v.rects_drawn.borrow().clone();
+            let painted: Vec<_> = if rects.is_empty() {
+                let ((x, y), r) = (v.centre_at.get(), v.panes.cur.rect.get());
+                vec![(v.panes.cur.id, Rect { x: x + r.x, y: y + r.y, ..r })]
+            } else {
+                rects.into_iter().map(|(id, r)| (id, Rect { x: origin.0 + r.x, y: origin.1 + r.y, ..r })).collect()
+            };
+            assert_eq!(drawn, painted, "{what}: the rectangles drawn");
+            l
+        })
+    };
+    check(cx, "one pane");
+    key(cx, window, "ctrl-\\");
+    frame(cx, window);
+    let two = check(cx, "two panes, 1280 × 800");
+    assert!(!two.folded && two.panes.iter().all(|p| p.drawn) && two.panes.len() == 2);
+    let mut seen = (false, false);
+    for (w, h) in [(1000., 800.), (900., 700.), (700., 800.), (1280., 420.), (1600., 900.), (1100., 800.)] {
+        resize(cx, window, w, h);
+        let l = check(cx, &format!("two panes, {w} × {h}"));
+        seen.0 |= l.folded;
+        seen.1 |= l.yields.is_some_and(|y| y.1) && !l.folded;
+    }
+    assert_eq!(seen, (true, true), "folded somewhere, and the right panel yielded somewhere unfolded");
+    key(cx, window, "ctrl-w");
+    frame(cx, window);
+    view.update(cx, |v, cx| {
+        v.model.tabs.open_view(crate::tabs::Kind::Settings);
+        v.reconcile(None);
+        cx.notify();
+    });
+    frame(cx, window);
+    let alone = check(cx, "Settings alone");
+    assert!(!alone.right_drawn, "a view alone: no right panel");
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}
+
+/// app-control D1 (`effective()`'s gate 2): a restored layout's clamp is
+/// kept while nothing fits, and dropped, unused, once the user's own
+/// change makes the tree another: render applies what `effective` returns.
+#[gpui_kit::test]
+fn a_restores_clamp_is_dropped_when_the_user_changes_the_layout(cx: &mut TestAppContext) {
+    let mut layout = two_across(&[A], &[B], 0);
+    if let crate::theme::LayoutNode::Split { ratios, .. } = &mut layout.tree {
+        *ratios = vec![0.1, 0.9];
+    }
+    let (window, view, client, attaches, _events) = launch_in(cx, "persist-clamp-drop", Some(layout), None, true, (700., 800.));
+    assert!(view.read_with(cx, |v, _| v.panes.folded && v.layout_clamp.is_some()), "700 px: folded, the clamp kept");
+    view.update(cx, |v, cx| {
+        if let crate::split::Node::Split { ratios, .. } = &mut v.panes.tree {
+            ratios[0] = 0.4;
+            ratios[1] = 0.6;
+        }
+        cx.notify();
+    });
+    frame(cx, window);
+    assert!(view.read_with(cx, |v, _| v.layout_clamp.is_none()), "the user's own tree: the clamp dropped");
+    resize(cx, window, 1280., 800.);
+    let ratios = view.read_with(cx, |v, _| match &v.panes.tree {
+        crate::split::Node::Split { ratios, .. } => ratios.clone(),
+        _ => Vec::new(),
+    });
+    assert_eq!(ratios, vec![0.4, 0.6], "widened: the user's ratios, never clamped over");
+    while attaches.try_recv().is_ok() {}
+    view.update(cx, |v, _| v.client = None);
+    let _ = client.shutdown();
+}

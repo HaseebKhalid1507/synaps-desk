@@ -379,7 +379,7 @@ fn sprung(el: Div, shown: f32, name: &'static str, edge: Option<AnyElement>) -> 
     )
 }
 /// Narrower than this, the open right panel is not drawn (the session wins).
-const CENTRE_MIN: f32 = 480.;
+pub(crate) const CENTRE_MIN: f32 = 480.;
 
 actions!(
     synaps_desktop,
@@ -2497,7 +2497,7 @@ pub struct AppView {
     /// it is next laid out ([`Self::pane_yields`]); kept until that fits,
     /// or the user changes the layout (Shady #55 L3: a window too small at
     /// launch clamps once it widens, never over the user's own layout).
-    layout_clamp: Option<crate::split::Node>,
+    pub(crate) layout_clamp: Option<crate::split::Node>,
     /// The layout's generation ([`Self::layout_gen`]) handed to a save,
     /// and the one written (or meant to stay unwritten); 0: none yet.
     layout_saved: u64,
@@ -10591,6 +10591,32 @@ impl AppView {
 }
 
 impl AppView {
+    /// What the window's layout is worked out from, as it is now
+    /// ([`crate::layout::effective`]): this frame's size and bar, at
+    /// `scale`. Borrowed, never changed.
+    pub(crate) fn layout_in(&self, scale: f32) -> crate::layout::LayoutIn<'_> {
+        crate::layout::LayoutIn {
+            width: self.width,
+            height: self.height,
+            top: crate::chrome::top_h(self.top_short),
+            scale,
+            panels: self.panels,
+            tree: &self.panes.tree,
+            split: self.panes.split(),
+            alone: self.panes.cur.id,
+            clamp: self.layout_clamp.as_ref(),
+            held: self.pane_yield.filter(|_| self.panes.grab.as_ref().is_some_and(|g| g.moved)),
+            view: self.model.tabs.view().is_some(),
+        }
+    }
+
+    /// The layout drawn now, at `scale`, worked out and not applied: what
+    /// the lane's admission plans from (app-control DESIGN §4.4).
+    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
+    pub(crate) fn effective_now(&self, scale: f32) -> crate::layout::Layout {
+        crate::layout::effective(&self.layout_in(scale))
+    }
+
     /// The side panels with split panes in the window (split.md §5): the
     /// right panel yields to its strip while the split would put a pane
     /// under 480 px (`CENTRE_MIN` per pane: the session wins; by the

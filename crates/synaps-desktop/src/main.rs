@@ -118,6 +118,7 @@ mod heap;
 mod html_md;
 mod html_tree;
 mod images;
+mod layout;
 mod lease;
 mod live;
 mod lock;
