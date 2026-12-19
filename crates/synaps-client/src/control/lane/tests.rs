@@ -113,6 +113,8 @@ struct T {
     woke: Arc<AtomicUsize>,
     /// A wake held at its call (its count, from 1) until let go.
     hold: Arc<Hold>,
+    /// One for each wake, once it's made.
+    wakes: Receiver<()>,
 }
 
 /// The UI's wake with this number (from 1), held in the lane's thread,
@@ -148,6 +150,7 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let w2 = woke.clone();
     let hold = Arc::new(Hold::default());
     let h2 = hold.clone();
+    let (wake_tx, wakes) = std::sync::mpsc::channel();
     let mut cfg = Config::new(
         path.clone(),
         uid,
@@ -155,6 +158,7 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
         Arc::new(move || {
             h2.pass(w2.load(Ordering::SeqCst) + 1);
             w2.fetch_add(1, Ordering::SeqCst);
+            let _ = wake_tx.send(());
         }),
     );
     cfg.redial = (Duration::from_millis(100), Duration::from_millis(400));
@@ -162,7 +166,7 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     let fences = Arc::new(Fences::new());
     let (tx, rx) = sync_channel(queue);
     let lane = Lane::start(cfg, fences.clone(), summary(true), tx).unwrap();
-    T { lane, rx, fences, l, path, woke, hold }
+    T { lane, rx, fences, l, path, woke, hold, wakes }
 }
 
 fn start() -> T {
@@ -250,15 +254,15 @@ fn refusals_redial_on_a_doubling_backoff() {
     assert!(start.elapsed() < Duration::from_millis(300), "reset to 100 ms: {:?}", start.elapsed());
 }
 
-/// The interleaving behind this test's flake (CI 50483916809), forced: the
-/// fourth message has reached the UI's channel, and its wake (made just
-/// after, in the lane's thread) is held.
+/// Each call, `desk.seen` and `desk.cancel` reaches the UI and wakes it;
+/// replies come back in the order the UI makes them. The wakes are waited
+/// for one by one: the thread makes each just after its message is sent
+/// ([`the_ui_is_woken_once_its_message_is_there`]).
 #[test]
 fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     let t = start();
     let mut p = t.connected();
-    let base = t.woke.load(Ordering::SeqCst);
-    t.hold.set(Some(base + 4));
+    while t.wakes.try_recv().is_ok() {}
     p.line(&call(5, "state"));
     p.line(&call(6, "pane.split"));
     p.line(&json!({ "id": 7, "method": "desk.seen", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef" } }));
@@ -276,7 +280,9 @@ fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
         }
     }
     assert_eq!(ids, ["call 5 state", "call 6 pane.split", "seen 1 7 r1-9c41d2e0-5000-0123456789abcdef", "cancel 1 6"]);
-    assert!(t.woke.load(Ordering::SeqCst) >= 4, "the UI was woken for each");
+    for n in 1..=4 {
+        t.wakes.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("the UI was woken for each: wake {n} never came"));
+    }
     t.lane.reply(Reply { conn: 1, id: 6, outcome: Err(Failure::new(Fault::with(Code::Busy, Why::NeedsYou), "later")), seal: None });
     t.lane.reply(Reply { conn: 1, id: 5, outcome: Ok(json!({ "ok": 5 })), seal: None });
     t.lane.reply(Reply { conn: 9, id: 8, outcome: Ok(json!({})), seal: None });
@@ -292,6 +298,33 @@ fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     p.raw(b"nope\n");
     assert_eq!(p.read()["error"]["code"], json!("bad_request"));
     assert!(t.rx.try_recv().is_err());
+}
+
+/// The UI is woken once its message is there, never before (a wake taken
+/// first would find nothing, and be lost). The interleaving behind
+/// [`calls_go_to_the_ui_and_replies_come_back_in_any_order`]'s flake (CI
+/// 50483916809), forced: the fourth message has reached the UI while its
+/// wake is held in the lane's thread; let go, it comes.
+#[test]
+fn the_ui_is_woken_once_its_message_is_there() {
+    let t = start();
+    let mut p = t.connected();
+    let base = t.woke.load(Ordering::SeqCst);
+    t.hold.set(Some(base + 4));
+    p.line(&call(5, "state"));
+    p.line(&call(6, "pane.split"));
+    p.line(&json!({ "id": 7, "method": "desk.seen", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef" } }));
+    p.line(&json!({ "method": "desk.cancel", "params": { "request_id": "r1-9c41d2e0-5000-0123456789abcdef", "call": 6 } }));
+    for _ in 0..4 {
+        t.next();
+    }
+    assert_eq!(t.woke.load(Ordering::SeqCst), base + 3, "the fourth message is there, its wake not yet made");
+    t.hold.set(None);
+    let by = Instant::now() + Duration::from_secs(5);
+    while t.woke.load(Ordering::SeqCst) < base + 4 {
+        t.wakes.recv_timeout(by.saturating_duration_since(Instant::now())).expect("the fourth wake, once let go");
+    }
+    assert_eq!(t.woke.load(Ordering::SeqCst), base + 4);
 }
 
 impl Peer {
