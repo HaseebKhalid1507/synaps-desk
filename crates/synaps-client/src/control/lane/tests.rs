@@ -599,6 +599,7 @@ fn a_relay_not_reading_gets_its_replies_then_overloaded() {
         }
     }
     assert!(full >= PENDING_DESK_MAX / pad.len() - 1 && full < n, "{full} of {n} whole");
+    assert!(t.lane.peak() <= PENDING_DESK_MAX, "{} B held", t.lane.peak());
 }
 
 /// A relay that never reads: once even an `overloaded` line won't fit in
@@ -630,4 +631,5 @@ fn a_relay_that_never_reads_is_left_once_even_a_refusal_wont_fit() {
         line.clear();
     }
     assert!(got < n, "{got} of {n}, then the end");
+    assert!(t.lane.peak() > PENDING_DESK_MAX - 2 * 1024 && t.lane.peak() <= PENDING_DESK_MAX, "{} B held at most", t.lane.peak());
 }

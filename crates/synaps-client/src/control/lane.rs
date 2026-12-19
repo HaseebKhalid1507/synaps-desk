@@ -23,7 +23,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -93,6 +93,9 @@ struct Shared {
     status: Mutex<Status>,
     /// Each wait the thread has made: an idle lane waits, never spins.
     waits: AtomicU64,
+    /// The most a connection's output has held: never past
+    /// `PENDING_DESK_MAX`.
+    peak: AtomicUsize,
 }
 
 /// The UI's handle on the thread.
@@ -115,6 +118,7 @@ impl Lane {
             dirty: AtomicBool::new(false),
             status: Mutex::new(Status::Dialing("dialing".into())),
             waits: AtomicU64::new(0),
+            peak: AtomicUsize::new(0),
         });
         let sh2 = sh.clone();
         std::thread::Builder::new().name("synaps-desk control".into()).spawn(move || run(&sh2, &cfg, &fences, &to_desk, &wake_r))?;
@@ -142,6 +146,12 @@ impl Lane {
     #[cfg(test)]
     pub(crate) fn waits(&self) -> u64 {
         self.sh.waits.load(Ordering::SeqCst)
+    }
+
+    /// The most a connection's output has held (tests: within its bound).
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> usize {
+        self.sh.peak.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> Status {
@@ -391,6 +401,7 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
                 timeout = ms_of(pace - since);
             }
         }
+        sh.peak.fetch_max(c.out.len(), Ordering::SeqCst);
         if !c.out.is_empty() {
             match c.s.write(&c.out) {
                 Ok(n) => {
