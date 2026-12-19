@@ -243,3 +243,28 @@ fn a_later_change_takes_the_aim_back_and_two_commits_before_a_frame_are_one(cx: 
     cx.executor().advance_clock((aimed + JUST_MOVED).saturating_duration_since(cx.executor().now()));
     acts(cx, w, &view, at, "and pressed");
 }
+
+/// A divider an agent moved is fenced as the panes beside it are: its 1 px
+/// line belongs to no pane, so each pane's region reaches over it
+/// (`reaim::fence`). Down on it does nothing until a move after the frame
+/// and `JUST_MOVED`; then it grabs.
+#[gpui_kit::test]
+fn a_press_on_a_divider_an_agent_moved_waits_for_the_re_aim_too(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), _attaches) = a_and_b_with(cx, "d2b3-reaim-divider", attached(B, None), (1600., 900.));
+    agent_splits_p1(cx, w, &view);
+    let r1 = drawn_rect(cx, &view, Region::Pane(P1));
+    let line = point(px(r1.x + r1.w / 2.), px(r1.y + r1.h + crate::split::DIVIDER / 2.));
+    let down = |cx: &mut TestAppContext| {
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        vcx.simulate_mouse_down(line, MouseButton::Left, Modifiers::none());
+        let got = view.read_with(&vcx, |v, _| (v.panes.grab.is_some(), v.aims.note.is_some(), format!("{:?}", v.aims)));
+        vcx.simulate_mouse_up(line, MouseButton::Left, Modifiers::none());
+        got
+    };
+    let (grabbed, said, aims) = down(cx);
+    assert!(!grabbed && said, "parked on the divider: nothing grabbed, and said: {aims}");
+    hover(cx, w, line);
+    cx.executor().advance_clock(JUST_MOVED);
+    let (grabbed, said, aims) = down(cx);
+    assert!(grabbed && !said, "re-aimed and 600 ms on: it grabs: {aims}");
+}
