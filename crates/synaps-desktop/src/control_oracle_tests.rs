@@ -16,6 +16,7 @@
 //!   with the keys, its list's scroll anchor), the unread set and seen
 //!   baselines, and the fold: identical after the step and after its
 //!   landing (§6, "after every agent step and agent-origin landing").
+//!
 //! Each refused step changes nothing: no attach, no detach, the same `rev`.
 
 use std::io::BufRead as _;
@@ -71,7 +72,7 @@ struct D {
     tab: Option<u64>,
     keys: Option<gpui_kit::FocusHandle>,
     top: (usize, f32),
-    book: (Vec<String>, Vec<(String, (usize, bool))>),
+    book: crate::readbook::Book,
     folded: bool,
 }
 
