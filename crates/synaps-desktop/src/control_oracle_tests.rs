@@ -8,10 +8,13 @@
 //! - the observed hit-region bounds within the plan: the first frame
 //!   after finds nothing moved that the plan didn't list
 //!   (`reaim::Aims::unplanned`, §4.4 "checked by observation");
-//! - every daemon attach within the plan: one new attach at the daemon
-//!   exactly when the plan has ATTACH, none otherwise.
-//! Each refused step changes nothing: no attach, the same `rev`.
+//! - every daemon command within the plan: one new attach at the daemon
+//!   exactly when the plan has ATTACH, and a detach on one of the
+//!   daemon's open attachments exactly when it has DETACH; none
+//!   otherwise.
+//! Each refused step changes nothing: no attach, no detach, the same `rev`.
 
+use std::io::BufRead as _;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -52,8 +55,26 @@ struct Step<'a> {
     attaches: &'a mpsc::Receiver<Conn>,
     events: &'a async_channel::Receiver<synaps_client::Event>,
     seen: Coverage,
-    /// The daemon's ends of the attaches the steps made, kept open.
+    /// The daemon's ends of its attachments (A's, B's, the steps'), kept
+    /// open.
     conns: Vec<Conn>,
+}
+
+/// How many of the daemon's open attachments `conns` were left since
+/// last asked (a `Detach` frame each), within `wait`.
+fn detaches(conns: &mut [Conn], wait: Duration) -> usize {
+    let mut n = 0;
+    for c in conns.iter_mut() {
+        let _ = c.r.get_ref().set_read_timeout(Some(wait));
+        let mut line = String::new();
+        while matches!(c.r.read_line(&mut line), Ok(k) if k > 0) {
+            if line.to_ascii_lowercase().contains("\"detach\"") {
+                n += 1;
+            }
+            line.clear();
+        }
+    }
+    n
 }
 
 impl Step<'_> {
@@ -75,6 +96,8 @@ impl Step<'_> {
         }
         frame(self.cx, self.w);
         assert!(self.attaches.recv_timeout(Duration::from_millis(200)).is_err(), "{verb:?}: an attach the plan didn't have");
+        let left = detaches(&mut self.conns, Duration::from_millis(200));
+        assert_eq!(left, usize::from(r.effects.has(Effects::DETACH)), "{verb:?}: the daemon's detaches, as the plan's");
         let unplanned = self.view.read_with(self.cx, |v, _| v.aims.unplanned.clone());
         assert_eq!(unplanned, vec![], "{verb:?}: moved what the plan didn't list");
         // The next step's own: the pointer gone, every flight landed.
@@ -91,13 +114,15 @@ impl Step<'_> {
         self.seen.0.push((verb.id(), false));
         assert_eq!(self.view.read_with(self.cx, |v, _| v.rev()), rev, "{verb:?}: refused, and nothing changed");
         assert!(self.attaches.recv_timeout(Duration::from_millis(100)).is_err(), "{verb:?}: refused, and no attach");
+        assert_eq!(detaches(&mut self.conns, Duration::from_millis(100)), 0, "{verb:?}: refused, and no detach");
     }
 }
 
 #[gpui_kit::test]
 fn every_verb_is_admitted_and_refused_and_each_admitted_step_is_within_its_plan(cx: &mut TestAppContext) {
-    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "f2-oracle");
-    let mut s = Step { cx, w, view: &view, attaches: &attaches, events: &events, seen: Coverage::default(), conns: Vec::new() };
+    let ((w, view, _client, a, b, events), attaches) = a_and_b_and_more(cx, "f2-oracle");
+    let mut s = Step { cx, w, view: &view, attaches: &attaches, events: &events, seen: Coverage::default(), conns: vec![a, b] };
+    assert_eq!(detaches(&mut s.conns, Duration::from_millis(100)), 0, "the harness's own");
     // pane.split: admitted beside the user; refused while split panes are off.
     let p2 = s.admits(Verb::PaneSplit { pane: P1, side: Some(crate::split::Side::Down) }, None).pane.expect("its new pane");
     s.view.update(s.cx, |v, _| v.app_settings.split = false);
