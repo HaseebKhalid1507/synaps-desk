@@ -7,9 +7,6 @@
 //! goes); `rev` moves with the layout only; verbs are refused until D2b's
 //! land, and light the chip.
 
-use std::io::Read as _;
-use std::time::Duration;
-
 use cards_spec::control::frame::{Cmd, DeskCall};
 use cards_spec::control::{BootTag, Clock, Code, ENTRY_MS, Fault, GrantId, RelayBoot, RequestId, Why};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext};
@@ -301,10 +298,11 @@ fn a_verb_is_refused_for_now_and_lights_the_chip(cx: &mut TestAppContext) {
 /// §1.3, §1.7: the lane is dialed only while Any is on, at
 /// `--control-socket`'s path, with `hello` first; Off closes it and
 /// nothing dials again.
-#[cfg(unix)]
 #[gpui_kit::test]
 fn the_lane_is_dialed_while_any_and_closed_at_off(cx: &mut TestAppContext) {
+    use std::io::Read as _;
     use std::os::unix::net::UnixListener;
+    use std::time::Duration;
     let (w, view) = window(cx);
     let dir = std::env::temp_dir().join(format!("synaps-control-ui-{}-{:?}", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_dir_all(&dir);

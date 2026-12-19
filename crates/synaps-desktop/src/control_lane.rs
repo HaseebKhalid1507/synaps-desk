@@ -21,6 +21,7 @@
 //!
 //! Verbs wait for D2b: until its `AppView::agent` lands, [`Reads::run`]'s
 //! default refuses each one `unsupported: phase` after reservation.
+#![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -560,7 +561,7 @@ impl AppView {
         if let Some(tx) = &c.inject {
             return tx.clone();
         }
-        let (tx, rx) = sync_channel(synaps_client::control::lane::TO_DESK_MAX);
+        let (tx, rx) = sync_channel(64);
         c.rx = Some(rx);
         c.inject = Some(tx.clone());
         tx

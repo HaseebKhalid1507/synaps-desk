@@ -1438,6 +1438,7 @@ impl Drafts {
     }
 
     /// Session `s`'s kept draft holds text (app-control G3).
+    #[cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
     pub fn holds_text(&self, s: &str) -> bool {
         self.map.get(s).is_some_and(|d| !d.text.is_empty())
     }

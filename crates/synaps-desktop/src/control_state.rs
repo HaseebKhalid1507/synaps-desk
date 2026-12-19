@@ -17,6 +17,7 @@
 //!   titles, cwd, labels, a file tab's daemon path) and the desk's host
 //!   label can make. Drafts, secret inputs, Find's query and the
 //!   settings path have no way in. At most 64 KiB, truncation stated.
+#![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
