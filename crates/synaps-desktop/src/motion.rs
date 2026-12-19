@@ -4431,6 +4431,19 @@ mod tests {
         assert_eq!(m.demand(), (false, None));
     }
 
+    /// The scale a frame set is what `scale` reads (re-aim lays a landing
+    /// out on it); never under 0.5.
+    #[test]
+    fn the_scale_is_the_last_frames() {
+        let m = Motion::default();
+        m.set_scale(2.);
+        assert_eq!(m.scale(), 2.);
+        m.set_scale(1.25);
+        assert_eq!(m.scale(), 1.25);
+        m.set_scale(0.1);
+        assert_eq!(m.scale(), 0.5);
+    }
+
     /// Reduced: spatial motion ends at once, colour runs ≤ quick, no ambient.
     #[test]
     fn reduced_ends_spatial_and_shortens_colour() {
