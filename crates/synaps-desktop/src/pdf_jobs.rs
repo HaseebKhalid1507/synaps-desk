@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use crate::pdf_host::{DocBytes, DocInfo, Job, PdfError, Raster, Reach, Service};
+use crate::pdf_host::{Charge, DocBytes, DocInfo, Job, PdfError, Raster, Reach, Service};
 
 /// Open and Render jobs sent and not yet answered and consumed, a window.
 pub(crate) const PDF_JOBS_MAX: usize = 48;
@@ -140,8 +140,9 @@ impl Jobs {
         self.send(svc, v, reach, |tx| Job::Open(d, tx))
     }
 
-    /// Page `page` of `d` rendered for `v`. Not sent ([`Unsent`]), `d` is
-    /// dropped at once.
+    /// Page `page` of `d` rendered for `v`, its bytes paid by `charge`
+    /// (R228-01: its window's viewers' budget, reserved by the caller).
+    /// Not sent ([`Unsent`]), `d` and `charge` are dropped at once.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &self,
@@ -153,8 +154,9 @@ impl Jobs {
         scale: f32,
         box_w: u16,
         box_h: u16,
+        charge: Charge,
     ) -> Result<Answer<Raster>, Unsent> {
-        self.send(svc, v, reach, |reply| Job::Render { doc: d, page, scale, box_w, box_h, reply })
+        self.send(svc, v, reach, |reply| Job::Render { doc: d, page, scale, box_w, box_h, reply, charge: Some(charge) })
     }
 }
 

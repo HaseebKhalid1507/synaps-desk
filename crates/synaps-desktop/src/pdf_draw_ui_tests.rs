@@ -17,7 +17,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::answer_tests::attachment;
-use super::images_ui_tests::{bounds, open, split};
+use super::images_ui_tests::{bounds, later, open, split};
 use super::settings_continuity_tests::input;
 use super::settle;
 use crate::app::AppView;
@@ -74,14 +74,15 @@ fn pdf_tab(cx: &mut TestAppContext, role: &'static str, h: f32) -> Tab {
     let (w, view, e) = open(cx, IMAGES, h);
     cx.executor().allow_parking();
     view.update(cx, |v, _| {
+        // As the app's: its rasters paid from the window's viewers' budget,
+        // the service's own none.
         v.file_views.pdfs = Pdfs::with_start(move |work| {
-            let budget = || Budget::new(1 << 40);
             Service::start_with(
                 crate::pdf_test_roles::config(role),
                 Duration::from_secs(60),
                 Reaper::new(Duration::from_secs(2)),
-                budget(),
-                budget(),
+                Budget::new(1 << 40),
+                Budget::new(0),
                 work,
             )
         });
@@ -468,6 +469,171 @@ fn viewers_on_screen_share_the_viewers_bytes_and_one_switched_away_lets_go(cx: &
     });
 }
 
+/// Tab `t`'s plan as its drawing makes it now: its rasters in view at its
+/// scale within its share.
+fn plan(cx: &mut TestAppContext, t: &Tab) -> Vec<pdf_view::Ask> {
+    let pl = place(cx, t);
+    let dpr = cx.update_window(t.w, |_, window, _| window.scale_factor()).expect("the window");
+    let share = t.view.read_with(cx, |v, _| v.pdf_share());
+    let c = &pl.column;
+    c.rasters(c.visible(c.frame(pl.port, pl.spot), pl.port), c.scale(pl.port, pl.spot), dpr, share)
+}
+
+/// Until tab `t` holds its plan now, nothing outstanding or landing.
+fn holds_its_plan(cx: &mut TestAppContext, t: &Tab) {
+    let (view, tab) = (t.view.clone(), t.tab);
+    until(cx, t.w, "its plan held", |cx| {
+        let want = plan(cx, t);
+        view.read_with(cx, |v, _| {
+            let p = &v.file_views.pdfs;
+            p.outstanding() == 0 && p.landing(tab) == 0 && p.held(tab) == want
+        })
+    });
+}
+
+/// R228-03: a burst of zoom steps (Ctrl and a wheel's notches, a pad's
+/// scroll, a pinch; across raster boxes) asks for no raster while it
+/// moves: its frames draw the rasters it holds, stretched. Once it has
+/// settled ([`zoom::SETTLE`] after its last step, the window's one timer),
+/// one plan is sent, the settled scale's, and lands; no timer is left.
+#[gpui_kit::test]
+fn a_zoom_burst_asks_for_rasters_once_it_has_settled(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let b = port(cx, &t);
+    let at = point(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.3);
+    let tab = t.tab;
+    let seen = |cx: &mut TestAppContext| t.view.read_with(cx, |v, _| (v.file_views.pdfs.held(tab), v.file_views.pdfs.asked()));
+    let fit = place(cx, &t);
+    let before = seen(cx);
+    let lines = |y: f32| ScrollDelta::Lines(point(0., y));
+    for _ in 0..3 {
+        wheel(cx, &t, at, lines(zoom::NOTCH_LINES), Modifiers::control());
+        assert_eq!(seen(cx), before, "nothing asked while it moves");
+    }
+    wheel(cx, &t, at, ScrollDelta::Pixels(point(px(0.), px(2. * zoom::NOTCH_PX))), Modifiers::control());
+    pinch(cx, &t, at, 0.3, TouchPhase::Started);
+    pinch(cx, &t, at, 0.4, TouchPhase::Moved);
+    pinch(cx, &t, at, 0., TouchPhase::Ended);
+    let pl = place(cx, &t);
+    let scale = |pl: &Place| pl.column.scale(pl.port, pl.spot);
+    assert!(pl.settling && scale(&pl) > 2. * scale(&fit), "far in: {} from {}", scale(&pl), scale(&fit));
+    assert_eq!(seen(cx), before, "nothing asked while it moves: its old rasters drawn, stretched");
+    assert!(bounds(cx, t.w, "pdf-raster 0".into()).is_some());
+    later(cx, &t.view, zoom::SETTLE.as_millis() as u64 + 10);
+    holds_its_plan(cx, &t);
+    let want = plan(cx, &t);
+    let (held, asked) = seen(cx);
+    assert_eq!(held, want);
+    assert!(want.iter().all(|a| !before.0.contains(a)), "the settled scale's");
+    assert_eq!(asked - before.1, want.len() as u64, "one plan, once it settled");
+    assert!(!place(cx, &t).settling && t.view.read_with(cx, |v, _| v.zoom_settle.is_none()), "no timer at rest");
+}
+
+/// R228-02, through the window's own wakes: its supervisor held, each
+/// viewport scrolled supersedes the renders it sent for pages its new
+/// plan doesn't ask for, each alone, their slots held till they're
+/// answered; the table full of them, a jump to its last pages waits. Let
+/// go, every superseded render is answered unrun and its slot comes back,
+/// and the last pages' are the only ones rendered, sent by a frame its
+/// wakes drew: no input and no frame of the test's.
+#[gpui_kit::test]
+fn a_jump_off_its_queued_pages_supersedes_them_and_its_own_go_first(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+
+    use crate::pdf_host::Job;
+    use crate::pdf_jobs::PDF_JOBS_MAX;
+    let t = pdf_tab(cx, "fake:pages_200", 1200.);
+    let tab = t.tab;
+    // Small pages, many in view: a viewport's turn asks for many.
+    t.view.update(cx, |v, cx| v.pdf_moved(tab, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(zoom::FLOOR), (0., 0.)), cx));
+    later(cx, &t.view, zoom::SETTLE.as_millis() as u64 + 10);
+    holds_its_plan(cx, &t);
+    let send = |cx: &mut TestAppContext, job: Job| t.view.read_with(cx, |v, _| v.file_views.pdfs.service().expect("started").send(job));
+    let rendered = |cx: &mut TestAppContext| {
+        let (tx, rx) = mpsc::channel();
+        send(cx, Job::Status(tx));
+        rx.recv_timeout(Duration::from_secs(30)).expect("its status").rendered
+    };
+    let before = rendered(cx);
+    let (go, wait) = mpsc::channel();
+    let (held, there) = mpsc::channel();
+    send(cx, Job::Hold { held, go: wait });
+    there.recv_timeout(Duration::from_secs(10)).expect("held");
+    let pdfs = |cx: &mut TestAppContext| t.view.read_with(cx, |v, _| (v.file_views.pdfs.outstanding(), v.file_views.pdfs.sent(tab)));
+    let mut turns = 0;
+    while pdfs(cx).0 < PDF_JOBS_MAX {
+        let port = place(cx, &t).port;
+        t.view.update(cx, |v, cx| v.pdf_moved(tab, |pl| pl.column.pan(pl.port, pl.spot, (0., -port.1)), cx));
+        settle(cx, t.w, 8);
+        turns += 1;
+        assert!(turns <= 12, "a viewport a turn fills the table: {:?}", pdfs(cx));
+    }
+    key(cx, &t, "end", Modifiers::default());
+    let last = plan(cx, &t);
+    assert!(last.iter().any(|a| a.page == 199));
+    assert_eq!(pdfs(cx), (PDF_JOBS_MAX, 0), "the table full of superseded renders: its own wait");
+    let told = Rc::new(Cell::new(0));
+    let t2 = told.clone();
+    cx.update(|cx| cx.observe(&t.view, move |_, _| t2.set(t2.get() + 1)).detach());
+    go.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        let (out, held) = t.view.read_with(cx, |v, _| (v.file_views.pdfs.outstanding(), v.file_views.pdfs.held(tab)));
+        if out == 0 && held == last {
+            break;
+        }
+        assert!(Instant::now() < until, "never: {out} outstanding, {} of {} held", held.len(), last.len());
+    }
+    assert!(told.get() > 0, "drawn again by its wakes");
+    assert_eq!(rendered(cx) - before, last.len() as u64, "only its last pages' ran: every superseded one answered unrun");
+}
+
+/// R228-01, through the window's own wakes: its rasters are paid from the
+/// window's viewers' budget, shared with its image viewers. With the
+/// budget all but taken (another viewer's decode), a settled zoom's plan
+/// is refused and waits, its old rasters drawn; that decode let go of,
+/// the budget's wake draws the window again and the plan is sent and
+/// lands: no input, no frame of the test's.
+#[gpui_kit::test]
+fn a_plan_the_budget_refused_is_sent_when_its_bytes_come_back(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let tab = t.tab;
+    let budget = t.view.update(cx, |v, cx| v.viewers_budget(cx));
+    let cap = t.view.read_with(cx, |v, _| v.images.borrow().viewer_cap()) as u64;
+    let other = budget.take(cap - budget.used() - 1).expect("the rest of it");
+    let before = t.view.read_with(cx, |v, _| v.file_views.pdfs.held(tab));
+    key(cx, &t, "+", Modifiers::default());
+    later(cx, &t.view, zoom::SETTLE.as_millis() as u64 + 10);
+    settle(cx, t.w, 8);
+    let want = plan(cx, &t);
+    t.view.read_with(cx, |v, _| {
+        let p = &v.file_views.pdfs;
+        assert_eq!((p.held(tab), p.sent(tab), p.outstanding()), (before.clone(), 0, 0), "refused: it waits, its old rasters drawn");
+        assert!(p.waiting());
+    });
+    let told = Rc::new(Cell::new(0));
+    let t2 = told.clone();
+    cx.update(|cx| cx.observe(&t.view, move |_, _| t2.set(t2.get() + 1)).detach());
+    drop(other);
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        let (out, held) = t.view.read_with(cx, |v, _| (v.file_views.pdfs.outstanding(), v.file_views.pdfs.held(tab)));
+        if out == 0 && held == want {
+            break;
+        }
+        assert!(Instant::now() < until, "never: {out} outstanding, {held:?} held, want {want:?}");
+    }
+    assert!(told.get() > 0, "drawn again by the budget's wake");
+}
+
 /// A raster kept as it lands draws the window again by the window's own
 /// wake (its listener's notify), with no input and no frame of the test's:
 /// after a step in by its key, the rasters' last landing is seen by a
@@ -495,6 +661,9 @@ fn a_landing_draws_the_window_again_by_its_own_wake(cx: &mut TestAppContext) {
     });
     let ks = Keystroke { modifiers: Modifiers::default(), key: "+".into(), key_char: Some("+".into()) };
     cx.update_window(t.w, |_, window, cx| window.dispatch_keystroke(ks, cx)).expect("the window");
+    // Its rasters asked for once its zoom settles (R228-03): the window's
+    // own timer.
+    later(cx, &t.view, zoom::SETTLE.as_millis() as u64 + 10);
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         cx.run_until_parked();

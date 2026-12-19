@@ -50,9 +50,14 @@ use gpui_kit::*;
 use synaps_client::transcript::{Gone, ImageSource, Item, ItemKind, READ_IMAGE};
 
 use crate::app::{AppView, mono};
+use crate::budget::{Budget, Charge};
 use crate::tabs::ImageTab;
 use crate::theme::{Metrics, Palette};
 use crate::zoom;
+
+/// What's let go of: an image, to leave the atlas, and what paid for it
+/// (a viewer's, R228-01), let go of with it.
+pub(crate) type LetGo = (Arc<RenderImage>, Option<Charge>);
 
 /// An inline image is at most this tall (logical px).
 pub(crate) const MAX_H: f32 = 320.;
@@ -650,11 +655,13 @@ struct Pic {
     /// When it was last drawn: a tick, and the frame ([`Store::frame`]).
     used: u64,
     frame: u64,
+    /// A viewer's: what pays for it in the viewers' budget (R228-01).
+    paid: Option<Charge>,
 }
 
 impl Pic {
     fn new(d: Decoded, tick: u64, frame: u64) -> Self {
-        Pic { image: d.image, size: d.size, source: d.source, bytes: d.bytes, used: tick, frame }
+        Pic { image: d.image, size: d.size, source: d.source, bytes: d.bytes, used: tick, frame, paid: None }
     }
 
     /// Whether it draws well in `target` (device px): at least as big as a
@@ -789,8 +796,11 @@ pub(crate) struct Store {
     /// fewest that fit what the last frame drew in [`THUMB_BYTES`] (Shady
     /// #155 R2-04). 0 but for a window drawing more than the cap holds.
     level: u32,
-    /// Let go of: their atlas tiles go next ([`Store::take_gone`]).
-    gone: Vec<Arc<RenderImage>>,
+    /// Let go of: their atlas tiles go next ([`Store::take_gone`]), and
+    /// what paid for them with them.
+    gone: Vec<LetGo>,
+    /// The viewers' budget, made with its first use ([`Store::viewers`]).
+    viewers: Option<Arc<Budget>>,
     /// Tests: decodes asked.
     pub(crate) asked: u64,
     /// When the decodes' freed scratch goes back.
@@ -857,6 +867,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn cap_viewers(&mut self, cap: usize) {
         self.viewer_cap = Some(cap);
+        self.viewers = None;
     }
 
     /// A window draw begins: what it draws is drawn in this frame. Before
@@ -919,7 +930,7 @@ impl Store {
                 .map(|(h, _)| *h);
             let Some(t) = old.and_then(|h| self.thumbs.remove(&h)) else { return false };
             self.thumb_bytes -= t.bytes;
-            self.gone.push(t.image);
+            self.gone.push((t.image, t.paid));
         }
         true
     }
@@ -1063,16 +1074,16 @@ impl Store {
         let news = self.learn(hash, d.source, sized);
         let own = self.thumbs.get(&hash).map(|t| (t.area(), t.bytes));
         if own.is_some_and(|(area, _)| area >= u64::from(d.size.0) * u64::from(d.size.1)) {
-            self.gone.push(d.image);
+            self.gone.push((d.image, None));
             return news;
         }
         if !self.make_room(d.bytes.saturating_sub(own.map_or(0, |o| o.1)), Some(hash)) {
-            self.gone.push(d.image);
+            self.gone.push((d.image, None));
             return news;
         }
         if let Some(old) = self.thumbs.remove(&hash) {
             self.thumb_bytes -= old.bytes;
-            self.gone.push(old.image);
+            self.gone.push((old.image, old.paid));
         }
         self.thumb_bytes += d.bytes;
         self.thumbs.insert(hash, Pic::new(d, self.tick, self.frame));
@@ -1100,10 +1111,60 @@ impl Store {
         (stand_in.or_else(|| self.any_thumb(hash)), want)
     }
 
-    /// The viewer's decode for `target` landed: kept only if a viewer on
-    /// screen still asks for it, and every other viewer's image no viewer
-    /// asks for goes. Whether it found a size its tab did not know.
-    pub(crate) fn landed_full(&mut self, hash: u64, target: (u32, u32), sized: bool, r: Result<Decoded, Refusal>) -> bool {
+    /// A viewer's decode of image `hash` for `target`, if one can start
+    /// ([`FLIGHT`]) and its bytes have room in the viewers' budget (its own
+    /// decodes for other boxes, a stand-in, let go of if that makes it):
+    /// started, and what pays for it (R228-01).
+    pub(crate) fn start_full(&mut self, hash: u64, target: (u32, u32), budget: &Arc<Budget>) -> Option<Charge> {
+        if self.flight.len() >= FLIGHT || self.flight.contains(&(hash, true)) {
+            return None;
+        }
+        let need = 4 * u64::from(target.0) * u64::from(target.1);
+        let paid = budget.take(need).or_else(|| {
+            let old: Vec<(u64, (u32, u32))> = self.full.keys().filter(|k| k.0 == hash && k.1 != target).copied().collect();
+            for k in old {
+                if let Some(p) = self.full.remove(&k) {
+                    self.full_bytes -= p.bytes;
+                    self.gone.push((p.image, p.paid));
+                }
+            }
+            budget.take(need)
+        })?;
+        self.start(hash, true).then_some(paid)
+    }
+
+    /// Its viewers' budget refused some, and images it let go of still
+    /// hold some of it: they leave the atlas (and the budget) only as the
+    /// next frame begins ([`AppView::drop_gone`]).
+    fn refused_while_letting_go(&self) -> bool {
+        !self.gone.is_empty() && self.viewers.as_ref().is_some_and(|b| b.waits())
+    }
+
+    /// The viewers' budget ([`Store::viewer_cap`]): its image viewers'
+    /// decodes and its PDFs' rasters, each from before it's made until
+    /// it's let go of (R228-01); made with its first use, its wake then
+    /// (room back after a refusal: [`Budget::waking`]).
+    pub(crate) fn viewers(&mut self) -> (Arc<Budget>, Option<async_channel::Receiver<()>>) {
+        if let Some(b) = &self.viewers {
+            return (b.clone(), None);
+        }
+        let (b, woken) = Budget::waking(self.viewer_cap() as u64);
+        self.viewers = Some(b.clone());
+        (b, Some(woken))
+    }
+
+    /// The viewer's decode for `target` landed, `paid` for (shrunk to its
+    /// size): kept only if a viewer on screen still asks for it, and every
+    /// other viewer's image no viewer asks for goes. Whether it found a
+    /// size its tab did not know.
+    pub(crate) fn landed_full(
+        &mut self,
+        hash: u64,
+        target: (u32, u32),
+        sized: bool,
+        r: Result<Decoded, Refusal>,
+        paid: Option<Charge>,
+    ) -> bool {
         self.flight.remove(&(hash, true));
         self.tick += 1;
         let d = match r {
@@ -1115,9 +1176,13 @@ impl Store {
         };
         let news = self.learn(hash, d.source, sized);
         self.full_bytes += d.bytes;
-        if let Some(old) = self.full.insert((hash, target), Pic::new(d, self.tick, self.frame)) {
+        let paid = paid.map(|mut c| {
+            c.shrink(d.bytes as u64);
+            c
+        });
+        if let Some(old) = self.full.insert((hash, target), Pic { paid, ..Pic::new(d, self.tick, self.frame) }) {
             self.full_bytes -= old.bytes;
-            self.gone.push(old.image);
+            self.gone.push((old.image, old.paid));
         }
         // It too, if no viewer asks for it any more.
         self.retain_full();
@@ -1130,13 +1195,13 @@ impl Store {
         for k in drop {
             if let Some(p) = self.full.remove(&k) {
                 self.full_bytes -= p.bytes;
-                self.gone.push(p.image);
+                self.gone.push((p.image, p.paid));
             }
         }
     }
 
     /// The images let go of since the last call (their atlas tiles go).
-    pub(crate) fn take_gone(&mut self) -> Vec<Arc<RenderImage>> {
+    pub(crate) fn take_gone(&mut self) -> Vec<LetGo> {
         std::mem::take(&mut self.gone)
     }
 
@@ -1342,7 +1407,8 @@ impl AppView {
     /// being updated, if one is).
     pub(crate) fn drop_gone(&self, mut window: Option<&mut Window>, cx: &mut App) {
         let gone = self.images.borrow_mut().take_gone();
-        for i in gone {
+        // Each paid for till it's out of the atlas.
+        for (i, _paid) in gone {
             cx.drop_image(i, window.as_deref_mut());
         }
     }
@@ -1452,11 +1518,17 @@ impl AppView {
         // Its source, sought only when it is needed: to decode, or to say
         // there is none.
         let source = (want || pic.is_none()).then(|| self.image_source(t.hash)).flatten();
-        if want
+        // Started only with its bytes paid in the viewers' budget (R228-01).
+        let paid = if want && source.is_some() {
+            let budget = self.viewers_budget(cx);
+            self.images.borrow_mut().start_full(t.hash, target, &budget)
+        } else {
+            None
+        };
+        if let Some(paid) = paid
             && let Some(data) = source.clone()
-            && self.images.borrow_mut().start(t.hash, true)
         {
-            self.decode_full(data, t.hash, target, dims.is_some(), cx);
+            self.decode_full(data, t.hash, target, dims.is_some(), paid, cx);
         }
         let failed = self.images.borrow().failed(t.hash);
         let key = t.key.clone();
@@ -1632,22 +1704,64 @@ impl AppView {
         v.zoom = z;
         if scaled {
             v.settling = true;
-            self.zoom_settle = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(zoom::SETTLE).await;
-                let _ = this.update(cx, |v, cx| {
-                    v.zoom_settled();
-                    cx.notify();
-                });
-            }));
+            self.settle_zoom(cx);
         }
         cx.notify();
         true
     }
 
+    /// Every pane drawn: if a viewer was refused room while images let go
+    /// of still hold it (a stand-in let go of to make it), the next frame,
+    /// which lets them go, so the viewer asks again (R228-01). A PDF's let
+    /// go of leave as its tab is drawn ([`AppView::pdf_gone`]), and wake it
+    /// as they do ([`Budget::waking`]).
+    pub(crate) fn viewers_wait(&self, cx: &Context<Self>) {
+        if self.images.borrow().refused_while_letting_go() {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+
+    /// The window's viewers' budget ([`Store::viewers`]): room coming back
+    /// after it refused some draws the window again, so what waited asks
+    /// again (R228-01).
+    pub(crate) fn viewers_budget(&self, cx: &Context<Self>) -> Arc<Budget> {
+        let (budget, woken) = self.images.borrow_mut().viewers();
+        if let Some(woken) = woken {
+            cx.spawn(async move |this, cx| {
+                while woken.recv().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        budget
+    }
+
+    /// A viewer's scale moved: every viewer's zoom settles [`zoom::SETTLE`]
+    /// after the last (the window's one timer, replaced by each: none at
+    /// rest).
+    pub(crate) fn settle_zoom(&mut self, cx: &Context<Self>) {
+        self.zoom_settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(zoom::SETTLE).await;
+            let _ = this.update(cx, |v, cx| {
+                v.zoom_settled();
+                cx.notify();
+            });
+        }));
+    }
+
     /// Every viewer's zoom has settled (none moved its scale for
-    /// [`zoom::SETTLE`]): each asks the box its scale is drawn at.
+    /// [`zoom::SETTLE`]): each asks the box its scale is drawn at (a PDF's
+    /// its scale's rasters, R228-03).
     pub(crate) fn zoom_settled(&mut self) {
         self.zoom_settle = None;
+        #[cfg(all(feature = "pdf", target_os = "linux"))]
+        self.file_views.pdfs.settled();
         let parked = self.panes.rest.iter_mut().map(|p| &mut p.parked.tabs);
         for tabs in std::iter::once(&mut self.model.tabs).chain(parked) {
             for i in tabs.images_mut() {
@@ -1795,11 +1909,11 @@ impl AppView {
     }
 
     /// Decode the viewer's image for `target`, off the UI thread.
-    fn decode_full(&self, data: Arc<str>, hash: u64, target: (u32, u32), sized: bool, cx: &Context<Self>) {
+    fn decode_full(&self, data: Arc<str>, hash: u64, target: (u32, u32), sized: bool, paid: Charge, cx: &Context<Self>) {
         cx.spawn(async move |this, cx| {
             let r = cx.background_spawn(async move { decode(&data, target) }).await;
             let _ = this.update(cx, |v, cx| {
-                if v.images.borrow_mut().landed_full(hash, target, sized, r) {
+                if v.images.borrow_mut().landed_full(hash, target, sized, r, Some(paid)) {
                     v.remeasure_images(hash);
                 }
                 v.decode_ended(cx);
@@ -2317,19 +2431,19 @@ mod tests {
         assert!(s.full(7, a).1);
         assert!(s.start(7, true));
         assert!(!s.full(7, a).1, "under way");
-        s.landed_full(7, a, true, Ok(fake(512, 512)));
+        s.landed_full(7, a, true, Ok(fake(512, 512)), None);
         assert!(s.full(7, a).0.is_some());
         // Another size for it (its pane grew): its old one stands in until the new lands, then goes.
         s.frame();
         let (stand_in, want) = s.full(7, b);
         assert!(stand_in.is_some() && want);
         assert!(s.start(7, true));
-        s.landed_full(7, b, true, Ok(fake(1024, 1024)));
+        s.landed_full(7, b, true, Ok(fake(1024, 1024)), None);
         assert_eq!(s.fulls(), vec![(7, b, (1024, 1024))]);
         assert_eq!(s.sizes().1, 1024 * 1024 * 4);
         assert_eq!(s.held().1, s.sizes().1);
         // The same box landing again (a late second decode): one, counted once.
-        s.landed_full(7, b, true, Ok(fake(1024, 1024)));
+        s.landed_full(7, b, true, Ok(fake(1024, 1024)), None);
         assert_eq!(s.fulls().len(), 1);
         assert_eq!((s.sizes().1, s.held().1), (1024 * 1024 * 4, 1024 * 1024 * 4));
         assert_eq!(s.take_gone().len(), 2, "the stand-in's tile and the first's go");
@@ -2340,7 +2454,7 @@ mod tests {
         assert_eq!(s.take_gone().len(), 1, "its tile goes");
         // Landed after its viewer went: let go at once.
         assert!(s.start(8, true));
-        s.landed_full(8, a, true, Ok(fake(8, 8)));
+        s.landed_full(8, a, true, Ok(fake(8, 8)), None);
         assert!(s.fulls().is_empty());
         assert_eq!(s.take_gone().len(), 1);
     }

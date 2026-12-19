@@ -46,11 +46,16 @@ impl AppView {
     ) -> Option<AnyElement> {
         let cap_h = m.mono_line + 16.;
         let port = (w.max(1.), (h - cap_h).max(1.));
-        let Place { column: c, spot: at, .. } = self.file_views.pdfs.place(tab, port)?;
+        let Place { column: c, spot: at, settling, .. } = self.file_views.pdfs.place(tab, port)?;
         let fr = c.frame(port, at);
-        let share = (self.images.borrow().viewer_cap() / self.viewers_on_screen().max(1)) as u64;
-        let plan = c.rasters(c.visible(fr, port), c.scale(port, at), window.scale_factor(), share);
-        self.file_views.pdfs.want(tab, plan, share, &mut self.model.open_files.wire.store);
+        // Its rasters asked for at its scale once it has settled (R228-03);
+        // till then, those it holds, stretched.
+        if !settling {
+            let share = self.pdf_share();
+            let plan = c.rasters(c.visible(fr, port), c.scale(port, at), window.scale_factor(), share);
+            let paid = self.viewers_budget(cx);
+            self.file_views.pdfs.want(tab, plan, share, &mut self.model.open_files.wire.store, &paid);
+        }
         // A page's rectangle in the viewport: f32 only once the frame's
         // corner is off.
         let rect = |a: (f64, f64), b: (f64, f64)| {
@@ -130,15 +135,27 @@ impl AppView {
             )
     }
 
+    /// A PDF viewer's share of the viewers' bytes ([`crate::images::VIEWER_BYTES`]),
+    /// with every viewer on screen now.
+    pub(crate) fn pdf_share(&self) -> u64 {
+        (self.images.borrow().viewer_cap() / self.viewers_on_screen().max(1)) as u64
+    }
+
     /// Tab `tab`'s PDF moved where `to` puts it from its place; drawn
-    /// again if it moved. Whether it did.
+    /// again if it moved. A new scale settles first ([`AppView::settle_zoom`],
+    /// R228-03). Whether it moved.
     pub(crate) fn pdf_moved(&mut self, tab: u64, to: impl FnOnce(&Place) -> Spot, cx: &mut Context<Self>) -> bool {
         let Some(pl) = self.file_views.pdfs.place_mut(tab) else { return false };
         let spot = to(pl);
         if spot == pl.spot {
             return false;
         }
+        let scaled = spot.scale != pl.spot.scale;
         pl.spot = spot;
+        if scaled {
+            pl.settling = true;
+            self.settle_zoom(cx);
+        }
         cx.notify();
         true
     }
@@ -220,7 +237,8 @@ impl AppView {
     /// The window's PDF rasters let go of leave every window's atlas
     /// (`window`: the one being drawn, if one is).
     pub(crate) fn pdf_gone(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
-        for i in self.file_views.pdfs.take_gone() {
+        // Each paid for till it's out of the atlas.
+        for (i, _paid) in self.file_views.pdfs.take_gone() {
             cx.drop_image(i, window.as_deref_mut());
         }
     }

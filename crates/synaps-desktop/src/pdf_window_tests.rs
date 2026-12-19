@@ -26,6 +26,8 @@ use crate::wirefiles::{FILE_PAYLOAD_MAX, FILE_SOURCE_BYTES, PDF_ENTRY_COST, PDF_
 const L: usize = PDF_SOURCE_BYTES / PDF_ENTRY_COST;
 const J: usize = PDF_JOBS_MAX;
 
+/// A window's service, a fake helper (`role`'s), as the app's: its
+/// rasters paid from the window's viewers' budget, its own none.
 fn start(role: &'static str) -> Pdfs {
     Pdfs::with_start(move |work| {
         Service::start_with(
@@ -33,7 +35,7 @@ fn start(role: &'static str) -> Pdfs {
             Duration::from_secs(60),
             Reaper::new(Duration::from_secs(2)),
             Budget::new(1 << 40),
-            Budget::new(1 << 40),
+            Budget::new(0),
             work,
         )
     })
@@ -99,17 +101,20 @@ fn status(svc: &Service) -> Status {
     rx.recv_timeout(Duration::from_secs(30)).unwrap()
 }
 
-/// A window: its open files, its viewers, and its file tabs (each's file
-/// and whether it's on screen).
+/// A window: its open files, its viewers, its file tabs (each's file and
+/// whether it's on screen), its viewers' budget, and their share each.
 struct W {
     o: OpenFiles,
     p: Pdfs,
     tabs: HashMap<u64, (FileTab, bool)>,
+    paid: Arc<Budget>,
+    paid_cap: u64,
+    share: u64,
 }
 
 impl W {
     fn new(p: Pdfs) -> W {
-        W { o: OpenFiles::default(), p, tabs: HashMap::new() }
+        W { o: OpenFiles::default(), p, tabs: HashMap::new(), paid: Budget::new(SHARE), paid_cap: SHARE, share: SHARE }
     }
 
     fn svc(&self) -> &Service {
@@ -186,7 +191,7 @@ impl W {
         let tabs: Vec<(u64, bool)> = self.tabs.iter().map(|(t, (_, s))| (*t, *s)).collect();
         self.o.frame(&tabs, &HashSet::new());
         let pdfs = self.o.pdf_tabs();
-        self.p.frame(&pdfs, &mut self.o.wire.store, &self.o.wire.work);
+        self.p.frame(&pdfs, self.share, &mut self.o.wire.store, &self.o.wire.work);
     }
 
     /// Frames, each's answers all taken, until every view on screen is
@@ -198,7 +203,7 @@ impl W {
         // for once in at most this many.
         let rounds = 4 + pdfs.len().div_ceil(J);
         for _ in 0..rounds {
-            self.p.frame(&pdfs, &mut self.o.wire.store, &self.o.wire.work);
+            self.p.frame(&pdfs, self.share, &mut self.o.wire.store, &self.o.wire.work);
             if self.p.unanswered() == 0 && self.p.outstanding() == 0 {
                 return;
             }
@@ -235,12 +240,26 @@ impl W {
     /// `share`, as the window's drawing does (`render_pdf`): its plan.
     fn draw(&mut self, tab: u64, port: (f32, f32), share: u64) -> Vec<Ask> {
         self.drawn(tab);
+        let plan = self.plan(tab, port, share);
+        self.p.want(tab, plan.clone(), share, &mut self.o.wire.store, &self.paid);
+        plan
+    }
+
+    /// Tab `tab`'s plan in `port` with `share`, as its drawing makes it.
+    fn plan(&mut self, tab: u64, port: (f32, f32), share: u64) -> Vec<Ask> {
         let pl = self.p.place(tab, port).expect("its column");
         let (c, at) = (&pl.column, pl.spot);
-        let fr = c.frame(port, at);
-        let plan = c.rasters(c.visible(fr, port), c.scale(port, at), 1., share);
-        self.p.want(tab, plan.clone(), share, &mut self.o.wire.store);
-        plan
+        c.rasters(c.visible(c.frame(port, at), port), c.scale(port, at), 1., share)
+    }
+
+    /// Its viewers' budget's charges, measured: exactly what tab `tab`'s
+    /// view has paid for and what it let go of that hasn't left the atlas,
+    /// and `others` (another viewer's). What its view has paid for.
+    fn measured(&self, tab: u64, others: u64) -> u64 {
+        let (spent, _) = self.p.spent(tab);
+        assert_eq!(self.paid.used(), spent + self.p.gone_bytes() + others, "its charges are what it has paid for");
+        assert!(spent <= self.p.share(tab) && self.paid.used() <= self.paid_cap, "within its share and the budget");
+        spent
     }
 
     /// Tab `tab`'s place moved by `to`.
@@ -534,8 +553,8 @@ fn a_documents_column_lands_and_its_plans_rasters_are_held() {
 
 /// P3b-1c-2: at a new scale a page keeps its old raster (drawn stretched)
 /// till its new one lands; a page no longer in view lets its go. Renders
-/// in flight that the plan asks for otherwise are superseded: its view
-/// bumped, they're answered unrun, and only the latest plan's are held.
+/// in flight that the plan asks for otherwise are superseded (each alone,
+/// R228-02), they're answered unrun, and only the latest plan's are held.
 #[test]
 fn a_new_scale_keeps_old_rasters_till_its_own_land_and_supersedes_what_it_sent() {
     let mut w = paged("fake:pages_3");
@@ -553,10 +572,18 @@ fn a_new_scale_keeps_old_rasters_till_its_own_land_and_supersedes_what_it_sent()
     // 400% before it lands: what it sent is superseded.
     w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(4.), (400., 0.)));
     let three = w.draw(1, PORT, SHARE);
-    assert_eq!(w.p.view(1).unwrap().1, seq + 1, "bumped");
-    assert_eq!((w.p.sent(1), w.p.outstanding()), (1, 2), "the new one sent; the old one's slot held till it ends");
+    assert_eq!((w.p.view(1).unwrap().1, w.p.spent(1).1), (seq, 1), "the old render superseded alone, its view not bumped");
+    // Its share holds the old render's bytes till it's answered (R228-01):
+    // the new one waits, the old raster drawn.
+    assert_eq!((w.p.sent(1), w.p.outstanding()), (0, 1), "the old one's slot and bytes held till it ends");
+    assert!(w.p.spent(1).0 + three[0].bytes() > SHARE);
     assert_eq!(w.p.held(1), [fit[0]]);
     go.send(()).unwrap();
+    w.land_all();
+    assert_eq!((w.p.held(1), w.p.spent(1)), (vec![fit[0]], (fit[0].bytes(), 0)), "answered unrun: its bytes back");
+    assert!(w.p.waiting());
+    w.draw(1, PORT, SHARE);
+    assert_eq!(w.p.sent(1), 1);
     w.land_all();
     assert_eq!(w.p.held(1), three, "only the latest plan's");
     assert_eq!(w.p.gone_len(), 3, "the old one let go of as the new landed");
@@ -564,32 +591,133 @@ fn a_new_scale_keeps_old_rasters_till_its_own_land_and_supersedes_what_it_sent()
     assert_eq!(w.p.gone_len(), 0);
 }
 
-/// P3b-1c-2: what a view holds never passes its share. At exactly its
-/// share, old rasters stay till theirs land; drawn with a smaller one
-/// (another viewer came on screen), it lets go of rasters its plan no
-/// longer asks for until it's within it, and its new plan's land within it.
+/// R228-01, at the budget's edge, with rasters of their boxes' bytes:
+/// what a view has paid for (its rasters held, landing, sent, and
+/// superseded till answered) stays within its share, and its window's
+/// viewers' budget holds exactly that and what it let go of till it's out
+/// of the atlas, measured at every step. A new scale's rasters are sent as
+/// old ones are let go of (first pages first, only as many as it takes);
+/// one the budget can't pay for yet waits, the budget refusing it, and is
+/// sent once the old ones are out of the atlas. A smaller share lets old
+/// ones go before the new land.
 #[test]
-fn what_a_view_holds_stays_within_its_share() {
-    let mut w = paged("fake:pages_3");
-    let big = w.draw(1, PORT, SHARE);
-    w.land_all();
+fn what_a_view_has_paid_for_stays_within_its_share_at_the_budgets_edge() {
+    let mut w = paged("fake:full_pages_3");
     let bytes = |a: &[Ask]| a.iter().map(Ask::bytes).sum::<u64>();
+    let big = w.plan(1, PORT, SHARE);
     let all = bytes(&big);
+    (w.paid, w.paid_cap, w.share) = (Budget::new(all), all, all);
+    assert_eq!(w.draw(1, PORT, all), big);
+    w.land_all();
+    assert_eq!((w.p.held(1), w.measured(1, 0)), (big.clone(), all), "the budget full, to the byte");
     let go = hold(w.svc());
     w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(pl.column.scale(pl.port, pl.spot) * 0.5), (400., 0.)));
     let smaller = w.draw(1, PORT, all);
     assert!(smaller.len() == 3 && smaller.iter().zip(&big).all(|(s, b)| s.bytes() < b.bytes()));
-    assert_eq!(w.p.held(1), big, "exactly its share: all kept till theirs land");
-    // Half: each asked for smaller, and old ones let go of till it's within.
+    // Its first old raster let go of to make room in its share; still in
+    // the atlas, so the budget can't pay yet: nothing sent, it waits.
+    assert_eq!((w.p.held(1), w.p.sent(1)), (big[1..].to_vec(), 0));
+    assert_eq!(w.p.gone_bytes(), big[0].bytes());
+    w.measured(1, 0);
+    assert!(w.p.waiting(), "a raster it asks for waits, the table has room");
+    // Out of the atlas a frame at a time: sent as the budget can pay, old
+    // ones let go of as it takes.
+    for _ in 0..4 {
+        w.p.take_gone();
+        w.draw(1, PORT, all);
+        w.measured(1, 0);
+        if w.p.sent(1) == 3 {
+            break;
+        }
+    }
+    assert_eq!(w.p.sent(1), 3, "all three paid for");
+    let kept = w.p.held(1);
+    assert!(!kept.is_empty() && big.ends_with(&kept), "the last pages' old rasters kept, stretched: {kept:?}");
+    w.measured(1, 0);
+    // Half: old ones let go of till it's within, before the new land.
     let half = all / 2;
-    let small = w.draw(1, PORT, half);
-    assert!(bytes(&small) <= half);
-    assert!(bytes(&w.p.held(1)) <= half, "within its share before the new land: {:?}", w.p.held(1));
-    assert_eq!(w.p.held(1), [big[2]], "only as many let go of as it takes, first pages first");
+    w.share = half;
+    assert_eq!(w.draw(1, PORT, half), smaller, "its plan fits half");
+    assert!(w.p.held(1).is_empty(), "every old one let go of");
+    assert!(w.measured(1, 0) <= half);
+    w.p.take_gone();
     go.send(()).unwrap();
     w.land_all();
-    assert_eq!(w.p.held(1), small);
-    assert_eq!(w.p.share(1), half);
+    assert_eq!(w.p.held(1), smaller);
+    assert_eq!((w.measured(1, 0), w.p.share(1)), (bytes(&smaller), half));
+}
+
+/// R228-01, mixed: an image viewer's decode and a PDF viewer's rasters are
+/// paid from the one budget, the window's viewers' bytes, a share each.
+/// Under a zoom's replans the PDF's rasters never take it past its cap,
+/// and its charges are exactly theirs and the decode's. The decode let go
+/// of, its bytes are the budget's again.
+#[test]
+fn an_image_viewers_decode_and_a_pdfs_rasters_share_one_budget() {
+    let mut store = crate::images::Store::default();
+    let cap = 32 << 20;
+    store.cap_viewers(cap as usize);
+    let (paid, _) = store.viewers();
+    let mut w = paged("fake:full_pages_3");
+    (w.paid, w.paid_cap, w.share) = (paid.clone(), cap, cap / 2);
+    // The image viewer's decode, under way: its box's bytes paid.
+    let decode = store.start_full(7, (2048, 2048), &paid).expect("its share");
+    let image = decode.bytes();
+    assert_eq!((image, paid.used()), (cap / 2, cap / 2));
+    w.draw(1, PORT, cap / 2);
+    w.land_all();
+    w.measured(1, image);
+    for scale in [1., 2., 3., 0.75, 4.] {
+        w.moved(1, |pl| pl.column.zoom_to(pl.port, pl.spot, Some(scale), (400., 0.)));
+        for _ in 0..8 {
+            w.draw(1, PORT, cap / 2);
+            w.measured(1, image);
+            w.p.take_gone();
+            w.land_all();
+            w.measured(1, image);
+            if !w.p.waiting() {
+                break;
+            }
+        }
+        assert!(!w.p.waiting(), "at {scale}: its plan held, within its share");
+        assert_eq!(w.p.held(1), w.plan(1, PORT, cap / 2));
+    }
+    assert!(store.start_full(8, (2048, 2048), &paid).is_none(), "the PDF's share in use: no second decode of a share starts");
+    w.p.take_gone();
+    drop(decode);
+    w.measured(1, 0);
+    assert!(store.start_full(8, (2048, 2048), &paid).is_some(), "its bytes back");
+}
+
+/// R228-02: renders sent for pages a plan no longer asks for (a jump to
+/// another range) are superseded, each alone, answered unrun; those it
+/// still asks for keep their places. Only the new range's are rendered.
+#[test]
+fn a_disjoint_plan_supersedes_the_renders_it_no_longer_asks_for() {
+    let mut w = paged("fake:pages_40");
+    let first = w.draw(1, PORT, SHARE);
+    w.land_all();
+    let before = status(w.svc()).rendered;
+    let go = hold(w.svc());
+    // Down a page: the page in both plans kept; the first's other gone.
+    w.moved(1, |pl| pl.column.pan(pl.port, pl.spot, (0., -1100.)));
+    w.p.take_gone();
+    let next = w.draw(1, PORT, SHARE);
+    let both: Vec<usize> = next.iter().map(|a| a.page).filter(|p| first.iter().any(|a| a.page == *p)).collect();
+    assert!(!both.is_empty() && next.len() > both.len(), "{first:?} then {next:?}");
+    let sent = w.p.sent(1);
+    assert_eq!(sent, next.len() - both.len(), "its new pages sent");
+    // Far off: every render sent before superseded, its own sent.
+    w.moved(1, |pl| pl.column.pan(pl.port, pl.spot, (0., -30_000.)));
+    let far = w.draw(1, PORT, SHARE);
+    assert!(far.iter().all(|a| next.iter().all(|b| b.page != a.page)), "disjoint: {far:?}");
+    assert_eq!((w.p.sent(1), w.p.spent(1).1), (far.len(), sent));
+    assert_eq!(w.p.outstanding(), sent + far.len(), "their slots held till they're answered");
+    go.send(()).unwrap();
+    w.land_all();
+    assert_eq!(w.p.held(1), far);
+    assert_eq!(status(w.svc()).rendered - before, far.len() as u64, "only the far range's ran: the rest answered unrun");
+    assert_eq!(w.p.spent(1).1, 0);
 }
 
 /// P3b-1c-2: a page whose render failed isn't asked for again as asked

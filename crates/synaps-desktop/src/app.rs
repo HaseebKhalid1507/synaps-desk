@@ -12133,6 +12133,8 @@ impl Render for AppView {
         self.rail_unseen();
         // Every pane drawn: the file tabs' turn (R195-02).
         self.md_turn(cx);
+        // And a viewer's refused room, if what was let go of holds it.
+        self.viewers_wait(cx);
         root
     }
 }
