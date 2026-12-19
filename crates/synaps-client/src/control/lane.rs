@@ -89,6 +89,8 @@ pub enum Status {
 struct Shared {
     stop: AtomicBool,
     /// Tests: end the relay connection, as a reset would ([`Lane::sever`]).
+    /// Not in a build the app ships.
+    #[cfg(any(test, feature = "test-support"))]
     sever: AtomicBool,
     out: Mutex<VecDeque<Reply>>,
     summary: Mutex<Summary>,
@@ -118,6 +120,7 @@ impl Lane {
         wake_r.set_nonblocking(true)?;
         let sh = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
             sever: AtomicBool::new(false),
             out: Mutex::new(VecDeque::new()),
             summary: Mutex::new(summary),
@@ -537,6 +540,7 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wa
         if sh.stop.load(Ordering::SeqCst) {
             return "closed: no window lets agents drive it".into();
         }
+        #[cfg(any(test, feature = "test-support"))]
         if sh.sever.swap(false, Ordering::SeqCst) {
             return "severed".into();
         }
