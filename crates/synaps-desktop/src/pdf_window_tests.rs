@@ -391,6 +391,56 @@ fn a_hidden_views_open_is_superseded_and_asked_again_when_shown() {
     assert_eq!(w.svc().reaches(w.token(w.source("s", ks[1]))), 1);
 }
 
+/// R222-01: jobs whose views went (hidden, or closed) keep their slots
+/// till they end, and no view keeps their answers. When they end, the
+/// service's wake must still draw the window again if a view on screen
+/// waits for room: [`Pdfs::answers`] says so, with no answer to take.
+/// Never while the table is full, and never for views that wait unasked
+/// (hidden) or ask for nothing (answered).
+#[test]
+fn slots_back_from_hidden_and_closed_work_draw_the_waiting_view() {
+    let mut w = W::new(start("fake:ok"));
+    let ks = w.session("s", (0..J + 2).map(|i| pdf(3000, i as u32 + 1)).collect());
+    w.open(0, "s", ks[0], true);
+    let woken = w.p.take_answered().expect("started");
+    // Its Open ended before the hold ran: its answer taken, its wake read.
+    let go = hold(w.svc());
+    assert!(w.p.answers(), "its answer taken");
+    while woken.try_recv().is_ok() {}
+    let last = J as u64 + 1;
+    for t in 1..=last {
+        w.open(t, "s", ks[t as usize], true);
+    }
+    w.frame();
+    assert_eq!((w.p.outstanding(), w.p.unanswered()), (J, J + 1), "the table full, held; the last waits");
+    // Half hidden, half closed: their answers kept by no view, their jobs
+    // still holding every slot.
+    for t in 1..=J as u64 / 2 {
+        w.show(t, false);
+    }
+    for t in J as u64 / 2 + 1..=J as u64 {
+        w.close(t);
+    }
+    assert_eq!((w.p.outstanding(), w.p.unanswered(), w.p.view(last).is_some()), (J, 1, true));
+    assert!(!w.p.answers(), "full: no frame would send it");
+    assert!(woken.try_recv().is_err(), "nothing ended yet");
+    go.send(()).unwrap();
+    // Their jobs end unrun, every slot back, then the window's woken.
+    let until = Instant::now() + Duration::from_secs(30);
+    while w.p.outstanding() > 0 || woken.try_recv().is_err() {
+        assert!(Instant::now() < until, "{} outstanding, or not woken", w.p.outstanding());
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(w.p.answers(), "no answer to take, but a view on screen waits and the table has room: draw again");
+    w.frame();
+    assert_eq!(w.p.outstanding(), 1, "drawn again: its Open sent");
+    w.settle();
+    assert!(w.p.doc(last).unwrap().is_ok());
+    // On screen, every view answered; the hidden ones wait unasked.
+    assert_eq!((w.p.unanswered(), w.p.views()), (0, J / 2 + 2));
+    assert!(!w.p.answers(), "nothing on screen waits: no frame");
+}
+
 /// A window whose service can't start asks for nothing, reaches nothing,
 /// and doesn't try again each frame.
 #[test]
@@ -410,6 +460,7 @@ fn a_service_that_cannot_start_asks_for_nothing() {
     assert_eq!((tries.get(), w.p.outstanding(), w.p.views()), (1, 0, 1));
     assert!(w.p.doc(1).is_none());
     assert!(w.o.wire.store.reach(a).is_none(), "nothing sent: no Reach");
+    assert!(!w.p.answers(), "failed: nothing waits for a frame");
 }
 
 /// A window given no helper (any but the app's, unless a test gives its

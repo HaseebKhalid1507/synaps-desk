@@ -377,6 +377,102 @@ fn a_pdf_tab_opens_its_document_and_its_close_and_gone_follow(cx: &mut TestAppCo
     go.send(()).unwrap();
 }
 
+/// R222-01, through the window's own listener: a valid PDF's tab, drawn
+/// while the window's table is full of jobs whose views closed, waits;
+/// when those jobs end (unrun, no answer kept), the service's wake draws
+/// the window again, which sends its Open, with no other input and no
+/// frame of the test's.
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+#[gpui_kit::test]
+fn a_pdf_tab_waiting_on_a_full_table_is_drawn_again_when_closed_work_ends(cx: &mut TestAppContext) {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use crate::pdf_host::{Budget, Job, Reaper, Service};
+    use crate::pdf_jobs::PDF_JOBS_MAX;
+    use crate::wirefiles::PdfState;
+    let (w, view, _e) = open(cx, IMAGES, 2400.);
+    cx.executor().allow_parking();
+    // Its service, held from its start until the test says go.
+    let gate: Rc<RefCell<Option<mpsc::Sender<()>>>> = Rc::default();
+    let g = gate.clone();
+    view.update(cx, |v, _| {
+        v.file_views.pdfs = crate::pdf_window::Pdfs::with_start(move |work| {
+            let cfg = crate::pdf_test_roles::config("fake:ok");
+            let budget = || Budget::new(1 << 40);
+            let svc = Service::start_with(cfg, Duration::from_secs(60), Reaper::new(Duration::from_secs(2)), budget(), budget(), work)?;
+            let (go, wait) = mpsc::channel();
+            let (held, there) = mpsc::channel();
+            svc.send(Job::Hold { held, go: wait });
+            there.recv_timeout(Duration::from_secs(10)).expect("held");
+            *g.borrow_mut() = Some(go);
+            Ok(svc)
+        });
+    });
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: history() };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let h = history();
+    let key = synaps_client::transcript::docs::chips(h[0]["content"].as_array().unwrap(), 0)[1].key;
+    let id = view.read_with(cx, |v, _| {
+        let of = &v.model.open_files;
+        match of.wire.doc(&of.lineage(IMAGES).expect("folded"), &key).and_then(|d| d.pdf) {
+            Some(PdfState::Valid(id)) => id,
+            other => panic!("checked: {other:?}"),
+        }
+    });
+    // The table filled by views of tabs the window doesn't have: its next
+    // frame closes them, their jobs still held, every slot theirs.
+    view.update(cx, |v, cx| {
+        let of = &mut v.model.open_files;
+        for t in 0..PDF_JOBS_MAX as u64 {
+            v.file_views.pdfs.show((1 << 40) | t, id, &mut of.wire.store, &of.wire.work);
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let pdfs = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.file_views.pdfs.outstanding(), v.file_views.pdfs.views()));
+    assert_eq!(pdfs(cx), (PDF_JOBS_MAX, 0), "closed, their jobs still held");
+    // The chip pressed: its tab drawn, its view waits for room.
+    let user = chip_rows(cx, &view)[0].0;
+    let position = bounds(cx, w, format!("doc-chip {user} 1")).expect("its chip").center();
+    {
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        let modifiers = Modifiers::none();
+        vcx.simulate_event(MouseMoveEvent { position, pressed_button: None, modifiers });
+        vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false });
+        vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 });
+    }
+    cx.run_until_parked();
+    settle(cx, w, 1);
+    let tab = view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap());
+    assert!(view.read_with(cx, |v, _| v.file_views.pdfs.view(tab).is_some()), "its viewer, from the frame that drew it");
+    assert_eq!(pdfs(cx), (PDF_JOBS_MAX, 1), "the table full: its Open waits");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).is_none()));
+    let told = Rc::new(Cell::new(0));
+    let t2 = told.clone();
+    cx.update(|cx| cx.observe(&view, move |_, _| t2.set(t2.get() + 1)).detach());
+    // Let go: the closed jobs end unrun. Nothing else happens: no input,
+    // no frame but those the window's own wakes ask for.
+    gate.borrow_mut().take().expect("started").send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).is_none()) {
+        assert!(Instant::now() < until, "never answered: {:?} (outstanding, views); the slots came back unseen", pdfs(cx));
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    assert!(told.get() > 0, "drawn again by its wake");
+    let sizes = view.read_with(cx, |v, _| v.file_views.pdfs.doc(tab).unwrap().as_ref().map(|d| d.sizes.clone()).ok());
+    assert_eq!(sizes, Some(vec![(612.0, 792.0)]));
+}
+
 /// The card's and a chip's words, from what each document is.
 #[test]
 fn a_cards_and_a_chips_words() {
