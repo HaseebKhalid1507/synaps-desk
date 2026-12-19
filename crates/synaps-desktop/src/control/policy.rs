@@ -1,0 +1,318 @@
+//! app-control's admission (DESIGN v4.1 §4.4, "Effect admission"): the
+//! gates every part of an agent's plan must pass, in the UI turn that
+//! commits it. Pure: a [`World`] (the gates' inputs, read live in that
+//! turn by [`crate::app::AppView::world`]) and a [`Plan`] (what the verb's
+//! commit changes, with the effective layout before and after it) in; a
+//! [`Refusal`] or nothing out. Nothing here reads or changes the view.
+//!
+//! - **G1, the focused pane is the user's:** no SHOW, ADD, REMOVE or
+//!   SCROLL of it, and no side closes while it holds the focus holder. A
+//!   layout change that moves or resizes it is allowed (G2 and I4 apply).
+//! - **G2, freeze:** no part of a plan shows, adds to, removes from or
+//!   scrolls a frozen pane (one whose tab needs you), or changes its
+//!   rectangle; no side that holds attention closes.
+//! - **G3, unsent text:** nothing removed holds unsent text.
+//! - **G4, something under way:** a gesture, an IME's composition, a
+//!   menu, the palette, a naming row, a layout or panel flight; a restore
+//!   not settled. The lane waits it out (`--wait`) and answers `busy`.
+//! - **G5, the lease:** the pointer over a region the plan changes.
+//! - **G6, live only** is the navigation path's (D2b-2).
+//! - **G7, the fold:** a plan that folds or unfolds the split, or changes
+//!   which panes are drawn.
+//!
+//! LAYOUT(Δ) is derived, never declared ([`delta`]): a side that closes
+//! (asked, or yielding to the split), every pane whose rectangle in the
+//! window changes, and the fold, each judged on its own.
+
+use crate::app::Side;
+use crate::commands::Effects;
+use crate::layout::Layout;
+use crate::pane::PaneId;
+use crate::split::Rect;
+
+/// A refusal's kind, as the lane's codes spell it (§1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Code {
+    /// Out of scope: a retry won't change it.
+    NotAllowed,
+    /// A state that may clear: the lane waits up to `--wait`.
+    Busy,
+    /// A cap: nine panes, the attachments.
+    Full,
+    NotFound,
+    /// Off, or not in this phase (`split_off`): a wait won't change it.
+    Unsupported,
+    /// The wire's `bad_params`.
+    BadParams,
+    /// The desk broke its own rule (the tripwire): audited, never retried.
+    Internal,
+}
+
+impl Code {
+    /// As the wire spells it.
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Code::NotAllowed => "not_allowed",
+            Code::Busy => "busy",
+            Code::Full => "full",
+            Code::NotFound => "not_found",
+            Code::Unsupported => "unsupported",
+            Code::BadParams => "bad_params",
+            Code::Internal => "internal",
+        }
+    }
+}
+
+/// A refusal's detail (§1.4's `why`), typed: the lane's adapter maps
+/// each one to the wire's (D2a-2: `SplitOff` to cards' `Why::SplitOff`
+/// under `unsupported`), so none goes out as a stray string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// G1.
+    FocusedPane,
+    /// G2.
+    NeedsYou,
+    /// G3.
+    UnsentText,
+    /// G4: a press, a drag, a grab, an IME composition, a menu, the
+    /// palette, a naming row, a flight.
+    Gesture,
+    /// G4: a restore not settled.
+    Restoring,
+    /// G5: the pointer's lease.
+    Pointer,
+    /// G7.
+    Fold,
+    /// A split under a pane's minimum; a side that can't open alone.
+    NoRoom,
+    /// `full`: nine panes.
+    Panes,
+    /// `full`: the seqs an agent may hold released.
+    Attachments,
+    /// `not_found`: the pane.
+    Pane,
+    /// `not_found`: the transcript item.
+    Item,
+    /// `unsupported`: split panes are off in this window.
+    SplitOff,
+    /// `bad_params`: `panel.set` named neither side.
+    RailOrRight,
+    /// `internal`: the tripwire went off.
+    Tripwire,
+}
+
+impl Why {
+    /// As the wire spells it.
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Why::FocusedPane => "focused_pane",
+            Why::NeedsYou => "needs_you",
+            Why::UnsentText => "unsent_text",
+            Why::Gesture => "gesture",
+            Why::Restoring => "restoring",
+            Why::Pointer => "pointer",
+            Why::Fold => "fold",
+            Why::NoRoom => "no_room",
+            Why::Panes => "panes",
+            Why::Attachments => "attachments",
+            Why::Pane => "pane",
+            Why::Item => "item",
+            Why::SplitOff => "split_off",
+            Why::RailOrRight => "rail_or_right",
+            Why::Tripwire => "tripwire",
+        }
+    }
+}
+
+/// Why a call isn't admitted: its code and its detail (`busy: needs_you`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub code: Code,
+    pub why: Why,
+}
+
+impl Refusal {
+    pub(crate) const fn new(code: Code, why: Why) -> Refusal {
+        Refusal { code, why }
+    }
+}
+
+/// G1.
+pub(crate) const FOCUSED_PANE: Refusal = Refusal::new(Code::NotAllowed, Why::FocusedPane);
+/// G2.
+pub(crate) const NEEDS_YOU: Refusal = Refusal::new(Code::Busy, Why::NeedsYou);
+/// G3.
+pub(crate) const UNSENT_TEXT: Refusal = Refusal::new(Code::Busy, Why::UnsentText);
+/// G5: the wire's `busy: pointer`.
+pub(crate) const LEASE: Refusal = Refusal::new(Code::Busy, Why::Pointer);
+/// G7.
+pub(crate) const FOLD: Refusal = Refusal::new(Code::Busy, Why::Fold);
+
+/// What G4 waits for (§4.4).
+pub(crate) const GESTURE: Why = Why::Gesture;
+pub(crate) const RESTORING: Why = Why::Restoring;
+
+/// The rail, then the right panel: a side's index.
+pub(crate) const RAIL: usize = 0;
+pub(crate) const RIGHT: usize = 1;
+
+/// The gates' inputs: the window as it is in the admission's turn.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct World {
+    pub focused: PaneId,
+    /// Panes with a tab that needs you (G2).
+    pub frozen: Vec<PaneId>,
+    /// Each side holds attention: a NEEDS YOU or ASKED row on the rail,
+    /// the right panel's NOW naming a prompt or a card (G2).
+    pub attention: [bool; 2],
+    /// Each side holds the focus holder (G1).
+    pub focus_in: [bool; 2],
+    /// Panes holding unsent text of any kind (G3).
+    pub unsent: Vec<PaneId>,
+    /// What's under way, if anything (G4).
+    pub under_way: Option<Why>,
+    /// Where the pointer holds the lease, in the window (G5).
+    pub lease: Option<(f32, f32)>,
+    /// The window's width and height, and the top bar's: where the sides
+    /// are drawn.
+    pub window: (f32, f32, f32),
+}
+
+/// What a plan's commit changes (§3.2): the panes each effect touches, and
+/// the effective layout before and after it. Its regions follow.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Plan {
+    pub effects: Effects,
+    /// Panes whose shown tab or view changes.
+    pub show: Vec<PaneId>,
+    /// Panes whose strip gains a tab it doesn't show.
+    pub add: Vec<PaneId>,
+    /// Panes whose tabs close (a pane that closes: all of them).
+    pub remove: Vec<PaneId>,
+    /// Panes whose list moves.
+    pub scroll: Vec<PaneId>,
+    pub before: Layout,
+    pub after: Layout,
+}
+
+impl Plan {
+    /// A plan of `effects` over a layout it doesn't change.
+    pub(crate) fn over(effects: Effects, layout: Layout) -> Plan {
+        Plan { effects, show: vec![], add: vec![], remove: vec![], scroll: vec![], after: layout.clone(), before: layout }
+    }
+
+    /// Every pane a SHOW, ADD, REMOVE or SCROLL names.
+    fn touched(&self) -> impl Iterator<Item = &PaneId> + Clone {
+        self.show.iter().chain(&self.add).chain(&self.remove).chain(&self.scroll)
+    }
+}
+
+/// LAYOUT(Δ) (§4.4): what the effective layout's change is, part by part.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Delta {
+    /// Each side was open and is a strip after (asked, or yielding).
+    pub closes: [bool; 2],
+    /// Each side is drawn otherwise after: opened, closed, another width.
+    pub changes: [bool; 2],
+    /// Panes in both layouts whose rectangle in the window changes.
+    pub moved: Vec<PaneId>,
+    /// The fold, or a pane's drawn flag, changes.
+    pub fold: bool,
+}
+
+/// A side as drawn: the rail's, or the right panel's where it's drawn.
+pub(crate) fn shown(l: &Layout, side: usize) -> Option<Side> {
+    match side {
+        RAIL => Some(l.rail),
+        _ => l.right_drawn.then_some(l.right),
+    }
+}
+
+/// LAYOUT(Δ) from `before` to `after`.
+pub(crate) fn delta(before: &Layout, after: &Layout) -> Delta {
+    let mut d = Delta { fold: before.folded != after.folded, ..Delta::default() };
+    for side in [RAIL, RIGHT] {
+        let (was, now) = (shown(before, side), shown(after, side));
+        d.closes[side] = matches!(was, Some(Side::Open(_))) && !matches!(now, Some(Side::Open(_)));
+        d.changes[side] = was != now;
+    }
+    for p in &before.panes {
+        if let Some(q) = after.panes.iter().find(|q| q.id == p.id) {
+            if q.rect != p.rect {
+                d.moved.push(p.id);
+            }
+            d.fold |= q.drawn != p.drawn;
+        }
+    }
+    d
+}
+
+/// Where a side is drawn in `l` (none: not drawn).
+fn side_rect(l: &Layout, side: usize, (width, height, top): (f32, f32, f32)) -> Option<Rect> {
+    let s = shown(l, side)?;
+    let (x, w) = match side {
+        RAIL => (crate::chrome::MARK, s.width()),
+        _ => (width - s.width(), s.width()),
+    };
+    Some(Rect { x, y: top, w, h: height - top })
+}
+
+fn contains(r: &Rect, (x, y): (f32, f32)) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// The regions `p` changes (§3.2: each pane, the rail, the right panel),
+/// before and after: their rectangles in the window.
+pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
+    let mut panes: Vec<PaneId> = p.touched().copied().chain(d.moved.iter().copied()).collect();
+    panes.dedup();
+    let mut out = Vec::new();
+    for l in [&p.before, &p.after] {
+        out.extend(l.panes.iter().filter(|q| panes.contains(&q.id)).map(|q| q.rect));
+        // A detach or an attach changes the rail's rows (§3.2).
+        let rows = p.effects.has(Effects::ATTACH) || p.effects.has(Effects::DETACH);
+        for side in [RAIL, RIGHT] {
+            if d.changes[side] || (side == RAIL && rows) {
+                out.extend(side_rect(l, side, w.window));
+            }
+        }
+    }
+    out
+}
+
+/// The gates (§4.4), in order: a refusal no retry changes first (G1),
+/// then what may clear (G7, G2, G3, G4, G5).
+pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
+    let d = delta(&p.before, &p.after);
+    // G1.
+    if p.touched().any(|id| *id == w.focused) || (0..2).any(|s| d.closes[s] && w.focus_in[s]) {
+        return Err(FOCUSED_PANE);
+    }
+    // G7.
+    if d.fold {
+        return Err(FOLD);
+    }
+    // G2: what the plan names, every pane it moves, every side it closes.
+    if p.touched().chain(&d.moved).any(|id| w.frozen.contains(id)) || (0..2).any(|s| d.closes[s] && w.attention[s]) {
+        return Err(NEEDS_YOU);
+    }
+    // G3.
+    if p.remove.iter().any(|id| w.unsent.contains(id)) {
+        return Err(UNSENT_TEXT);
+    }
+    // G4.
+    if let Some(why) = w.under_way {
+        return Err(Refusal::new(Code::Busy, why));
+    }
+    // G5.
+    if let Some(at) = w.lease
+        && regions(w, p, &d).iter().any(|r| contains(r, at))
+    {
+        return Err(LEASE);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod tests;

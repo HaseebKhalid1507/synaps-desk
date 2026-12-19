@@ -61,6 +61,8 @@ impl Os {
 pub(crate) struct Effects(u16);
 
 impl Effects {
+    /// Nothing: a call that changes nothing (`panel.set` of a side as it is).
+    pub(crate) const NONE: Effects = Effects(0);
     /// Returns data.
     pub(crate) const READ: Effects = Effects(1);
     /// What a pane shows changes, or a view covers it.

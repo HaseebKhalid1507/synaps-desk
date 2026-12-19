@@ -27,16 +27,16 @@ use synaps_client::{Client, ClientOptions, Endpoint, Event, Identity};
 use crate::app::AppView;
 use crate::test_waits;
 
-const A: &str = "20261121-020000-aaaa";
-const B: &str = "20261121-020000-bbbb";
+pub(crate) const A: &str = "20261121-020000-aaaa";
+pub(crate) const B: &str = "20261121-020000-bbbb";
 
-struct Conn {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
+pub(crate) struct Conn {
+    pub(crate) r: BufReader<UnixStream>,
+    pub(crate) w: UnixStream,
 }
 
 impl Conn {
-    fn send(&mut self, v: Value) {
+    pub(crate) fn send(&mut self, v: Value) {
         let _ = writeln!(self.w, "{v}");
     }
 }
@@ -46,6 +46,12 @@ impl Conn {
 /// `Hello` → `Welcome` (session A listed), an empty list for the control
 /// connection, every `Attach` handed to the test.
 fn start(name: &str) -> (PathBuf, mpsc::Receiver<Conn>) {
+    start_listing(name, true)
+}
+
+/// [`start`]; `lists`: whether it answers `sessions` at all (never: the
+/// test's own polls are the only lists, whenever an attach asks).
+fn start_listing(name: &str, lists: bool) -> (PathBuf, mpsc::Receiver<Conn>) {
     let dir = std::env::temp_dir().join(format!("synaps-desktop-split-motion-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -69,7 +75,7 @@ fn start(name: &str) -> (PathBuf, mpsc::Receiver<Conn>) {
                     let f: Value = serde_json::from_str(&line).unwrap_or_default();
                     line.clear();
                     match f["type"].as_str() {
-                        Some("sessions") => c.send(json!({"type": "session_list", "sessions": []})),
+                        Some("sessions") if lists => c.send(json!({"type": "session_list", "sessions": []})),
                         Some("attach") => {
                             let _ = tx.send(c);
                             return;
@@ -112,7 +118,7 @@ fn open_sized(cx: &mut TestAppContext, w: f32, h: f32) -> (AnyWindowHandle, Enti
 }
 
 /// `Attached` for `sid`, one pending confirm (`prompt`) if any.
-fn attached(sid: &str, prompt: Option<u64>) -> Value {
+pub(crate) fn attached(sid: &str, prompt: Option<u64>) -> Value {
     let prompts: Vec<Value> = prompt
         .map(|id| {
             json!({"id": id, "kind": "confirm", "title": "Confirm tool call",
@@ -160,7 +166,7 @@ fn press(cx: &mut TestAppContext, window: AnyWindowHandle, k: &str) {
 }
 
 /// A frame drawn (its top runs what was deferred to it: the keys' move).
-fn frame(cx: &mut TestAppContext, window: AnyWindowHandle) {
+pub(crate) fn frame(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.run_until_parked();
     let _ = cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
@@ -203,7 +209,7 @@ fn drawn(cx: &mut TestAppContext, window: AnyWindowHandle, sel: String) -> Optio
     Some([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)])
 }
 
-fn level(cx: &mut TestAppContext, l: crate::motion::Level) {
+pub(crate) fn level(cx: &mut TestAppContext, l: crate::motion::Level) {
     cx.update(|cx| {
         cx.set_global(crate::motion::Setting { level: Some(l), lock: None });
         crate::motion::Level::apply(cx);
@@ -240,13 +246,24 @@ fn the_feed_this_module_waits_with_looks_a_batch_at_a_time_and_fails_at_once_whe
 
 /// `split_tests`' `on_a` in a window `w` × `h`.
 #[allow(clippy::type_complexity)]
-fn on_a_at(
+pub(crate) fn on_a_at(
+    cx: &mut TestAppContext,
+    name: &str,
+    size: (f32, f32),
+) -> (AnyWindowHandle, Entity<AppView>, Client, Conn, mpsc::Receiver<Conn>, async_channel::Receiver<Event>) {
+    on_a_listing(cx, name, size, true)
+}
+
+/// [`on_a_at`]; `lists`: [`start_listing`]'s.
+#[allow(clippy::type_complexity)]
+pub(crate) fn on_a_listing(
     cx: &mut TestAppContext,
     name: &str,
     (w, h): (f32, f32),
+    lists: bool,
 ) -> (AnyWindowHandle, Entity<AppView>, Client, Conn, mpsc::Receiver<Conn>, async_channel::Receiver<Event>) {
     let (window, view) = open_sized(cx, w, h);
-    let (path, attaches) = start(name);
+    let (path, attaches) = start_listing(name, lists);
     let (client, events) = Client::spawn(ClientOptions::new(Endpoint::Socket(path), Identity::desktop())).expect("a client thread");
     test_waits::until(&events, "connected", |e| matches!(e, Event::Status(synaps_client::Status::Connected { .. })));
     view.update(cx, |v, cx| {
@@ -1516,16 +1533,16 @@ fn the_same_session_in_two_restored_panes_attaches_once(cx: &mut TestAppContext)
 /// tabs (id, width), ghosts and indicator; its column's layer; its list's
 /// offset and whether it scrolls.
 #[derive(Clone, Debug, PartialEq)]
-struct Seen {
-    layout: String,
-    flight: bool,
-    panels: [(f32, bool, bool); 2],
-    tabs: Vec<(u64, f32)>,
-    ghosts: usize,
-    indicator: bool,
-    layer: bool,
-    offset: f32,
-    scrolling: bool,
+pub(crate) struct Seen {
+    pub(crate) layout: String,
+    pub(crate) flight: bool,
+    pub(crate) panels: [(f32, bool, bool); 2],
+    pub(crate) tabs: Vec<(u64, f32)>,
+    pub(crate) ghosts: usize,
+    pub(crate) indicator: bool,
+    pub(crate) layer: bool,
+    pub(crate) offset: f32,
+    pub(crate) scrolling: bool,
 }
 
 fn seen(v: &AppView) -> Seen {
@@ -1547,13 +1564,13 @@ fn seen(v: &AppView) -> Seen {
 }
 
 /// Something in `s` moves.
-fn moves(s: &Seen) -> bool {
+pub(crate) fn moves(s: &Seen) -> bool {
     s.flight || s.panels.iter().any(|p| p.1 || p.2) || s.ghosts > 0 || s.indicator || s.layer || s.scrolling
 }
 
 /// 144 Hz frames until nothing has moved for five (at most 400), then 30
 /// more: past `RAPID` (150 ms), so the next column change is no rapid one.
-fn rest(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
+pub(crate) fn rest(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
     let mut quiet = 0;
     for _ in 0..400 {
         frame_144(cx, window, view);
@@ -1571,7 +1588,7 @@ fn rest(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>
 
 /// `act` in one update of the view (no frame between what it arms and
 /// what it changes), then 144 Hz frames: the first `n` drawn from it on.
-fn after(
+pub(crate) fn after(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     view: &Entity<AppView>,
@@ -1599,7 +1616,7 @@ fn after(
 }
 
 /// The panels open at their widest (480 / 520), at Full.
-fn open_wide(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
+pub(crate) fn open_wide(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
     view.update(cx, |v, cx| {
         let mut p = v.panels;
         (p.rail_collapsed, p.right_collapsed) = (false, false);

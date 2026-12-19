@@ -24,7 +24,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -908,6 +908,49 @@ pub struct Client {
     features: Features,
     /// The last `CatalogPage.req` handed out.
     reqs: Arc<AtomicU64>,
+    /// The desk's app-control tripwire ([`Client::bar`]).
+    bar: Arc<Bar>,
+}
+
+/// While `on`, only [`Bar::passes`]' commands are sent; each other one is
+/// dropped and counted in `tripped`.
+#[derive(Debug, Default)]
+struct Bar {
+    on: AtomicBool,
+    tripped: AtomicU64,
+}
+
+impl Bar {
+    /// What an agent-origin turn may send (synaps-desk app-control DESIGN
+    /// v4.1 §4.4, step 4: "no runtime starts and no input leaves"): the
+    /// session list, an attach in `Mirror` and its detach, a resync, a
+    /// worker's watch and the panel's two queries. Never a create or a
+    /// resume, any input (a message, a steer, an answer, a halt, a worker's
+    /// steer or cancel, a slash command, a setting, a rename), another
+    /// attach mode, or an account act.
+    fn passes(cmd: &Command) -> bool {
+        matches!(
+            cmd,
+            Command::RefreshSessions
+                | Command::Attach { mode: AttachMode::Mirror, .. }
+                | Command::AttachMore { mode: AttachMode::Mirror, .. }
+                | Command::DetachSeq(_)
+                | Command::Detach
+                | Command::Resync
+                | Command::SubagentWatch { .. }
+                | Command::Status
+                | Command::CacheExpiry
+        )
+    }
+
+    /// `cmd` is barred: counted, not sent.
+    fn trips(&self, cmd: &Command) -> bool {
+        let barred = self.on.load(Ordering::Relaxed) && !Bar::passes(cmd);
+        if barred {
+            self.tripped.fetch_add(1, Ordering::Relaxed);
+        }
+        barred
+    }
 }
 
 type Features = Arc<Mutex<Option<Vec<String>>>>;
@@ -922,7 +965,7 @@ impl Client {
         let features: Features = Arc::default();
         let f2 = features.clone();
         std::thread::Builder::new().name("synaps-conn".into()).spawn(move || rt.block_on(run(options, rx, etx, f2)))?;
-        Ok((Client { tx, seq: Arc::new(Mutex::new(0)), features, reqs: Arc::default() }, erx))
+        Ok((Client { tx, seq: Arc::new(Mutex::new(0)), features, reqs: Arc::default(), bar: Arc::default() }, erx))
     }
 
     /// Discover the daemon for `profile` (`None`: `$SYNAPS_PROFILE`, else
@@ -932,6 +975,9 @@ impl Client {
     }
 
     fn post(&self, cmd: Command) -> Result<u64, ClientClosed> {
+        if self.bar.trips(&cmd) {
+            return Err(ClientClosed);
+        }
         let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(cmd, Command::Attach { .. } | Command::Create(_) | Command::AttachMore { .. } | Command::CreateMore(_)) {
             *seq += 1;
@@ -944,7 +990,24 @@ impl Client {
     /// one is gone (detached, replaced, ended), it is answered
     /// `Error::NotAttached` with that seq, never sent to another session.
     fn post_to(&self, attach_seq: u64, cmd: Command) -> Result<(), ClientClosed> {
+        if self.bar.trips(&cmd) {
+            return Err(ClientClosed);
+        }
         self.tx.send(Msg { cmd, attach_seq }).map_err(|_| ClientClosed)
+    }
+
+    /// The desk's app-control tripwire (its DESIGN v4.1 §4.4, step 4), on
+    /// or off for every clone of this client: while on, a create, a resume
+    /// and every input command are dropped, answered [`ClientClosed`], and
+    /// counted ([`Client::tripped`]); what may pass is an attach in
+    /// `Mirror`, its detach, and the reads that start nothing.
+    pub fn bar(&self, on: bool) {
+        self.bar.on.store(on, Ordering::Relaxed);
+    }
+
+    /// The commands [`Client::bar`] dropped since the last call, taken.
+    pub fn tripped(&self) -> u64 {
+        self.bar.tripped.swap(0, Ordering::Relaxed)
     }
 
     /// The session commands of attachment `attach_seq` (what
@@ -2629,5 +2692,65 @@ mod backoff_tests {
         assert_eq!(b.wait(Duration::ZERO, t), ms(400));
         b.dropped(STABLE_AFTER, false, t);
         assert_eq!(b.wait(Duration::ZERO, t), BACKOFF_START);
+    }
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    /// The desk's app-control tripwire: barred, a create, a resume and
+    /// every input command are dropped, answered `ClientClosed` and
+    /// counted, for every clone; an attach in Mirror, its detach and the
+    /// reads that start nothing still go. Unbarred, all goes, as before.
+    #[test]
+    fn a_barred_client_sends_no_input_and_starts_nothing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let c = Client { tx, seq: Arc::new(Mutex::new(0)), features: Arc::default(), reqs: Arc::default(), bar: Arc::default() };
+        let other = c.clone();
+        let sent = |rx: &mut mpsc::UnboundedReceiver<Msg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let s = c.on(1);
+        assert!(s.submit("hi").is_ok() && c.create(CreateOptions::default()).is_ok(), "unbarred");
+        assert_eq!((sent(&mut rx), c.tripped()), (2, 0));
+        other.bar(true);
+        let barred: Vec<Result<(), ClientClosed>> = vec![
+            s.submit("hi"),
+            s.steer("hi"),
+            s.abort(),
+            s.answer(1, None),
+            s.answer_on(1, 1, None),
+            s.steer_subagent("w", "hi"),
+            s.cancel_worker("w"),
+            s.engine_command("compact", ""),
+            s.set(Setting::Model { model: "m".into() }),
+            c.create(CreateOptions::default()).map(drop),
+            c.create_more(CreateOptions::default()).map(drop),
+            c.resume("j", CreateOptions::default()).map(drop),
+            c.resume_more("j", CreateOptions::default()).map(drop),
+            c.attach("s", AttachMode::Takeover).map(drop),
+            c.attach_more("s", AttachMode::Observe).map(drop),
+            c.rename("s", Some("n"), Expect::Unnamed).map_err(|_| ClientClosed),
+            c.auth_state(AuthStateQuery::default()),
+            c.shutdown(),
+        ];
+        assert!(barred.iter().all(|r| r.is_err()), "each answered ClientClosed: {barred:?}");
+        assert_eq!(sent(&mut rx), 0, "none of them sent");
+        assert_eq!(c.tripped(), barred.len() as u64, "each counted, on every clone");
+        assert_eq!(c.tripped(), 0, "and taken");
+        let passed = [
+            c.list_sessions(),
+            c.attach("s", AttachMode::Mirror).map(drop),
+            c.attach_more("s", AttachMode::Mirror).map(drop),
+            s.detach(),
+            c.on(2).resync(),
+            s.watch_subagent("w", 0),
+            s.status(),
+            s.cache_expiry(),
+        ];
+        assert!(passed.iter().all(|r| r.is_ok()), "{passed:?}");
+        assert_eq!((sent(&mut rx), c.tripped()), (passed.len(), 0), "what starts nothing still goes");
+        c.bar(false);
+        assert!(s.submit("hi").is_ok());
+        assert_eq!((sent(&mut rx), c.tripped()), (1, 0), "unbarred again");
     }
 }
