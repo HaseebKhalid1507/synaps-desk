@@ -1887,12 +1887,22 @@ impl Files {
         if let Some(old) = self.docs.get_mut(&key).filter(|o| !o.seen) {
             old.seen = true;
             // Proven (§7): the same document, nothing taken. One evicted,
-            // refused or invalid stays so (ruling 2). Else its copy is
-            // checked against what it holds.
+            // refused or invalid stays so (ruling 2). Else its copy, the
+            // replace's chip, is checked against what it holds, held to a
+            // PDF's max as a new one is (§4 step 1).
             let held = old.pdf.and_then(PdfState::source).is_some() || matches!(old.pdf, Some(PdfState::Checking { .. }));
-            if key.message >= self.proven && held {
+            if key.message < self.proven || !held {
+                return;
+            }
+            if d.chip.len > PDF_WIRE_MAX {
+                if let Some(id) = old.pdf.and_then(PdfState::source) {
+                    store.drop_row(id);
+                }
+                (old.pdf, old.sum) = (Some(PdfState::Refused(PdfRefused::OverMax)), None);
+            } else {
                 self.want_check.push(key);
             }
+            old.chip = d.chip;
             return;
         }
         if self.pdf_floor.is_some_and(|f| (key.message, key.block) <= f) && !self.docs.contains_key(&key) {
@@ -4072,18 +4082,18 @@ pub(crate) fn spans(l: &ReadLines) -> String {
 /// A wire PDF's check (`p3b-source.md` §4 step 4), off the UI thread: its
 /// base64 decoded once, strictly, its exact length and its sum, nothing
 /// kept; its lend let go of before it answers (waking its window's sweep).
+pub(crate) fn check_pdf(lend: Lend) -> Read {
+    let r = docs::read(lend.text(), true, None);
+    drop(lend);
+    r
+}
+
 /// A replace's copy's check (`p3b-source.md` §7), off the UI thread: read
 /// once, as [`check_pdf`] reads; the copy handed back to land, its charge
 /// with it (dropped wherever it's dropped).
 pub(crate) fn check_pdf_copy(i: PdfInput) -> (PdfInput, Read) {
     let r = docs::read(&i.src, true, None);
     (i, r)
-}
-
-pub(crate) fn check_pdf(lend: Lend) -> Read {
-    let r = docs::read(lend.text(), true, None);
-    drop(lend);
-    r
 }
 
 /// A document job's work, off the UI thread: its source read once
