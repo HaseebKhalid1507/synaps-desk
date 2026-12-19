@@ -101,6 +101,9 @@ mod narrow_tests;
 mod output_ui_tests;
 #[path = "pane_cache_tests.rs"]
 mod pane_cache_tests;
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+#[path = "pdf_draw_ui_tests.rs"]
+mod pdf_draw_ui_tests;
 #[path = "plain_ui_tests.rs"]
 mod plain_ui_tests;
 #[path = "rail_stats_tests.rs"]

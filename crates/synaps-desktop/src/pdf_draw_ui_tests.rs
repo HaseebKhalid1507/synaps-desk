@@ -1,0 +1,517 @@
+//! A PDF tab's pages in the window (P3b-1c-2, [`crate::pdf_draw`]): its
+//! pages where its place puts them, each its raster, the caption's page N
+//! of M and zoom; a wheel scrolls it, Ctrl/Cmd with a wheel or a pad's
+//! scroll and a pinch zoom about the pointer, a double-click and the
+//! readout flip Fit ↔ 100%; its bare keys zoom, pan and turn pages, and
+//! modified ones stay the app's. A frame draws at most
+//! [`pdf_view::DRAWN_MAX`] pages one by one; viewers on screen share the
+//! viewers' bytes; a tab switched away lets its rasters go, out of the
+//! atlas. Against fake helpers (`pdf_test_roles`).
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PinchEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, point, px,
+};
+use serde_json::{Value, json};
+
+use super::answer_tests::attachment;
+use super::images_ui_tests::{bounds, open, split};
+use super::settings_continuity_tests::input;
+use super::settle;
+use crate::app::AppView;
+use crate::demo::IMAGES;
+use crate::pdf_host::{Budget, Reaper, Service};
+use crate::pdf_view::{self, Spot};
+use crate::pdf_window::{Pdfs, Place};
+use crate::zoom;
+
+struct Tab {
+    w: AnyWindowHandle,
+    view: Entity<AppView>,
+    tab: u64,
+    _e: async_channel::Receiver<synaps_client::Event>,
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let v = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            out.push(if k <= c.len() { A[((v >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A user message with a PDF (its pages the fake helper's).
+fn history() -> Vec<Value> {
+    let pdf = b64(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< >>\nendobj\n");
+    vec![json!({"role": "user", "content": [
+        {"type": "text", "text": "read this"},
+        {"type": "document", "title": "spec.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}},
+    ]})]
+}
+
+/// Until `done`, the window's own wakes drawing it (a frame each look).
+fn until(cx: &mut TestAppContext, w: AnyWindowHandle, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !done(cx) {
+        assert!(Instant::now() < until, "never: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        settle(cx, w, 1);
+    }
+}
+
+/// The demo `h` tall, its history a PDF whose window's service is a fake
+/// helper (`role`'s pages), the PDF opened in the file tab (`own`: a tab
+/// of its own) and its frame's rasters landed and drawn; the keys on the
+/// window's surface.
+fn pdf_tab(cx: &mut TestAppContext, role: &'static str, h: f32) -> Tab {
+    let (w, view, e) = open(cx, IMAGES, h);
+    cx.executor().allow_parking();
+    view.update(cx, |v, _| {
+        v.file_views.pdfs = Pdfs::with_start(move |work| {
+            let budget = || Budget::new(1 << 40);
+            Service::start_with(
+                crate::pdf_test_roles::config(role),
+                Duration::from_secs(60),
+                Reaper::new(Duration::from_secs(2)),
+                budget(),
+                budget(),
+                work,
+            )
+        });
+    });
+    let (seq, sid) = attachment(cx, &view);
+    view.update(cx, |v, cx| {
+        let update = synaps_client::HistoryUpdate::Replace { messages: history() };
+        v.apply_batch(vec![synaps_client::Event::History { attach_seq: seq, session_id: sid, seq: 0, update, hashed: None }], cx);
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    let tab = opened(cx, w, &view, false);
+    let t = Tab { w, view, tab, _e: e };
+    landed(cx, &t);
+    surface(cx, &t);
+    t
+}
+
+/// The PDF opened in the current pane (`own`: a tab of its own): its tab.
+fn opened(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, own: bool) -> u64 {
+    let chip = synaps_client::transcript::docs::chips(history()[0]["content"].as_array().unwrap(), 0).remove(0);
+    view.update(cx, |v, cx| {
+        assert!(v.open_doc(IMAGES, &chip, own, cx), "opened");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, w, 8);
+    view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.id).unwrap())
+}
+
+/// Until its frame's plan is held and nothing is outstanding.
+fn landed(cx: &mut TestAppContext, t: &Tab) {
+    let (view, tab) = (t.view.clone(), t.tab);
+    until(cx, t.w, "its rasters landed", |cx| {
+        view.read_with(cx, |v, _| {
+            let p = &v.file_views.pdfs;
+            p.outstanding() == 0 && p.landing(tab) == 0 && !p.held(tab).is_empty()
+        })
+    });
+    settle(cx, t.w, 8);
+}
+
+fn surface(cx: &mut TestAppContext, t: &Tab) {
+    let view = t.view.clone();
+    cx.update_window(t.w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
+    cx.run_until_parked();
+}
+
+fn place(cx: &mut TestAppContext, t: &Tab) -> Place {
+    t.view.update(cx, |v, _| v.file_views.pdfs.place_mut(t.tab).cloned()).expect("its place")
+}
+
+fn port(cx: &mut TestAppContext, t: &Tab) -> Bounds<Pixels> {
+    bounds(cx, t.w, "pdf-port".into()).expect("its viewport")
+}
+
+/// Window point `at` in the viewport (logical px).
+fn local(b: Bounds<Pixels>, at: Point<Pixels>) -> (f32, f32) {
+    (f32::from(at.x - b.origin.x), f32::from(at.y - b.origin.y))
+}
+
+/// The column point (points) under viewport point `q` as `pl` draws it.
+fn under(pl: &Place, q: (f32, f32)) -> (f64, f64) {
+    let f = pl.column.frame(pl.port, pl.spot);
+    (f.corner.0 + f64::from(q.0) / f.per_pt, f.corner.1 + f64::from(q.1) / f.per_pt)
+}
+
+fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+}
+
+fn wheel(cx: &mut TestAppContext, t: &Tab, at: Point<Pixels>, delta: ScrollDelta, modifiers: Modifiers) {
+    input(cx, t.w, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }));
+    let ev = ScrollEvent { position: at, delta, modifiers, touch_phase: TouchPhase::Moved, source: ScrollSource::Pointer };
+    input(cx, t.w, PlatformInput::Scroll(ev));
+    settle(cx, t.w, 8);
+}
+
+fn key(cx: &mut TestAppContext, t: &Tab, k: &str, modifiers: Modifiers) {
+    let typed = !(modifiers.control || modifiers.platform || modifiers.alt);
+    let ks = Keystroke { modifiers, key: k.into(), key_char: typed.then(|| k.to_string()) };
+    cx.update_window(t.w, |_, window, cx| {
+        window.dispatch_keystroke(ks, cx);
+    })
+    .expect("the window");
+    cx.run_until_parked();
+    settle(cx, t.w, 8);
+}
+
+fn press_at(cx: &mut TestAppContext, t: &Tab, at: Point<Pixels>, clicks: usize) {
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    input(cx, t.w, PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers }));
+    input(cx, t.w, PlatformInput::MouseDown(MouseDownEvent { button, position: at, modifiers, click_count: clicks, first_mouse: false }));
+    input(cx, t.w, PlatformInput::MouseUp(MouseUpEvent { button, position: at, modifiers, click_count: clicks }));
+    settle(cx, t.w, 8);
+}
+
+fn pinch(cx: &mut TestAppContext, t: &Tab, at: Point<Pixels>, delta: f32, phase: TouchPhase) {
+    input(cx, t.w, PlatformInput::Pinch(PinchEvent { position: at, delta, modifiers: Modifiers::default(), phase }));
+    settle(cx, t.w, 8);
+}
+
+fn spot(cx: &mut TestAppContext, t: &Tab) -> Spot {
+    place(cx, t).spot
+}
+
+/// Its pages drawn where its place puts them, each its raster as the
+/// frame's plan asked for it within its share (the viewers' bytes, alone
+/// on screen), its viewport its place's; the caption's page N of M and
+/// zoom.
+#[gpui_kit::test]
+fn a_pdf_tab_draws_its_pages_rasters_and_page_n_of_m(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let (pl, b) = (place(cx, &t), port(cx, &t));
+    assert_eq!(pl.port, (f32::from(b.size.width), f32::from(b.size.height)), "its viewport's size");
+    let c = pl.column.clone();
+    assert_eq!((c.pages(), pl.spot), (3, c.opened(pl.port)), "opened at Fit, its top at the top");
+    let fr = c.frame(pl.port, pl.spot);
+    let (one, rest) = c.drawn(fr, pl.port);
+    assert!(rest.is_none() && one.start == 0 && !one.is_empty());
+    for i in one.clone() {
+        let (l, top, pw, ph) = c.page(i);
+        let ((x, y), (x2, y2)) = (fr.port((l, top)), fr.port((l + pw, top + ph)));
+        let r = bounds(cx, t.w, format!("pdf-raster {i}")).unwrap_or_else(|| panic!("page {i}'s raster drawn"));
+        let want = (f32::from(b.origin.x) + x, f32::from(b.origin.y) + y, x2 - x, y2 - y);
+        let got = (f32::from(r.origin.x), f32::from(r.origin.y), f32::from(r.size.width), f32::from(r.size.height));
+        assert!(
+            (want.0 - got.0).abs() < 0.5 && (want.1 - got.1).abs() < 0.5 && (want.2 - got.2).abs() < 0.5 && (want.3 - got.3).abs() < 0.5,
+            "page {i}: {got:?}, want {want:?}"
+        );
+    }
+    assert!(bounds(cx, t.w, format!("pdf-raster {}", one.end)).is_none() && bounds(cx, t.w, "pdf-strip".into()).is_none());
+    let (cap, dpr) = (
+        t.view.read_with(cx, |v, _| v.images.borrow().viewer_cap()) as u64,
+        cx.update_window(t.w, |_, window, _| window.scale_factor()).unwrap(),
+    );
+    let plan = c.rasters(c.visible(fr, pl.port), c.scale(pl.port, pl.spot), dpr, cap);
+    t.view.read_with(cx, |v, _| {
+        let p = &v.file_views.pdfs;
+        assert_eq!((p.held(t.tab), p.share(t.tab), p.gone_len()), (plan, cap, 0));
+    });
+    let words = pdf_view::zoom_words(&c.room(pl.port), pl.spot);
+    assert!(words.starts_with("Fit · "));
+    assert!(bounds(cx, t.w, format!("pdf-zoom {words}")).is_some());
+    assert!(bounds(cx, t.w, "pdf-page-of Page 1 / 3".into()).is_some());
+    // Its caption is its card's: its name.
+    assert!(bounds(cx, t.w, "file-name".into()).is_some() && bounds(cx, t.w, "doc-card".into()).is_none());
+}
+
+/// A wheel scrolls it (Fit too), Shift across; Ctrl or Super with a
+/// wheel's notch steps about the pointer, a pad's scroll by its length;
+/// page N follows.
+#[gpui_kit::test]
+fn the_wheel_scrolls_and_ctrl_wheel_zooms_about_the_pointer(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:pages_40", 1200.);
+    let b = port(cx, &t);
+    let at = point(b.origin.x + b.size.width * 0.3, b.origin.y + b.size.height * 0.4);
+    let q = local(b, at);
+    let pl = place(cx, &t);
+    let lines = |y: f32| ScrollDelta::Lines(point(0., y));
+    wheel(cx, &t, at, lines(-3.), Modifiers::default());
+    let d = -3. * crate::scroll::LINE_PX;
+    assert_eq!(spot(cx, &t), pl.column.pan(pl.port, pl.spot, (0., d)), "scrolled down, at Fit");
+    // Ctrl and a notch: a step in, about the pointer.
+    let pl = place(cx, &t);
+    wheel(cx, &t, at, lines(zoom::NOTCH_LINES), Modifiers::control());
+    let now = place(cx, &t);
+    assert_eq!(now.spot, pl.column.step(pl.port, pl.spot, 1., q));
+    assert!(now.spot.scale.is_some() && near(under(&now, q), under(&pl, q)), "the point under the pointer kept");
+    // Super and a pad's 60 px: a step's scale, at once.
+    let pl = now;
+    wheel(cx, &t, at, ScrollDelta::Pixels(point(px(0.), px(zoom::NOTCH_PX))), Modifiers { platform: true, ..Default::default() });
+    let now = place(cx, &t);
+    assert_eq!(now.spot, pl.column.scaled(pl.port, pl.spot, zoom::STEP, q));
+    assert!(near(under(&now, q), under(&pl, q)));
+    // Zoomed past its width: Shift scrolls across.
+    let pl = now;
+    wheel(cx, &t, at, lines(-2.), Modifiers::shift());
+    assert_eq!(spot(cx, &t), pl.column.pan(pl.port, pl.spot, (-2. * crate::scroll::LINE_PX, 0.)));
+    assert_ne!(spot(cx, &t).centre.0, pl.spot.centre.0, "it moved across");
+    // Far down: page N.
+    for _ in 0..40 {
+        wheel(cx, &t, at, lines(-30.), Modifiers::default());
+    }
+    let pl = place(cx, &t);
+    let n = pl.column.current(pl.column.frame(pl.port, pl.spot), pl.port);
+    assert!(n > 0);
+    assert!(bounds(cx, t.w, format!("pdf-page-of Page {} / 40", n + 1)).is_some());
+}
+
+/// Its bare keys: `=`/`+` and `-` a step, `0` Fit, `1` 100% (about the
+/// middle), the arrows pan, Page Up/Down a page, Home and End. With Ctrl,
+/// Alt, Super or Fn they're not its.
+#[gpui_kit::test]
+fn its_keys_zoom_pan_and_turn_pages_and_modified_ones_arent_its(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:pages_40", 1200.);
+    let none = Modifiers::default();
+    let mid = |pl: &Place| (pl.port.0 / 2., pl.port.1 / 2.);
+    let now = |pl: &Place| pl.column.current(pl.column.frame(pl.port, pl.spot), pl.port);
+    type To = fn(&Place, (f32, f32), usize) -> Spot;
+    let zooms: [(&str, To); 5] = [
+        ("=", |pl, m, _| pl.column.step(pl.port, pl.spot, 1., m)),
+        ("+", |pl, m, _| pl.column.step(pl.port, pl.spot, 1., m)),
+        ("-", |pl, m, _| pl.column.step(pl.port, pl.spot, -1., m)),
+        ("1", |pl, m, _| pl.column.zoom_to(pl.port, pl.spot, Some(1.), m)),
+        ("0", |pl, m, _| pl.column.zoom_to(pl.port, pl.spot, None, m)),
+    ];
+    let moves: [(&str, To); 8] = [
+        ("right", |pl, _, _| pl.column.pan(pl.port, pl.spot, (-pl.port.0 * zoom::KEY_PAN, 0.))),
+        ("left", |pl, _, _| pl.column.pan(pl.port, pl.spot, (pl.port.0 * zoom::KEY_PAN, 0.))),
+        ("down", |pl, _, _| pl.column.pan(pl.port, pl.spot, (0., -pl.port.1 * zoom::KEY_PAN))),
+        ("up", |pl, _, _| pl.column.pan(pl.port, pl.spot, (0., pl.port.1 * zoom::KEY_PAN))),
+        ("pagedown", |pl, _, n| pl.column.to_page(pl.port, pl.spot, n + 1)),
+        ("pagedown", |pl, _, n| pl.column.to_page(pl.port, pl.spot, n + 1)),
+        ("pageup", |pl, _, n| pl.column.to_page(pl.port, pl.spot, n - 1)),
+        ("end", |pl, _, _| pl.column.to_page(pl.port, pl.spot, 39)),
+    ];
+    let press = |cx: &mut TestAppContext, k: &str, to: To| {
+        let pl = place(cx, &t);
+        let want = to(&pl, mid(&pl), now(&pl));
+        assert_ne!(want, pl.spot, "{k} moves it");
+        key(cx, &t, k, none);
+        assert_eq!(spot(cx, &t), want, "{k}");
+    };
+    for (k, to) in zooms {
+        press(cx, k, to);
+    }
+    // Wider than its pane, so it pans across too.
+    loop {
+        let pl = place(cx, &t);
+        if pl.column.size().0 * pl.column.frame(pl.port, pl.spot).per_pt > f64::from(pl.port.0) * 1.5 {
+            break;
+        }
+        key(cx, &t, "=", none);
+    }
+    for (k, to) in moves {
+        press(cx, k, to);
+    }
+    press(cx, "home", |pl, _, _| pl.column.to_page(pl.port, pl.spot, 0));
+    // The last page, Page Down: no further.
+    key(cx, &t, "end", none);
+    let was = spot(cx, &t);
+    key(cx, &t, "pagedown", none);
+    assert_eq!(spot(cx, &t), was, "at the end");
+    key(cx, &t, "home", none);
+    let was = spot(cx, &t);
+    key(cx, &t, "pageup", none);
+    assert_eq!(spot(cx, &t), was, "at the top");
+    key(cx, &t, "down", none);
+    let was = spot(cx, &t);
+    assert!(was.scale.is_some());
+    for m in
+        [Modifiers::control(), Modifiers { alt: true, ..none }, Modifiers { platform: true, ..none }, Modifiers { function: true, ..none }]
+    {
+        key(cx, &t, "0", m);
+        key(cx, &t, "home", m);
+        assert_eq!(spot(cx, &t), was, "{m:?}: not its");
+    }
+}
+
+/// A pinch zooms about its point by the gesture's own scale since it
+/// began, whatever its events; a double-click flips Fit ↔ 100% about
+/// itself (a single one, or one on the caption, doesn't); the readout
+/// flips it about the middle.
+#[gpui_kit::test]
+fn a_pinch_a_double_click_and_the_readout_zoom_about_their_point(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let b = port(cx, &t);
+    let at = point(b.origin.x + b.size.width * 0.4, b.origin.y + b.size.height * 0.3);
+    let q = local(b, at);
+    let pl = place(cx, &t);
+    let from = pl.column.scale(pl.port, pl.spot);
+    let hand = |was: f32, d: f32| zoom::Pinch::NATIVE.next(was, d);
+    pinch(cx, &t, at, 0., TouchPhase::Started);
+    assert_eq!(spot(cx, &t), pl.spot, "begun: nothing yet");
+    pinch(cx, &t, at, 0.5, TouchPhase::Moved);
+    let h1 = hand(1., 0.5);
+    assert_eq!(spot(cx, &t), pl.column.zoom_to(pl.port, pl.spot, Some(from * h1), q));
+    let mid = place(cx, &t);
+    pinch(cx, &t, at, 0.25, TouchPhase::Moved);
+    let now = place(cx, &t);
+    assert_eq!(now.spot, mid.column.zoom_to(mid.port, mid.spot, Some(from * hand(h1, 0.25)), q), "by the gesture since it began");
+    assert!(near(under(&now, q), under(&pl, q)), "the point under it kept");
+    pinch(cx, &t, at, 0., TouchPhase::Ended);
+    // A new gesture's event with no Started: from where it is now.
+    let pl = place(cx, &t);
+    pinch(cx, &t, at, 0.5, TouchPhase::Moved);
+    assert_eq!(spot(cx, &t), pl.column.zoom_to(pl.port, pl.spot, Some(pl.column.scale(pl.port, pl.spot) * hand(1., 0.5)), q));
+    pinch(cx, &t, at, 0., TouchPhase::Ended);
+    // A double-click: Fit, about itself; again: 100%.
+    let pl = place(cx, &t);
+    press_at(cx, &t, at, 1);
+    assert_eq!(spot(cx, &t), pl.spot, "one click: nothing");
+    press_at(cx, &t, at, 2);
+    assert_eq!(spot(cx, &t), pl.column.toggle(pl.port, pl.spot, q));
+    let pl = place(cx, &t);
+    assert_eq!(pl.spot.scale, None);
+    press_at(cx, &t, at, 2);
+    assert_eq!(spot(cx, &t), pl.column.toggle(pl.port, pl.spot, q));
+    assert_eq!(spot(cx, &t).scale, Some(1.));
+    // On the caption: not its.
+    let pl = place(cx, &t);
+    let name = bounds(cx, t.w, "file-name".into()).expect("its name").center();
+    press_at(cx, &t, name, 2);
+    assert_eq!(spot(cx, &t), pl.spot);
+    // The readout: about the middle.
+    let words = pdf_view::zoom_words(&pl.column.room(pl.port), pl.spot);
+    let r = bounds(cx, t.w, format!("pdf-zoom {words}")).expect("its readout").center();
+    press_at(cx, &t, r, 1);
+    assert_eq!(spot(cx, &t), pl.column.toggle(pl.port, pl.spot, (pl.port.0 / 2., pl.port.1 / 2.)));
+}
+
+/// Hundreds of pages in view: at most [`pdf_view::DRAWN_MAX`] drawn one
+/// by one, the rest one strip where they are, and at most
+/// [`pdf_view::RASTERS_MAX`] asked for.
+#[gpui_kit::test]
+fn a_frame_draws_at_most_drawn_max_pages_and_the_rest_one_strip(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:slivers_400", 2400.);
+    let pl = place(cx, &t);
+    let c = pl.column.clone();
+    let fr = c.frame(pl.port, pl.spot);
+    assert!(c.visible(fr, pl.port).len() > pdf_view::DRAWN_MAX + 8, "more in view than it draws one by one");
+    let drawn = (0..400)
+        .filter(|i| bounds(cx, t.w, format!("pdf-raster {i}")).or_else(|| bounds(cx, t.w, format!("pdf-page {i}"))).is_some())
+        .count();
+    assert_eq!(drawn, pdf_view::DRAWN_MAX);
+    let (_, rest) = c.drawn(fr, pl.port);
+    let rest = rest.expect("a strip");
+    let b = port(cx, &t);
+    let (top, (_, last, _, lh)) = (c.page(rest.start).1, c.page(rest.end - 1));
+    let ((x, y), (x2, y2)) = (fr.port((0., top)), fr.port((c.size().0, last + lh)));
+    let s = bounds(cx, t.w, "pdf-strip".into()).expect("the strip");
+    let got = (f32::from(s.origin.x - b.origin.x), f32::from(s.origin.y - b.origin.y), f32::from(s.size.width), f32::from(s.size.height));
+    let want = (x, y, x2 - x, y2 - y);
+    assert!(
+        (got.0 - want.0).abs() < 0.5 && (got.1 - want.1).abs() < 0.5 && (got.2 - want.2).abs() < 0.5 && (got.3 - want.3).abs() < 0.5,
+        "{got:?}, want {want:?}"
+    );
+    let held = t.view.read_with(cx, |v, _| v.file_views.pdfs.held(t.tab).len());
+    assert_eq!(held, pdf_view::RASTERS_MAX);
+}
+
+/// Two PDF viewers on screen share the viewers' bytes; switched away, a
+/// tab's rasters go, out of the atlas.
+#[gpui_kit::test]
+fn viewers_on_screen_share_the_viewers_bytes_and_one_switched_away_lets_go(cx: &mut TestAppContext) {
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let cap = t.view.read_with(cx, |v, _| v.images.borrow().viewer_cap()) as u64;
+    split(cx, t.w, &t.view, 0.5);
+    let other = opened(cx, t.w, &t.view, true);
+    // The first pane shows its PDF tab too.
+    let (first, ix) = t.view.read_with(cx, |v, _| {
+        let p = &v.panes.rest[0];
+        (p.id, p.parked.tabs.iter().position(|x| x.id == t.tab).expect("its tab"))
+    });
+    t.view.update(cx, |v, cx| {
+        v.focus_pane(first, crate::pane::KeysTo::Pane, cx);
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, t.w, 8);
+    let both = Tab { w: t.w, view: t.view.clone(), tab: other, _e: t._e.clone() };
+    landed(cx, &both);
+    t.view.read_with(cx, |v, _| {
+        assert_eq!(v.viewers_on_screen(), 2);
+        let p = &v.file_views.pdfs;
+        assert_eq!((p.share(t.tab), p.share(other)), (cap / 2, cap / 2));
+        assert!(!p.held(t.tab).is_empty() && !p.held(other).is_empty());
+    });
+    // The first pane back to its session: its tab's rasters let go of, and
+    // out of the atlas by the frame.
+    t.view.update(cx, |v, cx| {
+        let ix = v.model.tabs.iter().position(|x| x.kind == crate::tabs::Kind::Session).unwrap();
+        v.focus_tab(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    settle(cx, t.w, 8);
+    t.view.read_with(cx, |v, _| {
+        let p = &v.file_views.pdfs;
+        assert_eq!((p.held(t.tab).len(), p.gone_len()), (0, 0));
+        assert_eq!(v.viewers_on_screen(), 1);
+    });
+}
+
+/// A raster kept as it lands draws the window again by the window's own
+/// wake (its listener's notify), with no input and no frame of the test's:
+/// after a step in by its key, the rasters' last landing is seen by a
+/// notify, all of them held, none still landing.
+#[gpui_kit::test]
+fn a_landing_draws_the_window_again_by_its_own_wake(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::pdf_view::Ask;
+    let t = pdf_tab(cx, "fake:pages_3", 1200.);
+    let tab = t.tab;
+    let held = |cx: &mut TestAppContext| t.view.read_with(cx, |v, _| v.file_views.pdfs.held(tab));
+    let before = held(cx);
+    // What each notify saw: its rasters held, and those still landing.
+    type Seen = Rc<RefCell<Vec<(Vec<Ask>, usize)>>>;
+    let seen: Seen = Rc::default();
+    let s = seen.clone();
+    cx.update(|cx| {
+        cx.observe(&t.view, move |v, cx| {
+            let p = &v.read(cx).file_views.pdfs;
+            s.borrow_mut().push((p.held(tab), p.landing(tab)));
+        })
+        .detach();
+    });
+    let ks = Keystroke { modifiers: Modifiers::default(), key: "+".into(), key_char: Some("+".into()) };
+    cx.update_window(t.w, |_, window, cx| window.dispatch_keystroke(ks, cx)).expect("the window");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        let (out, landing, now) = t.view.read_with(cx, |v, _| {
+            let p = &v.file_views.pdfs;
+            (p.outstanding(), p.landing(tab), p.held(tab))
+        });
+        if out == 0 && landing == 0 && !now.is_empty() && now.iter().all(|a| !before.contains(a)) {
+            break;
+        }
+        assert!(Instant::now() < until, "never landed: {out} outstanding, {landing} landing, {now:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let last = held(cx);
+    assert!(
+        seen.borrow().iter().any(|(h, n)| *h == last && *n == 0),
+        "its last landing drew nothing: no notify saw {last:?} (saw {:?})",
+        seen.borrow()
+    );
+}

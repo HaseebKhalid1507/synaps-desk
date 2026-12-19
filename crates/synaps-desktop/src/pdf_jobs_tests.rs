@@ -150,6 +150,9 @@ fn a_closed_view_sends_nothing() {
     assert_eq!((s.spawns, s.docs, s.failed), (0, 0, 0), "the helper untouched");
     let a = jobs.open(&svc, &other, &mut reach, bytes(1)).expect("another view sends");
     assert_eq!(ready(a.wait()).map(|i| i.sizes.len()), Ok(1));
+    // The job's slot goes as the supervisor drops it, after its reply:
+    // past a round trip, it has.
+    status(&svc);
     assert_eq!(jobs.outstanding(), 0);
 }
 
