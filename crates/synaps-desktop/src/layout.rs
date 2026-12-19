@@ -68,7 +68,6 @@ pub(crate) enum Clamp {
 /// A pane as laid out: its rectangle in the window at rest, and whether
 /// it is drawn (a folded split draws only [`LayoutIn::alone`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
 pub(crate) struct Placed {
     pub id: PaneId,
     pub rect: Rect,
@@ -81,7 +80,6 @@ pub(crate) struct Layout {
     pub rail: Side,
     pub right: Side,
     /// The right panel is drawn (a view alone in the window: it isn't).
-    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
     pub right_drawn: bool,
     /// The split doesn't fit: [`LayoutIn::alone`] fills the centre.
     pub folded: bool,
@@ -89,7 +87,6 @@ pub(crate) struct Layout {
     pub yields: Option<Yields>,
     pub clamp: Clamp,
     /// Every pane in the tree, in tree order (the adopted one's, if any).
-    #[cfg_attr(not(test), expect(dead_code, reason = "app-control D2: the lane's admission plans from it"))]
     pub panes: Vec<Placed>,
 }
 
