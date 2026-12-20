@@ -12,7 +12,9 @@
 //!   they came. A full queue answers a call `overloaded` and a `desk.seen`
 //!   not at all; a cancel has room past the calls', and one past that ends
 //!   the connection (overload's fallback), so none is ever lost. Replies come back in any order
-//!   and are written as they come. A read's reply keeps its seal in the
+//!   and are written as they come. A reply whose result is made here
+//!   ([`Lane::reply_later`]: `state`'s, fitted to its room and made JSON
+//!   off the UI's turn) is made as it is taken. A read's reply keeps its seal in the
 //!   output until its first byte is written, and is checked against the
 //!   fences immediately before the write that would begin it (§4.5).
 //!   Summaries go on change, at most 4 a second, the newest only.
@@ -95,7 +97,7 @@ struct Shared {
     /// Not in a build the app ships.
     #[cfg(any(test, feature = "test-support"))]
     sever: AtomicBool,
-    out: Mutex<VecDeque<Reply>>,
+    out: Mutex<VecDeque<(Reply, Option<Later>)>>,
     summary: Mutex<Summary>,
     dirty: AtomicBool,
     status: Mutex<Status>,
@@ -107,6 +109,11 @@ struct Shared {
     /// Replies the thread has taken into a connection's output.
     taken: AtomicU64,
 }
+
+/// A reply's result made by the thread as it takes the reply, off the
+/// UI's turn (§5.3): `state`'s export, fitted to its room and made JSON.
+/// It becomes the answer's `result`, in its key's place.
+pub type Later = Box<dyn FnOnce() -> Value + Send>;
 
 /// The UI's handle on the thread.
 pub struct Lane {
@@ -144,7 +151,18 @@ impl Lane {
 
     /// Write `r` when its turn comes; dropped if its connection is gone.
     pub fn reply(&self, r: Reply) {
-        self.sh.out.lock().expect("lane").push_back(r);
+        self.queue(r, None);
+    }
+
+    /// Write `r` when its turn comes, its answer's `result` made by `later`
+    /// on this thread as it is taken, off the UI's turn (§5.3); dropped,
+    /// `later` never run, if its connection is gone.
+    pub fn reply_later(&self, r: Reply, later: Later) {
+        self.queue(r, Some(later));
+    }
+
+    fn queue(&self, r: Reply, later: Option<Later>) {
+        self.sh.out.lock().expect("lane").push_back((r, later));
         self.poke();
     }
 
@@ -568,11 +586,15 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream,
 }
 
 /// The UI's replies, queued in the order they came; a read's with its
-/// seal, checked when its write begins ([`Out::write`]).
+/// seal, checked when its write begins ([`Out::write`]). A result made
+/// here is made now, outside the lock.
 fn queue_replies(sh: &Shared, c: &mut Live) -> bool {
-    let replies: Vec<Reply> = sh.out.lock().expect("lane").drain(..).collect();
+    let replies: Vec<(Reply, Option<Later>)> = sh.out.lock().expect("lane").drain(..).collect();
     let conn = c.conn;
-    for r in replies.into_iter().filter(|r| r.conn == conn) {
+    for (mut r, later) in replies.into_iter().filter(|(r, _)| r.conn == conn) {
+        if let (Some(make), Ok(answer)) = (later, r.outcome.as_mut()) {
+            answer["result"] = make();
+        }
         let line = match &r.outcome {
             Ok(v) => frame::reply(r.id, Ok(v)),
             Err(f) => frame::reply(r.id, Err::<&Value, _>(f)),

@@ -1,0 +1,5 @@
+# Strict targeted mutants for D2's 8a round 4, the client's part (package
+# synaps-client): the lane's thread makes a later result as it takes its
+# reply. Must be caught (control::lane::tests::
+# a_result_made_here_is_made_on_the_thread_and_written_whole).
+crates/synaps-client/src/control/lane.rs: replace Lane::reply_later with ()

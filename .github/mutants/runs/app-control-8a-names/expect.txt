@@ -38,3 +38,11 @@ crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::tab -> Optio
 crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::len -> usize with 0
 crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::len -> usize with 1
 crates/synaps-desktop/src/tabs.rs: replace Tabs::get -> Option<&Tab> with None
+# Round 4: state read in its turn, fitted and made JSON off the window's
+# thread as the lane takes its answer (StateRead::value, Ctl::answer, its
+# pairing in control_turn). Each must be caught (control_lane_ui_tests::
+# a_state_turn_fits_and_makes_its_json_off_the_windows_thread, every state
+# test through the pump).
+crates/synaps-desktop/src/control_state.rs: replace StateRead::value -> Value with Default::default()
+crates/synaps-desktop/src/control_lane.rs: replace Ctl::answer with ()
+crates/synaps-desktop/src/control_lane.rs:731:55: replace == with != in AppView::control_turn

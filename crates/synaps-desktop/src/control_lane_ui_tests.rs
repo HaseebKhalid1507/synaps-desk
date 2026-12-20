@@ -1456,6 +1456,68 @@ fn a_state_turn_fits_and_makes_its_json_off_the_windows_thread(cx: &mut TestAppC
     assert!(sized < 8 * 1024, "{sized} bytes sized on the window's thread: more than the export bare");
 }
 
+/// D2's 8a, round 4: `state` read in its turn, and fitted and made JSON
+/// off the window's thread, fails as it did: in its turn, with the
+/// failure `state` read directly gives. It is never replayed (§3.6: a
+/// read is never reserved): the same id again is read afresh, the window
+/// as it is then, whole. A verb's receipt beside it is kept and replayed
+/// at once, as it was. And past its room, its answer is state's, within
+/// the room.
+#[gpui_kit::test]
+fn state_off_the_windows_thread_fails_as_it_did_and_is_never_replayed(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let g = any(cx, w, &view);
+    let direct = |cx: &mut TestAppContext, args: &Value| {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), args.as_object().unwrap(), window, cx))
+        })
+        .unwrap()
+    };
+    // The same failures, each in its turn.
+    let bad = [json!({ "nope": 1 }), json!({ "cursor": "c0" }), json!({ "sessions": 3 }), json!({ "sessions": true, "cursor": 7 })];
+    for (n, args) in (1..).zip(&bad) {
+        let got = turn(cx, w, &view, call("state", args.clone(), g, n)).expect("an answer").outcome.expect_err("refused");
+        assert_eq!(got, direct(cx, args).expect_err("refused"), "{args}");
+        assert_eq!(got.fault, Fault::plain(Code::BadParams), "{args}");
+    }
+    // A verb, committed: its receipt kept.
+    let split = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 10)).expect("an answer").outcome.expect("split");
+    wait(cx, w, &view, 1_000);
+    // The same state id twice: each read afresh, whole, never replayed.
+    let a = turn(cx, w, &view, call("state", json!({}), g, 11)).expect("an answer").outcome.expect("state");
+    assert_eq!((a.get("replayed"), a["result"]["panes"].as_array().map(Vec::len)), (None, Some(2)), "{a}");
+    assert_eq!(a["result"], direct(cx, &json!({})).expect("state"));
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
+    settle(cx, w, 8);
+    let b = turn(cx, w, &view, call("state", json!({}), g, 11)).expect("an answer").outcome.expect("state");
+    assert_eq!(b.get("replayed"), None, "{b}");
+    assert_ne!(b["result"]["window"]["rail"], a["result"]["window"]["rail"], "read afresh: the rail as it is now");
+    assert_eq!(b["result"], direct(cx, &json!({})).expect("state"));
+    // The verb's id again: its receipt, at once, as it was.
+    let mut want = split.clone();
+    want["replayed"] = json!(true);
+    let again = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 10)).expect("an answer").outcome.expect("replayed");
+    assert_eq!(again, want);
+    // Past its room: state's answer, within it.
+    view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.len() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a90"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+    });
+    settle(cx, w, 8);
+    let big = turn(cx, w, &view, call("state", json!({}), g, 12)).expect("an answer").outcome.expect("state");
+    let bytes = serde_json::to_vec(&big["result"]).unwrap();
+    assert!(bytes.len() <= crate::control_state::ROOM, "{} bytes, past the room", bytes.len());
+    assert!(bytes == serde_json::to_vec(&direct(cx, &json!({})).expect("state")).unwrap(), "state's, byte for byte");
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
