@@ -1526,3 +1526,77 @@ fn a_cmd_chord_then_text_without_its_held_bit_acts_only_where_it_may(cx: &mut Te
     assert_eq!(texts(cx, &view)[2], message("c6cmda3", &form, json!({"fields": {"who": who}})), "one Submit of the form");
     assert_eq!(texts(cx, &view).len(), 3);
 }
+
+/// The focus kind `state` says (§3.4), built as a read does, now; with
+/// `to`, once it has the keys (in the same update: no frame between).
+fn focus_said(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, to: Option<&gpui_kit::FocusHandle>) -> String {
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            if let Some(f) = to {
+                window.focus(f, cx);
+            }
+            let mut names = crate::control_state::Names::default();
+            names.settle(v);
+            let st = v.control_state(&names, None, &serde_json::Map::new(), window, cx).expect("state");
+            st["window"]["focus"].as_str().map(str::to_string).expect("a kind")
+        })
+    })
+    .unwrap()
+}
+
+/// Whether `of`'s handle (of the card on screen's draft, call `tool`) has
+/// the keys.
+fn holds_keys(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    of: &dyn Fn(&AppView, &gpui_kit::App) -> Option<gpui_kit::FocusHandle>,
+) -> bool {
+    cx.update_window(w, |_, window, cx| view.read_with(cx, |v, cx| of(v, cx).is_some_and(|f| f.is_focused(window)))).unwrap()
+}
+
+/// The draft of call `tool` on screen.
+fn draft<'a>(v: &'a AppView, tool: &str) -> Option<&'a crate::answer::Draft> {
+    v.card_drafts.get(&(v.card_session()?, tool.to_string()))
+}
+
+/// §3.4's focus kind (D2 checklist 12, Shady #244 R3 part B): an entered
+/// card's keys and its note are its `card`, as the keys reach them:
+/// Ctrl+J enters the card, the option that asks for a note puts them in it.
+#[gpui_kit::test]
+fn an_entered_cards_keys_and_its_note_are_its_card_in_state(cx: &mut TestAppContext) {
+    let input = json!({"question": "Ship it?", "wait": true, "options": ["Yes", {"label": "Not yet", "note": "What's missing?"}]});
+    let (w, view, _id, _events) = asked(cx, "toolu_kq", "c9kqnot", &input);
+    press(cx, w, "ctrl-j");
+    assert!(holds_keys(cx, w, &view, &|v, _| v.panes.cur.ask.focus.clone()), "Ctrl+J: the card's keys");
+    assert_eq!(focus_said(cx, w, &view, None), "card", "the entered card's keys");
+    press(cx, w, "2");
+    assert!(holds_keys(cx, w, &view, &|v, cx| draft(v, "toolu_kq")?.note.as_ref().map(|i| i.read(cx).focus_handle(cx))), "its note");
+    assert_eq!(focus_said(cx, w, &view, None), "card", "its note");
+}
+
+/// §3.4's focus kind: a form's fields are its `card`, as the keys reach
+/// them: Ctrl+J puts them in its first field, Tab in its long one; the
+/// rail's find, the card up, is `find`.
+#[gpui_kit::test]
+fn a_forms_fields_are_its_card_in_state(cx: &mut TestAppContext) {
+    let input = json!({"question": "Who reviews the migration?", "wait": true, "fields": [
+        {"id": "who", "label": "Reviewer", "placeholder": "a name"},
+        {"id": "why", "label": "Context", "type": "long", "optional": true}]});
+    let (w, view, _id, _events) = asked(cx, "toolu_kf", "c9kffld", &input);
+    press(cx, w, "ctrl-j");
+    assert!(
+        holds_keys(cx, w, &view, &|v, cx| draft(v, "toolu_kf")?.lines.get("who").map(|i| i.read(cx).focus_handle(cx))),
+        "its first field"
+    );
+    assert_eq!(focus_said(cx, w, &view, None), "card", "its text field");
+    press(cx, w, "tab");
+    assert!(
+        holds_keys(cx, w, &view, &|v, cx| draft(v, "toolu_kf")?.longs.get("why").map(|l| l.read(cx).focus_handle(cx))),
+        "its long field"
+    );
+    assert_eq!(focus_said(cx, w, &view, None), "card", "its long field");
+    // Not a field of the card's, the card up: the rail's find.
+    let find = view.read_with(cx, |v, cx| v.find_input.read(cx).focus_handle(cx));
+    assert_eq!(focus_said(cx, w, &view, Some(&find)), "find", "the rail's find");
+}
