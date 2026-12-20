@@ -648,7 +648,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          target/release/synaps-desktop --control-budget --samples 10 --warm 2 --slow-turn-us 1500 > control-budget/slowed.log 2>&1
+          target/release/synaps-desktop --control-budget --samples 10 --warm 2 --parked 3 --slow-turn-us 1500 > control-budget/slowed.log 2>&1
           rc=$?
           set -e
           cat control-budget/slowed.log

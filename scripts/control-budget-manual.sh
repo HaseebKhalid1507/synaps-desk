@@ -29,6 +29,9 @@ fi
 cd "$(dirname "$0")/.."
 WARM=20
 SAMPLES=200
+# The parked case (Shady #244 R3): its rounds take 8 new ids each, at the
+# reservation bucket's 2 a second, about 5 s a round.
+PARKED=50
 MAX_US=4000
 out="${1:-control-budget-manual-$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p "$out"
@@ -53,7 +56,7 @@ audit_before=$(audit_state)
   echo "cargo: $(cargo -V)"
   echo "commit: $(git rev-parse HEAD)$(git diff --quiet HEAD -- . || echo ' (dirty)')"
   echo "build: cargo build --release --locked -p synaps-desktop --features control-budget"
-  echo "run: --control-budget --samples $SAMPLES --warm $WARM --max-us $MAX_US"
+  echo "run: --control-budget --samples $SAMPLES --warm $WARM --parked $PARKED --max-us $MAX_US"
 } > "$out/machine.txt"
 load=$(cut -d' ' -f1 /proc/loadavg)
 if awk -v l="$load" 'BEGIN { exit !(l > 1.0) }'; then
@@ -61,7 +64,7 @@ if awk -v l="$load" 'BEGIN { exit !(l > 1.0) }'; then
   echo "not idle: 1-minute load $load at the start" >> "$out/machine.txt"
 fi
 set +e
-target/release/synaps-desktop --control-budget --samples "$SAMPLES" --warm "$WARM" --max-us "$MAX_US" \
+target/release/synaps-desktop --control-budget --samples "$SAMPLES" --warm "$WARM" --parked "$PARKED" --max-us "$MAX_US" \
   --json "$out/budget.json" > /dev/null 2> "$out/table.txt"
 rc=$?
 set -e
