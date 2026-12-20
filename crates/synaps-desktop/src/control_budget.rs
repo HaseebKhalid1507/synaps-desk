@@ -209,7 +209,7 @@ pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<Paired, 
 }
 
 #[cfg(feature = "control-budget")]
-pub(crate) use run::{end, identity, main, message, start};
+pub(crate) use run::{end, identity, made, main, message, start};
 
 /// The harness itself: the `control-budget` feature's alone.
 #[cfg(feature = "control-budget")]
@@ -220,9 +220,9 @@ mod run {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall};
@@ -263,6 +263,10 @@ mod run {
     static DAEMON: OnceLock<(DeskId, DaemonLife)> = OnceLock::new();
     /// `--slow-turn-us`: each timed turn spins this long at least.
     static SLOW_US: AtomicU64 = AtomicU64::new(0);
+    /// `state`'s answers made on the lane's thread (#254 round 4: its
+    /// export fitted and made JSON there as it takes the answer), µs each,
+    /// in the order made. Said beside the turns, never gated.
+    static MADE: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 
     thread_local! {
         /// The call the turn under way took, if it took one, and the parked
@@ -304,6 +308,18 @@ mod run {
         }
         let us = t.elapsed().as_secs_f64() * 1e6;
         TURNS.with(|s| s.borrow_mut().push((id, judged, us)));
+    }
+
+    /// The lane's thread: `state`'s answer made by `make`, timed.
+    pub(crate) fn made(make: impl FnOnce() -> Value) -> Value {
+        let t = Instant::now();
+        let v = make();
+        MADE.lock().expect("made").push(t.elapsed().as_secs_f64() * 1e6);
+        v
+    }
+
+    fn take_made() -> Vec<f64> {
+        std::mem::take(&mut *MADE.lock().expect("made"))
     }
 
     fn take() -> Vec<Turn> {
@@ -822,6 +838,9 @@ mod run {
         outcome: String,
         ring: usize,
         stats: Stats,
+        /// `state`'s: its answers made on the lane's thread, off the
+        /// window's turn (telemetry, not gated).
+        lane: Option<Stats>,
     }
 
     fn relay(
@@ -919,6 +938,7 @@ mod run {
             for kind in kinds {
                 let ring = window(ask, Ask::Ring)?;
                 let _ = window(ask, Ask::Take)?;
+                let _ = take_made();
                 let mut sends = Vec::new();
                 for i in 0..o.warm + o.samples {
                     // Every call answers its case's outcome, the phase's
@@ -976,6 +996,10 @@ mod run {
                     }
                 }
                 let Paired { by, no_call: none } = pair(&sends, window(ask, Ask::Take)?)?;
+                // Each made before its answer was written: all here. The
+                // first `--warm` aren't counted, as the turns' aren't.
+                let lane = take_made();
+                let lane = if kind == "state" { stats(lane.get(o.warm..).unwrap_or_default()) } else { None };
                 no_call.extend(none);
                 // Each name's first `--warm` turns, whatever their outcome,
                 // aren't counted.
@@ -1002,14 +1026,15 @@ mod run {
                     }
                 }
                 for ((name, outcome), us) in seen {
+                    let lane = lane.clone().filter(|_| name == "state" && outcome == "ok");
                     let stats = stats(&us).expect("a sample");
-                    cases.push(Case { fixture, name, outcome, ring, stats });
+                    cases.push(Case { fixture, name, outcome, ring, stats, lane });
                 }
             }
             let ring = window(ask, Ask::Ring)?;
             let us = parked(&mut relay, ask, o, fixture, target)?;
             let stats = stats(&us).expect("a sample");
-            cases.push(Case { fixture, name: "parked".into(), outcome: "ok".into(), ring, stats });
+            cases.push(Case { fixture, name: "parked".into(), outcome: "ok".into(), ring, stats, lane: None });
         }
         // Every case said, and none else (Shady #253's per-phase check, here).
         exactly(&cases.iter().map(|c| (c.fixture, c.name.as_str(), c.outcome.as_str())).collect::<Vec<_>>())?;
@@ -1023,14 +1048,15 @@ mod run {
         let mut over_any = Vec::new();
         let mut out = Vec::new();
         eprintln!(
-            "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9}",
-            "fixture", "case", "outcome", "ring", "n", "p50 µs", "p95 µs", "p99 µs", "max µs"
+            "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11}",
+            "fixture", "case", "outcome", "ring", "n", "p50 µs", "p95 µs", "p99 µs", "max µs", "lane p50 µs", "lane max µs"
         );
         for c in &cases {
             let s = &c.stats;
             let past = over(s, o.max_us);
+            let lane = |f: fn(&Stats) -> f64| c.lane.as_ref().map_or("-".to_string(), |l| format!("{:.1}", f(l)));
             eprintln!(
-                "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1}{}",
+                "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>11} {:>11}{}",
                 c.fixture,
                 c.name,
                 c.outcome,
@@ -1040,20 +1066,25 @@ mod run {
                 s.p95,
                 s.p99,
                 s.max,
+                lane(|l| l.p50),
+                lane(|l| l.max),
                 past.as_deref().map(|p| format!("  OVER: {p}")).unwrap_or_default()
             );
             if let Some(p) = &past {
                 over_any.push(format!("{} {} {}: {p}", c.fixture, c.name, c.outcome));
             }
+            let lane = c.lane.as_ref().map(|l| json!({ "n": l.n, "p50_us": l.p50, "p95_us": l.p95, "p99_us": l.p99, "max_us": l.max }));
             out.push(json!({
                 "fixture": c.fixture, "case": c.name, "outcome": c.outcome, "ring": c.ring,
                 "n": s.n, "p50_us": s.p50, "p95_us": s.p95, "p99_us": s.p99, "max_us": s.max, "over": past,
+                "lane": lane,
             }));
         }
         let report = json!({
             "measures": "each control pump turn that took a call: the update_in around AppView::control_turn, effects flushed",
             "not_measured": ["the control timer's work (control_timer, Desk::tick, expiry)", "an attach's landing", "the replay table at its cap", "of a parked call's life, all but the worst turn: an unchanged look (untimed), the sweep's later turns, one verdict changing, a call arriving with the window's all parked, a wake by its time"],
             "pump_turns_without_a_call": { "n": no_call.len(), "note": "said, not gated, not timer work" },
+            "lane": "state's answer made on the lane's thread as it takes it (its export fitted to its room and made JSON, off the window's turn): timed there, each case's after its warm-up, said, not gated",
             "isolated": { "audit": audit.display().to_string(), "audit_lines": audit_lines },
             "target": target,
             "budget": { "p50_us": P50_US, "max_us": o.max_us },
