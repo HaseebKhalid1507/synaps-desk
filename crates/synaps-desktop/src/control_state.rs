@@ -216,6 +216,8 @@ impl AppView {
                 grant,
                 size: (self.width.round() as u32, self.height.round() as u32),
                 active: window.is_window_active(),
+                minimized: minimized(),
+                frames_visible: self.visible,
                 rail: side(l.rail),
                 right: if l.right_drawn { side(l.right) } else { "none" },
                 folded: l.folded,
@@ -231,6 +233,27 @@ impl AppView {
             truncated: None,
         }
     }
+}
+
+/// The window's minimized state as the platform knows it natively (§3.4
+/// as amended for D2's 5a: `true`, `false`, or `null` where the platform
+/// can't tell). At GPUI-pre 0.3.15 none the lane runs on can, so it is
+/// `null`:
+/// - **X11:** GPUI reads `_NET_WM_STATE_HIDDEN` but keeps it to itself
+///   (the X11 window's `hidden`, read only by `is_maximized`).
+/// - **Wayland:** xdg-shell tells a client nothing of minimizing; its
+///   `suspended` state (GPUI's `Hidden`) is a covered window's too.
+/// - **macOS:** `NSWindow.isMiniaturized` is native state, but GPUI doesn't
+///   expose it. Reading it through the window's raw handle when GPUI says
+///   the visibility changed, never in every `state` turn, is the next step
+///   (`d2-remaining.md`'s 5a-2).
+/// - **Windows:** no lane before D6.
+///
+/// Never frame visibility turned round: a covered window or a sleeping
+/// display isn't shown either. Never a minimize the app asked for: the
+/// window manager may refuse it, and minimizes and restores of its own.
+fn minimized() -> Option<bool> {
+    None
 }
 
 /// A tab's kind as the wire says it.
@@ -295,6 +318,14 @@ struct WindowOut {
     grant: Option<GrantId>,
     size: (u32, u32),
     active: bool,
+    /// Minimized, as the platform says natively; `null` where it can't
+    /// ([`minimized`]). Never `!frames_visible`.
+    minimized: Option<bool>,
+    /// Frames drawn for the window are shown ([`AppView::visible`], GPUI's
+    /// visibility): false when it is minimized, and also when it is wholly
+    /// covered where the platform sees that, on another desktop, or on a
+    /// display that sleeps.
+    frames_visible: bool,
     rail: &'static str,
     right: &'static str,
     folded: bool,
@@ -506,6 +537,8 @@ mod tests {
                 grant: None,
                 size: (1440, 900),
                 active: true,
+                minimized: None,
+                frames_visible: true,
                 rail: "open",
                 right: "none",
                 folded: false,
