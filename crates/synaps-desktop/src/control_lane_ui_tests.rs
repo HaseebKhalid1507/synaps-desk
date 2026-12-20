@@ -1156,6 +1156,45 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
     assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
 }
 
+/// D2's 8a: a settle that finds the window's tabs as the last one left
+/// them changes nothing and rebuilds nothing. One tab closed and another
+/// opened, the count the same, is a change: the new tab gets the next
+/// name, the closed one's name goes, and nothing else's moves.
+#[gpui_kit::test]
+fn the_names_rebuild_only_when_the_tabs_change(cx: &mut TestAppContext) {
+    use crate::tabs::Place;
+    let (_w, view) = window(cx);
+    view.update(cx, |v, _| {
+        let count = |v: &AppView| v.panes.iter().map(|p| v.tabs_of(p).iter().count()).sum::<usize>();
+        v.model.tabs.open("20261220-000001-8a8b", "a", Place::New);
+        v.model.tabs.open("20261220-000002-8a8b", "b", Place::New);
+        v.control_names();
+        let n = v.ctl_names.pane(&v.panes.cur).expect("the pane's name");
+        let names = |v: &AppView| v.model.tabs.iter().map(|t| (t.id, v.ctl_names.tab(n, t.id))).collect::<Vec<_>>();
+        let (built, before) = (v.ctl_names.rebuilds(), names(v));
+        assert!(before.iter().all(|(_, name)| name.is_some()), "every tab named: {before:?}");
+        assert_eq!(v.ctl_names.named().1, count(v));
+        v.control_names();
+        assert_eq!((v.ctl_names.rebuilds(), names(v)), (built, before.clone()), "nothing changed: nothing rebuilt");
+        let ix = v.model.tabs.iter().position(|t| t.session.as_deref() == Some("20261220-000001-8a8b")).expect("a's tab");
+        let a = v.model.tabs.iter().nth(ix).expect("a's tab").id;
+        let total = count(v);
+        assert!(v.model.tabs.close(ix), "a closed");
+        v.model.tabs.open("20261220-000003-8a8b", "c", Place::New);
+        assert_eq!(count(v), total, "one closed, one opened");
+        v.control_names();
+        assert_eq!(v.ctl_names.rebuilds(), built + 1, "a change: rebuilt once");
+        let c = v.model.tabs.iter().find(|t| t.session.as_deref() == Some("20261220-000003-8a8b")).expect("c's tab").id;
+        let newest = before.iter().filter_map(|(_, name)| name.map(|x| x.get())).max().expect("names");
+        assert_eq!(v.ctl_names.tab(n, c).map(|x| x.get()), Some(newest + 1), "c: the next name");
+        assert_eq!(v.ctl_names.tab(n, a), None, "a's name gone with it");
+        for (id, name) in before.iter().filter(|(id, _)| *id != a) {
+            assert_eq!(v.ctl_names.tab(n, *id), *name, "the others' names as they were");
+        }
+        assert_eq!(v.ctl_names.named().1, count(v), "only the window's tabs named");
+    });
+}
+
 /// App control D2's 8a (§5.3's budget, on 9 panes × 500 tabs): what the
 /// names cost a turn grows with the window's tabs, not with their square.
 /// A turn that takes a call settles them, a verb's turn twice, and

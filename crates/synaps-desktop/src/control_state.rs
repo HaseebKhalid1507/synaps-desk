@@ -16,6 +16,8 @@
 //!   settings path have no way in. At most 64 KiB, truncation stated.
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
+use std::collections::HashMap;
+
 use cards_spec::control::frame::Failure;
 use cards_spec::control::{Code, Fault, GrantId, PaneId as Pid, STATE_MAX, TabId as Tid};
 use gpui_kit::component::input::InputState;
@@ -41,12 +43,24 @@ mod probe;
 pub(crate) const SESSIONS_PAGE: usize = 100;
 
 /// The wire's names (§2.1), never reused within the process.
+///
+/// Settled as every turn that takes a call begins and again after a verb
+/// commits, over every tab of the window (app-control D2's 8a: §5.3's
+/// budget on 9 panes × 500 tabs). Unchanged since the last settle, the
+/// window's tabs cost one pass over them, nothing hashed; changed, one
+/// lookup each. A tab's name is one lookup (`state` names every tab).
 #[derive(Debug, Default)]
 pub(crate) struct Names {
     /// A pane's incarnation (its id and its composer) and its number.
     panes: Vec<(PaneId, EntityId, u64)>,
-    /// A tab: its pane's number, its id, its number.
-    tabs: Vec<(u64, u64, u64)>,
+    /// A tab's number by its pane's number and its id, with the last
+    /// settle that found it.
+    tabs: HashMap<(u64, u64), (u64, u64)>,
+    /// The window's tabs as the last settle found them, in its order:
+    /// each one's pane number and id.
+    seen: Vec<(u64, u64)>,
+    /// Settles that found the tabs changed.
+    epoch: u64,
     next_pane: u64,
     next_tab: u64,
 }
@@ -63,18 +77,38 @@ impl Names {
                 self.panes.push((id, e, self.next_pane));
             }
         }
-        let mut tabs = Vec::new();
+        // The tabs as the last settle found them: nothing more to do.
+        let mut at = 0;
+        let mut same = true;
         for p in v.panes.iter() {
             let n = self.pane(p).map_or(0, Pid::get);
-            tabs.extend(v.tabs_of(p).iter().map(|t| (n, t.id)));
-        }
-        self.tabs.retain(|(n, id, _)| tabs.contains(&(*n, *id)));
-        for (n, id) in tabs {
-            if self.tab_of(n, id).is_none() {
-                self.next_tab += 1;
-                self.tabs.push((n, id, self.next_tab));
+            for t in v.tabs_of(p).iter() {
+                same = same && self.seen.get(at) == Some(&(n, t.id));
+                at += 1;
             }
         }
+        if same && at == self.seen.len() {
+            return;
+        }
+        self.seen.clear();
+        for p in v.panes.iter() {
+            let n = self.pane(p).map_or(0, Pid::get);
+            self.seen.extend(v.tabs_of(p).iter().map(|t| (n, t.id)));
+        }
+        // Each one found (a new one named, in the window's order), then
+        // those not found go.
+        self.epoch += 1;
+        let epoch = self.epoch;
+        for &k in &self.seen {
+            match self.tabs.get_mut(&k) {
+                Some(found) => found.1 = epoch,
+                None => {
+                    self.next_tab += 1;
+                    self.tabs.insert(k, (self.next_tab, epoch));
+                }
+            }
+        }
+        self.tabs.retain(|_, found| found.1 == epoch);
     }
 
     fn pane_of(&self, id: PaneId, e: EntityId) -> Option<u64> {
@@ -82,7 +116,7 @@ impl Names {
     }
 
     fn tab_of(&self, pane: u64, tab: u64) -> Option<u64> {
-        self.tabs.iter().find(|(m, i, _)| (*m, *i) == (pane, tab)).map(|(_, _, n)| *n)
+        self.tabs.get(&(pane, tab)).map(|found| found.0)
     }
 
     /// Pane `p`'s name, if settled.
@@ -104,7 +138,7 @@ impl Names {
     /// The tab named `t` and the pane that has it, if both are open in `v`
     /// as named.
     pub(crate) fn tab_named<'a>(&self, v: &'a AppView, t: Tid) -> Option<(&'a Pane, u64)> {
-        let (n, id, _) = *self.tabs.iter().find(|(_, _, x)| *x == t.get())?;
+        let (n, id) = *self.tabs.iter().find(|(_, found)| found.0 == t.get())?.0;
         let p = v.panes.iter().find(|p| self.pane(p).is_some_and(|q| q.get() == n))?;
         v.tabs_of(p).iter().any(|x| x.id == id).then_some((p, id))
     }
@@ -113,6 +147,12 @@ impl Names {
     #[cfg(test)]
     pub(crate) fn named(&self) -> (usize, usize) {
         (self.panes.len(), self.tabs.len())
+    }
+
+    /// Tests: how many settles found the tabs changed.
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> u64 {
+        self.epoch
     }
 }
 

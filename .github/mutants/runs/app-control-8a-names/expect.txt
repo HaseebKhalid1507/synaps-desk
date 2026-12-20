@@ -1,0 +1,14 @@
+# Strict targeted mutants for the D2's 8a names fix (control_state::Names):
+# the sites that decide whether a settle rebuilds and what it keeps. Each
+# must be caught (control_lane_ui_tests::
+# the_names_rebuild_only_when_the_tabs_change, and the names tests).
+# Unchanged tabs, in order: nothing rebuilt ...
+crates/synaps-desktop/src/control_state.rs:85:29: replace && with || in Names::settle
+crates/synaps-desktop/src/control_state.rs:85:50: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:89:17: replace && with || in Names::settle
+crates/synaps-desktop/src/control_state.rs:89:23: replace == with != in Names::settle
+# ... a change rebuilds once, and keeps only the window's tabs ...
+crates/synaps-desktop/src/control_state.rs:99:20: replace += with *= in Names::settle
+crates/synaps-desktop/src/control_state.rs:110:45: replace == with != in Names::settle
+# ... and a tab's name is its lookup.
+crates/synaps-desktop/src/control_state.rs: replace Names::tab_of -> Option<u64> with None
