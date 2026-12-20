@@ -384,20 +384,20 @@ fn a_session_opens_renders_and_closes_what_the_parent_says() {
 
 /// Fonts: each entry mapped once per descriptor, reported by entry, and
 /// served to the collections it names; four entries, Hello's largest.
+/// (The fixture collection's JP face for Japan1, its KR face for GB1 and
+/// CNS1: each covers those.)
 #[test]
 fn fonts_are_mapped_once_reported_and_served_by_collection() {
-    let (face, _) = StandardFont::Helvetica.get_font_data();
-    let bytes: &[u8] = (*face).as_ref();
-    let p = temp("face", bytes);
+    let p = crate::pdf_fonts::fixture("cjk-sans.ttc");
     let (a, other) = (fd(&p), fd(&p));
     let dir = fd(&std::env::temp_dir());
-    let n = bytes.len() as u32;
+    let n = std::fs::metadata(&p).unwrap().len() as u32;
     let fonts = [
-        FontEntry { handle: a as u32, colls: 0b0101, face: 0, bytes: n },
-        // The same descriptor again, for GB1: mapped once.
-        FontEntry { handle: a as u32, colls: 0b0010, face: 0, bytes: n },
-        FontEntry { handle: dir as u32, colls: 0b1000, face: 0, bytes: n },
-        FontEntry { handle: other as u32, colls: 0b1000, face: 0, bytes: n + 1 },
+        FontEntry { handle: a as u32, colls: 0b0001, face: 0, bytes: n },
+        // The same descriptor again, its other face: mapped once.
+        FontEntry { handle: a as u32, colls: 0b0110, face: 1, bytes: n },
+        FontEntry { handle: dir as u32, colls: 0b1000, face: 1, bytes: n },
+        FontEntry { handle: other as u32, colls: 0b1000, face: 1, bytes: n + 1 },
     ];
     let mut input = proto::hello_req(0, HB, &fonts);
     let mut req = 0;
@@ -411,7 +411,6 @@ fn fonts_are_mapped_once_reported_and_served_by_collection() {
     }
     input.extend(proto::quit_req());
     let (code, frames) = session(input);
-    let _ = std::fs::remove_file(p);
     assert_eq!(code, 0);
     assert_eq!(frames[0].0, proto::K_HELLO_R);
     assert_eq!(frames[0].1[8], 0b0011, "entries 0 and 1 mapped; a directory and a wrong size not");
@@ -419,6 +418,46 @@ fn fonts_are_mapped_once_reported_and_served_by_collection() {
     // (Whether the engine could use the face is another bit.)
     let pixels: Vec<u32> = kinds(&frames).into_iter().filter(|k| k.0 == proto::K_PIXELS).map(|k| k.1 & (subst | 0b1111)).collect();
     assert_eq!(pixels, [subst, subst, subst, proto::P_CJK_KOREA1]);
+}
+
+/// The parent's coverage check again, on what was mapped (§6.1): a face
+/// is served only to the collections whose probe it covers, the rest
+/// reported missing, though it was mapped. Helvetica covers none; the JP
+/// face, Japan1's alone.
+#[test]
+fn a_mapped_face_is_served_only_to_the_collections_it_covers() {
+    let (face, _) = StandardFont::Helvetica.get_font_data();
+    let bytes: &[u8] = (*face).as_ref();
+    let p = temp("latin", bytes);
+    let jp = crate::pdf_fonts::fixture("cjk-sans.ttc");
+    let fonts = [
+        FontEntry { handle: fd(&p) as u32, colls: 0b1111, face: 0, bytes: bytes.len() as u32 },
+        FontEntry { handle: fd(&jp) as u32, colls: 0b1111, face: 0, bytes: std::fs::metadata(&jp).unwrap().len() as u32 },
+    ];
+    for (k, f) in fonts.iter().enumerate() {
+        let mut input = proto::hello_req(0, HB, std::slice::from_ref(f));
+        let mut req = 0;
+        for (d, (ordering, _)) in COLLECTIONS.iter().enumerate() {
+            req += 1;
+            input.extend(open_frames(req, d as u32 + 1, 1, &cid_doc(ordering)));
+            req += 1;
+            input.extend(render_frame(req, d as u32 + 1, 1));
+            req += 1;
+            input.extend(proto::close_req(req, d as u32 + 1, 1));
+        }
+        input.extend(proto::quit_req());
+        let (code, frames) = session(input);
+        assert_eq!((code, frames[0].1[8]), (0, 1), "entry {k}: mapped");
+        let subst = proto::P_FONT_SUBSTITUTED;
+        let pixels: Vec<u32> = kinds(&frames).into_iter().filter(|k| k.0 == proto::K_PIXELS).map(|k| k.1 & (subst | 0b1111)).collect();
+        let want = if k == 0 {
+            vec![proto::P_CJK_JAPAN1, proto::P_CJK_GB1, proto::P_CJK_CNS1, proto::P_CJK_KOREA1]
+        } else {
+            vec![subst, proto::P_CJK_GB1, proto::P_CJK_CNS1, proto::P_CJK_KOREA1]
+        };
+        assert_eq!(pixels, want, "entry {k}");
+    }
+    let _ = std::fs::remove_file(p);
 }
 
 /// A page too thin for one pixel row at the box's scale (the spike's

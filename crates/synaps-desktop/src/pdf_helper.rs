@@ -23,11 +23,12 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 
 use crate::pdf_alloc;
+use crate::pdf_fonts;
 use crate::pdf_proto::{self as proto, Code, Request};
 use crate::pdf_sandbox;
 
-/// The largest font file the helper maps (§6.1).
-const FONT_BYTES_MAX: u64 = 96 << 20;
+/// The largest font file the helper maps (§6.1): the most the parent passes.
+const FONT_BYTES_MAX: u64 = pdf_fonts::FILE_MAX;
 
 /// The helper's process: `--pdf-helper`, with no other argument.
 pub(crate) fn main() -> i32 {
@@ -102,8 +103,12 @@ fn serve_inner(r: &mut impl Read, w: &mut impl Write) -> Result<(), i32> {
         };
         if let Some(d) = got {
             mapped_mask |= 1 << k;
+            // The parent's coverage check again, on what was mapped (§6.1):
+            // a collection its face doesn't cover is served nothing, so it's
+            // reported missing, never drawn blank.
+            let bytes: &[u8] = (*d).as_ref();
             for (c, slot) in fonts.iter_mut().enumerate() {
-                if e.colls & (1 << c) != 0 {
+                if e.colls & (1 << c) != 0 && pdf_fonts::covers(bytes, e.face.into(), pdf_fonts::COLLS[c].probe) {
                     *slot = Some((d.clone(), e.face as u32));
                 }
             }

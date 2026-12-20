@@ -43,7 +43,10 @@ measure = []
 # desk re-executed with `--pdf-helper`, hayro inside it (D2), and
 # `--pdf-survival`. Off by default: no hayro in the shipped desk until every
 # applicable gate (G1–G7) passes. Linux only for now (`pdf_*`, cfg'd).
-pdf = ["dep:hayro"]
+# With it, the parent's CJK faces (`src/pdf_fonts.rs`, §6.1): fontconfig
+# finds them, read-fonts checks their coverage (the parent's, and the
+# helper's again).
+pdf = ["dep:hayro", "dep:read-fonts", "dep:yeslogic-fontconfig-sys"]
 # App control's platform smoke (src/control_smoke.rs, scripts/control-smoke.py):
 # `SYNAPS_DESK_CONTROL_SMOKE=any` switches Any on for the first window, its
 # verbs live, so CI drives the real binary over the real relay. A debug build
@@ -111,6 +114,9 @@ unicode-segmentation = "1.13"
 # `pdf` feature: pure Rust (Apache-2.0 OR MIT). Its default features embed
 # the standard fonts (Foxit's, BSD-3) and the CJK CMaps; `NOTICE` lists them.
 hayro = { version = "=0.10.0", optional = true }
+# A face's `cmap`, for the CJK coverage check (`pdf_fonts`): hayro's own,
+# through skrifa 0.50, so nothing new in the tree.
+read-fonts = { version = "=0.47.0", optional = true }
 
 # A picker read's command runs as a process tree of its own, killed whole
 # (`model_list::tree`): a process group, a job object. Both already in the
@@ -122,6 +128,9 @@ libc = "0.2"
 # service on the session bus. Both are already in the lock (notify-rust's,
 # under GPUI); the features are the ones that brings.
 [target.'cfg(target_os = "linux")'.dependencies]
+# The parent's CJK faces (`pdf`, `src/pdf_fonts.rs`): fontconfig, already
+# linked into the desk on Linux (GPUI's font-kit), its default features.
+yeslogic-fontconfig-sys = { version = "=6.0.1", optional = true }
 zbus = { version = "6.2", default-features = false, features = ["proxy", "default-rt"] }
 futures-lite = "2.6"
 

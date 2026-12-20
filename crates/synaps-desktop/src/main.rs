@@ -169,6 +169,9 @@ mod pdf_alloc;
 // P3b-1c-2: a PDF tab's pages drawn, and their input.
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_draw;
+// P3b-1c-3b: the parent's CJK faces, passed at spawn.
+#[cfg(all(feature = "pdf", target_os = "linux"))]
+mod pdf_fonts;
 #[cfg(all(feature = "pdf", target_os = "linux"))]
 mod pdf_helper;
 #[cfg(all(feature = "pdf", target_os = "linux"))]
