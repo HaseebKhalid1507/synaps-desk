@@ -208,12 +208,24 @@ impl AppView {
             }
             Some(_) => return Err(bad("cursor: one state --sessions gave")),
         };
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("state_args");
         let (mut out, cap) = self.control_export(names, grant, window, cx);
         if sessions {
             out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("built");
         out.fit_to(cap);
-        Ok(serde_json::to_value(&out).expect("serializes"))
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("fit");
+        let v = serde_json::to_value(&out).expect("serializes");
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("to_value");
+        drop(out);
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("drop_export");
+        Ok(v)
     }
 
     /// The export, each pane's tabs built only as far as its room could
@@ -253,6 +265,8 @@ impl AppView {
                 tabs: Vec::new(),
             });
         }
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("rows");
         let mut out = Export {
             window: WindowOut {
                 id: "w1",
@@ -276,6 +290,8 @@ impl AppView {
             sessions: None,
             truncated: None,
         };
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("window");
         let cap = out.tabs(
             rows,
             |r| r.current,

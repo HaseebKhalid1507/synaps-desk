@@ -682,11 +682,15 @@ impl AppView {
             self.ctl = Some(c);
             return false;
         }
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("prelude");
         let read = match &msg {
             Some(ToDesk::Call { call, .. }) => Some(call.cmd.is_read()),
             _ => None,
         };
         self.control_names();
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("names");
         let grant = c.desk.grant(w1());
         self.ctl_landed = Some(Vec::new());
         let mut here = Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx };
@@ -694,6 +698,8 @@ impl AppView {
             Some(msg) => c.desk.turn(now, msg, &mut here).into_iter().collect(),
             None => c.desk.wake(now, &mut here),
         };
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("desk_end");
         // What landed meanwhile, in the table before any replay reads it.
         for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
             c.desk.landed(seq, attach);
@@ -707,10 +713,14 @@ impl AppView {
         for r in replies {
             c.send(r);
         }
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("send");
         self.ctl = Some(c);
         // A call that waits on notifies too: the nudge that follows finds
         // nothing changed, and runs nothing.
         self.control_settle(cx);
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("settle");
         true
     }
 
