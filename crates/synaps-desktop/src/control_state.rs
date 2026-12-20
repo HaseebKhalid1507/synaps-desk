@@ -42,6 +42,14 @@ mod probe;
 /// The chat list's page (`state --sessions`).
 pub(crate) const SESSIONS_PAGE: usize = 100;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the tabs `state` built, and the JSON bytes its room's checks
+    /// sized, on this thread.
+    pub(crate) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The wire's names (§2.1), never reused within the process.
 ///
 /// Settled as every turn that takes a call begins and again after a verb
@@ -295,6 +303,8 @@ impl AppView {
                 .filter_map(|t| {
                     let id = names.tab(n, t.id)?;
                     let is_current = current == Some(t.id);
+                    #[cfg(test)]
+                    BUILT.with(|b| b.set(b.get() + 1));
                     Some(TabOut {
                         id,
                         kind: kind(t.kind),
@@ -593,7 +603,10 @@ pub(crate) const ROOM: usize = STATE_MAX - 4 * 1024;
 
 impl Export {
     fn size(&self) -> usize {
-        serde_json::to_vec(self).map_or(usize::MAX, |v| v.len())
+        let n = serde_json::to_vec(self).map_or(usize::MAX, |v| v.len());
+        #[cfg(test)]
+        SIZED.with(|b| b.set(b.get().saturating_add(n)));
+        n
     }
 
     fn over(&self) -> bool {
