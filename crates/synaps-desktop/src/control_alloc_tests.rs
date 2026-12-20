@@ -61,8 +61,9 @@
 //! run would build it again in whichever phase it turned (+308 blocks,
 //! +67,494 B: diagnostic 50687388736; #257's CI 50689654721, an ordinary
 //! run's idle). So the run never starts in a minute's last 10 s (it waits
-//! for the next), and checks none turned in it. Under stress (a loaded
-//! machine, a cold page cache) equal is not shown yet: CI's
+//! for the next): about 10 s of runway at least, an ordinary run's 2.1 to
+//! 2.2 s; and it fails if one turned in it, never retried. Under stress
+//! (a loaded machine, a cold page cache) equal is not shown yet: CI's
 //! `never-enabled-stress` job, a diagnostic and not required, runs both
 //! builds so and reports how they differ.
 //! In either build, the test itself requires the lane's state as a desk
@@ -168,10 +169,14 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
     #[cfg(target_os = "linux")]
     heap::set_aside(frame_timings);
     // The rail's clock: the minute its ages are written in. A run that
-    // would start in a minute's last 10 s waits for the next, so none
-    // turns for 50 s at least, well after the run (a loaded runner's
-    // takes about 8 s). The clock itself isn't moved: the demo's times
-    // are the real one's.
+    // would start in a minute's last 10 s waits for the next, so it starts
+    // 10 to 60 s before the next turns: about 10 s at least (the seconds
+    // truncated; a stalled runner or a stepped clock gets less). An
+    // ordinary run takes 2.1 to 2.2 s (#257's round 1: 2.06–2.20 s); a
+    // loaded one under the diagnostics' tracing took up to 8.83 s, no
+    // comfortable margin under stress. A minute that does turn fails the
+    // run (below), never retried. The clock itself isn't moved: the demo's
+    // times are the real one's.
     let left = 60 - crate::chrome::now_secs().rem_euclid(60);
     if left <= 10 {
         std::thread::sleep(std::time::Duration::from_secs(left as u64));
