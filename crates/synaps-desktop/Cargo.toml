@@ -39,6 +39,12 @@ stills = ["dep:gpui-pre-platform"]
 # trace is the process's, so these tests run one at a time:
 # `cargo test -p synaps-desktop --features measure -- measure_tests:: --test-threads=1`.
 measure = []
+# Never in a shipped build (app-control D2's 8a): the turn budget's
+# harness, `src/control_budget.rs`, which switches Any on and the verbs
+# live with no hand at the palette. CI's `control-budget` job builds it in
+# release (`synaps-desktop --control-budget`); the release job checks the
+# shipped binary has no `--control-budget` in it.
+control-budget = []
 # The PDF helper and its parent (file-viewer p3-pdf-spike.md, P3a): the
 # desk re-executed with `--pdf-helper`, hayro inside it (D2), and
 # `--pdf-survival`. Off by default: no hayro in the shipped desk until every
