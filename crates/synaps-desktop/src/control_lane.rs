@@ -35,13 +35,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{DaemonLife, DeskCall, Failure, Summary};
 use cards_spec::control::{Code, DeskId, GrantId, HOST_MAX, Why as WireWhy, WindowId};
 use gpui_kit::*;
 use serde_json::{Map, Value};
+use synaps_client::control::queue::Rx;
 use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
 use crate::app::AppView;
@@ -108,7 +109,7 @@ pub(crate) struct Ctl {
     pub(crate) found: Found,
     #[cfg(unix)]
     lane: Option<synaps_client::control::lane::Lane>,
-    rx: Option<Receiver<ToDesk>>,
+    rx: Option<Rx>,
     _pump: Option<Task<()>>,
     /// Wakes the pump: the lane's own wake-up.
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -127,7 +128,7 @@ pub(crate) struct Ctl {
     #[cfg(test)]
     pub(crate) kept: Vec<Reply>,
     #[cfg(test)]
-    pub(crate) inject: Option<SyncSender<ToDesk>>,
+    pub(crate) inject: Option<synaps_client::control::queue::Tx>,
     /// Tests: how many times the timer has fired.
     #[cfg(test)]
     pub(crate) woke: u32,
@@ -596,8 +597,8 @@ impl AppView {
         };
         #[cfg(unix)]
         {
-            use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
-            let (tx, rx) = sync_channel(TO_DESK_MAX);
+            use synaps_client::control::lane::{Config, Lane};
+            let (tx, rx) = synaps_client::control::queue::to_desk();
             let (notify, woken) = lane_wake();
             let hello = cards_spec::control::frame::DeskHello {
                 instance: c.me,
@@ -698,12 +699,12 @@ impl AppView {
 
     /// Tests: a channel standing in for the lane's thread.
     #[cfg(test)]
-    pub(crate) fn control_inject(&mut self) -> SyncSender<ToDesk> {
+    pub(crate) fn control_inject(&mut self) -> synaps_client::control::queue::Tx {
         let c = self.ctl.as_mut().expect("Any is on");
         if let Some(tx) = &c.inject {
             return tx.clone();
         }
-        let (tx, rx) = sync_channel(64);
+        let (tx, rx) = synaps_client::control::queue::to_desk();
         c.rx = Some(rx);
         c.inject = Some(tx.clone());
         tx
@@ -783,17 +784,20 @@ mod tests {
     use crate::commands::{AgentVariant, Effects, Spec};
     use crate::control_state::ROOM;
 
-    /// The refusals a call waits out (§4.4): `busy` for G4's and G5's
-    /// reasons alone; every other `busy`, and every other code, at once.
+    /// The refusals a call waits out (§3.5, §4.4): `busy` for G2's, G4's
+    /// and G5's reasons alone; every other `busy` (unsent text, no room,
+    /// the fold) at once, and every other code: the focused pane
+    /// (`not_allowed`), `stale`, `not_found`.
     #[test]
-    fn the_control_waits_are_g4s_and_g5s_busy_alone() {
+    fn the_control_waits_are_g2s_g4s_and_g5s_busy_alone() {
         let f = |fault: Fault| super::waits(&Failure::new(fault, "x"));
-        for why in [Why::Gesture, Why::Restoring, Why::Attaching, Why::Pointer] {
+        for why in [Why::NeedsYou, Why::Gesture, Why::Restoring, Why::Attaching, Why::Pointer] {
             assert!(f(Fault::with(Code::Busy, why)), "{why}");
         }
-        for why in [Why::NeedsYou, Why::UnsentText, Why::NoRoom, Why::Fold] {
+        for why in [Why::UnsentText, Why::NoRoom, Why::Fold] {
             assert!(!f(Fault::with(Code::Busy, why)), "{why}");
         }
+        assert!(!f(Fault::with(Code::NotAllowed, Why::FocusedPane)));
         assert!(!f(Fault::plain(Code::Stale)) && !f(Fault::plain(Code::NotFound)));
     }
 
@@ -976,7 +980,7 @@ mod tests {
         let mut c = super::Ctl::new(me, life.clone(), Instant::now());
         let hello = DeskHello { instance: me, host: "desk".into(), version: "0".into(), daemon: life };
         let cfg = Config::new(d.join("none.sock"), synaps_client::peer::uid(), hello, Arc::new(|| {}));
-        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let (tx, _rx) = synaps_client::control::queue::with(8, 8);
         c.lane = Some(Lane::start(cfg, c.desk.fences().clone(), c.desk.summary(&[]), tx).unwrap());
         (c.found, c.host) = (super::Found::Up, "bella".into());
         let by = Instant::now() + Duration::from_secs(5);
@@ -1116,10 +1120,9 @@ mod tests {
     fn the_lanes_wake_finds_its_calls_queued() {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::unix::net::UnixListener;
-        use std::sync::mpsc::sync_channel;
 
         use cards_spec::control::frame::{DeskHello, Summary};
-        use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
+        use synaps_client::control::lane::{Config, Lane};
 
         let dir = std::env::temp_dir().join(format!("synaps-control-wake-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1129,7 +1132,7 @@ mod tests {
         l.set_nonblocking(true).unwrap();
         let life = DaemonLife { boot_id: "b-1".into(), generation: 2, pid: 41 };
         let (notify, woken) = super::lane_wake();
-        let (tx, rx) = sync_channel(TO_DESK_MAX);
+        let (tx, rx) = synaps_client::control::queue::to_desk();
         let hello = DeskHello { instance: DeskId::mint([7; 16]), host: "desk".into(), version: "0".into(), daemon: life.clone() };
         let cfg = Config::new(path, synaps_client::peer::uid(), hello, notify);
         let lane = Lane::start(cfg, Arc::new(Fences::new()), Summary { windows: vec![] }, tx).unwrap();

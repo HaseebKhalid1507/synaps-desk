@@ -531,6 +531,168 @@ fn a_call_waits_out_the_pointers_lease(cx: &mut TestAppContext) {
     assert_eq!(panes(cx, &view), 2);
 }
 
+/// A prompt on the window's one pane, raised (`on`) or answered, as the
+/// daemon's events do it: while it waits the pane is frozen (G2).
+fn prompt(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, on: bool) {
+    use synaps_client::protocol::{PromptRequest, SessionEvent};
+    let ev = match on {
+        true => {
+            let request = PromptRequest {
+                id: 41,
+                kind: json!("confirm"),
+                title: "Allow?".into(),
+                prompt: "Run the tests".into(),
+                raised_at: None,
+                confirm_scope: None,
+            };
+            SessionEvent::Prompt { request }
+        }
+        false => SessionEvent::PromptResolved { prompt_id: 41 },
+    };
+    view.update(cx, |v, cx| {
+        v.model.transcript.apply(&ev);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+}
+
+/// Both sides shut, as the user shuts them: a split closes neither, so
+/// only the pane's own freeze can hold it.
+fn shut(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| {
+        (v.panels.rail_collapsed, v.panels.right_collapsed) = (true, true);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+}
+
+/// G2 waits too (§3.5 "a pane that needs you", §4.4; Shady #240 B1):
+/// `pane.split --wait 5s` beside the pane with a prompt is held, and
+/// nothing changes while it's frozen; the prompt answered is the event,
+/// and the call runs once, a second into its five. `--wait 0` is
+/// `busy: needs_you` at once.
+#[gpui_kit::test]
+fn a_call_waits_out_a_frozen_pane_then_runs_once(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    shut(cx, w, &view);
+    prompt(cx, w, &view, true);
+    let f = err(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 0)));
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::NeedsYou), "no wait: at once");
+    let r0 = rev(cx, &view);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 2, 5_000)), None, "held");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(pumped(cx, w, &view).is_empty(), "still frozen: nothing runs");
+    assert_eq!((entry(cx, &view, g, 2), panes(cx, &view), rev(cx, &view)), (Some(EntryState::Waiting), 1, r0), "nothing changed");
+    view.read_with(cx, |v, _| assert_eq!(v.model.transcript.pending_prompts().len(), 1, "the prompt still the user's"));
+    prompt(cx, w, &view, false);
+    let rs = pumped(cx, w, &view);
+    assert_eq!(rs.len(), 1, "answered, it runs at once, before its wait ends: {rs:?}");
+    let r = rs[0].outcome.as_ref().expect("committed");
+    assert_eq!((&r["result"], rs[0].id), (&json!({ "pane": "p2" }), 2), "{r}");
+    assert_eq!((entry(cx, &view, g, 2), panes(cx, &view)), (Some(EntryState::Committed), 2));
+    assert!(pumped(cx, w, &view).is_empty(), "once");
+}
+
+/// G2's other half (§4.4): a side that holds attention, the rail with a
+/// chat that needs you, holds `panel.set --rail closed`, and the rail
+/// stays. The chat answered (no longer NEEDS YOU) is the event: the call
+/// runs once, before its wait ends.
+#[gpui_kit::test]
+fn a_call_waits_out_a_side_that_holds_attention(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let asks = |cx: &mut TestAppContext, n: usize| {
+        view.update(cx, |v, cx| {
+            v.panels.rail_collapsed = false;
+            match v.model.sessions.iter_mut().find(|s| s.id == "20261101-000000-ab12") {
+                Some(s) => s.awaiting_input = n,
+                None => v.model.sessions.push(synaps_client::SessionMeta {
+                    id: "20261101-000000-ab12".into(),
+                    awaiting_input: n,
+                    ..Default::default()
+                }),
+            }
+            cx.notify();
+        });
+        settle(cx, w, 8);
+    };
+    let rail = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panels.rail_collapsed);
+    asks(cx, 1);
+    assert_eq!(turn(cx, w, &view, waiting("panel.set", json!({ "rail": "closed" }), g, 1, 5_000)), None, "held");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(pumped(cx, w, &view).is_empty(), "the chat still asks: nothing runs");
+    assert_eq!((entry(cx, &view, g, 1), rail(cx)), (Some(EntryState::Waiting), false), "the rail stays");
+    asks(cx, 0);
+    let rs = pumped(cx, w, &view);
+    assert_eq!(rs.len(), 1, "answered, it runs at once: {rs:?}");
+    assert!(rs[0].outcome.is_ok(), "{:?}", rs[0].outcome);
+    assert_eq!((entry(cx, &view, g, 1), rail(cx)), (Some(EntryState::Committed), true));
+}
+
+/// A wait on G2 that runs out answers the refusal as it stands then
+/// (§3.5): the prompt answered while a gesture began, it's
+/// `busy: gesture`, and nothing ran.
+#[gpui_kit::test]
+fn a_wait_on_a_frozen_pane_runs_out_on_the_busy_it_ends_on(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    shut(cx, w, &view);
+    prompt(cx, w, &view, true);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 2_000)), None);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(pumped(cx, w, &view).is_empty());
+    prompt(cx, w, &view, false);
+    palette(cx, w, &view, true);
+    assert!(pumped(cx, w, &view).is_empty(), "thawed, but a gesture: it waits on");
+    assert_eq!(entry(cx, &view, g, 1), Some(EntryState::Waiting));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let rs = pumped(cx, w, &view);
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0].outcome.as_ref().expect_err("busy").fault, Fault::with(Code::Busy, Why::Gesture));
+    assert_eq!((entry(cx, &view, g, 1), panes(cx, &view)), (Some(EntryState::Refused), 1));
+}
+
+/// STOP or Off cuts a call waiting on G2 (§4.5): `cancelled: stopped` or
+/// `grant_ended` in that turn, and it never runs once the pane thaws.
+fn frozen_then_cut(cx: &mut TestAppContext, stop: bool) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    shut(cx, w, &view);
+    prompt(cx, w, &view, true);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None);
+    view.update(cx, |v, cx| if stop { v.control_stop(cx) } else { v.control_off(cx) });
+    let kept = view.update(cx, |v, _| std::mem::take(&mut v.ctl.as_mut().expect("its entry lingers").kept));
+    let why = if stop { Why::Stopped } else { Why::GrantEnded };
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].outcome.as_ref().expect_err("cut").fault, Fault::with(Code::Cancelled, why));
+    assert_eq!(entry(cx, &view, g, 1), Some(EntryState::Dead));
+    prompt(cx, w, &view, false);
+    assert!(pumped(cx, w, &view).is_empty());
+    assert_eq!(panes(cx, &view), 1, "it never ran");
+}
+
+#[gpui_kit::test]
+fn stop_cuts_a_call_waiting_on_a_frozen_pane(cx: &mut TestAppContext) {
+    frozen_then_cut(cx, true);
+}
+
+#[gpui_kit::test]
+fn off_cuts_a_call_waiting_on_a_frozen_pane(cx: &mut TestAppContext) {
+    frozen_then_cut(cx, false);
+}
+
 /// STOP cuts a waiting call cleanly (§4.5): answered `cancelled: stopped`
 /// in STOP's turn, before the lane goes; it never runs, however the
 /// window changes after.

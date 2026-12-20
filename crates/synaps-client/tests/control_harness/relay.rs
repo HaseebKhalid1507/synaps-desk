@@ -10,7 +10,7 @@ pub(crate) use std::os::unix::net::{UnixListener, UnixStream};
 pub(crate) use std::path::{Path, PathBuf};
 pub(crate) use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 pub(crate) use std::sync::Arc;
-pub(crate) use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+pub(crate) use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 pub(crate) use std::time::{Duration, Instant};
 
 pub(crate) use super::tree::{Proc, gone, panics};
@@ -18,7 +18,8 @@ pub(crate) use super::tree::{Proc, gone, panics};
 pub(crate) use cards_spec::control::frame::{self, DaemonLife, DeskHello, EntryState, Failure, Held, Method, Seen, Summary};
 pub(crate) use cards_spec::control::{Code, DeskId, Fault, GrantId, HORIZON_MS, PaneId, RelayBoot, Why, WindowId};
 pub(crate) use serde_json::{Value, json};
-pub(crate) use synaps_client::control::lane::{Config, Lane, Status, TO_DESK_MAX};
+pub(crate) use synaps_client::control::lane::{Config, Lane, Status};
+pub(crate) use synaps_client::control::queue::{self, Rx};
 pub(crate) use synaps_client::control::table::{Ids, Receipt};
 pub(crate) use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
@@ -302,7 +303,7 @@ pub(crate) struct Ui {
     pub(crate) me: DeskId,
     pub(crate) desk: Desk,
     pub(crate) lane: Option<Lane>,
-    pub(crate) rx: Receiver<ToDesk>,
+    pub(crate) rx: Rx,
     pub(crate) win: Win,
     pub(crate) grants: u8,
     /// The relay it last reached.
@@ -313,7 +314,7 @@ impl Ui {
     pub(crate) fn start(sock: &Path, seed: u8) -> Ui {
         let me = DeskId::mint([seed; 16]);
         let desk = Desk::new(me, life(), Arc::new(Fences::new()), Instant::now());
-        let (_, rx) = sync_channel(0);
+        let (_, rx) = queue::with(0, 0);
         let mut ui = Ui { me, desk, lane: None, rx, win: Win::default(), grants: seed.wrapping_mul(16), boot: None };
         ui.dial(sock);
         ui
@@ -322,7 +323,7 @@ impl Ui {
     /// A lane again, dialing `sock`, with a queue of its own (as the app
     /// starts one at Any).
     pub(crate) fn dial(&mut self, sock: &Path) {
-        let (tx, rx) = sync_channel(TO_DESK_MAX);
+        let (tx, rx) = queue::to_desk();
         let hello = DeskHello { instance: self.me, host: "desk".into(), version: "family-1".into(), daemon: life() };
         let mut cfg = Config::new(sock.into(), synaps_client::peer::uid(), hello, Arc::new(|| {}));
         cfg.redial = (Duration::from_millis(50), Duration::from_millis(200));
@@ -337,7 +338,7 @@ impl Ui {
         if let Some(l) = self.lane.take() {
             l.close();
         }
-        let (_, rx) = sync_channel(0);
+        let (_, rx) = queue::with(0, 0);
         self.rx = rx;
     }
 

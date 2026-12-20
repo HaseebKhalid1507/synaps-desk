@@ -16,6 +16,8 @@
 //! - [`desk`]: the UI thread's part, one message a turn: grants (Off or Any
 //!   per window, never saved), STOP and the epoch, the table, the audit,
 //!   and the three reads `state`, `commands` and `log`.
+//! - [`queue`]: the control thread's queue to the UI, in the order the
+//!   frames came: calls in their places, and room past them for cancels.
 //! - [`lane`] (Unix): the control thread. It dials the relay, says `hello`,
 //!   `desk.hello` and the first summary at once, holds the relay to this
 //!   desk's daemon, takes `desk.call`, `desk.cancel` and `desk.seen` to the
@@ -33,6 +35,7 @@ pub mod desk;
 pub mod fence;
 #[cfg(unix)]
 pub mod lane;
+pub mod queue;
 pub mod table;
 
 pub use cards_spec::control as spec;

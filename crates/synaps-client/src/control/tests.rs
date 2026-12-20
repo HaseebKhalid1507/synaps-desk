@@ -1,7 +1,7 @@
 //! The desk side's tests (D2a): where it looks; the bucket; the fences; the
 //! replay table's lookup, bounds and lifecycles (§3.6), row by row; the UI
 //! part's grants, STOP and reads; the audit and its redaction; the waits
-//! (§3.5, G4 and G5) and their cancel paths. The control
+//! (§3.5, G2, G4 and G5) and their cancel paths. The control
 //! thread against a relay of the test's own is `lane/tests.rs`.
 
 use std::path::Path;
@@ -32,7 +32,7 @@ fn receipt(rev: u64) -> Receipt {
     Receipt { rev, ..Receipt::default() }
 }
 
-fn rid(n: u16) -> RequestId {
+pub(super) fn rid(n: u16) -> RequestId {
     let mut r = [0u8; 16];
     r[..2].copy_from_slice(&n.to_be_bytes());
     r[15] = 1;
@@ -576,7 +576,7 @@ impl D {
     }
 }
 
-fn err(r: &Reply) -> (Code, Option<Why>) {
+pub(super) fn err(r: &Reply) -> (Code, Option<Why>) {
     let f = r.outcome.as_ref().expect_err("refused");
     (f.fault.code(), f.fault.why())
 }
@@ -1239,21 +1239,21 @@ fn held_is_not_empty() {
     assert!(!d.d.table().is_empty() && !d.d.audit().is_empty());
 }
 
-// ---- the waits (§3.5, §4.4 G4 and G5, §5.3) ----
+// ---- the waits (§3.5, §4.4 G2, G4 and G5, §5.3) ----
 
 /// The app, standing in for the waits: each id it ran, in order; `busy`
 /// refuses for now (`busy: gesture`, G4), with the lease's end as `again`
 /// (G5); a commit's attach is pending on `attach`, if set.
-struct Waits {
+pub(super) struct Waits {
     fake: Fake,
-    ran: Vec<RequestId>,
-    busy: bool,
+    pub(super) ran: Vec<RequestId>,
+    pub(super) busy: bool,
     again: Option<Duration>,
-    attach: Option<u64>,
+    pub(super) attach: Option<u64>,
     rev: u64,
 }
 
-fn waits() -> Waits {
+pub(super) fn waits() -> Waits {
     Waits { fake: fake(), ran: Vec::new(), busy: true, again: None, attach: None, rev: 7 }
 }
 
@@ -1296,7 +1296,7 @@ impl Reads for Waits {
 }
 
 /// A desk with Any on, its base, and its grant.
-fn waiting_desk() -> (Desk, Instant, GrantId) {
+pub(super) fn waiting_desk() -> (Desk, Instant, GrantId) {
     let base = Instant::now();
     let mut d = Desk::new(me(), life(), Arc::new(Fences::new()), base);
     let g = d.enable(w(1), [1; 8]).unwrap();
@@ -1327,7 +1327,7 @@ fn at(base: Instant, ms: u64) -> Instant {
 }
 
 /// Each reply's frame and its code, or `ok`.
-fn said(rs: &[Reply]) -> Vec<(u64, u64, String)> {
+pub(super) fn said(rs: &[Reply]) -> Vec<(u64, u64, String)> {
     rs.iter()
         .map(|r| {
             let what = match &r.outcome {
@@ -1567,6 +1567,27 @@ fn one_waiting_call_runs_a_turn() {
     v.again = Some(Duration::ZERO);
     assert_eq!(d.turn(at(base, 200), queued(base, g, 3, 3, 13, 200, 5_000, 15_000), &mut v), None);
     assert!(!d.due(at(base, 200)), "again: at least a ms on");
+}
+
+/// One `--wait` (§3.5; Shady #240's ruling): a call that waited at the
+/// gate, then committed, waits for its attach only for what's left of
+/// the same wait, never a fresh one; and a wait past 30 s is 30 s.
+#[test]
+fn the_gate_and_the_attach_share_one_wait_of_at_most_30_s() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = Waits { attach: Some(41), ..waits() };
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None, "held at the gate");
+    v.busy = false;
+    d.poke();
+    assert!(d.wake(at(base, 3_000), &mut v).is_empty(), "committed at 3 s; its reply waits for its attach");
+    assert!(matches!(d.table().get(&rid(1)).unwrap().is, Is::Committed(_)));
+    assert_eq!(d.next_wake(), Some(at(base, 5_000)), "what's left of the one wait");
+    let rs = d.wake(at(base, 5_000), &mut v);
+    assert_eq!(said(&rs), vec![(3, 11, "ok".into())]);
+    assert_eq!(rs[0].outcome.as_ref().unwrap()["result"]["attach"], json!("pending"));
+    v.busy = true;
+    assert_eq!(d.turn(at(base, 10_000), queued(base, g, 2, 3, 12, 10_000, 45_000, 60_000), &mut v), None);
+    assert_eq!(d.next_wake(), Some(at(base, 40_000)), "30 s, not 45");
 }
 
 /// §3.5: `session.open`'s reply waits for its attach to land, within its

@@ -25,7 +25,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,8 @@ use serde_json::Value;
 use super::bucket::Bucket;
 use super::desk::{Reply, ToDesk};
 use super::fence::{Fences, Seal};
+pub use super::queue::TO_DESK_MAX;
+use super::queue::Tx;
 use crate::peer::same_user;
 
 /// Every `desk.call` frame, before the UI sees it (§4.5).
@@ -44,8 +46,6 @@ pub const ARRIVAL_PER_S: u32 = 40;
 pub const STATE_PER_S: u32 = 10;
 pub const COMMANDS_PER_S: u32 = 2;
 pub const LOG_PER_S: u32 = 2;
-/// Messages waiting for the UI's turns.
-pub const TO_DESK_MAX: usize = 64;
 
 /// How the thread dials.
 #[derive(Clone)]
@@ -113,8 +113,8 @@ pub struct Lane {
 
 impl Lane {
     /// Start the thread, with the summary to send first. Messages for the
-    /// UI go to `to_desk`.
-    pub fn start(cfg: Config, fences: Arc<Fences>, summary: Summary, to_desk: SyncSender<ToDesk>) -> io::Result<Lane> {
+    /// UI go to `to_desk` ([`super::queue::to_desk`]'s).
+    pub fn start(cfg: Config, fences: Arc<Fences>, summary: Summary, to_desk: Tx) -> io::Result<Lane> {
         let (wake, wake_r) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         wake_r.set_nonblocking(true)?;
@@ -213,7 +213,7 @@ impl Buckets {
     }
 }
 
-fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake: &UnixStream) {
+fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream) {
     let mut backoff = cfg.redial.0;
     let mut conn = 0u64;
     let mut b = Buckets {
@@ -498,7 +498,7 @@ impl Live {
 }
 
 /// Serve one connection until it ends or the lane closes: why it ended.
-fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake: &UnixStream, c: &mut Live, b: &mut Buckets) -> String {
+fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream, c: &mut Live, b: &mut Buckets) -> String {
     if let Err(e) = c.s.set_nonblocking(true) {
         return e.to_string();
     }
@@ -589,7 +589,7 @@ fn limited(c: &mut Live, id: u64, ms: u64, what: &str) -> bool {
 }
 
 /// One frame from the relay. `Err`: the connection ends, and why.
-fn handle(line: &[u8], cfg: &Config, tx: &SyncSender<ToDesk>, c: &mut Live, b: &mut Buckets) -> Result<(), String> {
+fn handle(line: &[u8], cfg: &Config, tx: &Tx, c: &mut Live, b: &mut Buckets) -> Result<(), String> {
     let full = || "the relay isn't reading".to_string();
     let gone = || "the desk's UI is gone".to_string();
     match Frame::parse(line) {
