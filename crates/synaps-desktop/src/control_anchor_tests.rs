@@ -38,8 +38,13 @@ struct Desk {
 /// paragraphs that wrap), and the agent's split of P0 to `side`: an empty
 /// P1 there, P0 following its end.
 fn desk(cx: &mut TestAppContext, name: &str, motion: crate::motion::Level, turns: usize, side: Side) -> Desk {
+    desk_in(cx, name, motion, turns, side, 1600.)
+}
+
+/// [`desk`] in a window `width` px wide (900 tall).
+fn desk_in(cx: &mut TestAppContext, name: &str, motion: crate::motion::Level, turns: usize, side: Side, width: f32) -> Desk {
     level(cx, motion);
-    let (w, view, client, a, attaches, events) = on_a_listing(cx, name, (1600., 900.), false);
+    let (w, view, client, a, attaches, events) = on_a_listing(cx, name, (width, 900.), false);
     let mut desk = Desk { w, view, a, seq: 1, events, _keep: (client, attaches) };
     replies(cx, &mut desk, turns);
     assert_eq!(agent(cx, w, &desk.view, &Verb::PaneSplit { pane: P0, side: Some(side) }).map(|r| r.pane), Ok(Some(P1)));
@@ -439,7 +444,11 @@ fn row_h(cx: &mut TestAppContext, desk: &Desk, ix: usize) -> f32 {
 /// The agent's close of the P1 beside P0 widens it: its rows re-wrap
 /// shorter, and the user's top row is held at the same part of itself
 /// (`ListState::remeasure`, in proportion). GPUI alone keeps the px into
-/// it, which the shorter row puts further down it.
+/// it, which the shorter row puts further down it. Here P0 lands wide
+/// enough to hang its labels (and no longer tight), and the pane measures
+/// its rows again itself as the hang lands (`pane_main`), whatever the
+/// agent's change does: the rail's close below is the case only the
+/// agent's change re-measures.
 #[gpui_kit::test]
 fn an_agents_close_beside_keeps_the_users_top_row_in_proportion(cx: &mut TestAppContext) {
     let desk = desk(cx, "i4-rewrap-top", crate::motion::Level::Off, 12, Side::Right);
@@ -449,6 +458,48 @@ fn an_agents_close_beside_keeps_the_users_top_row_in_proportion(cx: &mut TestApp
     agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: P1 }).expect("admitted");
     rest(cx, &desk);
     assert_eq!(d(cx, desk.w, &desk.view), before, "the user's D");
+    let top = desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top());
+    let shorter = row_h(cx, &desk, ix);
+    assert_eq!(top.item_ix, ix, "its top row");
+    assert!(shorter < h - 4., "the row re-wrapped shorter: {h} → {shorter}");
+    let want = at * shorter / h;
+    assert!(
+        (f32::from(top.offset_in_item) - want).abs() <= 1.,
+        "{at} px into a row {h} tall: {:?} into it at {shorter}, not {want}",
+        top.offset_in_item
+    );
+}
+
+/// P0's form as its last frame laid it out: its column (px), whether its
+/// labels hang, whether it is tight.
+fn form(cx: &mut TestAppContext, desk: &Desk) -> (f32, bool, bool) {
+    desk.view.read_with(cx, |v, _| {
+        let l = v.panes.get(P0).expect("P0").layout;
+        (l.column, l.hang, l.tight)
+    })
+}
+
+/// [`an_agents_close_beside_keeps_the_users_top_row_in_proportion`] in one
+/// form: the agent's close of the rail widens P0 (beside P1, in a window
+/// 1800 px wide, both panels open) and its column, its rows re-wrap
+/// shorter, and its labels neither start nor stop hanging, nor does it
+/// turn tight. The pane measures nothing again of its own at that (a hang
+/// that lands, a tight that flips: `pane_main`): only the agent's change
+/// holds the user's top row in proportion (Shady #242: strict run
+/// 50583456539's survivor, `keep_anchors`' width test turned over).
+#[gpui_kit::test]
+fn an_agents_rail_close_rewraps_the_users_pane_and_keeps_its_top_row_in_proportion(cx: &mut TestAppContext) {
+    let desk = desk_in(cx, "i4-rewrap-rail", crate::motion::Level::Off, 12, Side::Right, 1800.);
+    let (column, hang, tight) = form(cx, &desk);
+    assert!(!hang && !tight, "P0 beside P1 and both panels: neither hanging nor tight, at {column}");
+    scroll_back(cx, &desk, 6);
+    let (ix, at, h) = mid_row(cx, &desk);
+    let before = d(cx, desk.w, &desk.view);
+    agent(cx, desk.w, &desk.view, &Verb::PanelSet { rail: Some(false), right: None }).expect("admitted");
+    rest(cx, &desk);
+    assert_eq!(d(cx, desk.w, &desk.view), before, "the user's D");
+    let (wider, still_hang, still_tight) = form(cx, &desk);
+    assert!(wider > column && (still_hang, still_tight) == (hang, tight), "one form, a wider column: {column} → {wider}");
     let top = desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top());
     let shorter = row_h(cx, &desk, ix);
     assert_eq!(top.item_ix, ix, "its top row");
