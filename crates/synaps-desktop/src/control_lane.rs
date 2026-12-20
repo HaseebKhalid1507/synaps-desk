@@ -142,6 +142,14 @@ pub(crate) struct Ctl {
     pub(crate) woke: u32,
 }
 
+/// However the window's control goes, its grants end before its lane is
+/// let go ([`Ctl::teardown`]).
+impl Drop for Ctl {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
 impl Ctl {
     fn new(me: DeskId, daemon: DaemonLife, now: Instant) -> Ctl {
         Ctl {
@@ -179,7 +187,8 @@ impl Ctl {
 
     /// A reply, to the lane that brought its call; `state`'s read, if it is
     /// `state`'s answer, made its `result` there as the lane's thread takes
-    /// it, off the window's (§5.3).
+    /// it, off the window's (§5.3), within the lane's allowance for them
+    /// (past it, `overloaded`, its read dropped now).
     fn answer(&mut self, r: Reply, state: Option<StateRead>) {
         #[cfg(unix)]
         if let Some(l) = &self.lane {
@@ -212,6 +221,16 @@ impl Ctl {
         {
             w();
         }
+    }
+
+    /// The window's control goes (the window closes, the app quits, or this
+    /// state is freed): every grant ends in the fences first, as Off ends
+    /// one, so a read made under it and not yet begun is refused at its
+    /// write, never written; then the lane is told to close. Nothing is
+    /// joined or flushed (§4.5).
+    pub(crate) fn teardown(&mut self) {
+        self.desk.teardown();
+        self.close();
     }
 
     /// The lane: told to close at its next wake, never joined. The pump
@@ -496,10 +515,13 @@ impl AppView {
         self.control_settle(cx);
     }
 
-    /// The window closes, or the app quits (red: nothing ends, and nothing
-    /// but the tests calls it).
-    #[cfg(test)]
-    pub(crate) fn control_teardown(&mut self) {}
+    /// The window closes, or the app quits: its control ends at once,
+    /// its grants first ([`Ctl::teardown`]).
+    pub(crate) fn control_teardown(&mut self) {
+        if let Some(c) = self.ctl.as_mut() {
+            c.teardown();
+        }
+    }
 
     /// STOP (§4.5), in this one UI turn: every grant ends and the epoch
     /// moves; Waiting and Refused entries die; the lane is told to close.

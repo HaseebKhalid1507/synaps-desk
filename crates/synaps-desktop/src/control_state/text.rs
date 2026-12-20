@@ -146,6 +146,11 @@ impl Text {
         Text::capped(&cx.global::<crate::theme::Scheme>().choice.theme, 64)
     }
 
+    /// The heap it holds, bytes: its string's room.
+    pub(super) fn heap(&self) -> usize {
+        self.0.capacity()
+    }
+
     /// Tests: a string past every cap, to fill `state`'s room.
     #[cfg(test)]
     pub(super) fn unchecked(s: String) -> Text {

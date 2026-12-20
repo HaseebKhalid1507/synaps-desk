@@ -355,9 +355,12 @@ const _: fn() = || {
 };
 
 impl StateRead {
-    /// The heap it holds, bytes (red: not yet weighed).
+    /// The heap it holds, bytes, as the lane's allowance for the answers
+    /// it makes counts it (`Lane::reply_later`): the read itself, each
+    /// vector's room and each string's. Counted, never serialized: a walk
+    /// of the tabs and chats it built, in its turn.
     pub(crate) fn weight(&self) -> usize {
-        0
+        size_of::<StateRead>() + self.out.heap()
     }
 
     /// Fitted to its room ([`Export::fit_to`]) and made JSON: `state`'s
@@ -647,7 +650,43 @@ impl std::io::Write for Count {
     }
 }
 
+/// The heap an optional string holds.
+fn heap(t: Option<&Text>) -> usize {
+    t.map_or(0, Text::heap)
+}
+
+impl SplitOut {
+    fn heap(&self) -> usize {
+        match self {
+            SplitOut::Leaf { .. } => 0,
+            SplitOut::Split { shares, kids, .. } => {
+                shares.capacity() * size_of::<u32>()
+                    + kids.capacity() * size_of::<SplitOut>()
+                    + kids.iter().map(SplitOut::heap).sum::<usize>()
+            }
+        }
+    }
+}
+
 impl Export {
+    /// The heap it holds, bytes ([`StateRead::weight`]).
+    fn heap(&self) -> usize {
+        let tab = |t: &TabOut| heap(t.chat.as_ref()) + t.label.heap() + heap(t.worker.as_ref()) + heap(t.path.as_ref());
+        let pane = |p: &PaneOut| {
+            p.tabs.capacity() * size_of::<TabOut>()
+                + p.tabs.iter().map(tab).sum::<usize>()
+                + p.find.as_ref().map_or(0, |f| heap(f.query.as_ref()))
+        };
+        let chat = |c: &ChatOut| c.chat.heap() + heap(c.name.as_ref()) + heap(c.title.as_ref()) + heap(c.cwd.as_ref());
+        let sessions =
+            self.sessions.as_ref().map_or(0, |s| s.chats.capacity() * size_of::<ChatOut>() + s.chats.iter().map(chat).sum::<usize>());
+        self.window.theme.heap()
+            + self.window.split.heap()
+            + self.panes.capacity() * size_of::<PaneOut>()
+            + self.panes.iter().map(pane).sum::<usize>()
+            + sessions
+    }
+
     fn size(&self) -> usize {
         let mut c = Count(0);
         let n = serde_json::to_writer(&mut c, self).map_or(usize::MAX, |()| c.0);
