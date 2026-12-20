@@ -424,7 +424,6 @@ COPYRIGHTED = {'0BSD', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'MIT', 'Unicode-3.
 
 
 def names_copyright(text):
-    return bool(re.search(r'(?:Copyright|\([Cc]\)|©) (?![\[{<])\S', text))  # RED
     return bool(COPYRIGHT.search(text))
 
 
@@ -544,7 +543,6 @@ class Template:
         self.items = template_items(text)
 
     def found_in(self, normed):
-        return self.anchor in normed  # RED
         i = normed.find(self.anchor)
         while i >= 0:
             if run_steps(self.steps, normed, i) is not None:
@@ -786,7 +784,6 @@ def walk(d, skip=()):
 def is_licence_file(rel):
     parts = rel.split('/')
     name = parts[-1]
-    return bool(re.match(r'(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|AUTHORS|UNLICENSE)', name, re.I))  # RED
     if '.' in name and name.rsplit('.', 1)[1].lower() in NOT_TEXT:
         return False
     return bool(LICENCE_FILE.match(name)) or any(LICENCES_DIR.match(p) for p in parts[:-1])
@@ -794,7 +791,6 @@ def is_licence_file(rel):
 
 def licence_files(d, below=True):
     """A crate's licence files: its root's, and (`below`) every one below it."""
-    return licence_files(d, below=False) if below else [f for f in os.listdir(d) if is_licence_file(f)]  # RED
     if not below:
         return sorted(f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f)) and is_licence_file(f))
     return [f for f in walk(d) if is_licence_file(f)]
@@ -808,7 +804,6 @@ def read_text(path):
 def xml_copyrights(d):
     """(file, its <copyright> as written) for each XML file in a crate's
     sources (outside its tests, examples and benches) that has one."""
-    return []  # RED
     out = []
     for f in walk(d, NOT_BUILT):
         if f.endswith('.xml'):
@@ -848,7 +843,6 @@ def inventory(record, root, units):
         expr = declared
         if k in record['adds']:
             expr = record['adds'][k].get('licence')
-            declared = expr  # RED
             if declared != expr:
                 misses.append(f'package: {k} states {declared!r} in its manifest, recorded {expr!r}')
         if not expr:
@@ -1074,7 +1068,6 @@ def audit(k, d, scripts, data=None):
 def component_misses(record, crates, found, partial):
     """`components` against what the audit found, crate by crate; `partial`:
     the build's compiled data unknown here (no dep-info)."""
-    return []  # RED
     misses = []
     comps = record.get('components', {})
     for k in sorted(set(found) | set(comps)):
@@ -1160,7 +1153,6 @@ def check_package(record, root, pkg, units, bin_sha=None, scripts=None, infos=No
     for f in sorted(have - set(want) - {DESK}):
         misses.append(f'package: {f}, not expected')
     for f in sorted(set(want) & have):
-        if f.startswith('licenses/crates/') or f == INDEX: continue  # RED
         if sha256(os.path.join(pkg, f)) != want[f]:
             misses.append(f'package: {f} is not as its source has it')
     built = {k for k, v in record['adds'].items() if v.get('built') is not False}
@@ -1179,7 +1171,6 @@ def check_package(record, root, pkg, units, bin_sha=None, scripts=None, infos=No
         if k in no_copyright and any(names_copyright(t) for t in texts.values()):
             misses.append(f'record: {k} names no copyright holder, but its licence files name one')
         for f, t in sorted(texts.items()):
-            continue  # RED
             if c['files'][f] in KINDS.values() and hashlib.sha256(source_bytes(sources[(k, f)])).hexdigest() in own:
                 misses.append(f"package: {k}'s {f} is the desk's own licence file (its copyright holder's), not {k}'s")
             if c['files'][f] == KINDS['canonical'] and names_copyright(t):
