@@ -1756,6 +1756,204 @@ pub(crate) fn held_back(hold: &Cell<bool>, pending: bool, following: bool) -> bo
     pause
 }
 
+/// The user's scroll anchor, kept through an agent's layout change while
+/// the list was scrolled back (app-control I4, [`keep_anchor`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Kept {
+    /// The list it is kept for (`Pane::list_gen`).
+    pub(crate) list: u64,
+    /// The user's top row (and the px into it), as the change found it.
+    pub(crate) top: ListOffset,
+    /// The room held under the list's end (px, in its bottom padding): a
+    /// view the change grew past the end shows it, so the top row stays
+    /// the top one. Its next layout's.
+    pub(crate) room: f32,
+    /// The user scrolled the list since (`AppView::tail_slack`'s
+    /// `touched`): the top row is where they put it, the room only ever
+    /// shrinks, and a scroll of theirs to the end follows the tail.
+    pub(crate) theirs: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the layouts [`keep_anchor`] undid, on this thread (one
+    /// window's test): each drew its view filled from above, the room
+    /// short of it.
+    pub(crate) static KEPT_REFILLED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How far short of its end a kept list stays (px): GPUI follows a list
+/// whose view is within 1 px of its end (`hold_back`'s 2 px, the same).
+pub(crate) const KEPT_SHORT: f32 = 2.;
+/// How near the list's end, with its room, a layout may draw to the view's
+/// bottom before it counts as filled from above (px; a room is held
+/// [`KEPT_SHORT`] past it).
+pub(crate) const KEPT_FILLED: f32 = 0.5;
+/// How much of a kept list's box its room leaves to the rows (px): GPUI
+/// paints a list's rows only in a box taller than its padding (`List`'s
+/// prepaint: "only paint the visible items, if there is actually any space
+/// for them"). A frame of a box all padding drew no row, and the keys of a
+/// focused element in one went to the window.
+pub(crate) const KEPT_ROWS: f32 = 1.;
+
+/// After list `list`'s layout (its number `of`; its bottom padding
+/// `pad_b`, the room left out), with the user's anchor kept through an
+/// agent's layout change ([`Kept`], app-control I4). GPUI fills a view
+/// that reaches past the list's end from the rows above, and then follows
+/// the tail it finds in view (`ListState`'s layout: "adjust the scroll
+/// top upward", then "check whether the current scroll position has
+/// returned to the bottom"): an agent's close or panel that grew the
+/// user's pane past their list's end would change their top row and set
+/// it following. Kept, the list holds a room under its end instead, as
+/// far as the view reaches past it from the user's top row, and
+/// [`KEPT_SHORT`] more, so the layout neither fills nor follows: nothing
+/// the user sees moves, the change only adds room below the end. A layout
+/// that filled the view anyway (the room was short: the end and its room
+/// drawn in view) is undone: paused, at the user's row. One that only
+/// started following (GPUI reads the frame before's padding, without the
+/// room this one held) is paused. Rows that arrive grow into the room;
+/// the user's scroll up takes the view back into the rows and the room
+/// shrinks with it.
+///
+/// It ends with its list; at the user's scroll to the end (GPUI follows,
+/// as theirs); and at a real layout (no row's parse pending, `pending`)
+/// with the end [`KEPT_SHORT`] or more below the view, or not laid out:
+/// from there GPUI's state is the user's (scrolled back, following again
+/// only at the end, where their scroll takes it).
+pub(crate) fn keep_anchor(list: &ListState, kept: &Cell<Option<Kept>>, of: u64, pending: bool, pad_b: f32) {
+    let Some(mut k) = kept.get().filter(|k| k.list == of) else {
+        kept.set(None);
+        return;
+    };
+    // How far the view reaches past the end, from the top row.
+    let bottom = list.viewport_bounds().bottom();
+    let past = list.item_count().checked_sub(1).and_then(|last| list.bounds_for_item(last)).map(|b| f32::from(bottom - b.bottom()) - pad_b);
+    if k.theirs {
+        // Their scroll to the end follows it again.
+        if list.is_following_tail() {
+            kept.set(None);
+            return;
+        }
+    } else if past.is_some_and(|p| p + KEPT_FILLED >= k.room) {
+        // Filled from above: the list's end, with its room, in view (a
+        // room is held past it). Undone: the user's top row again, and a
+        // room no view reaches past, measured again in the next frame.
+        list.pause_following_tail();
+        list.scroll_to(k.top);
+        k.room = f32::from(list.viewport_bounds().size.height).ceil();
+        kept.set(Some(k));
+        #[cfg(test)]
+        KEPT_REFILLED.with(|n| n.set(n.get() + 1));
+        return;
+    } else {
+        // The user's rows where they were. A layout may have started
+        // following all the same: GPUI reads the frame before's padding,
+        // without the room this one held. Paused.
+        list.pause_following_tail();
+        // Its top row as this layout left it (a re-wrap's reflow).
+        k.top = list.logical_scroll_top();
+    }
+    match past {
+        Some(p) if p + KEPT_SHORT > 0. => {
+            // Never more than it was while the user scrolls (theirs), nor
+            // less on a provisional layout (rows it measures again next).
+            let room = (p + KEPT_SHORT).ceil();
+            k.room = if k.theirs {
+                room.min(k.room)
+            } else if pending {
+                room.max(k.room)
+            } else {
+                room
+            };
+            kept.set(Some(k));
+        }
+        // A provisional layout: what it measured may move yet.
+        _ if pending => kept.set(Some(k)),
+        _ => kept.set(None),
+    }
+}
+
+/// A pane's list with the room kept under its end ([`keep_anchor`]): laid
+/// out without it, its box the pane's whatever the room, and the room added
+/// to its bottom padding as it lays out its rows, as much of it as its box
+/// holds less [`KEPT_ROWS`]. A box is never less than its padding: as
+/// padding in its layout, a room taller than the box would push it past the
+/// pane's, over the composer, for that frame.
+pub(crate) struct Roomed {
+    pub(crate) list: List,
+    pub(crate) kept: Rc<Cell<Option<Kept>>>,
+    /// The list's number ([`Kept::list`]).
+    pub(crate) of: u64,
+    /// Its padding, top and bottom together, and its bottom padding: the
+    /// room left out.
+    pub(crate) pads: f32,
+    pub(crate) pad_b: f32,
+}
+
+impl Element for Roomed {
+    type RequestLayoutState = <List as Element>::RequestLayoutState;
+    type PrepaintState = <List as Element>::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Element::id(&self.list)
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        Element::source_location(&self.list)
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        Element::request_layout(&mut self.list, id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(k) = self.kept.get().filter(|k| k.list == self.of) {
+            // The room this layout holds: [`keep_anchor`] reads it after.
+            let room = k.room.min(f32::from(bounds.size.height) - self.pads - KEPT_ROWS).max(0.);
+            self.kept.set(Some(Kept { room, ..k }));
+            self.list.style().padding.bottom = Some(px(self.pad_b + room).into());
+            #[cfg(test)]
+            KEPT_HELD.with(|h| h.set(h.get().max(room)));
+        }
+        Element::prepaint(&mut self.list, id, inspector, bounds, layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Element::paint(&mut self.list, id, inspector, bounds, layout, prepaint, window, cx)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the most room a [`Roomed`] held on this thread since a test
+    /// last set it (an agent's change arms it as tall as the pane: its
+    /// first frame holds the most).
+    pub(crate) static KEPT_HELD: Cell<f32> = const { Cell::new(0.) };
+}
+
 /// An answered card's room, laid out in the frame it landed in (the list
 /// following, from its end, the room under its last row: [`Slack::fresh`]):
 /// the content it is held against is the list's now, without it, and the
@@ -5665,6 +5863,7 @@ impl AppView {
         let slack = pane.fold_slack.get().filter(|s| s.list == pane.list_gen);
         let rest = slack.map_or(by, |s| s.rest(by, max, vh));
         pane.hold_back.set(false);
+        pane.kept.set(None);
         if measured && rest <= END_SLOP && !slack.is_some_and(|s| s.left) {
             let mut holds = pane.body_hold.get().is_some() || pane.fold_gap.borrow().iter().any(|g| g.hold);
             if let Some(mut s) = slack {
@@ -6390,6 +6589,11 @@ impl AppView {
         // their glide or coast, a jump, the bar): nothing else leaves the
         // end (Shady #23 r3 H2, M1).
         let touched = self.panes.cur.scroller.touched() | self.panes.cur.list.is_scrollbar_dragging() | self.panes.cur.touch_kept.take();
+        // An anchor kept through an agent's layout change is the user's to
+        // move: their scroll takes it ([`keep_anchor`]).
+        if touched && let Some(k) = self.panes.cur.kept.get() {
+            self.panes.cur.kept.set(Some(Kept { theirs: true, ..k }));
+        }
         if !self.fx.fluid() {
             self.panes.cur.fold_slack.set(None);
             self.panes.cur.body_hold.set(None);
@@ -10232,6 +10436,9 @@ impl AppView {
         .pr(px(pad_r))
         .pt(px(pad_t))
         .pb(px(pad_b));
+        // A room kept under its end ([`keep_anchor`]): the list's, not its
+        // rows' (the bar and the scroller leave it out).
+        let list = Roomed { list, kept: self.panes.cur.kept.clone(), of: self.panes.cur.list_gen, pads: pad_t + pad_b, pad_b };
         self.panes.cur.texts.borrow_mut().frame(lay.column, &m);
         self.hint_rows(&m);
         self.hold_unfold();
@@ -10346,6 +10553,14 @@ impl AppView {
         // Tests: each frame of its log notes the column.
         #[cfg(all(test, unix))]
         let transcript_bar = transcript_bar.tag(lay.column);
+        // After the list's layout: the user's anchor kept through an
+        // agent's layout change, the room under its end measured
+        // ([`keep_anchor`], app-control I4).
+        let kept = self.panes.cur.kept.get().is_some().then(|| {
+            let (l, kept, texts, list) =
+                (self.panes.cur.list.clone(), self.panes.cur.kept.clone(), self.panes.cur.texts.clone(), self.panes.cur.list_gen);
+            canvas(move |_, _, _| keep_anchor(&l, &kept, list, texts.borrow().pending(), pad_b), |_, _, _, _| {}).absolute().size_0()
+        });
         let hold_back = self.panes.cur.hold_back.get().then(|| {
             let (held, hold, texts) = (self.panes.cur.list.clone(), self.panes.cur.hold_back.clone(), self.panes.cur.texts.clone());
             canvas(
@@ -10474,6 +10689,7 @@ impl AppView {
                         .children(rewrap_frame)
                         .children(landing)
                         .children(hold_back.filter(|_| !hold))
+                        .children(kept.filter(|_| !hold))
                         .children(rehint.filter(|_| !hold))
                         .children((!hold).then_some(transcript_bar))
                         .children((!hold).then(|| self.blocks_pill(&p, &m, cx)).flatten())

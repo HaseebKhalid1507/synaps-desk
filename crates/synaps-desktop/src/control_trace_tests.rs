@@ -161,7 +161,8 @@ fn land_all(
 /// `steps` of seed `seed`'s trace; `lands`: it must land an agent's
 /// attach (Shady #238 B1: counted, never taken on trust).
 fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
-    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, &format!("f2-trace-{seed}"));
+    // The socket's name: each trace its own (seed 1 runs at 60 and 100).
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, &format!("f2-trace-{seed}-{steps}"));
     cx.update_window(w, |_, window, cx| {
         view.update(cx, |v, cx| {
             let h = v.panes.cur.composer.read(cx).focus_handle(cx);
@@ -199,6 +200,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
             _ => {
                 let verb = view.read_with(cx, |v, _| verb(&mut d, v));
                 let (before, rev) = (users(cx, w, &view), view.read_with(cx, |v, _| v.rev()));
+                let refills = crate::app::KEPT_REFILLED.with(std::cell::Cell::get);
                 match agent(cx, w, &view, &verb) {
                     Ok(_) => {
                         admitted += 1;
@@ -219,6 +221,14 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
                         assert_eq!(users(cx, w, &view), before, "seed {seed} step {step}: {verb:?} refused, and the user's turn changed");
                     }
                 }
+                // No frame of the agent's step (its commit, its landing and
+                // their frames) drew a kept view filled from above: none
+                // needed `keep_anchor` to undo it (Shady #242).
+                assert_eq!(
+                    crate::app::KEPT_REFILLED.with(std::cell::Cell::get),
+                    refills,
+                    "seed {seed} step {step}: {verb:?}: a frame drew a kept view filled from above"
+                );
             }
         }
         cx.executor().advance_clock(Duration::from_millis(d.below(1200)));
@@ -229,6 +239,59 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
         "seed {seed}: both ways{}, {admitted} admitted, {refused} refused, {landed} landed",
         if lands { " and a landing" } else { "" }
     );
+    rows_then_the_wheel(cx, w, &view, seed);
+}
+
+/// The user's pane after the trace (Shady #238 r2, I4): rows that arrive
+/// in its chat leave its anchor as it was (following: they're followed;
+/// at a top row: it holds, not following), and the user's own wheel to
+/// the end follows the tail. A pane showing no chat has neither.
+fn rows_then_the_wheel(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<AppView>, seed: u64) {
+    let at = view.read_with(cx, |v, _| {
+        let chat = v.model.tabs.current().is_some_and(|t| t.kind == crate::tabs::Kind::Session);
+        v.model.lives[v.panes.cur.live].active.as_ref().filter(|_| chat).map(|a| (a.attach_seq, a.session_id.clone()))
+    });
+    let Some((seq, chat)) = at else {
+        eprintln!("seed {seed}: the user's pane shows no chat at the end: no rows, no wheel");
+        return;
+    };
+    let rest = |cx: &mut TestAppContext| {
+        for _ in 0..30 {
+            view.update(cx, |v, cx| {
+                v.fx.set_clock(v.fx.clock() + Duration::from_millis(16));
+                cx.notify();
+            });
+            frame(cx, w);
+        }
+    };
+    let anchor = |cx: &mut TestAppContext| super::oracle_tests::d(cx, w, view).anchor;
+    rest(cx);
+    let before = anchor(cx);
+    let n0 = view.read_with(cx, |v, _| v.panes.cur.list.item_count());
+    view.update(cx, |v, cx| {
+        let batch = (0..3)
+            .map(|k| {
+                let e = serde_json::json!({"ev": "system_notice", "text": format!("seed {seed}: a row after the trace, {k}")});
+                let ev = synaps_client::protocol::decode_event(&e).expect("a notice");
+                synaps_client::Event::session(seq, chat.clone(), 0, ev, std::sync::Arc::new(e))
+            })
+            .collect();
+        v.apply_batch(batch, cx);
+    });
+    rest(cx);
+    assert!(view.read_with(cx, |v, _| v.panes.cur.list.item_count()) > n0, "seed {seed}: the rows arrived");
+    assert_eq!(anchor(cx), before, "seed {seed}: the rows that came after the trace left the user's anchor");
+    for _ in 0..200 {
+        if view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()) {
+            return;
+        }
+        let at = view.read_with(cx, |v, _| v.panes.cur.list.viewport_bounds().center());
+        let mut vcx = VisualTestContext::from_window(w, cx);
+        vcx.simulate_mouse_move(at, None, Modifiers::none());
+        vcx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., -3.)), ..Default::default() });
+        rest(cx);
+    }
+    panic!("seed {seed}: the user's wheel to the end never followed the tail: {:?}", anchor(cx));
 }
 
 const SEED_1: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -252,18 +315,17 @@ fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_3(cx: &mut TestA
     trace(cx, 0x2545_f491_4f6c_dd1d, 60, true);
 }
 
-/// Found by seed 1 run longer (#238), not fixed: at step 62 the agent's
-/// `pane.close` of P0 grows the user's P1 until its list's end is in
-/// view, and gpui's list, finding its end in view after a layout, follows
-/// its tail again (`ListState`'s layout: "check whether the current
-/// scroll position has returned to the bottom"). P1's anchor goes from
-/// `Top(1)` to `Tail` though the user never scrolled (I4: a resize may
-/// reflow pixels, never this), and its next rows would scroll it. A G2
-/// activation blocker until the desk keeps a pane's following across an
-/// agent's layout or §6 rules that a list whose end comes into view may
-/// follow.
+/// Found by seed 1 run longer (#238): at step 62 the agent's `pane.close`
+/// of P0 grows the user's P1 until its list's end is in view, and GPUI's
+/// list, finding its end in view after a layout, follows its tail again
+/// (`ListState`'s layout: "check whether the current scroll position has
+/// returned to the bottom"). P1's anchor went from `Top(1)` to `Tail`
+/// though the user never scrolled, and its next rows would have scrolled
+/// it. I4 has no allowance for it (Shady #238 r2): the desk keeps the
+/// anchor through an agent's layout change (`crate::app::keep_anchor`),
+/// and after the trace, rows that arrive leave it and the user's own
+/// wheel to the end follows ([`rows_then_the_wheel`]).
 #[gpui_kit::test]
-#[ignore = "fails: an agent's pane.close that brings the user's list end into view makes it follow its tail (I4; seed 1 step 62, #238)"]
 fn a_seeded_trace_keeps_the_users_anchor_when_an_agents_close_brings_its_end_into_view(cx: &mut TestAppContext) {
     trace(cx, SEED_1, 100, true);
 }

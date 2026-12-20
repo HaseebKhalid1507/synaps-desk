@@ -1,0 +1,5 @@
+# Strict targeted mutants for desk #242 (app-control I4, the user's anchor
+# through an agent's layout change): the survivors no test can tell apart,
+# each with why. Both return the very value the original does.
+crates/synaps-desktop/src/app.rs: replace <impl Element for Roomed>::id -> Option<ElementId> with None  # Roomed::id returns Element::id(&self.list), and gpui-pre 0.3.15's List::id is `None` for every list (src/elements/list.rs:1459-1461: `fn id(&self) -> Option<crate::ElementId> { None }`): the mutant returns None where the original returns None, so no element path, state or test can differ.
+crates/synaps-desktop/src/app.rs: replace <impl Element for Roomed>::source_location -> Option<&'static std::panic::Location<'static>> with None  # Roomed::source_location returns Element::source_location(&self.list), and gpui-pre 0.3.15's List::source_location is `None` for every list (src/elements/list.rs:1463-1465): the mutant returns None where the original returns None (GPUI reads it only for its inspector, element.rs:386,464,500).

@@ -1,0 +1,21 @@
+# Strict targeted mutants for desk #242 (app-control I4): the survivors of
+# run 50574894397 (anchor tests alone; Shady #242: the seeded trace too),
+# each caught since by a test of its own (the PR body names them). Each
+# must be caught.
+crates/synaps-desktop/src/control.rs: replace == with != in AppView::keep_anchors
+crates/synaps-desktop/src/control.rs:1027:26: replace > with >= in AppView::keep_anchors
+crates/synaps-desktop/src/control.rs:1027:51: replace > with >= in AppView::keep_anchors
+crates/synaps-desktop/src/control.rs: replace != with == in AppView::keep_anchors
+crates/synaps-desktop/src/app.rs:1837:38: replace + with * in keep_anchor
+crates/synaps-desktop/src/app.rs: replace match guard p + KEPT_SHORT > 0. with true in keep_anchor
+crates/synaps-desktop/src/app.rs:1857:22: replace + with - in keep_anchor
+crates/synaps-desktop/src/app.rs:1857:22: replace + with * in keep_anchor
+crates/synaps-desktop/src/app.rs: replace > with >= in keep_anchor
+crates/synaps-desktop/src/app.rs: replace match guard pending with false in keep_anchor
+crates/synaps-desktop/src/app.rs: replace match guard pending with true in keep_anchor
+crates/synaps-desktop/src/app.rs:1926:65: replace - with + in <impl Element for Roomed>::prepaint
+crates/synaps-desktop/src/app.rs:1926:77: replace - with / in <impl Element for Roomed>::prepaint
+crates/synaps-desktop/src/app.rs:1926:77: replace - with + in <impl Element for Roomed>::prepaint
+crates/synaps-desktop/src/app.rs: delete field room from struct Kept expression in <impl Element for Roomed>::prepaint
+crates/synaps-desktop/src/app.rs: replace + with * in AppView::pane_main
+crates/synaps-desktop/src/app.rs: replace + with - in AppView::pane_main

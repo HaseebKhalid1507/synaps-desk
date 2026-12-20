@@ -75,7 +75,7 @@ pub(super) struct D {
     tabs: Vec<u64>,
     find: bool,
     keys: Option<gpui_kit::FocusHandle>,
-    anchor: Anchor,
+    pub(super) anchor: Anchor,
     book: crate::readbook::Book,
     folded: bool,
 }

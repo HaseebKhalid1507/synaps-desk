@@ -133,6 +133,10 @@ pub struct Pane {
     /// The list's view grew while it was scrolled back: after this
     /// frame's layout it must not have started following the tail.
     pub(crate) hold_back: Rc<Cell<bool>>,
+    /// The user's scroll anchor, kept through an agent's layout change
+    /// while the list was scrolled back (app-control I4,
+    /// [`crate::app::keep_anchor`]).
+    pub(crate) kept: Rc<Cell<Option<crate::app::Kept>>>,
     /// The markdown rows' text views, and whose parse is pending ([`turns::TextRows`]).
     pub(crate) texts: Rc<RefCell<turns::Views>>,
     /// The markdown rows' links to files (file-viewer DESIGN §5), by item
@@ -531,6 +535,7 @@ impl Pane {
             waiting_on: None,
             scroll_carry: None,
             hold_back: Rc::new(Cell::new(false)),
+            kept: Rc::new(Cell::new(None)),
             texts,
             links: Default::default(),
             scroller: crate::scroll::Scroller::default(),
