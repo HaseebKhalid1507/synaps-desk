@@ -99,6 +99,7 @@ fn each_routed_verb_reads_its_spec() {
         ("tab.show", json!({ "next": true }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Next }),
         ("tab.show", json!({ "prev": "true" }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Prev }),
         ("tab.show", json!({ "last": true, "next": false }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Last }),
+        ("tab.show", json!({ "last": true, "next": "false" }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Last }),
         ("tab.show", json!({ "nth": "3" }), pane("p2"), Asked::TabShow { pane: Some(p(2)), tab: TabSel::Nth(3) }),
         ("tab.show", json!({ "nth": 1 }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Nth(1) }),
         ("tab.show", json!({ "nth": NTH_MAX }), none.clone(), Asked::TabShow { pane: None, tab: TabSel::Nth(8) }),
@@ -158,6 +159,7 @@ fn bad_params_say_what_to_fix() {
         ("tab.show", json!({ "nth": 0 }), none.clone(), "nth: a whole number from 1 to 8"),
         ("tab.show", json!({ "nth": "9" }), none.clone(), "nth: a whole number from 1 to 8"),
         ("tab.show", json!({ "nth": "-1" }), none.clone(), "nth: a whole number from 1 to 8"),
+        ("tab.show", json!({ "nth": "+3" }), none.clone(), "nth: a whole number from 1 to 8"),
         ("tab.show", json!({ "nth": "" }), none.clone(), "nth: a whole number from 1 to 8"),
         ("tab.show", json!({ "nth": 2.5 }), none.clone(), "nth: a whole number from 1 to 8"),
         ("tab.close", json!({}), none.clone(), "tab.close takes <tab>"),
@@ -276,4 +278,24 @@ fn each_refusal_is_the_wires() {
         assert_eq!(Failure::read(&f.to_json()), Ok(f.clone()), "{r:?}: the wire's");
     }
     assert_eq!(refused(desk::NOT_FOUND, None).message, "the pane isn't open in this window: read state", "no pane named");
+}
+
+/// `session.open`'s attach as its receipt says it when the turn sent none
+/// (§3.5): from the pane's store, for the chat it holds alone. A pane
+/// whose store has A (its own attach landed): A is `landed`; another chat
+/// has no attach there, though the store's seq is A's.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_receipts_attach_is_the_stores_for_its_own_chat_alone(cx: &mut gpui_kit::TestAppContext) {
+    use synaps_client::control::table::Attach;
+
+    use crate::split_motion_tests::{A, on_a_listing};
+    let (_w, view, _client, _a, _attaches, _events) = on_a_listing(cx, "d2a4-attach-of", (1200., 800.), false);
+    view.read_with(cx, |v, _| {
+        let p = v.panes.focused;
+        assert!(v.lane.sent.is_empty(), "no attach of the agent's");
+        assert!(v.model.lives[v.panes.cur.live].wanted.is_some(), "the store's own seq, A's");
+        assert_eq!(v.attach_of(p, None, A), Attach::Landed, "the chat it holds");
+        assert_eq!(v.attach_of(p, None, "20261121-020000-dddd"), Attach::None, "another chat");
+    });
 }
