@@ -831,7 +831,11 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
-/// kids, in order.
+/// kids, in order (a right or down split's new pane after the one split).
+/// Names are given at a turn, in `Panes::iter`'s order (the focused pane
+/// first), so the one pane is named `p1` before the first split: named
+/// only after it, the new pane, focused, would be `p1` and the first
+/// `p2` (§2.1 names each pane once; it says no order).
 #[gpui_kit::test]
 fn the_split_tree_says_each_splits_way_shares_and_kids(cx: &mut TestAppContext) {
     use crate::split::Side;
@@ -852,6 +856,7 @@ fn the_split_tree_says_each_splits_way_shares_and_kids(cx: &mut TestAppContext) 
         n.set(n.get() + 1);
         turn(cx, w, &view, call("state", json!({}), g, n.get())).unwrap().outcome.expect("state")["result"]["window"]["split"].clone()
     };
+    assert_eq!(tree(cx), json!({ "pane": "p1" }), "the one pane, named before any split");
     split(cx, Side::Right);
     let two = tree(cx);
     assert_eq!(two, json!({ "split": "row", "shares": [50, 50], "kids": [{ "pane": "p1" }, { "pane": "p2" }] }), "{two}");
