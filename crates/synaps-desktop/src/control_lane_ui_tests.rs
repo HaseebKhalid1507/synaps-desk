@@ -1156,6 +1156,395 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
     assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
 }
 
+/// D2's 8a: a settle that finds the window's tabs as the last one left
+/// them changes nothing and rebuilds nothing. One tab closed and another
+/// opened, the count the same, is a change: the new tab gets the next
+/// name, the closed one's name goes, and nothing else's moves.
+#[gpui_kit::test]
+fn the_names_rebuild_only_when_the_tabs_change(cx: &mut TestAppContext) {
+    use crate::tabs::Place;
+    let (_w, view) = window(cx);
+    view.update(cx, |v, _| {
+        let count = |v: &AppView| v.panes.iter().map(|p| v.tabs_of(p).iter().count()).sum::<usize>();
+        v.model.tabs.open("20261220-000001-8a8b", "a", Place::New);
+        v.model.tabs.open("20261220-000002-8a8b", "b", Place::New);
+        v.control_names();
+        let n = v.ctl_names.pane(&v.panes.cur).expect("the pane's name");
+        let names = |v: &AppView| v.model.tabs.iter().map(|t| (t.id, v.ctl_names.tab(n, t.id))).collect::<Vec<_>>();
+        let (built, before) = (v.ctl_names.rebuilds(), names(v));
+        assert!(before.iter().all(|(_, name)| name.is_some()), "every tab named: {before:?}");
+        assert_eq!(v.ctl_names.named().1, count(v));
+        v.control_names();
+        assert_eq!((v.ctl_names.rebuilds(), names(v)), (built, before.clone()), "nothing changed: nothing rebuilt");
+        let ix = v.model.tabs.iter().position(|t| t.session.as_deref() == Some("20261220-000001-8a8b")).expect("a's tab");
+        let a = v.model.tabs.iter().nth(ix).expect("a's tab").id;
+        let total = count(v);
+        assert!(v.model.tabs.close(ix), "a closed");
+        v.model.tabs.open("20261220-000003-8a8b", "c", Place::New);
+        assert_eq!(count(v), total, "one closed, one opened");
+        v.control_names();
+        assert_eq!(v.ctl_names.rebuilds(), built + 1, "a change: rebuilt once");
+        let c = v.model.tabs.iter().find(|t| t.session.as_deref() == Some("20261220-000003-8a8b")).expect("c's tab").id;
+        let newest = before.iter().filter_map(|(_, name)| name.map(|x| x.get())).max().expect("names");
+        assert_eq!(v.ctl_names.tab(n, c).map(|x| x.get()), Some(newest + 1), "c: the next name");
+        assert_eq!(v.ctl_names.tab(n, a), None, "a's name gone with it");
+        for (id, name) in before.iter().filter(|(id, _)| *id != a) {
+            assert_eq!(v.ctl_names.tab(n, *id), *name, "the others' names as they were");
+        }
+        assert_eq!(v.ctl_names.named().1, count(v), "only the window's tabs named");
+    });
+}
+
+/// App control D2's 8a (§5.3's budget, on 9 panes × 500 tabs): what the
+/// names cost a turn grows with the window's tabs, not with their square.
+/// A turn that takes a call settles them, a verb's turn twice, and
+/// `state` names each tab. With 8 times the tabs, a settle and every
+/// tab's name take under 24 times as long (linear: about 8). Each tab
+/// looked for in a list of them, they took about 64 times as long, and
+/// 9 × 500 tabs cost each turn about 6 ms in the release build (#251's
+/// harness, run 50611177047). The fastest of 7 runs each, in this build.
+#[gpui_kit::test]
+fn the_names_cost_a_turn_grows_with_the_tabs_not_with_their_square(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let (_w, view) = window(cx);
+    let tabs = |v: &AppView| v.panes.iter().map(|p| v.tabs_of(p).iter().count()).sum::<usize>();
+    let grow = |cx: &mut TestAppContext, to: usize| {
+        view.update(cx, |v, _| {
+            let mut i = 0;
+            while tabs(v) < to {
+                v.model.tabs.open(&format!("20261220-{i:06}-8a8a"), "t", crate::tabs::Place::New);
+                i += 1;
+            }
+            v.control_names();
+        });
+    };
+    let cost = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            (0..7)
+                .map(|_| {
+                    let at = Instant::now();
+                    v.control_names();
+                    let mut named = 0;
+                    for p in v.panes.iter() {
+                        let n = v.ctl_names.pane(p).expect("a pane's name");
+                        named += v.tabs_of(p).iter().filter(|t| v.ctl_names.tab(n, t.id).is_some()).count();
+                    }
+                    let took = at.elapsed();
+                    assert_eq!(named, tabs(v), "every tab named");
+                    took
+                })
+                .min()
+                .expect("runs")
+        })
+    };
+    grow(cx, 560);
+    let small = cost(cx);
+    grow(cx, 8 * 560);
+    let big = cost(cx);
+    let times = big.as_secs_f64() / small.as_secs_f64().max(1e-9);
+    assert!(times < 24., "8 times the tabs: {small:?}, then {big:?}, {times:.1} times as long");
+}
+
+/// D2's 8a (§5.3's budget; #251's harness: `state` on 9 panes × 500 tabs
+/// about 12 ms a turn, of which `fit` about 4 ms and its tabs built
+/// 0.5 ms): `state` builds and sizes only what its room could hold, not
+/// the window's every tab. Its room (`ROOM`, 60 KiB) holds about 700 tabs
+/// at the fewest bytes one takes, so no state needs more than a thousand
+/// built; and this window's tabs are small (about 115 bytes each), so its
+/// room's checks need a few times the room of JSON, not the 500 KiB its
+/// every tab makes, sized again at each halving.
+#[gpui_kit::test]
+fn state_builds_and_sizes_only_what_its_room_could_hold(cx: &mut TestAppContext) {
+    use crate::control_state::{BUILT, SIZED};
+    let (w, view) = window(cx);
+    let all = view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.iter().count() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a8c"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+        v.control_names();
+        v.model.tabs.iter().count()
+    });
+    let (st, built, sized) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                BUILT.with(|b| b.set(0));
+                SIZED.with(|b| b.set(0));
+                let st = v.control_state(&v.ctl_names, None, &serde_json::Map::new(), window, cx).expect("state");
+                (st, BUILT.with(std::cell::Cell::get), SIZED.with(std::cell::Cell::get))
+            })
+        })
+        .unwrap();
+    let per = st["truncated"]["tabs_per_pane"].as_u64().expect("its tabs cut");
+    let tabs = st["panes"][0]["tabs"].as_array().expect("the pane's tabs");
+    assert!(tabs.len() as u64 <= per + 1 && tabs.iter().any(|t| t["current"] == json!(true)), "{per} a pane, the current kept");
+    assert!(serde_json::to_vec(&st).unwrap().len() <= crate::control_state::ROOM, "within its room");
+    assert!(built <= 1_000, "{built} of the window's {all} tabs built, for {} sent", tabs.len());
+    assert!(sized <= 4 * cards_spec::control::STATE_MAX, "{sized} bytes of JSON sized to fit {} tabs", tabs.len());
+}
+
+/// D2's 8a, round 3 (#251's harness on round 2: `state` on 9 panes × 500
+/// tabs 1029 µs a turn, of which reading every strip's tabs and naming
+/// each about a quarter): `state` reads of the window's strips only the
+/// tabs it builds, each pane's first ones to its cap and its current one,
+/// not every tab to find which those are. Names still settle over every
+/// tab (§2.1); `state` reads them.
+#[gpui_kit::test]
+fn state_reads_only_the_tabs_it_builds(cx: &mut TestAppContext) {
+    use crate::control_state::{BUILT, WALKED};
+    let (w, view) = window(cx);
+    let all = view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.iter().count() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a8d"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+        v.control_names();
+        v.model.tabs.iter().count()
+    });
+    let (st, walked, built) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                WALKED.with(|b| b.set(0));
+                BUILT.with(|b| b.set(0));
+                let st = v.control_state(&v.ctl_names, None, &serde_json::Map::new(), window, cx).expect("state");
+                (st, WALKED.with(std::cell::Cell::get), BUILT.with(std::cell::Cell::get))
+            })
+        })
+        .unwrap();
+    let sent = st["panes"][0]["tabs"].as_array().expect("the pane's tabs").len();
+    assert!(st["truncated"]["tabs_per_pane"].is_u64(), "its tabs cut");
+    assert!(built < all, "{built} of {all} built");
+    assert_eq!(walked, built, "{walked} of the window's {all} tabs read, {built} built, {sent} sent");
+}
+
+/// D2's 8a, round 3: `state`, reading each strip's tabs by place (its
+/// first ones to its cap, and its current one), says what it said
+/// reading, naming and building every tab, byte for byte
+/// (`control_state_as_was`, the oracle). One pane's current tab first,
+/// the last before the cap, at it, just past it, around the cut `fit`
+/// makes, farther, last; a view on screen (the current tab is the chat
+/// shown last, found by its id); a strip that fits whole; two panes.
+#[gpui_kit::test]
+fn state_read_by_place_says_what_every_tab_read_said(cx: &mut TestAppContext) {
+    use crate::control_state::BUILT;
+    let (w, view) = window(cx);
+    let tag = std::cell::Cell::new(0usize);
+    // `state` both ways, the window as it is; the tabs it built.
+    let both = |cx: &mut TestAppContext, what: &str| -> (Value, usize) {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.control_names();
+                BUILT.with(|b| b.set(0));
+                let now = v.control_state(&v.ctl_names, None, &serde_json::Map::new(), window, cx).expect("state");
+                let built = BUILT.with(std::cell::Cell::get);
+                let was = v.control_state_as_was(&v.ctl_names, None, window, cx);
+                let (a, b) = (serde_json::to_vec(&was).unwrap(), serde_json::to_vec(&now).unwrap());
+                assert!(
+                    a == b,
+                    "{what}: {} bytes as it was, {} as it is: {} against {}",
+                    a.len(),
+                    b.len(),
+                    was["truncated"],
+                    now["truncated"]
+                );
+                (now, built)
+            })
+        })
+        .unwrap()
+    };
+    let grow = |cx: &mut TestAppContext, to: usize| {
+        view.update(cx, |v, _| {
+            while v.model.tabs.len() < to {
+                tag.set(tag.get() + 1);
+                v.model.tabs.open(&format!("20261220-{:06}-8a8e", tag.get()), "t", crate::tabs::Place::New);
+            }
+        });
+    };
+    // The chat tab at `ix` or the nearest after it (before, at the end)
+    // made current: where it is.
+    let focus = |cx: &mut TestAppContext, ix: usize| -> usize {
+        view.update(cx, |v, _| {
+            let t = &v.model.tabs;
+            let ix = (ix..t.len()).chain((0..ix).rev()).find(|&i| t.get(i).is_some_and(|t| t.kind.attaches())).expect("a chat tab");
+            v.model.tabs.focus(ix);
+            assert_eq!(v.model.tabs.current_index(), Some(ix), "tab {ix} current");
+            ix
+        })
+    };
+    // A strip that fits whole: nothing cut, every tab built.
+    grow(cx, 30);
+    let len = view.read_with(cx, |v, _| v.model.tabs.len());
+    for ix in [0, len / 2, len - 1] {
+        let ix = focus(cx, ix);
+        let (st, built) = both(cx, &format!("{len} tabs, {ix} current"));
+        assert_eq!((st["truncated"].clone(), built), (Value::Null, len), "fits whole");
+    }
+    // One pane past its room: the cap from the first tab current (none
+    // past it), and the cut `fit` makes below it.
+    grow(cx, 8 * 560);
+    let len = view.read_with(cx, |v, _| v.model.tabs.len());
+    let first = focus(cx, 0);
+    let (st, cap) = both(cx, "the first current");
+    let per = st["truncated"]["tabs_per_pane"].as_u64().expect("cut") as usize;
+    assert!(first < per && per <= cap && cap < len, "{first} current, cut to {per}, built to {cap}, of {len}");
+    for ix in [per - 1, per, per + 1, cap - 1, cap, cap + 1, len / 2, len - 1] {
+        let ix = focus(cx, ix);
+        let (_, built) = both(cx, &format!("{ix} current, the cap {cap}, the cut {per}"));
+        assert_eq!(built, cap + usize::from(ix >= cap), "{ix} current: built to the cap, and it past");
+    }
+    // A view on screen: the current tab is the chat shown last, past the cap.
+    let ix = focus(cx, cap + 7);
+    view.update(cx, |v, _| v.model.tabs.open_view(crate::tabs::Kind::Settings));
+    let shown = view.read_with(cx, |v, _| v.model.tabs.current_index());
+    assert_eq!(shown, Some(ix), "the chat shown last");
+    let (_, built) = both(cx, "a view on screen");
+    assert_eq!(built, cap + 1);
+    // Two panes: the first as it was, the second of its own tabs.
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(crate::split::Side::Right), window, cx))).unwrap();
+    wait(cx, w, &view, 1_000);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.iter().count()), 2, "split");
+    grow(cx, 1500);
+    let len = view.read_with(cx, |v, _| v.model.tabs.len());
+    for ix in [0, len / 3, len - 1] {
+        let ix = focus(cx, ix);
+        both(cx, &format!("two panes, the second's {ix} current"));
+    }
+}
+
+/// D2's 8a, round 4 (#251's harness on round 3b: tabs `state` 1015 µs on
+/// a slow runner; its spans, run 50624277737: the export fitted to its
+/// room, made a JSON value and dropped, 567 µs of 1235, the value alone
+/// 463): a `state` call's turn reads the
+/// window, builds its export to the cap and sizes it bare, and nothing
+/// more on the window's thread. The export is fitted and made JSON off it,
+/// as the lane's thread takes its reply (§5.3; with no lane, in tests, on
+/// a thread of the test's own). The answer is what `state` read directly
+/// says, byte for byte.
+#[gpui_kit::test]
+fn a_state_turn_fits_and_makes_its_json_off_the_windows_thread(cx: &mut TestAppContext) {
+    use crate::control_state::{MADE, SIZED};
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.len() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a8f"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+    });
+    settle(cx, w, 8);
+    MADE.with(|m| m.set(0));
+    SIZED.with(|m| m.set(0));
+    let r = turn(cx, w, &view, call("state", json!({}), g, 1)).expect("an answer");
+    let (made, sized) = (MADE.with(std::cell::Cell::get), SIZED.with(std::cell::Cell::get));
+    let st = r.outcome.expect("state")["result"].clone();
+    assert!(st["truncated"]["tabs_per_pane"].is_u64(), "fitted: {}", st["truncated"]);
+    let direct = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), &serde_json::Map::new(), window, cx).expect("state"))
+        })
+        .unwrap();
+    assert!(serde_json::to_vec(&st).unwrap() == serde_json::to_vec(&direct).unwrap(), "the answer is state's, byte for byte");
+    assert_eq!(made, 0, "made JSON on the window's thread");
+    assert!(sized < 8 * 1024, "{sized} bytes sized on the window's thread: more than the export bare");
+}
+
+/// D2's 8a, round 5 (Shady #254 R3-2): however the window's control goes,
+/// its grant ends in the fences first, where the lane's thread checks every
+/// read before writing it: at the app's quit (`control_teardown`, the
+/// window's close too), and when the control state is dropped as it is.
+#[gpui_kit::test]
+fn the_windows_control_going_ends_its_grant_first(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    any(cx, w, &view);
+    let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").desk.fences().clone());
+    assert!(fences.grant(w1()).is_some(), "Any on");
+    view.update(cx, |v, _| v.control_teardown());
+    assert_eq!(fences.grant(w1()), None, "the app quits: its grant ended");
+    assert!(view.read_with(cx, |v, _| v.ctl.as_ref().is_some_and(|c| !c.desk.any())), "the state left to the window's own end");
+    any(cx, w, &view);
+    assert!(fences.grant(w1()).is_some(), "Any on again");
+    view.update(cx, |v, _| v.ctl = None);
+    assert_eq!(fences.grant(w1()), None, "dropped as it is: its grant ended");
+}
+
+/// D2's 8a, round 4: `state` read in its turn, and fitted and made JSON
+/// off the window's thread, fails as it did: in its turn, with the
+/// failure `state` read directly gives. It is never replayed (§3.6: a
+/// read is never reserved): the same id again is read afresh, the window
+/// as it is then, whole. A verb's receipt beside it is kept and replayed
+/// at once, as it was. And past its room, its answer is state's, within
+/// the room.
+#[gpui_kit::test]
+fn state_off_the_windows_thread_fails_as_it_did_and_is_never_replayed(cx: &mut TestAppContext) {
+    // A window with nothing in it, as the route tests' (no demo): the
+    // demo's chats ask, which raises the window's attention and freezes
+    // their pane, so G2 holds every verb there (`busy: needs_you`; CI
+    // 50633634522: `attention: [true, true]`, the pane frozen).
+    let (w, view) = super::control_route_ui_tests::window(cx);
+    // Split panes on, and Any: the verb first, as Any's first call
+    // (`a_replay_answers_the_first_receipt_and_runs_nothing`'s order).
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    let g = any(cx, w, &view);
+    // A verb, committed: its receipt kept.
+    let split = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 10)).expect("an answer").outcome.unwrap_or_else(|f| {
+        let world = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| format!("{:?}", v.world(window, cx)))).unwrap();
+        panic!("split: {f:?}; the gates' inputs: {world}")
+    });
+    wait(cx, w, &view, 1_000);
+    let direct = |cx: &mut TestAppContext, args: &Value| {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), args.as_object().unwrap(), window, cx))
+        })
+        .unwrap()
+    };
+    // The same failures, each in its turn.
+    let bad = [json!({ "nope": 1 }), json!({ "cursor": "c0" }), json!({ "sessions": 3 }), json!({ "sessions": true, "cursor": 7 })];
+    for (n, args) in (1..).zip(&bad) {
+        let got = turn(cx, w, &view, call("state", args.clone(), g, n)).expect("an answer").outcome.expect_err("refused");
+        assert_eq!(got, direct(cx, args).expect_err("refused"), "{args}");
+        assert_eq!(got.fault, Fault::plain(Code::BadParams), "{args}");
+    }
+    // The same state id twice: each read afresh, whole, never replayed.
+    let a = turn(cx, w, &view, call("state", json!({}), g, 11)).expect("an answer").outcome.expect("state");
+    assert_eq!((a.get("replayed"), a["result"]["panes"].as_array().map(Vec::len)), (None, Some(2)), "{a}");
+    assert_eq!(a["result"], direct(cx, &json!({})).expect("state"));
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.app_act(AppAct::ToggleRail, window, cx))).unwrap();
+    settle(cx, w, 8);
+    let b = turn(cx, w, &view, call("state", json!({}), g, 11)).expect("an answer").outcome.expect("state");
+    assert_eq!(b.get("replayed"), None, "{b}");
+    assert_ne!(b["result"]["window"]["rail"], a["result"]["window"]["rail"], "read afresh: the rail as it is now");
+    assert_eq!(b["result"], direct(cx, &json!({})).expect("state"));
+    // The verb's id again: its receipt, at once, as it was.
+    let mut want = split.clone();
+    want["replayed"] = json!(true);
+    let again = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 10)).expect("an answer").outcome.expect("replayed");
+    assert_eq!(again, want);
+    // Past its room: state's answer, within it.
+    view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.len() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a90"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+    });
+    settle(cx, w, 8);
+    let big = turn(cx, w, &view, call("state", json!({}), g, 12)).expect("an answer").outcome.expect("state");
+    let bytes = serde_json::to_vec(&big["result"]).unwrap();
+    assert!(bytes.len() <= crate::control_state::ROOM, "{} bytes, past the room", bytes.len());
+    assert!(bytes == serde_json::to_vec(&direct(cx, &json!({})).expect("state")).unwrap(), "state's, byte for byte");
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its

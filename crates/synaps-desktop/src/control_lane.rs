@@ -49,6 +49,7 @@ use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
 use crate::app::AppView;
 use crate::commands::{Effects, Kind, SPECS, Spec, listing};
+use crate::control_state::StateRead;
 
 /// A call lights the chip while it runs and this long after (§4.5).
 pub(crate) const LIT: Duration = Duration::from_secs(20);
@@ -141,6 +142,14 @@ pub(crate) struct Ctl {
     pub(crate) woke: u32,
 }
 
+/// However the window's control goes, its grants end before its lane is
+/// let go ([`Ctl::teardown`]).
+impl Drop for Ctl {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
 impl Ctl {
     fn new(me: DeskId, daemon: DaemonLife, now: Instant) -> Ctl {
         Ctl {
@@ -173,15 +182,36 @@ impl Ctl {
 
     /// A reply, to the lane that brought its call.
     fn send(&mut self, r: Reply) {
+        self.answer(r, None);
+    }
+
+    /// A reply, to the lane that brought its call; `state`'s read, if it is
+    /// `state`'s answer, made its `result` there as the lane's thread takes
+    /// it, off the window's (§5.3), within the lane's allowance for them
+    /// (past it, `overloaded`, its read dropped now).
+    fn answer(&mut self, r: Reply, state: Option<StateRead>) {
         #[cfg(unix)]
         if let Some(l) = &self.lane {
-            l.reply(r);
+            match state {
+                Some(s) => {
+                    l.reply_later(r, s.weight(), Box::new(move || s.value()));
+                }
+                None => l.reply(r),
+            }
             return;
         }
+        // Tests, with no lane: made on a thread of their own, as the lane's
+        // would make it.
         #[cfg(test)]
-        self.kept.push(r);
+        {
+            let mut r = r;
+            if let (Some(s), Ok(answer)) = (state, r.outcome.as_mut()) {
+                answer["result"] = std::thread::spawn(move || s.value()).join().expect("made");
+            }
+            self.kept.push(r);
+        }
         #[cfg(not(test))]
-        drop(r);
+        drop((r, state));
     }
 
     /// The pump, woken if a call waits or a reply is held: it looks again.
@@ -191,6 +221,16 @@ impl Ctl {
         {
             w();
         }
+    }
+
+    /// The window's control goes (the window closes, the app quits, or this
+    /// state is freed): every grant ends in the fences first, as Off ends
+    /// one, so a read made under it and not yet begun is refused at its
+    /// write, never written; then the lane is told to close. Nothing is
+    /// joined or flushed (§4.5).
+    pub(crate) fn teardown(&mut self) {
+        self.desk.teardown();
+        self.close();
     }
 
     /// The lane: told to close at its next wake, never joined. The pump
@@ -359,6 +399,8 @@ struct Here<'a, 'b> {
     grant: Option<GrantId>,
     window: &'a mut Window,
     cx: &'a mut Context<'b, AppView>,
+    /// `state`'s read in this turn ([`Reads::state`]), for its answer.
+    state: std::cell::Cell<Option<StateRead>>,
 }
 
 impl Reads for Here<'_, '_> {
@@ -370,8 +412,13 @@ impl Reads for Here<'_, '_> {
         self.v.rev()
     }
 
+    /// Read now; fitted and made JSON as the lane's thread takes its
+    /// answer, off this turn (§5.3, [`Ctl::answer`]). Until then the
+    /// answer's `result` is null.
     fn state(&self, _: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
-        self.v.control_state(&self.v.ctl_names, self.grant, args, self.window, self.cx)
+        let read = self.v.control_state_read(&self.v.ctl_names, self.grant, args, self.window, self.cx)?;
+        self.state.set(Some(read));
+        Ok(Value::Null)
     }
 
     fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
@@ -466,6 +513,14 @@ impl AppView {
             }
         }
         self.control_settle(cx);
+    }
+
+    /// The window closes, or the app quits: its control ends at once,
+    /// its grants first ([`Ctl::teardown`]).
+    pub(crate) fn control_teardown(&mut self) {
+        if let Some(c) = self.ctl.as_mut() {
+            c.teardown();
+        }
     }
 
     /// STOP (§4.5), in this one UI turn: every grant ends and the epoch
@@ -674,14 +729,23 @@ impl AppView {
             Some(ToDesk::Call { call, .. }) => Some(call.cmd.is_read()),
             _ => None,
         };
+        let call = match &msg {
+            Some(ToDesk::Call { conn, id, .. }) => Some((*conn, *id)),
+            _ => None,
+        };
         self.control_names();
         let grant = c.desk.grant(w1());
         self.ctl_landed = Some(Vec::new());
-        let mut here = Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx };
+        let mut here = Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx, state: std::cell::Cell::new(None) };
         let replies: Vec<Reply> = match msg {
             Some(msg) => c.desk.turn(now, msg, &mut here).into_iter().collect(),
             None => c.desk.wake(now, &mut here),
         };
+        // `state`'s read, for its call's answer: a read never waits, so
+        // only a call's turn reads it.
+        let state = here.state.take();
+        debug_assert!(state.is_none() || call.is_some(), "state read in a turn with no call");
+        let mut state = state.zip(call);
         // What landed meanwhile, in the table before any replay reads it.
         for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
             c.desk.landed(seq, attach);
@@ -693,8 +757,10 @@ impl AppView {
             None => {}
         }
         for r in replies {
-            c.send(r);
+            let its = state.take_if(|(_, call)| *call == (r.conn, r.id)).map(|(s, _)| s);
+            c.answer(r, its);
         }
+        debug_assert!(state.is_none(), "state's read went with its answer");
         self.ctl = Some(c);
         // A call that waits on notifies too: the nudge that follows finds
         // nothing changed, and runs nothing.

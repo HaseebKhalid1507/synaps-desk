@@ -18,8 +18,8 @@ use serde::Serialize;
 use synaps_client::SessionMeta;
 
 use crate::app::AppView;
-use crate::pane::PaneId;
-use crate::tabs::Tab;
+use crate::pane::Pane;
+use crate::tabs::{Tab, Tabs};
 
 /// A string in an export: only these make one.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -30,10 +30,30 @@ pub(crate) struct Text(String);
 #[derive(Clone, Copy)]
 pub(super) struct TabRef<'a>(&'a Tab);
 
-impl<'a> TabRef<'a> {
-    /// Pane `pane`'s tabs, in its strip's order (none if it isn't open).
-    pub(super) fn strip(v: &'a AppView, pane: PaneId) -> Vec<TabRef<'a>> {
-        v.panes.get(pane).map(|p| v.tabs_of(p).iter().map(TabRef).collect()).unwrap_or_default()
+/// An open pane's strip, as the window holds it: each of its tabs read
+/// only when asked for by its place (app-control D2's 8a: `state` reads
+/// only those its room could keep).
+#[derive(Clone, Copy)]
+pub(super) struct Strip<'a>(&'a Tabs);
+
+impl<'a> Strip<'a> {
+    /// Pane `p`'s, of window `v`.
+    pub(super) fn of(v: &'a AppView, p: &'a Pane) -> Strip<'a> {
+        Strip(v.tabs_of(p))
+    }
+
+    pub(super) fn len(self) -> usize {
+        self.0.len()
+    }
+
+    /// Where its current tab is (the one the composer types for).
+    pub(super) fn current(self) -> Option<usize> {
+        self.0.current_index()
+    }
+
+    /// Its tab at place `i`, in its order.
+    pub(super) fn tab(self, i: usize) -> Option<TabRef<'a>> {
+        self.0.get(i).map(TabRef)
     }
 }
 
@@ -124,6 +144,11 @@ impl Text {
     /// The theme in force: its name, the app's own word.
     pub(super) fn theme(cx: &App) -> Text {
         Text::capped(&cx.global::<crate::theme::Scheme>().choice.theme, 64)
+    }
+
+    /// The heap it holds, bytes: its string's room.
+    pub(super) fn heap(&self) -> usize {
+        self.0.capacity()
     }
 
     /// Tests: a string past every cap, to fill `state`'s room.

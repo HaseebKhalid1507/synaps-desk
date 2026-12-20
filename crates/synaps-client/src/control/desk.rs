@@ -282,6 +282,19 @@ impl Desk {
         self.table.end(Some(g), Why::GrantEnded);
     }
 
+    /// The desk's owner goes (its window closes, the app quits): every
+    /// grant ends as Off ends one, stored in the fences, before its lane is
+    /// let go (§4.5). A read made under one and not yet begun is refused
+    /// `grant_ended` at the write that would begin it, its payload never
+    /// written; one already begun is finished whole, as at Off.
+    pub fn teardown(&mut self) {
+        for n in 1..=WINDOWS_MAX as u64 {
+            if let Some(w) = WindowId::new(n) {
+                self.disable(w);
+            }
+        }
+    }
+
     /// STOP, in one UI turn (§4.5): every grant ends and the epoch moves,
     /// stored where the control thread reads them; every Waiting or
     /// Refused entry is Dead (`stopped`). Committed ones stay done.
@@ -665,13 +678,17 @@ impl Desk {
             request_id: call.request_id.clone(),
             target: Reached { desk: self.me, window: call.window, pane: target.pane(), tab: target.tab() },
             rev,
-            result,
+            result: Value::Null,
             subject: Subject::Any,
             grant: call.grant,
             replayed,
             life: Life { daemon: self.daemon.clone(), relay_boot, desk_epoch: self.fences.epoch() },
         };
-        serde_json::to_value(c).expect("serializes")
+        // The result moved in, in its key's place: `to_value` would copy it
+        // node by node (`state`'s, up to 60 KiB) and drop the original.
+        let mut v = serde_json::to_value(c).expect("serializes");
+        v["result"] = result;
+        v
     }
 }
 
@@ -739,3 +756,6 @@ fn int(a: &Map<String, Value>, name: &str, lo: u64, hi: u64) -> Result<Option<u6
         _ => Err(bad(format!("{name}: a whole number from {lo} to {hi}"))),
     }
 }
+
+#[cfg(test)]
+mod tests;

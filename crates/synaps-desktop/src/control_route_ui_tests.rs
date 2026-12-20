@@ -259,6 +259,8 @@ pub(crate) struct Relay {
     r: std::io::BufReader<std::os::unix::net::UnixStream>,
     w: std::os::unix::net::UnixStream,
     line: String,
+    /// The last whole line read, as it came.
+    last: String,
     /// The socket's folder, gone with the relay.
     dir: std::path::PathBuf,
 }
@@ -295,7 +297,7 @@ pub(crate) fn lane_up(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity
     };
     s.set_nonblocking(false).unwrap();
     view.update(cx, |v, _| v.control_by_hand());
-    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new(), dir };
+    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new(), last: String::new(), dir };
     assert_eq!(relay.next(5_000).unwrap()["method"], "hello");
     // The desk's own daemon: the relay serves it.
     let daemon = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").daemon.clone());
@@ -340,7 +342,7 @@ impl Relay {
             Ok(0) => Err(true),
             Ok(_) if self.line.ends_with('\n') => {
                 let v = serde_json::from_str(&self.line).unwrap();
-                self.line.clear();
+                self.last = std::mem::take(&mut self.line);
                 Ok(v)
             }
             Ok(_) | Err(_) => Err(false),
@@ -359,6 +361,53 @@ impl Relay {
                 Ok(v) => assert_eq!(v["method"], "desk.summary", "{v}"),
                 Err(closed) => assert!(!closed && std::time::Instant::now() < by, "no reply to {id} (closed: {closed})"),
             }
+        }
+    }
+}
+
+/// D2's 8a, round 5 (Shady #254 R3-2): `state` over the real lane, its
+/// answer made on the lane's thread, is what `state` read directly says,
+/// byte for byte. And the window's close ends its grant in the fences
+/// before its lane goes: a read made under it and not yet written is
+/// refused at its write, never written (the client's
+/// `the_desks_teardown_refuses_a_read_being_made_and_the_lane_ends`), and
+/// the relay sees the lane end.
+#[gpui_kit::test]
+fn state_over_the_lane_is_states_and_closing_the_window_ends_its_grant(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let (mut relay, g) = lane_up(cx, w, &view, "state-close");
+    relay.send(json!({ "id": 5, "method": "desk.call", "params": desk_call("state", json!({}), Value::Null, g, 3) }));
+    let got = relay.reply(cx, w, &view, 5);
+    let direct = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), &serde_json::Map::new(), window, cx).expect("state"))
+        })
+        .unwrap();
+    assert!(direct["panes"].is_array(), "{direct}");
+    assert_eq!(got["result"]["result"], direct, "state's");
+    // Byte for byte, as the relay read it: the line the frame writes for
+    // this answer with `state` read directly as its result. The frame sorts
+    // every object's keys (`frame::reply`); `direct` has the export's own
+    // order (serde_json's `preserve_order`, which gpui turns on).
+    let mut want = got["result"].clone();
+    want["result"] = direct;
+    assert_eq!(relay.last, cards_spec::control::frame::reply(5, Ok(&want)), "state's, byte for byte");
+    let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").desk.fences().clone());
+    assert!(fences.grant(w1()).is_some(), "Any on");
+    let gone = view.downgrade();
+    cx.update_window(w, |_, window, _| window.remove_window()).expect("the window");
+    drop(view);
+    // Its release runs as the app's effects are flushed.
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert!(gone.upgrade().is_none(), "the window's view is gone");
+    assert_eq!(fences.grant(w1()), None, "the window closed: its grant ended in the fences");
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match relay.next(200) {
+            Ok(v) => assert_eq!(v["method"], "desk.summary", "{v}"),
+            Err(true) => break,
+            Err(false) => assert!(std::time::Instant::now() < by, "the lane never ended"),
         }
     }
 }
