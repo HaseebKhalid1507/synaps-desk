@@ -10,11 +10,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
-use cards_spec::control::frame::{DaemonLife, DeskHello, Failure, Summary, WindowSummary};
-use cards_spec::control::{Code, DeskId, Fault, GrantId, HELLO_MS, PENDING_DESK_MAX, RelayBoot, Why, WindowId};
+use cards_spec::control::frame::{DaemonLife, DeskCancel, DeskHello, DeskSeen, Failure, Summary, WindowSummary};
+use cards_spec::control::{
+    CLI_CONNS_MAX, Code, DeskId, Fault, GrantId, HELLO_MS, IN_FLIGHT_MAX, PENDING_DESK_MAX, RelayBoot, Why, WindowId,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -487,6 +489,34 @@ fn cancel(n: u16, call: u64) -> Value {
 fn overloaded(p: &mut Peer, id: u64) {
     let r = p.read();
     assert_eq!((r["id"].clone(), r["error"]["code"].clone()), (json!(id), json!("overloaded")), "{r}");
+}
+
+/// §5.3: the queue the lane starts with, its calls' places full, takes a
+/// cancel for every call the relay may have in flight, on every CLI
+/// connection, each withdrawn once: none is lost. One more is past any
+/// relay that keeps the limits, and finds no room: the queue's memory is
+/// bounded. All of it reaches the UI in the order it came.
+#[test]
+fn a_full_queue_takes_a_cancel_for_every_call_in_flight_and_no_more() {
+    let (tx, rx) = queue::to_desk();
+    let seen = |id: usize| ToDesk::Seen { conn: 1, id: id as u64, seen: DeskSeen { request_id: ui::rid(1) } };
+    let cancel = |call: usize| ToDesk::Cancel { conn: 1, cancel: DeskCancel { request_id: ui::rid(1), call: call as u64 } };
+    for id in 0..TO_DESK_MAX {
+        tx.try_send(seen(id)).expect("a call's place");
+    }
+    assert!(matches!(tx.try_send(seen(TO_DESK_MAX)), Err(TrySendError::Full(_))), "the calls' places are full");
+    let in_flight = CLI_CONNS_MAX * IN_FLIGHT_MAX;
+    for call in 0..in_flight {
+        tx.try_send(cancel(call)).expect("room for every call in flight");
+    }
+    assert!(matches!(tx.try_send(cancel(in_flight)), Err(TrySendError::Full(_))), "one more: no room");
+    for id in 0..TO_DESK_MAX {
+        assert!(matches!(rx.try_recv(), Ok(ToDesk::Seen { id: i, .. }) if i == id as u64), "seen {id}");
+    }
+    for call in 0..in_flight {
+        assert!(matches!(rx.try_recv(), Ok(ToDesk::Cancel { cancel: c, .. }) if c.call == call as u64), "cancel {call}");
+    }
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
 
 /// Shady #240 B2 (§3.6, §5.3): cancels the relay sends while the UI's
