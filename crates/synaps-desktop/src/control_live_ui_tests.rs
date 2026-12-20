@@ -126,6 +126,29 @@ fn routed_and_fenced(cx: &mut TestAppContext, lvl: Level) {
     }
 }
 
+/// B1 (Shady #253), at the boundary, on the lane's path: Any starts the
+/// watch, and until it sees the pointer the button is unknown, so the
+/// relay's verb is `busy: gesture`: in Any's own turn's wake, before a
+/// frame drew the watch; and after frames drew it, the pointer still. The
+/// first move (outside every region: no lease) ends it, and the verb runs.
+#[gpui_kit::test]
+fn any_starts_the_watch_and_a_verb_waits_for_its_first_sight_of_the_pointer(cx: &mut TestAppContext) {
+    let (w, view) = built(cx);
+    view.update(cx, |v, _| v.verbs_live = true);
+    motion_level(cx, &view, Level::Off);
+    split_on(cx, &view, true);
+    let g = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap().expect("Any");
+    let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "before a frame drew the watch");
+    settle(cx, w, 8);
+    let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2)));
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "the watch drawn, the pointer still");
+    assert_eq!(panes(cx, &view), 1, "nothing refused changed anything");
+    hover(cx, w, point(px(-8.), px(-8.)));
+    let r = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 3)));
+    assert_eq!(r["result"], json!({ "pane": "p2" }), "seen, no button, outside every region: run");
+}
+
 #[gpui_kit::test]
 fn on_the_lanes_path_g1_g3_g4_and_g5_refuse(cx: &mut TestAppContext) {
     let (w, view, g) = live(cx, Level::Off);
