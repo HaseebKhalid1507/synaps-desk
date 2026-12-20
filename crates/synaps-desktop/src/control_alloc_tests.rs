@@ -119,11 +119,42 @@ fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 /// The phases' names, in order.
 const PHASES: [&str; 6] = ["startup", "idle", "events", "keys", "panes", "pointer"];
 
-/// gpui's frame timings: an hdrhistogram of its profiler's growing (each
-/// window's draw durations and the like, `gpui::profiler`), sized by the
-/// largest duration it has held.
+/// gpui's two draw-duration growths, as their frames are written from
+/// the histogram's growth (`hdrhistogram` 7.6.0 `lib.rs:1777`) up to its
+/// caller, `WindowProfiler::record_draw_timing` (`gpui-pre` 0.3.15
+/// `profiler.rs:1573–1587`): the window's histogram, and its refresh
+/// interval's.
+const DRAW_DURATIONS: [[&str; 6]; 2] = [
+    [
+        "<hdrhistogram::Histogram<u64>>::resize",
+        "<hdrhistogram::Histogram<u64>>::record_n_inner",
+        "<hdrhistogram::Histogram<u64>>::record_n",
+        "<hdrhistogram::Histogram<u64>>::record",
+        "<gpui::profiler::WindowProfiler>::record_draw_duration",
+        "<gpui::profiler::WindowProfiler>::record_draw_timing",
+    ],
+    [
+        "<hdrhistogram::Histogram<u64>>::resize",
+        "<hdrhistogram::Histogram<u64>>::record_n_inner",
+        "<hdrhistogram::Histogram<u64>>::record_n",
+        "<hdrhistogram::Histogram<u64>>::record",
+        "gpui::profiler::record_duration",
+        "<gpui::profiler::WindowProfiler>::record_draw_timing",
+    ],
+];
+
+/// The allocator's frames, and the standard library's, between a
+/// reallocation and its caller.
+const ALLOCATOR: [&str; 7] = ["synaps_desktop::heap::", "<synaps_desktop::heap::", "__rustc::", "alloc::", "<alloc::", "std::", "<std::"];
+
+/// gpui's draw durations: a reallocation whose caller, the first frame
+/// past the allocator's, is one of [`DRAW_DURATIONS`]' growths, frame by
+/// frame.
 fn frame_timings(frames: &[&str]) -> bool {
-    frames.iter().any(|f| f.contains("<hdrhistogram::Histogram<u64>>::resize")) && frames.iter().any(|f| f.contains("gpui::profiler::"))
+    let Some(at) = frames.iter().position(|f| !ALLOCATOR.iter().any(|p| f.starts_with(p))) else {
+        return false;
+    };
+    DRAW_DURATIONS.iter().any(|path| frames[at..].starts_with(path))
 }
 
 #[gpui_kit::test]
