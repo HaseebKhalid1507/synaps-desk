@@ -616,9 +616,8 @@ mod run {
     /// is, as the wire says it.
     fn settle(view: &gpui_kit::Entity<crate::app::AppView>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> Option<&'static str> {
         for _ in 0..8 {
-            if view.update(cx, |v, cx| v.world(window, cx).under_way).is_none() {
-                return None;
-            }
+            // Nothing under way: settled, nothing to say.
+            view.update(cx, |v, cx| v.world(window, cx).under_way)?;
             window.draw(cx).clear(cx);
         }
         view.update(cx, |v, cx| v.world(window, cx).under_way).map(|why| why.wire())
