@@ -828,6 +828,56 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
     assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
 }
 
+/// App control D2's 8a (§5.3's budget, on 9 panes × 500 tabs): what the
+/// names cost a turn grows with the window's tabs, not with their square.
+/// A turn that takes a call settles them, a verb's turn twice, and
+/// `state` names each tab. With 8 times the tabs, a settle and every
+/// tab's name take under 24 times as long (linear: about 8). Each tab
+/// looked for in a list of them, they took about 64 times as long, and
+/// 9 × 500 tabs cost each turn about 6 ms in the release build (#251's
+/// harness, run 50611177047). The fastest of 7 runs each, in this build.
+#[gpui_kit::test]
+fn the_names_cost_a_turn_grows_with_the_tabs_not_with_their_square(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let (_w, view) = window(cx);
+    let tabs = |v: &AppView| v.panes.iter().map(|p| v.tabs_of(p).iter().count()).sum::<usize>();
+    let grow = |cx: &mut TestAppContext, to: usize| {
+        view.update(cx, |v, _| {
+            let mut i = 0;
+            while tabs(v) < to {
+                v.model.tabs.open(&format!("20261220-{i:06}-8a8a"), "t", crate::tabs::Place::New);
+                i += 1;
+            }
+            v.control_names();
+        });
+    };
+    let cost = |cx: &mut TestAppContext| {
+        view.update(cx, |v, _| {
+            (0..7)
+                .map(|_| {
+                    let at = Instant::now();
+                    v.control_names();
+                    let mut named = 0;
+                    for p in v.panes.iter() {
+                        let n = v.ctl_names.pane(p).expect("a pane's name");
+                        named += v.tabs_of(p).iter().filter(|t| v.ctl_names.tab(n, t.id).is_some()).count();
+                    }
+                    let took = at.elapsed();
+                    assert_eq!(named, tabs(v), "every tab named");
+                    took
+                })
+                .min()
+                .expect("runs")
+        })
+    };
+    grow(cx, 560);
+    let small = cost(cx);
+    grow(cx, 8 * 560);
+    let big = cost(cx);
+    let times = big.as_secs_f64() / small.as_secs_f64().max(1e-9);
+    assert!(times < 24., "8 times the tabs: {small:?}, then {big:?}, {times:.1} times as long");
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
