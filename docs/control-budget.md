@@ -29,15 +29,23 @@ The socket's waits, the lane's thread and the frames drawn between calls are not
 - Each case starts with a warm-up (`--warm`, default 5) that isn't counted, then takes `--samples` (default 50).
 - A turn is matched to its call by the lane's frame id, so nothing is dropped. A turn with another outcome (a reservation's `rate_limited`) is its own case, reported and gated like the rest.
 - Every call of a case must answer the case's outcome (`CASES`: `ok`, `not_found` for the refusal, `replayed` for the replay). The first call that doesn't, the phase's first above all, stops the run with exit 2 and its answer, a refusal's code and why included. A `rate_limited` (the reservation bucket's: 20 new ids, then 2 a second) is sent again once its time is up.
-- At least 90 % of `--samples` of each case must pair with their turns, and the run must report exactly the ten cases in `CASES`: none missing, and none besides them but a case's own `rate_limited`. Otherwise the run is an error (exit 2), so a case can't disappear and pass, nor a refusal hide in one.
+- At least 90 % of `--samples` of each case must pair with their turns, and the run must report exactly the twelve cases in `CASES`: none missing, and none besides them but a case's own `rate_limited`. Otherwise the run is an error (exit 2), so a case can't disappear and pass, nor a refusal hide in one.
 - Pump turns that took no call are counted and reported (`pump_turns_without_a_call`). They are not a case and not timer work.
 
-**The user, idle, before the first call:** the window draws a frame, the pointer moves once outside it (no button held, so no press for G4 and no lease on any region for G5), and frames are drawn until nothing is under way (G4). The harness checks that the window's pointer watch saw the move and that nothing is still under way, or it exits 2 naming what is. This matters on gpui's headless platform: nothing draws a frame unless asked, so the user's split in the items fixture would never land its flight, and G4 would answer every call `busy: gesture`. Between calls the harness draws frames the same way and checks the same thing.
+**The user, idle, before the first call:** the window draws a frame, the pointer moves once outside it (no button held, so no press for G4 and no lease on any region for G5), which also ends the watch's blind start (#253: until the watch has seen the pointer, G4 answers `gesture`; the harness checks it ended), and frames are drawn until nothing is under way (G4). The harness checks that the window's pointer watch saw the move and that nothing is still under way, or it exits 2 naming what is. This matters on gpui's headless platform: nothing draws a frame unless asked, so the user's split in the items fixture would never land its flight, and G4 would answer every call `busy: gesture`. Between calls the harness draws frames the same way and checks the same thing.
 
 | Fixture | What it is | Cases |
 |---|---|---|
 | items | two panes, as the user split them: the first holds the chat of 10k items or more (`synaps_client::synthetic::history`) and is the agent's target; the second, empty, has the focus. G1 refuses an agent's call that touches the focused pane, so the target is never the focused one (the harness checks). | `state`; `scroll.to` top and bottom of the first pane in turn, each checked to have moved its list there with the chat unchanged; a refusal (`pane.close p99`: `not_found`); the replay of a `scroll.to` checked to have committed; a `pane.split` of the first pane and then the `pane.close` of the pane it made, as two cases |
 | tabs | then 9 panes × 500 tabs; the first pane still shows its 10k items (checked); the focus stays where the user left it | `state` (cut to its 64 KiB, checked); `scroll.to` (checked as above); a refusal; a replay |
+
+**The worst parked turn (`parked`, on each fixture; Shady's #244 R3).** A pump turn with calls parked first judges each one again, dry: its plan and the gates, nothing run (`control_turn` → `control_verdict`). If any verdict changed, every parked call is poked, and the desk then attempts one for real. The case times the worst such turn at this head: the window's every waiting call parked (`WAITING_PER_WINDOW`, 8), all eight judged changed, and one attempt that commits. Each round:
+1. The user presses a button outside the window (G4: a gesture). Eight `scroll.to` calls on the target are sent, each with a 20 s wait, each answering `busy: gesture` and parked. The harness checks each one parked and nothing due on the desk before the next.
+2. The timed turns so far are dropped, and the user lets go (a mouse-up, which nudges the pump).
+3. The pump's next turn judges all eight again, finds them changed, and attempts one: it commits. That turn is the sample. The next seven, each with one parked call fewer, are not.
+4. Every call must answer `ok`, and exactly one turn after the release must have judged eight parked calls (the harness's hook records how many each turn judged). Otherwise the run is an error (exit 2).
+
+Each round's eight calls are new ids, and the reservation bucket allows 2 a second, so a round waits 4.5 s first. `--parked N` sets the rounds (default 20, after one not counted); the manual acceptance runs 50.
 
 Each case reports how full the audit ring (512) was when it began. That is reported, not a claim of the ring at its cap.
 
@@ -48,7 +56,7 @@ Each case reports how full the audit ring (512) was when it began. That is repor
 **Not covered (open under 8a):**
 - **The control timer's work** (`control_timer`, `Desk::tick`, expiry). It runs in its own update, outside the pump's stopwatch.
 - **The landing path.** With no daemon nothing attaches, so `ctl_landed` stays empty.
-- **A call that waits and is woken later.**
+- **The rest of a parked call's life:** a pump look whose verdicts are unchanged (it judges every parked call, dry, then runs nothing and returns false, so the stopwatch doesn't count it), the sweep's later turns, one verdict changing among unchanged ones, a new call arriving while eight are parked (its `overloaded`), and a call woken by its time (the lease's end, or its wait's) rather than by the user.
 - **The replay table at its cap.** #247's component test and the real pump's STOP cover its correctness, not its turn cost.
 - **Painting.** The window never paints. Frames are drawn between calls, outside the timed span.
 
