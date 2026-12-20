@@ -75,8 +75,16 @@ pub(crate) fn waits(f: &Failure) -> bool {
 
 /// What a waiting call waits on, as it was last looked at: G2's frozen
 /// panes and sides that hold attention, G4's under way and the panes
-/// with the user's attach on its way, and G5's lease.
-type Looked = (Vec<crate::pane::PaneId>, [bool; 2], Option<crate::control::policy::Why>, Vec<crate::pane::PaneId>, Option<(f32, f32)>);
+/// with the user's attach on its way, each with the chats its store has
+/// (which decide the SHOWs that keep it: `AppView::attaching_on`), and
+/// G5's lease.
+type Looked = (
+    Vec<crate::pane::PaneId>,
+    [bool; 2],
+    Option<crate::control::policy::Why>,
+    Vec<(crate::pane::PaneId, [Option<String>; 2])>,
+    Option<(f32, f32)>,
+);
 
 /// Why a window can't switch Any on here.
 pub(crate) const NO_LANE_OS: &str = "no control lane on this OS yet";
@@ -640,15 +648,15 @@ impl AppView {
     /// One message from the lane, or else the desk's waits, in this UI turn
     /// (§5.3): whether there was anything to do. The waits run when their
     /// time came, or when what they wait on (G2's frozen panes and sides,
-    /// G4's under way and the panes with the user's attach on its way, G5's
-    /// lease) changed since the last look; a call that still can't run
-    /// changes nothing.
+    /// G4's under way and the panes with the user's attach on its way, with
+    /// the chats their stores have, G5's lease) changed since the last
+    /// look; a call that still can't run changes nothing.
     pub(crate) fn control_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut c) = self.ctl.take() else { return false };
         let now = cx.background_executor().now();
         if c.desk.waiting() {
             let w = self.world(window, cx);
-            let looked = Some((w.frozen, w.attention, w.under_way, w.attaching, w.lease));
+            let looked = Some((w.frozen, w.attention, w.under_way, self.attaching_on(), w.lease));
             if c.looked != looked {
                 c.looked = looked;
                 c.desk.poke();

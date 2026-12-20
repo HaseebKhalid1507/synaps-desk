@@ -710,6 +710,17 @@ impl AppView {
         p.attach_wait.is_some() || self.model.lives[p.live].landing().is_some_and(|s| self.lane.sent.iter().all(|r| r.0 != s))
     }
 
+    /// G4's `attaching` as a call held on it waits on it (§3.5): each pane
+    /// with the user's attach on its way ([`AppView::attaching`]), and
+    /// the chats its store has ([`AppView::has`]), which decide the SHOWs
+    /// there that keep that attach ([`AppView::keeps`]). A held call runs
+    /// again when any of it changes (`AppView::control_turn`): the attach
+    /// landing or failing, and the user's pane asking for another chat
+    /// meanwhile, sent or held back by its gate (Shady #244 B1).
+    pub(crate) fn attaching_on(&self) -> Vec<(PaneId, [Option<String>; 2])> {
+        self.panes.iter().filter(|p| self.attaching(p)).map(|p| (p.id, self.has(p).map(|s| s.map(str::to_owned)))).collect()
+    }
+
     /// What's under way (G4), if anything: `composing`, the text field
     /// with the keys has an IME's marked text ([`AppView::composing_now`],
     /// the window's one rule for it).
@@ -754,7 +765,7 @@ impl AppView {
             focus_in: [false; 2],
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
-            attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
+            attaching: self.attaching_on().into_iter().map(|(p, _)| p).collect(),
             lease: self.lane.lease(Instant::now()),
             window: (self.width, self.height, crate::chrome::top_h(self.top_short)),
         }
@@ -1125,8 +1136,15 @@ impl AppView {
     /// nothing more of the store, and keeps an attach on its way (G4's
     /// `attaching` doesn't hold it, [`Plan::keeps`]).
     fn keeps(&self, p: &Pane, target: Option<&str>) -> Vec<PaneId> {
+        target.filter(|&s| self.has(p).contains(&Some(s))).map(|_| p.id).into_iter().collect()
+    }
+
+    /// The chats pane `p`'s store has: the one attached, and the one it
+    /// asked for last (attached or on its way, sent or held back by its
+    /// gate: [`crate::model::Model::showing`]).
+    fn has(&self, p: &Pane) -> [Option<&str>; 2] {
         let store = &self.model.lives[p.live];
-        target.filter(|s| store.is_active(s) || store.is_wanted(s)).map(|_| p.id).into_iter().collect()
+        [store.active.as_ref().map(|a| a.session_id.as_str()), store.wanted_session.as_deref()]
     }
 
     /// `session.open` of a chat with a session tab in any pane, `view.open`
