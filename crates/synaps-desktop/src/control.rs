@@ -352,9 +352,7 @@ impl AppView {
         if let Some((pane, tab)) = self.open_already(&verb) {
             return Ok(Receipt { cmd, effects: Effects::NONE, pane, tab, already_open: true, rev: self.rev() });
         }
-        let scale = window.scale_factor();
-        let plan = self.plan(&verb, scale)?;
-        policy::admit(&self.world(window, cx), &plan)?;
+        let plan = self.gated(&verb, window, cx)?;
         #[cfg(test)]
         let was: Vec<Strip> = {
             let spec = crate::commands::SPECS.iter().find(|s| s.id == verb.id()).expect("a Spec");
@@ -364,7 +362,7 @@ impl AppView {
         };
         let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
-        self.oracle(&plan, &was, scale);
+        self.oracle(&plan, &was, window.scale_factor());
         // Each region it changed carries the change mark (D-C) and is
         // unpointed (§4.4 re-aim).
         let (panes, sides) = policy::changed(&plan, &policy::delta(&plan.before, &plan.after));
@@ -382,6 +380,25 @@ impl AppView {
         self.aims.expect(before);
         cx.notify();
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
+    }
+
+    /// `verb`'s plan, made now and admitted by the gates (§4.4), nothing
+    /// changed: what [`AppView::agent`] commits.
+    fn gated(&self, verb: &Verb, window: &mut Window, cx: &mut App) -> Result<Plan, Refusal> {
+        let plan = self.plan(verb, window.scale_factor())?;
+        policy::admit(&self.world(window, cx), &plan)?;
+        Ok(plan)
+    }
+
+    /// What `verb` would get now, nothing run: `Ok` if it would commit or
+    /// answer open already (§3.3), else its refusal, as
+    /// [`AppView::agent`] judges it. A waiting call runs again when this
+    /// changes (`AppView::control_verdict`).
+    pub(crate) fn judged(&self, verb: &Verb, window: &mut Window, cx: &mut App) -> Result<(), Refusal> {
+        if self.open_already(verb).is_some() {
+            return Ok(());
+        }
+        self.gated(verb, window, cx).map(|_| ())
     }
 
     /// Tests: pane `p`'s strip: its id, its tabs' ids and the one it shows.
@@ -698,6 +715,18 @@ impl AppView {
             || self.tabs_of(p).iter().filter_map(|t| t.session.as_deref()).any(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
     }
 
+    /// Pane `p` has the user's own attach, resume or open by name on its
+    /// way (G4's `attaching`, §4.4): the attach its gate holds back (a
+    /// burst of switches, shown OPENING), or what its store asked for last,
+    /// sent and not yet answered, when that is none of the agent's (an
+    /// agent's later call may supersede its own, §5.5). An open by name
+    /// not yet sent opens in the pane the user acts in: G1 keeps that one.
+    /// Each clears as it lands or fails, which wakes a call waiting on it
+    /// (`AppView::control_turn`).
+    pub(crate) fn attaching(&self, p: &Pane) -> bool {
+        p.attach_wait.is_some() || self.model.lives[p.live].landing().is_some_and(|s| self.lane.sent.iter().all(|r| r.0 != s))
+    }
+
     /// What's under way (G4), if anything: `composing`, the text field
     /// with the keys has an IME's marked text ([`AppView::composing_now`],
     /// the window's one rule for it).
@@ -742,6 +771,7 @@ impl AppView {
             focus_in: [false; 2],
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
+            attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
             lease: self.lane.lease(Instant::now()),
             window: (self.width, self.height, crate::chrome::top_h(self.top_short)),
         }
@@ -821,7 +851,7 @@ impl AppView {
             Verb::SessionOpen { ref session, pane } => {
                 let p = self.open_pane(pane)?;
                 let effects = self.show_effects(p, Some(session))?;
-                Ok(Plan { show: vec![pane], ..Plan::over(effects, before) })
+                Ok(Plan { show: vec![pane], keeps: self.keeps(p, Some(session)), ..Plan::over(effects, before) })
             }
             Verb::SessionSplit { ref session, pane, side } => {
                 let split = self.plan(&Verb::PaneSplit { pane, side }, scale)?;
@@ -847,7 +877,7 @@ impl AppView {
                 let p = self.open_pane(pane)?;
                 let t = self.tabs_of(p).iter().find(|t| t.id == tab).ok_or(NO_TAB)?;
                 let effects = self.show_effects(p, t.session.as_deref())?;
-                Ok(Plan { show: vec![pane], ..Plan::over(effects, before) })
+                Ok(Plan { show: vec![pane], keeps: self.keeps(p, t.session.as_deref()), ..Plan::over(effects, before) })
             }
             Verb::TabClose { pane, tab } => {
                 let p = self.open_pane(pane)?;
@@ -866,7 +896,8 @@ impl AppView {
                 let fx = self
                     .show_effects(p, reveal.and_then(|t| t.session.as_deref()))
                     .map_err(|r| if r == NOT_LIVE { REVEALS_NOT_LIVE } else { r })?;
-                Ok(Plan { remove: vec![pane], show: vec![pane], ..Plan::over(Effects::REMOVE.and(fx), before) })
+                let keeps = self.keeps(p, reveal.and_then(|t| t.session.as_deref()));
+                Ok(Plan { remove: vec![pane], show: vec![pane], keeps, ..Plan::over(Effects::REMOVE.and(fx), before) })
             }
             Verb::ViewOpen { pane, .. } => {
                 self.open_pane(pane)?;
@@ -1081,11 +1112,11 @@ impl AppView {
     /// pane shows its store. G6 refuses a chat that is neither live nor on
     /// a store.
     fn show_effects(&self, p: &Pane, target: Option<&str>) -> Result<Effects, Refusal> {
-        let store = &self.model.lives[p.live];
         let fx = Effects::SHOW.and(Effects::PERSIST);
-        if target.is_some_and(|s| store.is_active(s) || store.is_wanted(s)) {
+        if !self.keeps(p, target).is_empty() {
             return Ok(fx);
         }
+        let store = &self.model.lives[p.live];
         let mut fx = fx;
         if let Some(s) = target
             && self.model.lives.of_session(s, p.live).is_none()
@@ -1104,6 +1135,22 @@ impl AppView {
             return Err(FULL_ATTACHMENTS);
         }
         Ok(fx)
+    }
+
+    /// Pane `p`, if its store has `target` (a session tab's chat; `None`: a
+    /// view, an empty tab), attached or on its way: a SHOW of it there asks
+    /// nothing more of the store, and keeps an attach on its way (G4's
+    /// `attaching` doesn't hold it, [`Plan::keeps`]).
+    fn keeps(&self, p: &Pane, target: Option<&str>) -> Vec<PaneId> {
+        target.filter(|&s| self.has(p).contains(&Some(s))).map(|_| p.id).into_iter().collect()
+    }
+
+    /// The chats pane `p`'s store has: the one attached, and the one it
+    /// asked for last (attached or on its way, sent or held back by its
+    /// gate: [`crate::model::Model::showing`]).
+    fn has(&self, p: &Pane) -> [Option<&str>; 2] {
+        let store = &self.model.lives[p.live];
+        [store.active.as_ref().map(|a| a.session_id.as_str()), store.wanted_session.as_deref()]
     }
 
     /// `session.open` of a chat with a session tab in any pane, `view.open`
@@ -1157,6 +1204,10 @@ mod trace_tests;
 #[cfg(all(test, unix))]
 #[path = "control_route_nav_tests.rs"]
 mod route_nav_tests;
+
+#[cfg(test)]
+#[path = "control_attaching_tests.rs"]
+mod attaching_tests;
 
 #[cfg(all(test, unix))]
 #[path = "control_anchor_tests.rs"]

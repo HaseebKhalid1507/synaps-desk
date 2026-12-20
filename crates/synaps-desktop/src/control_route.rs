@@ -47,7 +47,7 @@
 use cards_spec::control::frame::{DeskCall, Failure};
 use cards_spec::control::target::{Chat, TabSel};
 use cards_spec::control::{Code as Wire, Fault, PaneId as Pid, TabId as Tid, Why as WireWhy};
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Window};
 use serde_json::{Map, Value};
 use synaps_client::control::table::{Attach, Failed, Ids, Receipt};
 
@@ -288,6 +288,7 @@ pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
         Why::Gesture => {
             (Some(WireWhy::Gesture), "the user is in the middle of something (a press, a drag, a menu, the palette, a flight)".into())
         }
+        Why::Attaching => (Some(WireWhy::Attaching), format!("the user's own attach is on its way in {at}: wait for it to land")),
         Why::Restoring => (Some(WireWhy::Restoring), "the window is still restoring its tabs".into()),
         Why::Pointer => (Some(WireWhy::Pointer), "the user's pointer is over what it would change".into()),
         Why::Fold => (Some(WireWhy::Fold), "it would fold or unfold the split, or change which panes are drawn".into()),
@@ -322,19 +323,7 @@ impl AppView {
     /// its names resolved, and handed to [`AppView::agent`]. What it
     /// committed, as the table keeps it, or why not.
     pub(crate) fn control_run(&mut self, call: &DeskCall, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Failure> {
-        if !self.verbs_live {
-            return Err(phase(call));
-        }
-        let asked = asked(call)?;
-        if let Some(want) = call.if_rev {
-            let rev = self.rev();
-            if rev != want {
-                let mut f = Failure::new(Fault::plain(Wire::Stale), format!("{} is at rev {rev}", call.window));
-                f.extra.insert("rev".into(), rev.into());
-                return Err(f);
-            }
-        }
-        let aimed = self.control_verb(asked)?;
+        let aimed = self.control_aim(call)?;
         let r = self.agent(aimed.verb.clone(), window, cx).map_err(|r| refused(r, aimed.pane))?;
         self.control_names();
         let v: &AppView = self;
@@ -360,6 +349,34 @@ impl AppView {
             _ => {}
         }
         Ok(kept)
+    }
+
+    /// `call` read, its `--if-rev` compared and its names resolved now:
+    /// the verb it asks for and what it acts on.
+    fn control_aim(&self, call: &DeskCall) -> Result<Aimed, Failure> {
+        if !self.verbs_live {
+            return Err(phase(call));
+        }
+        let asked = asked(call)?;
+        if let Some(want) = call.if_rev {
+            let rev = self.rev();
+            if rev != want {
+                let mut f = Failure::new(Fault::plain(Wire::Stale), format!("{} is at rev {rev}", call.window));
+                f.extra.insert("rev".into(), rev.into());
+                return Err(f);
+            }
+        }
+        self.control_verb(asked)
+    }
+
+    /// What waiting `call` would get if it ran now, nothing run (§4.4):
+    /// aimed, planned and judged by the gates as [`AppView::control_run`]
+    /// is before it commits; `Ok` if it would commit. The pump runs the
+    /// waiting calls again when one's verdict changes (Shady #244 R2):
+    /// whatever its plan or a gate reads changed, not a list of those.
+    pub(crate) fn control_verdict(&self, call: &DeskCall, window: &mut Window, cx: &mut App) -> Result<(), Fault> {
+        let aimed = self.control_aim(call).map_err(|f| f.fault)?;
+        self.judged(&aimed.verb, window, cx).map_err(|r| refused(r, aimed.pane).fault)
     }
 
     /// `session.open`'s attach into pane `pane`'s tab `tab`, as its receipt

@@ -1360,6 +1360,7 @@ impl Model {
     pub fn want(&mut self, live: LiveId, attach_seq: u64) {
         let l = &mut self.lives[live];
         l.wanted = Some(attach_seq);
+        l.unanswered = Some(attach_seq);
         // `Client::attach`/`create`/`resume` replaced what it held.
         l.held = Some(attach_seq);
         l.wanted_session = None;
@@ -1963,6 +1964,7 @@ impl Model {
                 self.named.notice = Some(format!("Folder {missing} is gone on {}; resumed in ~.", self.named.daemon));
             }
             Event::Attached { attach_seq, mut attached, mode, .. } if self.lives[lid].current(attach_seq) => {
+                self.lives[lid].unanswered = None;
                 let resumed = self.named.resuming.take_if(|r| r.attach_seq == attach_seq);
                 if let Some(r) = &resumed {
                     // The daemon's resolver took a chain of that name, or
@@ -2182,6 +2184,7 @@ impl Model {
                 self.open_files.history(&session_id, &mut update, proof.as_ref());
             }
             Event::Detached { attach_seq, reason, .. } if self.lives[lid].current(attach_seq) => {
+                self.lives[lid].unanswered = None;
                 self.saw_active(lid);
                 self.lives[lid].active = None;
                 self.lives[lid].wanted_session = None;

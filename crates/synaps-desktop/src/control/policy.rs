@@ -13,8 +13,10 @@
 //!   rectangle; no side that holds attention closes.
 //! - **G3, unsent text:** nothing removed holds unsent text.
 //! - **G4, something under way:** a gesture, an IME's composition, a
-//!   menu, the palette, a naming row, a layout or panel flight; a restore
-//!   not settled. The lane waits it out (`--wait`) and answers `busy`.
+//!   menu, the palette, a naming row, a layout or panel flight; the
+//!   user's own attach, resume or open by name on its way in a pane the
+//!   plan shows into; a restore not settled. The lane waits it out
+//!   (`--wait`) and answers `busy`.
 //! - **G5, the lease:** the pointer over a region the plan changes.
 //! - **G6, live only:** a SHOW reveals only a chat live in the latest
 //!   list, or attached in another pane (the navigation path's plans,
@@ -80,6 +82,9 @@ pub(crate) enum Why {
     /// G4: a press, a drag, a grab, an IME composition, a menu, the
     /// palette, a naming row, a flight.
     Gesture,
+    /// G4: the user's own attach on its way in a pane the plan shows
+    /// into.
+    Attaching,
     /// G4: a restore not settled.
     Restoring,
     /// G5: the pointer's lease.
@@ -119,6 +124,7 @@ impl Why {
             Why::NeedsYou => "needs_you",
             Why::UnsentText => "unsent_text",
             Why::Gesture => "gesture",
+            Why::Attaching => "attaching",
             Why::Restoring => "restoring",
             Why::Pointer => "pointer",
             Why::Fold => "fold",
@@ -164,6 +170,9 @@ pub(crate) const FOLD: Refusal = Refusal::new(Code::Busy, Why::Fold);
 /// What G4 waits for (§4.4).
 pub(crate) const GESTURE: Why = Why::Gesture;
 pub(crate) const RESTORING: Why = Why::Restoring;
+/// G4's one plan-specific case: a SHOW into a pane where the user's own
+/// attach, resume or open by name is on its way, unless the show keeps it.
+pub(crate) const ATTACHING: Refusal = Refusal::new(Code::Busy, Why::Attaching);
 
 /// The rail, then the right panel: a side's index.
 pub(crate) const RAIL: usize = 0;
@@ -184,6 +193,10 @@ pub(crate) struct World {
     pub unsent: Vec<PaneId>,
     /// What's under way, if anything (G4).
     pub under_way: Option<Why>,
+    /// Panes where the user's own attach, resume or open by name is on
+    /// its way (G4's `attaching`: a plan may not show into one unless it
+    /// keeps that attach, [`Plan::keeps`]).
+    pub attaching: Vec<PaneId>,
     /// Where the pointer holds the lease, in the window (G5).
     pub lease: Option<(f32, f32)>,
     /// The window's width and height, and the top bar's: where the sides
@@ -204,6 +217,11 @@ pub(crate) struct Plan {
     pub remove: Vec<PaneId>,
     /// Panes whose list moves.
     pub scroll: Vec<PaneId>,
+    /// Panes the plan shows into whose store already has the chat it
+    /// shows (attached, or on its way): nothing more is asked of the
+    /// store, so an attach on its way there is kept, and G4's
+    /// `attaching` doesn't hold them (the agent's show joins it).
+    pub keeps: Vec<PaneId>,
     pub before: Layout,
     pub after: Layout,
 }
@@ -211,7 +229,7 @@ pub(crate) struct Plan {
 impl Plan {
     /// A plan of `effects` over a layout it doesn't change.
     pub(crate) fn over(effects: Effects, layout: Layout) -> Plan {
-        Plan { effects, show: vec![], add: vec![], remove: vec![], scroll: vec![], after: layout.clone(), before: layout }
+        Plan { effects, show: vec![], add: vec![], remove: vec![], scroll: vec![], keeps: vec![], after: layout.clone(), before: layout }
     }
 
     /// Every pane a SHOW, ADD, REMOVE or SCROLL names.
@@ -320,9 +338,13 @@ pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
     if p.remove.iter().any(|id| w.unsent.contains(id)) {
         return Err(UNSENT_TEXT);
     }
-    // G4.
+    // G4: what's under way in the window, then the user's attach on its
+    // way in a pane the plan shows into.
     if let Some(why) = w.under_way {
         return Err(Refusal::new(Code::Busy, why));
+    }
+    if p.show.iter().any(|id| w.attaching.contains(id) && !p.keeps.contains(id)) {
+        return Err(ATTACHING);
     }
     // G5.
     if let Some(at) = w.lease

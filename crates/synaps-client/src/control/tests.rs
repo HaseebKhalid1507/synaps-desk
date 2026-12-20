@@ -1365,6 +1365,27 @@ fn a_call_refused_for_now_waits_and_runs_once_it_clears() {
     assert!(!d.waiting() && d.next_wake().is_none(), "nothing left to wake");
 }
 
+/// What waits, for the app to judge again as its window changes (desk
+/// #244, Shady R2): each held call once, a joined waiter's included in
+/// its entry's; a call that ran is gone, one a turn.
+#[test]
+fn the_calls_held_are_listed_each_once_until_they_run() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.parked().count(), 0, "nothing held");
+    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 11, 100, 5_000, 15_000), &mut v), None, "held");
+    assert_eq!(d.turn(at(base, 150), queued(base, g, 1, 4, 12, 150, 5_000, 15_000), &mut v), None, "joined");
+    assert_eq!(d.turn(at(base, 200), queued(base, g, 2, 3, 13, 200, 5_000, 15_000), &mut v), None, "held");
+    let held = |d: &Desk| d.parked().map(|c| c.request_id.clone()).collect::<Vec<_>>();
+    assert_eq!(held(&d), vec![rid(1), rid(2)]);
+    v.busy = false;
+    d.poke();
+    assert_eq!(said(&d.wake(at(base, 300), &mut v)), vec![(3, 11, "ok".into()), (4, 12, "ok".into())]);
+    assert_eq!(held(&d), vec![rid(2)], "one a turn");
+    assert_eq!(said(&d.wake(at(base, 300), &mut v)), vec![(3, 13, "ok".into())]);
+    assert!(held(&d).is_empty(), "none left");
+}
+
 /// §3.5: the wait ends in `busy`, after one last run at its end (a state
 /// that cleared with no event still admits there); the entry is Refused,
 /// and a retry is judged afresh. `--wait 0` answers at once, as before.

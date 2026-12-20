@@ -31,8 +31,8 @@
 //! desk's next wake (a waiter's time, the lease's end), and events nudge
 //! the pump ([`AppView::control_nudge`]: any update of the window, the
 //! pointer's moves and release, a landing). The pump runs a waiting call
-//! again only if G2's, G4's or G5's inputs changed since it last looked,
-//! or its time came.
+//! again only if its verdict changed since it last looked (its plan and
+//! the gates judged again, nothing run), or its time came.
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{DaemonLife, DeskCall, Failure, Summary};
-use cards_spec::control::{Code, DeskId, GrantId, HOST_MAX, Why as WireWhy, WindowId};
+use cards_spec::control::{Code, DeskId, Fault, GrantId, HOST_MAX, RequestId, Why as WireWhy, WindowId};
 use gpui_kit::*;
 use serde_json::{Map, Value};
 use synaps_client::control::queue::Rx;
@@ -73,9 +73,9 @@ pub(crate) fn waits(f: &Failure) -> bool {
     f.fault.code() == Code::Busy && f.fault.why().is_some_and(|w| WAITS.contains(&w))
 }
 
-/// What a waiting call waits on, as it was last looked at: G2's frozen
-/// panes and sides that hold attention, G4's under way and G5's lease.
-type Looked = (Vec<crate::pane::PaneId>, [bool; 2], Option<crate::control::policy::Why>, Option<(f32, f32)>);
+/// A waiting call's verdict as it was last looked at: its id, and what it
+/// would get if it ran then (`Ok`: it would commit).
+type Judged = (RequestId, Result<(), Fault>);
 
 /// Why a window can't switch Any on here.
 pub(crate) const NO_LANE_OS: &str = "no control lane on this OS yet";
@@ -116,8 +116,8 @@ pub(crate) struct Ctl {
     _pump: Option<Task<()>>,
     /// Wakes the pump: the lane's own wake-up.
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// What the waiting calls wait on, last looked at.
-    looked: Option<Looked>,
+    /// The waiting calls' verdicts, last looked at.
+    judged: Vec<Judged>,
     timer: Option<Task<()>>,
     /// The last verb call (the chip brightens) and the last read (its dot).
     pub(crate) lit: Option<Instant>,
@@ -150,7 +150,7 @@ impl Ctl {
             rx: None,
             _pump: None,
             wake: None,
-            looked: None,
+            judged: Vec::new(),
             timer: None,
             lit: None,
             read: None,
@@ -638,17 +638,20 @@ impl AppView {
 
     /// One message from the lane, or else the desk's waits, in this UI turn
     /// (§5.3): whether there was anything to do. The waits run when their
-    /// time came, or when what they wait on (G2's frozen panes and sides,
-    /// G4's under way, G5's lease) changed since the last look; a call that
-    /// still can't run changes nothing.
+    /// time came, or when a waiting call's verdict changed since the last
+    /// look: each (at most `WAITING_PER_WINDOW`) aimed, planned and judged
+    /// by the gates again as the window is now, nothing run
+    /// ([`AppView::control_verdict`]), so whatever its plan or a gate reads
+    /// is what it waits on (Shady #244 R2). A call that still can't run
+    /// changes nothing.
     pub(crate) fn control_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut c) = self.ctl.take() else { return false };
         let now = cx.background_executor().now();
         if c.desk.waiting() {
-            let w = self.world(window, cx);
-            let looked = Some((w.frozen, w.attention, w.under_way, w.lease));
-            if c.looked != looked {
-                c.looked = looked;
+            let judged: Vec<Judged> =
+                c.desk.parked().map(|call| (call.request_id.clone(), self.control_verdict(call, window, cx))).collect();
+            if c.judged != judged {
+                c.judged = judged;
                 c.desk.poke();
             }
         }

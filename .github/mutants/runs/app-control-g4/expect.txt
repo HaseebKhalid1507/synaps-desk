@@ -1,0 +1,22 @@
+# Strict targeted mutants for desk #244 (app-control G4 attaching): the
+# regression sites of the gate Shady #244 asked to protect, each pinned by
+# a test of its own (the PR body names them). Each must be caught.
+# The user's attach on its way: held back by the gate, or sent (the gate
+# test; the landing, failure and B1 tests).
+crates/synaps-desktop/src/control.rs: replace || with && in AppView::attaching
+# ... and none of the agent's (#237 B1's supersede test).
+crates/synaps-desktop/src/control.rs: replace != with == in AppView::attaching
+# A SHOW of the chat its store has keeps the attach (#237 B2; the plans test).
+crates/synaps-desktop/src/control.rs: replace AppView::keeps -> Vec<PaneId> with vec![]
+# The store's attach on its way, by its seq (control::attaching_tests).
+crates/synaps-desktop/src/live.rs: replace == with != in Live::landing
+crates/synaps-desktop/src/live.rs: replace Live::landing -> Option<u64> with None
+# The gate: a SHOW into an attaching pane, unless it keeps that attach.
+crates/synaps-desktop/src/control/policy.rs: replace && with || in admit
+crates/synaps-desktop/src/control/policy.rs: delete ! in admit
+# Shady #244 R2: a waiting call runs again when its verdict changes (its
+# plan and the gates judged again, nothing run), whatever changed it (the
+# reveal test; the B1 tests).
+crates/synaps-desktop/src/control_lane.rs: replace != with == in AppView::control_turn
+crates/synaps-desktop/src/control_route.rs: replace AppView::control_verdict -> Result<(), Fault> with Ok(())
+crates/synaps-desktop/src/control.rs: replace AppView::judged -> Result<(), Refusal> with Ok(())

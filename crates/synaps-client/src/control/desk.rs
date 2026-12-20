@@ -530,6 +530,13 @@ impl Desk {
         !self.parked.is_empty() || !self.held.is_empty()
     }
 
+    /// The calls held waiting (§5.3), each once: the call its entry runs.
+    /// The app judges each again as its window changes, and pokes when a
+    /// verdict changed ([`Desk::poke`]).
+    pub fn parked(&self) -> impl Iterator<Item = &DeskCall> {
+        self.parked.iter().filter_map(|p| p.waiters.first()).map(|w| &*w.call)
+    }
+
     /// When [`Desk::wake`] next has work, desk ms: now for a poked entry, an
     /// entry no longer Waiting, a held reply whose attach landed or whose
     /// grant ended; else the earliest waiter's time, entry's `again` or held
