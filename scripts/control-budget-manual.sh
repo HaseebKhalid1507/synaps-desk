@@ -12,8 +12,15 @@
 #
 # OUT_DIR (default control-budget-manual-<UTC time>) gets machine.txt (the
 # machine, its load before and after, the toolchain and the commit),
-# budget.json (every case: n, p50, p95, p99, max) and table.txt. Exit 0
-# within both budgets, 1 past one, 2 if the run itself went wrong.
+# budget.json (every case: n, p50, p95, p99, max; and where the run kept
+# its own settings and audit) and table.txt. Exit 0 within both budgets,
+# 1 past one, 2 if the run itself went wrong, 3 if the user's own audit
+# changed during it.
+#
+# Isolated: the harness points HOME and the XDG directories into its own
+# temporary directory before the app starts, and keeps its audit there
+# (Shady #251 R251-03). This script checks it: the user's real audit
+# files are hashed before and after (never created or written here).
 set -euo pipefail
 if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
   echo "control-budget-manual: not on CI: the 4 ms maximum is an idle machine's, never a shared runner's" >&2
@@ -26,6 +33,13 @@ MAX_US=4000
 out="${1:-control-budget-manual-$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p "$out"
 cargo build --release --locked -p synaps-desktop --features control-budget
+real="${XDG_CONFIG_HOME:-$HOME/.config}/synaps-desktop"
+audit_state() {
+  for f in "$real/control-audit.jsonl" "$real/control-audit.jsonl.1"; do
+    if [ -e "$f" ]; then echo "$f $(sha256sum < "$f" | cut -d' ' -f1) $(stat -c %s "$f")"; else echo "$f absent"; fi
+  done
+}
+audit_before=$(audit_state)
 {
   echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "host: $(hostname)"
@@ -52,6 +66,14 @@ target/release/synaps-desktop --control-budget --samples "$SAMPLES" --warm "$WAR
 rc=$?
 set -e
 echo "load after: $(cat /proc/loadavg)" >> "$out/machine.txt"
+echo "the user's audit before: $audit_before" >> "$out/machine.txt"
+if [ "$audit_before" != "$(audit_state)" ]; then
+  echo "the user's audit CHANGED during the run: $(audit_state)" >> "$out/machine.txt"
+  echo "control-budget-manual: the user's audit in $real changed during the run" >&2
+  rc=3
+else
+  echo "the user's audit: untouched" >> "$out/machine.txt"
+fi
 echo "exit: $rc" >> "$out/machine.txt"
 cat "$out/machine.txt" "$out/table.txt"
 echo "control-budget-manual: $out (exit $rc)"
