@@ -352,9 +352,7 @@ impl AppView {
         if let Some((pane, tab)) = self.open_already(&verb) {
             return Ok(Receipt { cmd, effects: Effects::NONE, pane, tab, already_open: true, rev: self.rev() });
         }
-        let scale = window.scale_factor();
-        let plan = self.plan(&verb, scale)?;
-        policy::admit(&self.world(window, cx), &plan)?;
+        let plan = self.gated(&verb, window, cx)?;
         #[cfg(test)]
         let was: Vec<Strip> = {
             let spec = crate::commands::SPECS.iter().find(|s| s.id == verb.id()).expect("a Spec");
@@ -364,7 +362,7 @@ impl AppView {
         };
         let (pane, tab) = self.commit(verb, &plan, window, cx);
         #[cfg(test)]
-        self.oracle(&plan, &was, scale);
+        self.oracle(&plan, &was, window.scale_factor());
         // Each region it changed carries the change mark (D-C) and is
         // unpointed (§4.4 re-aim).
         let (panes, sides) = policy::changed(&plan, &policy::delta(&plan.before, &plan.after));
@@ -382,6 +380,25 @@ impl AppView {
         self.aims.expect(before);
         cx.notify();
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
+    }
+
+    /// `verb`'s plan, made now and admitted by the gates (§4.4), nothing
+    /// changed: what [`AppView::agent`] commits.
+    fn gated(&self, verb: &Verb, window: &mut Window, cx: &mut App) -> Result<Plan, Refusal> {
+        let plan = self.plan(verb, window.scale_factor())?;
+        policy::admit(&self.world(window, cx), &plan)?;
+        Ok(plan)
+    }
+
+    /// What `verb` would get now, nothing run: `Ok` if it would commit or
+    /// answer open already (§3.3), else its refusal, as
+    /// [`AppView::agent`] judges it. A waiting call runs again when this
+    /// changes (`AppView::control_verdict`).
+    pub(crate) fn judged(&self, verb: &Verb, window: &mut Window, cx: &mut App) -> Result<(), Refusal> {
+        if self.open_already(verb).is_some() {
+            return Ok(());
+        }
+        self.gated(verb, window, cx).map(|_| ())
     }
 
     /// Tests: pane `p`'s strip: its id, its tabs' ids and the one it shows.
@@ -710,17 +727,6 @@ impl AppView {
         p.attach_wait.is_some() || self.model.lives[p.live].landing().is_some_and(|s| self.lane.sent.iter().all(|r| r.0 != s))
     }
 
-    /// G4's `attaching` as a call held on it waits on it (§3.5): each pane
-    /// with the user's attach on its way ([`AppView::attaching`]), and
-    /// the chats its store has ([`AppView::has`]), which decide the SHOWs
-    /// there that keep that attach ([`AppView::keeps`]). A held call runs
-    /// again when any of it changes (`AppView::control_turn`): the attach
-    /// landing or failing, and the user's pane asking for another chat
-    /// meanwhile, sent or held back by its gate (Shady #244 B1).
-    pub(crate) fn attaching_on(&self) -> Vec<(PaneId, [Option<String>; 2])> {
-        self.panes.iter().filter(|p| self.attaching(p)).map(|p| (p.id, self.has(p).map(|s| s.map(str::to_owned)))).collect()
-    }
-
     /// What's under way (G4), if anything: `composing`, the text field
     /// with the keys has an IME's marked text ([`AppView::composing_now`],
     /// the window's one rule for it).
@@ -765,7 +771,7 @@ impl AppView {
             focus_in: [false; 2],
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
-            attaching: self.attaching_on().into_iter().map(|(p, _)| p).collect(),
+            attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
             lease: self.lane.lease(Instant::now()),
             window: (self.width, self.height, crate::chrome::top_h(self.top_short)),
         }

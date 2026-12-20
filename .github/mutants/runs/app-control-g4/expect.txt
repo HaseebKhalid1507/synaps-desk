@@ -14,3 +14,9 @@ crates/synaps-desktop/src/live.rs: replace Live::landing -> Option<u64> with Non
 # The gate: a SHOW into an attaching pane, unless it keeps that attach.
 crates/synaps-desktop/src/control/policy.rs: replace && with || in admit
 crates/synaps-desktop/src/control/policy.rs: delete ! in admit
+# Shady #244 R2: a waiting call runs again when its verdict changes (its
+# plan and the gates judged again, nothing run), whatever changed it (the
+# reveal test; the B1 tests).
+crates/synaps-desktop/src/control_lane.rs: replace != with == in AppView::control_turn
+crates/synaps-desktop/src/control_route.rs: replace AppView::control_verdict -> Result<(), Fault> with Ok(())
+crates/synaps-desktop/src/control.rs: replace AppView::judged -> Result<(), Refusal> with Ok(())
