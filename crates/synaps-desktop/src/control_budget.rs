@@ -209,7 +209,7 @@ pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<Paired, 
 }
 
 #[cfg(feature = "control-budget")]
-pub(crate) use run::{end, identity, main, message, start};
+pub(crate) use run::{end, identity, main, mark, message, start};
 
 /// The harness itself: the `control-budget` feature's alone.
 #[cfg(feature = "control-budget")]
@@ -269,6 +269,8 @@ mod run {
         /// calls it judged again first.
         static LAST: RefCell<(Option<u64>, usize)> = const { RefCell::new((None, 0)) };
         static TURNS: RefCell<Vec<Turn>> = const { RefCell::new(Vec::new()) };
+        /// PROBE: the turn's marks.
+        static MARKS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Who this desk is, while the harness runs (`AppView::control_identity`).
@@ -278,7 +280,18 @@ mod run {
 
     /// The pump, before a turn.
     pub(crate) fn start() -> Instant {
-        Instant::now()
+        let t = Instant::now();
+        MARKS.with(|m| {
+            let mut m = m.borrow_mut();
+            m.clear();
+            m.push(("start", t));
+        });
+        t
+    }
+
+    /// PROBE: a point in the turn under way.
+    pub(crate) fn mark(name: &'static str) {
+        MARKS.with(|m| m.borrow_mut().push((name, Instant::now())));
     }
 
     /// `control_turn`: the message it took, and the parked calls it judged
@@ -302,8 +315,17 @@ mod run {
         while t.elapsed() < slow {
             std::hint::spin_loop();
         }
-        let us = t.elapsed().as_secs_f64() * 1e6;
+        let done = Instant::now();
+        let us = (done - t).as_secs_f64() * 1e6;
         TURNS.with(|s| s.borrow_mut().push((id, judged, us)));
+        if us > 400. {
+            let line = MARKS.with(|m| {
+                let mut m = m.borrow_mut();
+                m.push(("flush", done));
+                m.windows(2).map(|w| format!("{}={:.0}", w[1].0, (w[1].1 - w[0].1).as_secs_f64() * 1e6)).collect::<Vec<_>>().join(" ")
+            });
+            eprintln!("probe-span frame={id:?} judged={judged} us={us:.0} {line}");
+        }
     }
 
     fn take() -> Vec<Turn> {

@@ -210,14 +210,29 @@ impl AppView {
             }
             Some(_) => return Err(bad("cursor: one state --sessions gave")),
         };
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("state_args");
         let (mut out, strips) = self.control_export(names, grant, window, cx);
         let shapes: Vec<Shape> = strips.iter().map(|s| Shape { len: s.tabs.len(), current: s.tabs.current() }).collect();
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("shapes");
         let cap = out.tabs(&shapes, |k, i, current| self.tab_out(names, &strips[k], i, current));
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("built");
         if sessions {
             out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
         out.fit_to(cap);
-        Ok(serde_json::to_value(&out).expect("serializes"))
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("fit");
+        let v = serde_json::to_value(&out).expect("serializes");
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("to_value");
+        drop(out);
+        drop(strips);
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("drop_export");
+        Ok(v)
     }
 
     /// Tests: `state` as it was before D2's 8a's cap (main at 0100c905):
@@ -242,6 +257,8 @@ impl AppView {
         let choice = &cx.global::<crate::theme::Scheme>().choice;
         let right_attention = matches!(self.rail_now(), crate::agent_rail::Now::Prompt(_) | crate::agent_rail::Now::Card);
         let focused = self.panes.get(self.panes.focused).and_then(|p| names.pane(p));
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("layout");
         let mut panes = Vec::new();
         let mut strips = Vec::new();
         for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
@@ -261,10 +278,15 @@ impl AppView {
                 tabs: Vec::new(),
             });
         }
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("panes");
+        let rev = self.rev();
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("export_rev");
         let out = Export {
             window: WindowOut {
                 id: "w1",
-                rev: self.rev(),
+                rev,
                 grant,
                 size: (self.width.round() as u32, self.height.round() as u32),
                 active: window.is_window_active(),
@@ -284,6 +306,8 @@ impl AppView {
             sessions: None,
             truncated: None,
         };
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("window");
         (out, strips)
     }
 
@@ -627,6 +651,8 @@ impl Export {
     fn tabs(&mut self, shapes: &[Shape], mut build: impl FnMut(usize, usize, bool) -> Option<TabOut>) -> Cap {
         debug_assert_eq!(shapes.len(), self.panes.len(), "a strip for each pane");
         let bare = self.size();
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::mark("bare_size");
         let most = shapes.iter().map(|s| s.len).max().unwrap_or(0);
         // The tabs `keep(per)` leaves: each pane's first `per`, and its
         // current one past them.
