@@ -8,9 +8,11 @@
 # A reply handed to the lane, state's made there (round 5's hook). With
 # no lane, the tests' path keeps each reply: gone, a turn answers nothing.
 crates/synaps-desktop/src/control_lane.rs: replace Ctl::answer with ()
-# The desk's identity (the harness's own, with no daemon).
+# The desk's identity (the harness's own, with no daemon). Its other
+# mutant, Some((Default::default(), Default::default())), is selected but
+# not expected: it doesn't compile (neither DeskId nor DaemonLife has a
+# Default; unviable in run 50654284268), so it can't be caught.
 crates/synaps-desktop/src/control_lane.rs: replace AppView::control_identity -> Option<(DeskId, DaemonLife)> with None
-crates/synaps-desktop/src/control_lane.rs: replace AppView::control_identity -> Option<(DeskId, DaemonLife)> with Some((Default::default(), Default::default()))
 # The pump, each turn timed whole (the stopwatch's hook).
 crates/synaps-desktop/src/control_lane.rs: replace AppView::control_found with ()
 # The turn, each message and its parked count recorded (round 4's hook).
