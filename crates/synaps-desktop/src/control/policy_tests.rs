@@ -39,6 +39,7 @@ fn world() -> World {
         under_way: None,
         attaching: vec![],
         lease: None,
+        lease_all: false,
         window: WINDOW,
     }
 }
@@ -58,6 +59,7 @@ fn the_codes_are_the_wires() {
         Why::NeedsYou,
         Why::UnsentText,
         Why::Gesture,
+        Why::InputUnknown,
         Why::Attaching,
         Why::Restoring,
         Why::Pointer,
@@ -80,6 +82,7 @@ fn the_codes_are_the_wires() {
         "needs_you",
         "unsent_text",
         "gesture",
+        "gesture",
         "attaching",
         "restoring",
         "pointer",
@@ -101,6 +104,9 @@ fn the_codes_are_the_wires() {
     let off = crate::control::SPLIT_OFF;
     assert_eq!((off.code.wire(), off.why), ("unsupported", Why::SplitOff));
     assert_eq!(LEASE.why, Why::Pointer, "G5 is the wire's `busy: pointer`");
+    // 6b-3: the buttons not known are a press as far as the wire goes.
+    assert_eq!((UNKNOWN_INPUT.code.wire(), UNKNOWN_INPUT.why.wire()), ("busy", "gesture"), "G4's buttons not known");
+    assert_eq!(UNKNOWN_INPUT, Refusal::new(Code::Busy, UNKNOWN));
     assert_eq!((ATTACHING.code.wire(), ATTACHING.why.wire()), ("busy", "attaching"), "G4's attach on its way");
 }
 
@@ -344,9 +350,32 @@ fn the_gates_are_judged_in_order() {
     assert_eq!(admit(&all, &p), Err(UNSENT_TEXT));
     let all = World { unsent: vec![], ..all };
     assert_eq!(admit(&all, &p), Err(Refusal::new(Code::Busy, GESTURE)));
+    assert_eq!(admit(&World { under_way: Some(UNKNOWN), ..all.clone() }, &p), Err(UNKNOWN_INPUT), "the buttons not known: G4");
     let all = World { under_way: None, ..all };
     assert_eq!(admit(&all, &p), Err(ATTACHING));
     let all = World { attaching: vec![], ..all };
     assert_eq!(admit(&all, &p), Err(LEASE));
     assert_eq!(admit(&World { lease: None, ..all }, &p), Ok(()));
+}
+
+/// G5 with the pointer's place not known (6b-3: X11's answer said the
+/// buttons, not where the pointer was): a plan that changes any region,
+/// wherever, is held; one that changes none isn't. The lease at a point
+/// still holds as it does beside it.
+#[test]
+fn the_lease_everywhere_holds_every_region_a_plan_changes() {
+    let all = World { lease_all: true, ..world() };
+    let mut scroll = plan();
+    scroll.scroll.push(P1);
+    assert_eq!(admit(&all, &scroll), Err(LEASE), "a scroll of P1");
+    let mut moved = plan();
+    moved.after.panes[2].rect.x += 100.;
+    assert_eq!(admit(&all, &moved), Err(LEASE), "a pane moved");
+    assert_eq!(admit(&all, &plan()), Ok(()), "a plan that changes no region");
+    assert_eq!(admit(&world(), &scroll), Ok(()), "neither lease");
+    let x1 = crate::chrome::MARK + 540.;
+    let point = World { lease: Some((x1 + 10., 100.)), ..world() };
+    assert_eq!(admit(&point, &scroll), Err(LEASE), "the point's, over P1");
+    assert_eq!(admit(&World { lease: Some((x1 - 10., 100.)), ..world() }, &scroll), Ok(()), "the point's, beside it");
+    assert_eq!(admit(&World { lease: Some((x1 - 10., 100.)), ..all }, &scroll), Err(LEASE), "both: everywhere");
 }

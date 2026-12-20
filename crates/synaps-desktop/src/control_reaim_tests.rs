@@ -293,7 +293,7 @@ fn a_press_on_a_divider_an_agent_moved_waits_for_the_re_aim_too(cx: &mut TestApp
     let down = |cx: &mut TestAppContext| {
         let mut vcx = VisualTestContext::from_window(w, cx);
         vcx.simulate_mouse_down(line, MouseButton::Left, Modifiers::none());
-        let held = view.read_with(&vcx, |v, _| v.lane.pointer.as_ref().map(|p| (p.at, p.pressed)));
+        let held = view.read_with(&vcx, |v, _| v.lane.pointer.as_ref().map(|p| (p.at, v.lane.buttons.held.any())));
         assert_eq!(held, Some(((f32::from(line.x), f32::from(line.y)), true)), "G5: a button held on the divider");
         let got = view.read_with(&vcx, |v, _| (v.panes.grab.is_some(), v.aims.note.is_some(), format!("{:?}", v.aims)));
         vcx.simulate_mouse_up(line, MouseButton::Left, Modifiers::none());
