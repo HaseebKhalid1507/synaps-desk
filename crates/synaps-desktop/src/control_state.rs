@@ -44,8 +44,10 @@ pub(crate) const SESSIONS_PAGE: usize = 100;
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: the tabs `state` built, and the JSON bytes its room's checks
-    /// sized, on this thread.
+    /// Tests: the tabs `state` read of the window's strips (each one's
+    /// name looked up), the tabs it built, and the JSON bytes its room's
+    /// checks sized, on this thread.
+    pub(crate) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -310,7 +312,11 @@ impl AppView {
             rows.push(
                 TabRef::strip(self, p.id)
                     .into_iter()
-                    .filter_map(|t| Some(Row { pane, t, id: names.tab(n, t.id)?, current: current == Some(t.id) }))
+                    .filter_map(|t| {
+                        #[cfg(test)]
+                        WALKED.with(|b| b.set(b.get() + 1));
+                        Some(Row { pane, t, id: names.tab(n, t.id)?, current: current == Some(t.id) })
+                    })
                     .collect(),
             );
             panes.push(PaneOut {

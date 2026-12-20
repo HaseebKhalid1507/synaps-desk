@@ -1284,6 +1284,41 @@ fn state_builds_and_sizes_only_what_its_room_could_hold(cx: &mut TestAppContext)
     assert!(sized <= 4 * cards_spec::control::STATE_MAX, "{sized} bytes of JSON sized to fit {} tabs", tabs.len());
 }
 
+/// D2's 8a, round 3 (#251's harness on round 2: `state` on 9 panes × 500
+/// tabs 1029 µs a turn, of which reading every strip's tabs and naming
+/// each about a quarter): `state` reads of the window's strips only the
+/// tabs it builds, each pane's first ones to its cap and its current one,
+/// not every tab to find which those are. Names still settle over every
+/// tab (§2.1); `state` reads them.
+#[gpui_kit::test]
+fn state_reads_only_the_tabs_it_builds(cx: &mut TestAppContext) {
+    use crate::control_state::{BUILT, WALKED};
+    let (w, view) = window(cx);
+    let all = view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.iter().count() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a8d"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+        v.control_names();
+        v.model.tabs.iter().count()
+    });
+    let (st, walked, built) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                WALKED.with(|b| b.set(0));
+                BUILT.with(|b| b.set(0));
+                let st = v.control_state(&v.ctl_names, None, &serde_json::Map::new(), window, cx).expect("state");
+                (st, WALKED.with(std::cell::Cell::get), BUILT.with(std::cell::Cell::get))
+            })
+        })
+        .unwrap();
+    let sent = st["panes"][0]["tabs"].as_array().expect("the pane's tabs").len();
+    assert!(st["truncated"]["tabs_per_pane"].is_u64(), "its tabs cut");
+    assert!(built < all, "{built} of {all} built");
+    assert_eq!(walked, built, "{walked} of the window's {all} tabs read, {built} built, {sent} sent");
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
