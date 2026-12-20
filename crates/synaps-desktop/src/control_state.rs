@@ -1155,13 +1155,23 @@ mod tests {
         }
         // One to nine panes, counts from the boundaries to 1025, and 0 and 1.
         for _ in 0..24 {
-            let rows: Vec<Vec<Spec>> = (0..1 + rng.below(9)).map(|_| rng.pane(around[rng.below(33)], false)).collect();
+            let rows: Vec<Vec<Spec>> = (0..1 + rng.below(9))
+                .map(|_| {
+                    let n = around[rng.below(33)];
+                    rng.pane(n, false)
+                })
+                .collect();
             let (cap, per) = same(&rows, [0, 3, 100][rng.below(3)], 4);
             tally(cap, per);
         }
         // Fat tabs.
         for _ in 0..10 {
-            let rows: Vec<Vec<Spec>> = (0..1 + rng.below(3)).map(|_| rng.pane(rng.below(300), true)).collect();
+            let rows: Vec<Vec<Spec>> = (0..1 + rng.below(3))
+                .map(|_| {
+                    let n = rng.below(300);
+                    rng.pane(n, true)
+                })
+                .collect();
             let (cap, per) = same(&rows, [0, 3][rng.below(2)], 4);
             tally(cap, per);
         }
