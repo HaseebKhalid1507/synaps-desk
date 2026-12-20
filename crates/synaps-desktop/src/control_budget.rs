@@ -1,0 +1,727 @@
+//! App control's turn budget, measured (D2's 8a; app-control DESIGN §5.3
+//! "Budget": at most 1 ms typical and 4 ms worst per turn, on the 10k-item
+//! fixture and on 9 panes × 500 tabs). Only with the `control-budget`
+//! feature, which no build the app ships has: it switches Any on and the
+//! verbs live with no hand at the palette (CI checks the release binary
+//! has no `--control-budget` in it, as it does the smoke's preset).
+//!
+//! `synaps-desktop --control-budget [--samples N] [--warm N]
+//! [--max-us N] [--slow-turn-us N] [--json PATH]` runs the desk on gpui's
+//! real headless platform, in a release build: its dispatcher, its
+//! main-thread queue, a window that lays out and never paints. A thread of
+//! this process plays the relay on a real socket, and the window's own
+//! pump takes every turn, woken by the lane. What is timed is each pump
+//! turn that did something: the whole `update_in` around
+//! `AppView::control_turn` (naming, the table's turn or wake, replay and
+//! dispatch, landings, the replies handed to the lane, the settle) and the
+//! effects gpui flushes at its end ([`start`], [`end`]). The socket's
+//! waits, the lane's thread and the frames drawn between calls are not in
+//! it.
+//!
+//! Each case is one kind of call on one fixture, sent one at a time, each
+//! answered before the next, `--warm` of them first and not counted, then
+//! `--samples`. A turn's sample is matched to its call by the lane's
+//! frame id (each send its own): nothing is dropped, and a sample of
+//! another outcome (a reservation's `rate_limited`, say) is its own case,
+//! said and gated like the rest. A wake that ran no call is the `wake`
+//! case.
+//!
+//! - **items:** one pane, its chat 10k items or more (synthetic history):
+//!   `state`; `scroll.to` top and bottom in turn; a refusal (`pane.close`
+//!   of a pane there isn't: `not_found`); a committed call's replay; a
+//!   `pane.split` and the `pane.close` of the pane it made, in turn.
+//! - **tabs:** then 9 panes × 500 tabs (the first pane keeps its 10k
+//!   items): `state` (cut to its 64 KiB, said), `scroll.to`, a refusal, a
+//!   replay. The audit's ring is full (512) by then, and each case says
+//!   how full it was when it began.
+//!
+//! The gate: every case's median (nearest rank) at most 1 ms, never one
+//! pooled across cases; `--max-us` (the manual acceptance's, 4 ms) gates
+//! every case's maximum too. p95, p99 and the maximum are said either way.
+//! Exit 0 within the budget, 1 past it, naming the cases, 2 if the run
+//! itself went wrong. `--slow-turn-us` spins in each timed turn: the
+//! gate's own control, which must fail it.
+
+/// The typical turn's budget, per case (§5.3).
+pub(crate) const P50_US: f64 = 1_000.;
+
+/// A timed turn: the lane's frame id of the call it took (none: a wake),
+/// and its µs.
+pub(crate) type Turn = (Option<u64>, f64);
+
+/// A case's numbers, in µs: nearest-rank percentiles of every sample.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Stats {
+    pub(crate) n: usize,
+    pub(crate) p50: f64,
+    pub(crate) p95: f64,
+    pub(crate) p99: f64,
+    pub(crate) max: f64,
+}
+
+/// The `p`th percentile of sorted `s` by nearest rank: the smallest sample
+/// at least `p` % of them are at or under.
+pub(crate) fn rank(s: &[f64], p: f64) -> f64 {
+    let k = ((p / 100.) * s.len() as f64).ceil() as usize;
+    s[k.clamp(1, s.len()) - 1]
+}
+
+pub(crate) fn stats(samples: &[f64]) -> Option<Stats> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut s = samples.to_vec();
+    s.sort_by(f64::total_cmp);
+    Some(Stats { n: s.len(), p50: rank(&s, 50.), p95: rank(&s, 95.), p99: rank(&s, 99.), max: s[s.len() - 1] })
+}
+
+/// Why a case is past its budget: its median past [`P50_US`], or its
+/// maximum past `max_us` when one is given.
+pub(crate) fn over(s: &Stats, max_us: Option<f64>) -> Option<String> {
+    if s.p50 > P50_US {
+        return Some(format!("p50 {:.0} µs > {P50_US:.0}", s.p50));
+    }
+    match max_us {
+        Some(m) if s.max > m => Some(format!("max {:.0} µs > {m:.0}", s.max)),
+        _ => None,
+    }
+}
+
+/// Each turn's call's outcome, by the frame that brought it (`sends`:
+/// each send's frame id and outcome), in the turns' order; a turn of no
+/// call (a wake) goes apart. A send with no turn was answered by the lane
+/// itself. A turn of a frame not sent, or two of one, is an error.
+pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<(Vec<(String, f64)>, Vec<f64>), String> {
+    let of: std::collections::HashMap<u64, &String> = sends.iter().map(|(f, o)| (*f, o)).collect();
+    let mut once = std::collections::HashSet::new();
+    let (mut by, mut wakes) = (Vec::new(), Vec::new());
+    for (id, us) in turns {
+        let Some(f) = id else {
+            wakes.push(us);
+            continue;
+        };
+        let outcome = of.get(&f).ok_or_else(|| format!("a turn of frame {f}, which wasn't sent"))?;
+        if !once.insert(f) {
+            return Err(format!("two turns of frame {f}"));
+        }
+        by.push(((*outcome).clone(), us));
+    }
+    Ok((by, wakes))
+}
+
+#[cfg(feature = "control-budget")]
+pub(crate) use run::{end, identity, main, message, start};
+
+/// The harness itself: the `control-budget` feature's alone.
+#[cfg(feature = "control-budget")]
+mod run {
+    use super::{P50_US, Stats, Turn, over, pair, stats};
+
+    use std::cell::RefCell;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall};
+    use cards_spec::control::target::Target;
+    use cards_spec::control::{BootTag, Clock, DeskId, GrantId, PaneId, RelayBoot, RequestId};
+    use serde_json::{Value, json};
+    use synaps_client::control::ToDesk;
+
+    use crate::control_lane::w1;
+
+    /// The items fixture's chat: at least this many items.
+    const ITEMS: usize = 10_000;
+    /// The tabs fixture.
+    const PANES: usize = 9;
+    const TABS: usize = 500;
+    /// Between two calls: under the lane's arrival bucket (40 a second) and
+    /// its reads' (10 a second).
+    const GAP: Duration = Duration::from_millis(30);
+    const READ_GAP: Duration = Duration::from_millis(110);
+
+    /// The daemon this desk says it has: the harness's own, set only by it.
+    static DAEMON: OnceLock<(DeskId, DaemonLife)> = OnceLock::new();
+    /// `--slow-turn-us`: each timed turn spins this long at least.
+    static SLOW_US: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// The call the turn under way took, if it took one.
+        static LAST: RefCell<Option<u64>> = const { RefCell::new(None) };
+        static TURNS: RefCell<Vec<Turn>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Who this desk is, while the harness runs (`AppView::control_identity`).
+    pub(crate) fn identity() -> Option<(DeskId, DaemonLife)> {
+        DAEMON.get().cloned()
+    }
+
+    /// The pump, before a turn.
+    pub(crate) fn start() -> Instant {
+        Instant::now()
+    }
+
+    /// `control_turn`: the message it took.
+    pub(crate) fn message(m: Option<&ToDesk>) {
+        let id = match m {
+            Some(ToDesk::Call { id, .. }) => Some(*id),
+            _ => None,
+        };
+        LAST.with(|l| *l.borrow_mut() = id);
+    }
+
+    /// The pump, after the turn it began at `t`: a turn that did something is
+    /// a sample, `--slow-turn-us` spun into it first.
+    pub(crate) fn end<E>(t: Instant, took: &Result<bool, E>) {
+        let id = LAST.with(|l| l.borrow_mut().take());
+        if !matches!(took, Ok(true)) {
+            return;
+        }
+        let slow = Duration::from_micros(SLOW_US.load(Ordering::Relaxed));
+        while t.elapsed() < slow {
+            std::hint::spin_loop();
+        }
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        TURNS.with(|s| s.borrow_mut().push((id, us)));
+    }
+
+    fn take() -> Vec<Turn> {
+        TURNS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    struct Opts {
+        samples: usize,
+        warm: usize,
+        max_us: Option<f64>,
+        json: Option<PathBuf>,
+    }
+
+    fn opts(mut args: impl Iterator<Item = String>) -> Result<Opts, String> {
+        let mut o = Opts { samples: 50, warm: 5, max_us: None, json: None };
+        while let Some(a) = args.next() {
+            let mut v = |name: &str| args.next().ok_or_else(|| format!("{name}: a value"));
+            let n = |s: String, name: &str| s.parse::<u64>().map_err(|_| format!("{name}: a number"));
+            match a.as_str() {
+                "--samples" => o.samples = n(v("--samples")?, "--samples")?.max(1) as usize,
+                "--warm" => o.warm = n(v("--warm")?, "--warm")? as usize,
+                "--max-us" => o.max_us = Some(n(v("--max-us")?, "--max-us")? as f64),
+                "--slow-turn-us" => SLOW_US.store(n(v("--slow-turn-us")?, "--slow-turn-us")?, Ordering::Relaxed),
+                "--json" => o.json = Some(PathBuf::from(v("--json")?)),
+                other => return Err(format!("{other}: unknown (--samples N --warm N --max-us N --slow-turn-us N --json PATH)")),
+            }
+        }
+        Ok(o)
+    }
+
+    /// What the relay asks of the window, between calls (never in a timed
+    /// turn): each answers on its channel.
+    enum Ask {
+        /// The timed turns so far, taken.
+        Take(mpsc::Sender<Vec<Turn>>),
+        /// Frames drawn until nothing is under way (G4), at most 8: whether
+        /// something still is.
+        Frames(mpsc::Sender<bool>),
+        /// The tabs fixture made: the tabs in all, and the panes.
+        Tabs(mpsc::Sender<(usize, usize)>),
+        /// The audit ring's lines.
+        Ring(mpsc::Sender<usize>),
+    }
+
+    pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
+        let o = match opts(args) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("control-budget: {e}");
+                return 64;
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("synaps-control-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("control-budget: {}: {e}", dir.display());
+            return 2;
+        }
+        let sock = dir.join("c.sock");
+        let l = match UnixListener::bind(&sock) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("control-budget: {}: {e}", sock.display());
+                return 2;
+            }
+        };
+        let life = DaemonLife { boot_id: "b-budget".into(), generation: 1, pid: 1 };
+        let _ = DAEMON.set((DeskId::mint([9; 16]), life.clone()));
+        let (ask, asked) = async_channel::unbounded::<Ask>();
+        let (items_tx, items_rx) = mpsc::channel::<usize>();
+        std::thread::spawn(move || {
+            let code = match relay(&l, &life, &ask, &items_rx, &o) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("control-budget: {e}");
+                    2
+                }
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+            std::process::exit(code);
+        });
+        desk(sock, asked, items_tx);
+        2
+    }
+
+    /// The desk: the window as the app builds it, motion Off, its first pane's
+    /// chat the items fixture, verbs live and Any on, dialing `sock`; then
+    /// what the relay asks.
+    #[allow(
+        clippy::field_reassign_with_default,
+        reason = "no `..Default::default()`: cargo-mutants deletes its fields, past the judge's filters"
+    )]
+    fn desk(sock: PathBuf, asked: async_channel::Receiver<Ask>, items: mpsc::Sender<usize>) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+
+        use crate::app::AppView;
+
+        gpui_kit::platform::headless().with_assets(crate::glyph::Sprites).run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            crate::fonts::register(cx);
+            let (theme, raw, _, _) = crate::theme::resolve_theme(None, None, None, None, None);
+            let text = crate::theme::Panels::default().text_size;
+            crate::theme::apply(crate::theme::Choice { theme, raw, accent: None, text }, cx);
+            crate::app::bind_keys(cx);
+            cx.set_global(crate::motion::Setting { level: Some(crate::motion::Level::Off), lock: None });
+            crate::motion::Level::apply(cx);
+            let bounds = Bounds { origin: Default::default(), size: size(px(2400.), px(1400.)) };
+            let mut options = WindowOptions::default();
+            options.window_bounds = Some(WindowBounds::Windowed(bounds));
+            let (w, view) =
+                crate::beat::open_window(options, cx, true, |window, cx| cx.new(|cx| AppView::new(None, Some(Vec::new()), window, cx)))
+                    .expect("a window");
+            let n = view.update(cx, |v, _| {
+                let live = v.panes.cur.live;
+                v.model.local_session(live, "budget-items");
+                v.reset_transcript();
+                v.model.lives[live].transcript.apply_history(&synaps_client::synthetic::history(ITEMS, 21));
+                v.sync_list();
+                v.dash.launch.control_flag = Some(sock.display().to_string());
+                v.app_settings.split = true;
+                v.verbs_live = true;
+                v.model.lives[live].transcript.len()
+            });
+            let _ = items.send(n);
+            let any = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).expect("the window");
+            if let Err(e) = any {
+                eprintln!("control-budget: Any: {e}");
+                std::process::exit(2);
+            }
+            cx.spawn(async move |cx| {
+                while let Ok(a) = asked.recv().await {
+                    let _ = cx.update_window(w, |_, window, cx| match a {
+                        Ask::Take(tx) => {
+                            let _ = tx.send(take());
+                        }
+                        Ask::Frames(tx) => {
+                            let mut n = 0;
+                            let left = loop {
+                                let left = view.update(cx, |v, cx| v.world(window, cx).under_way);
+                                if left.is_none() || n == 8 {
+                                    break left;
+                                }
+                                window.draw(cx).clear(cx);
+                                n += 1;
+                            };
+                            let _ = tx.send(left.is_some());
+                        }
+                        Ask::Tabs(tx) => {
+                            let made = view.update(cx, |v, cx| {
+                                let sides = [crate::split::Side::Right, crate::split::Side::Down];
+                                let mut k = 0;
+                                while v.panes.len() < PANES && k < 4 * PANES {
+                                    let ids: Vec<_> = v.panes.iter().map(|p| p.id).collect();
+                                    let _ = ids.iter().any(|id| v.split_into(*id, Some(sides[k % 2]), None, window, cx).is_ok());
+                                    k += 1;
+                                }
+                                for p in v.panes.iter().map(|p| p.id).collect::<Vec<_>>() {
+                                    v.in_pane(p, |v| {
+                                        for i in 0..TABS {
+                                            v.model.tabs.open(
+                                                &format!("20261121-{:06}-{:04x}", p.index(), i),
+                                                "t",
+                                                crate::tabs::Place::New,
+                                            );
+                                        }
+                                    });
+                                }
+                                cx.notify();
+                                (v.panes.iter().map(|p| v.tabs_of(p).iter().count()).sum::<usize>(), v.panes.len())
+                            });
+                            let _ = tx.send(made);
+                        }
+                        Ask::Ring(tx) => {
+                            let _ = tx.send(view.read(cx).ctl.as_ref().map_or(0, |c| c.desk.audit().len()));
+                        }
+                    });
+                }
+            })
+            .detach();
+        });
+    }
+
+    /// The relay's end of the lane.
+    struct Relay {
+        r: BufReader<UnixStream>,
+        w: UnixStream,
+        grant: Option<GrantId>,
+        frame: u64,
+        minted: u64,
+    }
+
+    impl Relay {
+        fn send(&mut self, v: &Value) -> Result<(), String> {
+            self.w.write_all(format!("{v}\n").as_bytes()).map_err(|e| format!("to the desk: {e}"))
+        }
+
+        fn next(&mut self) -> Result<Value, String> {
+            let mut line = String::new();
+            match self.r.read_line(&mut line) {
+                Ok(0) => Err("the desk closed the lane".into()),
+                Ok(_) => serde_json::from_str(&line).map_err(|e| format!("{e}: {line:?}")),
+                Err(e) => Err(format!("nothing from the desk: {e}")),
+            }
+        }
+
+        /// The reply to frame `id`, summaries passed over.
+        fn reply(&mut self, id: u64) -> Result<Value, String> {
+            loop {
+                let v = self.next()?;
+                if v["id"] == json!(id) {
+                    return Ok(v);
+                }
+                if v["method"] != "desk.summary" {
+                    return Err(format!("from the desk, not a reply or a summary: {v}"));
+                }
+            }
+        }
+
+        /// A fresh request id.
+        fn mint(&mut self) -> RequestId {
+            self.minted += 1;
+            let mut r = [0u8; 16];
+            r[..8].copy_from_slice(&self.minted.to_le_bytes());
+            r[15] = 0xb7;
+            RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").expect("a boot tag"), ms: 100 + self.minted }, r)
+        }
+
+        #[allow(
+            clippy::field_reassign_with_default,
+            reason = "no `..Target::default()`: cargo-mutants deletes its fields, past the judge's filters"
+        )]
+        fn call(&self, id: &RequestId, cmd: &str, args: Value, pane: Option<&str>) -> DeskCall {
+            DeskCall {
+                request_id: id.clone(),
+                target: pane.map(|p| {
+                    let mut t = Target::default();
+                    t.pane = PaneId::parse(p);
+                    t
+                }),
+                cmd: Cmd::parse(cmd).expect("a command"),
+                args: args.as_object().cloned().unwrap_or_default(),
+                if_rev: None,
+                wait_ms: 0,
+                deadline_ms: 30_000,
+                window: w1(),
+                grant: self.grant.expect("the grant, from the first summary"),
+                peer_pid: None,
+            }
+        }
+
+        /// `call` sent and answered, the answer; each send's frame id and
+        /// outcome (`ok`, `replayed`, or the refusal's code), `tag` before it,
+        /// in `sends`. A `rate_limited` is sent again once its time is up.
+        fn ask(&mut self, call: &DeskCall, sends: &mut Vec<(u64, String)>, tag: &str) -> Result<Value, String> {
+            loop {
+                self.frame += 1;
+                let id = self.frame;
+                self.send(&json!({ "id": id, "method": "desk.call", "params": call }))?;
+                let v = self.reply(id)?;
+                let outcome = if v["result"]["replayed"] == json!(true) {
+                    "replayed".to_string()
+                } else if v.get("result").is_some() {
+                    "ok".to_string()
+                } else {
+                    v["error"]["code"].as_str().unwrap_or("?").to_string()
+                };
+                sends.push((id, format!("{tag}{outcome}")));
+                if outcome == "rate_limited" {
+                    std::thread::sleep(Duration::from_millis(v["error"]["retry_ms"].as_u64().unwrap_or(500)));
+                    continue;
+                }
+                return Ok(v);
+            }
+        }
+    }
+
+    /// The window's answer to `a`, asked between calls.
+    fn window<T>(ask: &async_channel::Sender<Ask>, a: impl FnOnce(mpsc::Sender<T>) -> Ask) -> Result<T, String> {
+        let (tx, rx) = mpsc::channel();
+        ask.send_blocking(a(tx)).map_err(|_| "the window is gone".to_string())?;
+        rx.recv_timeout(Duration::from_secs(120)).map_err(|e| format!("the window never answered: {e}"))
+    }
+
+    /// One case's result.
+    struct Case {
+        fixture: &'static str,
+        name: String,
+        outcome: String,
+        ring: usize,
+        stats: Stats,
+    }
+
+    fn relay(
+        l: &UnixListener,
+        life: &DaemonLife,
+        ask: &async_channel::Sender<Ask>,
+        items: &mpsc::Receiver<usize>,
+        o: &Opts,
+    ) -> Result<i32, String> {
+        let n_items = items.recv_timeout(Duration::from_secs(120)).map_err(|e| format!("the items fixture: {e}"))?;
+        if n_items < ITEMS {
+            return Err(format!("the items fixture has {n_items} items, under {ITEMS}"));
+        }
+        // The lane's dial, within a minute.
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let by = Instant::now() + Duration::from_secs(60);
+        let s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < by => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => return Err(format!("the lane never dialed: {e}")),
+            }
+        };
+        s.set_nonblocking(false).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(60))).map_err(|e| e.to_string())?;
+        s.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+        let r = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+        let mut relay = Relay { r, w: s, grant: None, frame: 100, minted: 0 };
+        let hello = relay.next()?;
+        if hello["method"] != "hello" {
+            return Err(format!("not a hello: {hello}"));
+        }
+        let daemon = json!({ "pid": life.pid, "generation": life.generation, "boot_id": life.boot_id, "profile": null });
+        relay.send(&json!({ "id": 0, "result": { "relay_boot": RelayBoot::mint([5; 16]), "features": [], "daemon": daemon } }))?;
+        let dh = relay.next()?;
+        if dh["method"] != "desk.hello" {
+            return Err(format!("not a desk.hello: {dh}"));
+        }
+        relay.send(&json!({ "id": 1, "result": {} }))?;
+        let first = relay.next()?;
+        relay.grant =
+            Some(serde_json::from_value(first["params"]["windows"][0]["grant"].clone()).map_err(|e| format!("w1's grant: {e}: {first}"))?);
+
+        let mut cases: Vec<Case> = Vec::new();
+        let mut wakes: Vec<f64> = Vec::new();
+        for fixture in ["items", "tabs"] {
+            if fixture == "tabs" {
+                let (tabs, panes) = window(ask, Ask::Tabs)?;
+                if panes != PANES || tabs < PANES * TABS {
+                    return Err(format!("the tabs fixture: {panes} panes, {tabs} tabs"));
+                }
+                if window(ask, Ask::Frames)? {
+                    return Err("the tabs fixture: still under way after 8 frames".into());
+                }
+            }
+            // A committed call to replay.
+            let r = relay.mint();
+            let replay = relay.call(&r, "scroll.to", json!({ "_": ["bottom"] }), Some("p1"));
+            relay.ask(&replay, &mut Vec::new(), "")?;
+            window(ask, Ask::Frames)?;
+            let mut kinds = vec!["state", "scroll", "refuse", "replay"];
+            if fixture == "items" {
+                // Each split, then the close of the pane it made: two cases.
+                kinds.push("split");
+            }
+            for kind in kinds {
+                let ring = window(ask, Ask::Ring)?;
+                let _ = window(ask, Ask::Take)?;
+                let mut sends = Vec::new();
+                for i in 0..o.warm + o.samples {
+                    std::thread::sleep(if kind == "state" { READ_GAP } else { GAP });
+                    match kind {
+                        "state" => {
+                            let id = relay.mint();
+                            let v = relay.ask(&relay.call(&id, "state", json!({}), None), &mut sends, "")?;
+                            if fixture == "tabs" && v["result"]["result"]["truncated"].is_null() {
+                                return Err(format!("tabs: state not cut to its 64 KiB: {}", v["result"]["result"]["window"]));
+                            }
+                        }
+                        "scroll" => {
+                            let id = relay.mint();
+                            let to = if i % 2 == 0 { "top" } else { "bottom" };
+                            relay.ask(&relay.call(&id, "scroll.to", json!({ "_": [to] }), Some("p1")), &mut sends, "")?;
+                            window(ask, Ask::Frames)?;
+                        }
+                        "refuse" => {
+                            let id = relay.mint();
+                            relay.ask(&relay.call(&id, "pane.close", json!({ "_": ["p99"] }), None), &mut sends, "")?;
+                        }
+                        "replay" => {
+                            relay.ask(&replay, &mut sends, "")?;
+                        }
+                        _ => {
+                            let id = relay.mint();
+                            let v = relay.ask(&relay.call(&id, "pane.split", json!({ "side": "right" }), Some("p1")), &mut sends, "")?;
+                            let Some(p) = v["result"]["result"]["pane"].as_str().map(str::to_string) else {
+                                return Err(format!("items: the split made no pane: {v}"));
+                            };
+                            if window(ask, Ask::Frames)? {
+                                return Err("items: the split still under way after 8 frames".into());
+                            }
+                            let id = relay.mint();
+                            relay.ask(&relay.call(&id, "pane.close", json!({ "_": [p] }), None), &mut sends, "close:")?;
+                            if window(ask, Ask::Frames)? {
+                                return Err("items: the close still under way after 8 frames".into());
+                            }
+                        }
+                    }
+                }
+                let (by, w) = pair(&sends, window(ask, Ask::Take)?)?;
+                wakes.extend(w);
+                // Each name's first `--warm` turns, whatever their outcome,
+                // aren't counted.
+                let mut seen: std::collections::BTreeMap<(String, String), Vec<f64>> = Default::default();
+                let mut warm: std::collections::HashMap<String, usize> = Default::default();
+                for (outcome, us) in by {
+                    let (name, outcome) = match outcome.strip_prefix("close:") {
+                        Some(o) => ("close".to_string(), o.to_string()),
+                        None => (kind.to_string(), outcome),
+                    };
+                    let k = warm.entry(name.clone()).or_default();
+                    *k += 1;
+                    if *k > o.warm {
+                        seen.entry((name, outcome)).or_default().push(us);
+                    }
+                }
+                let want = match kind {
+                    "refuse" => "not_found",
+                    "replay" => "replayed",
+                    _ => "ok",
+                };
+                let names: &[&str] = if kind == "split" { &["split", "close"] } else { &[kind] };
+                for name in names {
+                    let n = seen.get(&(name.to_string(), want.to_string())).map_or(0, Vec::len);
+                    if n * 10 < o.samples * 9 {
+                        let got: Vec<_> = seen.iter().map(|(k, v)| format!("{} {} ×{}", k.0, k.1, v.len())).collect();
+                        return Err(format!("{fixture} {name}: {n} turns answered {want}, of {}: {got:?}", o.samples));
+                    }
+                }
+                for ((name, outcome), us) in seen {
+                    let stats = stats(&us).expect("a sample");
+                    cases.push(Case { fixture, name, outcome, ring, stats });
+                }
+            }
+        }
+        if let Some(stats) = stats(&wakes) {
+            cases.push(Case { fixture: "both", name: "wake".into(), outcome: "-".into(), ring: 0, stats });
+        }
+
+        let mut over_any = Vec::new();
+        let mut out = Vec::new();
+        eprintln!(
+            "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9}",
+            "fixture", "case", "outcome", "ring", "n", "p50 µs", "p95 µs", "p99 µs", "max µs"
+        );
+        for c in &cases {
+            let s = &c.stats;
+            let past = over(s, o.max_us);
+            eprintln!(
+                "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1}{}",
+                c.fixture,
+                c.name,
+                c.outcome,
+                c.ring,
+                s.n,
+                s.p50,
+                s.p95,
+                s.p99,
+                s.max,
+                past.as_deref().map(|p| format!("  OVER: {p}")).unwrap_or_default()
+            );
+            if let Some(p) = &past {
+                over_any.push(format!("{} {} {}: {p}", c.fixture, c.name, c.outcome));
+            }
+            out.push(json!({
+                "fixture": c.fixture, "case": c.name, "outcome": c.outcome, "ring": c.ring,
+                "n": s.n, "p50_us": s.p50, "p95_us": s.p95, "p99_us": s.p99, "max_us": s.max, "over": past,
+            }));
+        }
+        let report = json!({
+            "budget": { "p50_us": P50_US, "max_us": o.max_us },
+            "samples": o.samples, "warm": o.warm,
+            "slow_turn_us": SLOW_US.load(Ordering::Relaxed),
+            "items": n_items, "panes": PANES, "tabs_per_pane": TABS,
+            "cases": out, "over": over_any,
+        });
+        println!("{report}");
+        if let Some(p) = &o.json {
+            std::fs::write(p, format!("{report:#}\n")).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        if over_any.is_empty() {
+            eprintln!("control-budget: every case within its budget");
+            Ok(0)
+        } else {
+            for p in &over_any {
+                eprintln!("control-budget: OVER {p}");
+            }
+            Ok(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_rank() {
+        let s: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!((rank(&s, 50.), rank(&s, 95.), rank(&s, 99.), rank(&s, 100.)), (50., 95., 99., 100.));
+        assert_eq!(rank(&[7.], 50.), 7.);
+        assert_eq!(rank(&[1., 2.], 50.), 1.);
+        assert_eq!(rank(&[1., 2., 3.], 50.), 2.);
+        assert_eq!(rank(&[1., 2., 3.], 1.), 1.);
+    }
+
+    #[test]
+    fn stats_sort_and_say_every_sample() {
+        assert_eq!(stats(&[]), None);
+        let s = stats(&[3., 1., 2., 10.]).unwrap();
+        assert_eq!(s, Stats { n: 4, p50: 2., p95: 10., p99: 10., max: 10. });
+    }
+
+    #[test]
+    fn the_gate_is_the_median_and_the_maximum_if_asked() {
+        let s = |p50: f64, max: f64| Stats { n: 9, p50, p95: max, p99: max, max };
+        assert_eq!(over(&s(1_000., 9_000.), None), None, "at the budget, the tail not gated");
+        assert!(over(&s(1_000.5, 1_001.), None).is_some_and(|w| w.starts_with("p50")));
+        assert_eq!(over(&s(900., 4_000.), Some(4_000.)), None);
+        assert!(over(&s(900., 4_000.5), Some(4_000.)).is_some_and(|w| w.starts_with("max")));
+    }
+
+    #[test]
+    fn samples_pair_with_their_frames() {
+        let sends: Vec<(u64, String)> =
+            [(1, "ok"), (2, "rate_limited"), (3, "ok"), (4, "close:not_found")].iter().map(|(f, o)| (*f, o.to_string())).collect();
+        // Frame 2's answer was the lane's own: no turn.
+        let (by, wakes) = pair(&sends, vec![(Some(1), 1.), (None, 9.), (Some(3), 2.), (Some(4), 3.)]).unwrap();
+        assert_eq!(by, vec![("ok".into(), 1.), ("ok".into(), 2.), ("close:not_found".into(), 3.)]);
+        assert_eq!(wakes, vec![9.]);
+        assert!(pair(&sends, vec![(Some(7), 1.)]).is_err(), "a turn of a frame not sent");
+        assert!(pair(&sends, vec![(Some(1), 1.), (Some(1), 2.)]).is_err(), "two turns of one frame");
+    }
+}
