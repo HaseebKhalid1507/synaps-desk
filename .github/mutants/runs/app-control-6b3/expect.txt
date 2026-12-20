@@ -1,0 +1,88 @@
+# Strict targeted mutants for D2's 6b-3 (the pointer's buttons from the
+# watch's start; Shady's plan-6b3 review), each pinned by a test of its own
+# (the PR body names them). Each must be caught. Written from the run's own
+# list: cargo-mutants 27.1.0 --list on the head, select.sh's selection; the
+# sites the round-2 head moved re-sited from its own list. Round 3, listed
+# on the head rebased on main 9e73ffab (196 selected: round 2's 189 by name
+# and the 7 below); the sites it moved re-sited by their lines' text.
+# Held and unknown, per button (buttons_tests; the UI tests).
+crates/synaps-desktop/src/buttons.rs: replace Known::saw -> Known with Default::default()
+crates/synaps-desktop/src/buttons.rs: replace Known::blind -> bool with false
+crates/synaps-desktop/src/buttons.rs: replace Platform::report -> (Buttons, Buttons) with (Default::default(), Default::default())
+crates/synaps-desktop/src/buttons.rs: delete match arm "headless" in Platform::of
+# X11's probe: XI2's mask, the one master pointer's and no keyboard's,
+# back and forward included; more than one master pointer not supported,
+# none asked; nothing known below XInput 2 or with no master pointer; TCP
+# and local displays (the fake-server tests).
+crates/synaps-desktop/src/buttons.rs: delete match arm 8 in from_xi2
+crates/synaps-desktop/src/buttons.rs: delete match arm 9 in from_xi2
+crates/synaps-desktop/src/buttons.rs: replace < with <= in x11_by
+crates/synaps-desktop/src/buttons.rs: replace == with != in x11_by
+crates/synaps-desktop/src/buttons.rs: delete match arm ConnectAddress::Hostname(host, port) in x11_open
+crates/synaps-desktop/src/buttons.rs: delete match arm ConnectAddress::Socket(_) in x11_open
+# ... bounded (the mute server).
+crates/synaps-desktop/src/buttons.rs: replace <impl x11rb::rust_connection::Stream for Bounded>::poll -> std::io::Result<()> with Ok(())
+# Readiness and the handoff: asked at readiness, an event between ask and
+# answer drops it, another watch's answer is nobody's (control_buttons_ui_tests).
+crates/synaps-desktop/src/control.rs: replace AppView::lane_ready with ()
+crates/synaps-desktop/src/control.rs:694:36: replace match guard ordered && timely && w.epoch == epoch with true in AppView::lane_answer
+crates/synaps-desktop/src/control.rs:681:39: replace match guard w.generation == generation with true in AppView::lane_answer
+crates/synaps-desktop/src/control.rs: replace += with *= in Lane::saw
+crates/synaps-desktop/src/control.rs: replace += with *= in AppView::lane_watch
+# An answer that came to nothing: each held call's wake set again (the
+# poke), the probe asked again once the pointer is still, PROBE_TRIES at most.
+crates/synaps-desktop/src/control.rs:706:20: replace == with != in AppView::lane_answer
+crates/synaps-desktop/src/control.rs: replace Lane::reask_at -> Option<Instant> with None
+crates/synaps-desktop/src/control.rs: replace <= with > in AppView::lane_reask
+crates/synaps-desktop/src/control_lane.rs: delete match arm Some(WireWhy::Gesture) in <impl Reads for Here<'_, '_>>::run
+# The seed: G5 everywhere, for LEASE and no longer (the one-parked case;
+# the lease test).
+crates/synaps-desktop/src/control.rs: replace Lane::lease_all -> bool with false
+crates/synaps-desktop/src/control.rs: replace < with <= in Lane::lease_all
+crates/synaps-desktop/src/control/policy.rs:363:28: delete ! in admit
+# A known press is a press (G4; the chord test).
+crates/synaps-desktop/src/control.rs:1132:13: replace || with && in AppView::under_way
+# The note: buttons not known alone, its words, its place.
+crates/synaps-desktop/src/control_lane.rs: replace noted -> bool with false
+crates/synaps-desktop/src/control_route.rs: replace == with != in AppView::control_verdict
+crates/synaps-desktop/src/control_ui.rs: replace note_words -> &'static str with ""
+crates/synaps-desktop/src/control_ui.rs: replace match guard asks with true in note_words
+crates/synaps-desktop/src/control_ui.rs: replace + with - in AppView::control_note
+# Round 2: run 50649929975's survivors with a test of their own.
+# Readiness is its own frame's, once, each guard on its own
+# (readiness_of_the_same_frame_again_asks_nothing,
+# readiness_of_another_watchs_frame_asks_nothing).
+crates/synaps-desktop/src/control.rs:563:39: replace || with && in AppView::lane_ready
+# A union holds what either side holds (a_union_holds_what_either_side_holds).
+crates/synaps-desktop/src/buttons.rs:66:24: replace | with ^ in Buttons::or
+# Round 2, Shady's #256 review. B2, the ask's deadline where the answer is
+# taken (an_answer_ready_with_its_deadline_passed_is_late,
+# an_answer_at_its_deadline_is_taken,
+# a_probe_first_run_past_its_deadline_fails_at_once,
+# an_answer_handed_over_past_its_deadline_is_late; every seeding test).
+crates/synaps-desktop/src/control.rs:572:27: replace + with - in AppView::lane_ready
+crates/synaps-desktop/src/control.rs:679:47: replace <= with > in AppView::lane_answer
+crates/synaps-desktop/src/control.rs:694:36: replace match guard ordered && timely && w.epoch == epoch with false in AppView::lane_answer
+crates/synaps-desktop/src/control.rs:694:44: replace && with || in AppView::lane_answer
+crates/synaps-desktop/src/control.rs:694:54: replace && with || in AppView::lane_answer
+# B1, the fence only after a known answer (only_a_known_answer_is_fenced).
+crates/synaps-desktop/src/control.rs:624:59: replace && with || in AppView::lane_ready
+# Round 3, Shady's #256 round 2. B3, whose buttons the events say: the
+# watch's scope, apart from the buttons known, and admission needs both
+# (admission_needs_one_pointers_events_and_every_button_known; the
+# many-pointers, events-before-the-count and uncounted tests); X11's
+# uncounted as its watch starts, every other platform's one (every test
+# on another platform commits); one counted by an answer's deadline alone
+# (an_answer_ready_with_its_deadline_passed_is_late: nothing counted;
+# one_parked_call_then_x11s_answer_commits_once: counted, it commits).
+crates/synaps-desktop/src/control.rs:382:30: replace || with && in Lane::blind
+crates/synaps-desktop/src/control.rs:382:50: replace != with == in Lane::blind
+crates/synaps-desktop/src/control.rs:528:35: replace == with != in AppView::lane_watch
+crates/synaps-desktop/src/control.rs:690:51: replace match guard timely with true in AppView::lane_answer
+crates/synaps-desktop/src/control.rs:690:51: replace match guard timely with false in AppView::lane_answer
+# B1's tightening: a known answer past its deadline isn't fenced,
+# inclusive (an_answer_ready_with_its_deadline_passed_is_late: fenced
+# zero times; an_answer_at_its_deadline_is_taken: once; the fence's first
+# operand above, its second here: only_a_known_answer_is_fenced).
+crates/synaps-desktop/src/control.rs:624:71: replace <= with > in AppView::lane_ready
+crates/synaps-desktop/src/control.rs:624:77: replace && with || in AppView::lane_ready
