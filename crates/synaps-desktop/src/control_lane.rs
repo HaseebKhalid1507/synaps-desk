@@ -184,7 +184,9 @@ impl Ctl {
         #[cfg(unix)]
         if let Some(l) = &self.lane {
             match state {
-                Some(s) => l.reply_later(r, Box::new(move || s.value())),
+                Some(s) => {
+                    l.reply_later(r, s.weight(), Box::new(move || s.value()));
+                }
                 None => l.reply(r),
             }
             return;
@@ -493,6 +495,11 @@ impl AppView {
         }
         self.control_settle(cx);
     }
+
+    /// The window closes, or the app quits (red: nothing ends, and nothing
+    /// but the tests calls it).
+    #[cfg(test)]
+    pub(crate) fn control_teardown(&mut self) {}
 
     /// STOP (§4.5), in this one UI turn: every grant ends and the epoch
     /// moves; Waiting and Refused entries die; the lane is told to close.

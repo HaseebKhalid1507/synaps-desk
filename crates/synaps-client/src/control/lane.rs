@@ -52,6 +52,12 @@ pub const STATE_PER_S: u32 = 10;
 pub const COMMANDS_PER_S: u32 = 2;
 pub const LOG_PER_S: u32 = 2;
 
+/// Results made here ([`Lane::reply_later`]) pending at once (red: not
+/// yet bounded).
+pub const LATER_MAX: usize = 8;
+/// What those pending at once weigh, at most (red: not yet bounded).
+pub const LATER_BYTES: usize = 4 * 1024 * 1024;
+
 /// How the thread dials.
 #[derive(Clone)]
 pub struct Config {
@@ -157,8 +163,17 @@ impl Lane {
     /// Write `r` when its turn comes, its answer's `result` made by `later`
     /// on this thread as it is taken, off the UI's turn (§5.3); dropped,
     /// `later` never run, if its connection is gone.
-    pub fn reply_later(&self, r: Reply, later: Later) {
+    /// `weight`: the heap `later` holds, bytes (red: not yet counted).
+    pub fn reply_later(&self, r: Reply, _weight: usize, later: Later) -> bool {
         self.queue(r, Some(later));
+        true
+    }
+
+    /// The results made here pending, and their weight (red: not yet
+    /// counted).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn later(&self) -> (usize, usize) {
+        (0, 0)
     }
 
     fn queue(&self, r: Reply, later: Option<Later>) {

@@ -282,6 +282,10 @@ impl Desk {
         self.table.end(Some(g), Why::GrantEnded);
     }
 
+    /// The desk's owner goes (its window closes, the app quits). Red: its
+    /// grants are left in the fences.
+    pub fn teardown(&mut self) {}
+
     /// STOP, in one UI turn (§4.5): every grant ends and the epoch moves,
     /// stored where the control thread reads them; every Waiting or
     /// Refused entry is Dead (`stopped`). Committed ones stay done.

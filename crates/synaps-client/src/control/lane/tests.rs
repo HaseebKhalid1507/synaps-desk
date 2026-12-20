@@ -347,10 +347,10 @@ fn a_result_made_here_is_made_on_the_thread_and_written_whole() {
         })
     };
     let answer = json!({ "request_id": "r1", "rev": 7, "result": null, "subject": "any" });
-    t.lane.reply_later(Reply { conn: 9, id: 4, outcome: Ok(answer.clone()), seal: None }, later(4, made_tx.clone()));
+    t.lane.reply_later(Reply { conn: 9, id: 4, outcome: Ok(answer.clone()), seal: None }, 64, later(4, made_tx.clone()));
     let busy = Failure::new(Fault::with(Code::Busy, Why::NeedsYou), "later");
-    t.lane.reply_later(Reply { conn: 1, id: 5, outcome: Err(busy), seal: None }, later(5, made_tx.clone()));
-    t.lane.reply_later(Reply { conn: 1, id: 6, outcome: Ok(answer), seal: None }, later(6, made_tx));
+    t.lane.reply_later(Reply { conn: 1, id: 5, outcome: Err(busy), seal: None }, 64, later(5, made_tx.clone()));
+    t.lane.reply_later(Reply { conn: 1, id: 6, outcome: Ok(answer), seal: None }, 64, later(6, made_tx));
     assert_eq!(p.read(), json!({ "id": 5, "error": { "code": "busy", "why": "needs_you", "message": "later" } }));
     let whole = json!({ "request_id": "r1", "rev": 7, "result": { "panes": [{ "id": "p1", "n": 6 }] }, "subject": "any" });
     assert_eq!(p.read(), json!({ "id": 6, "result": whole }));
@@ -358,6 +358,201 @@ fn a_result_made_here_is_made_on_the_thread_and_written_whole() {
     assert_eq!(n, 6, "only this connection's answer made");
     assert_ne!(on, ui, "made on the lane's thread");
     assert!(made.recv_timeout(Duration::from_millis(200)).is_err(), "the other connection's, and the refusal's, never made");
+}
+
+/// A result made here, held as it is made, until let go: it says it has
+/// begun, then waits.
+struct Making {
+    begun: Receiver<()>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl Making {
+    /// A [`Later`] that says it has begun, waits to be let go, then makes
+    /// `v`; `token` held until then, as a snapshot is.
+    fn new(v: Value, token: Arc<()>) -> (Making, Later) {
+        let (begun_tx, begun) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let later: Later = Box::new(move || {
+            let _ = begun_tx.send(());
+            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            drop(token);
+            v
+        });
+        (Making { begun, go }, later)
+    }
+
+    /// The thread is making it now.
+    fn begun(&self) {
+        self.begun.recv_timeout(Duration::from_secs(5)).expect("being made on the thread");
+    }
+
+    fn go(&self) {
+        let _ = self.go.send(());
+    }
+}
+
+fn answer(conn: u64, id: u64, seal: Option<Seal>) -> Reply {
+    Reply { conn, id, outcome: Ok(json!({ "request_id": "r1", "result": null })), seal }
+}
+
+/// Shady #254 R3-4: a result made here holds the UI's replies queued after
+/// it until it is made, and says what was captured when it was queued,
+/// whatever the UI does meanwhile: the answers go in the order the UI gave
+/// them.
+#[test]
+fn a_result_being_made_holds_the_replies_after_it_and_says_what_was_captured() {
+    let t = start();
+    let mut p = t.connected();
+    let ui = Arc::new(std::sync::Mutex::new(1u64));
+    // Captured now, in the UI's turn: the snapshot is the result's own.
+    let rev = *ui.lock().unwrap();
+    let (m, later) = Making::new(json!({ "rev": rev }), Arc::new(()));
+    assert!(t.lane.reply_later(answer(1, 1, None), 64, later));
+    m.begun();
+    // The UI moves on, and a later verb's reply comes.
+    *ui.lock().unwrap() = 2;
+    t.lane.reply(Reply { conn: 1, id: 2, outcome: Ok(json!({ "done": true })), seal: None });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(readable(&p), 0, "nothing written while the earlier one is made");
+    m.go();
+    assert_eq!(p.read(), json!({ "id": 1, "result": { "request_id": "r1", "result": { "rev": 1 } } }), "as captured");
+    assert_eq!(p.read(), json!({ "id": 2, "result": { "done": true } }), "then the later reply");
+    until("the allowance given back", || t.lane.later() == (0, 0));
+}
+
+/// Shady #254 R3-1: the results made here pending at once (queued, taken,
+/// or being made) are bounded: [`LATER_MAX`] of them, [`LATER_BYTES`] of
+/// weight. Past either, the reply is `overloaded` for its id at once, in
+/// its place in the order, its result never made and its snapshot dropped
+/// then. Each place is given back once its line is in the output.
+#[test]
+fn results_made_here_are_bounded_and_past_the_bound_overloaded() {
+    let t = start();
+    let mut p = t.connected();
+    let token = Arc::new(());
+    let quick = |n: u64, token: &Arc<()>| -> Later {
+        let token = token.clone();
+        Box::new(move || {
+            drop(token);
+            json!({ "n": n })
+        })
+    };
+    // The first held as it is made: the rest wait behind it.
+    let (m, later) = Making::new(json!({ "n": 1 }), token.clone());
+    assert!(t.lane.reply_later(answer(1, 1, None), 10, later));
+    m.begun();
+    for id in 2..=LATER_MAX as u64 {
+        assert!(t.lane.reply_later(answer(1, id, None), 10, quick(id, &token)), "{id}: within the allowance");
+    }
+    assert_eq!(t.lane.later(), (LATER_MAX, LATER_MAX * 10));
+    let held = Arc::strong_count(&token);
+    assert!(!t.lane.reply_later(answer(1, 100, None), 10, quick(100, &token)), "past the count");
+    assert_eq!(Arc::strong_count(&token), held, "its snapshot dropped at once, unmade");
+    assert_eq!(t.lane.later(), (LATER_MAX, LATER_MAX * 10), "and not counted");
+    m.go();
+    for id in 1..=LATER_MAX as u64 {
+        assert_eq!(p.read(), json!({ "id": id, "result": { "request_id": "r1", "result": { "n": id } } }));
+    }
+    let r = p.read();
+    assert_eq!((&r["id"], &r["error"]["code"]), (&json!(100), &json!("overloaded")), "{r}");
+    assert_eq!(r["error"]["message"], json!("the desk is still making its earlier state answers; resend the same id"));
+    until("every place given back", || t.lane.later() == (0, 0));
+    assert_eq!(Arc::strong_count(&token), 1, "every snapshot gone");
+
+    // By weight: to the allowance exactly, and no further.
+    let (m, later) = Making::new(json!({ "n": 201 }), token.clone());
+    assert!(t.lane.reply_later(answer(1, 201, None), LATER_BYTES - 5, later));
+    m.begun();
+    assert!(!t.lane.reply_later(answer(1, 202, None), 6, quick(202, &token)), "past the weight");
+    assert!(t.lane.reply_later(answer(1, 203, None), 5, quick(203, &token)), "to the weight exactly");
+    assert_eq!(t.lane.later(), (2, LATER_BYTES));
+    m.go();
+    assert_eq!(p.read()["id"], json!(201));
+    assert_eq!(p.read()["error"]["code"], json!("overloaded"));
+    assert_eq!(p.read(), json!({ "id": 203, "result": { "request_id": "r1", "result": { "n": 203 } } }));
+    until("every place given back", || t.lane.later() == (0, 0));
+    assert_eq!(Arc::strong_count(&token), 1, "every snapshot gone");
+}
+
+/// Shady #254 R3-4: STOP or Off while a read's result is being made: made,
+/// it is refused at the write that would begin it, its payload never
+/// written.
+#[test]
+fn a_read_being_made_when_stop_or_off_comes_is_refused_at_its_write() {
+    let t = start();
+    let mut p = t.connected();
+    let w1 = WindowId::new(1).unwrap();
+    for (id, stop) in [(1, false), (2, true)] {
+        t.fences.set(w1, Some(5));
+        let seal = Seal { window: w1, grant: 5, epoch: t.fences.epoch() };
+        let (m, later) = Making::new(json!({ "panes": "SENTINEL-made" }), Arc::new(()));
+        assert!(t.lane.reply_later(answer(1, id, Some(seal)), 64, later));
+        m.begun();
+        revoke(&t.fences, w1, stop);
+        m.go();
+        let r = p.read();
+        let why = if stop { "stopped" } else { "grant_ended" };
+        assert_eq!((&r["id"], &r["error"]["code"], &r["error"]["why"]), (&json!(id), &json!("not_allowed"), &json!(why)), "{r}");
+        assert!(!r.to_string().contains("SENTINEL"), "the payload never written: {r}");
+        until("the allowance given back", || t.lane.later() == (0, 0));
+    }
+}
+
+/// Shady #254 R3-4: the connection ends while a result is made (the socket
+/// closed under it, not yet seen): made, it is dropped with that
+/// connection, never written to the next, and its place given back.
+#[test]
+fn a_result_being_made_when_its_connection_ends_goes_with_it() {
+    let t = start();
+    let p = t.connected();
+    let token = Arc::new(());
+    let (m, later) = Making::new(json!({ "panes": "SENTINEL-old" }), token.clone());
+    assert!(t.lane.reply_later(answer(1, 1, None), 64, later));
+    m.begun();
+    drop(p);
+    m.go();
+    assert_eq!(t.next(), ToDesk::Closed { conn: 1 });
+    let mut p = accept(&t.l, Duration::from_secs(3)).expect("dialled again");
+    p.through(1, &life());
+    until("its place given back", || t.lane.later() == (0, 0));
+    assert_eq!(Arc::strong_count(&token), 1, "its snapshot gone");
+    t.lane.reply(Reply { conn: 2, id: 9, outcome: Ok(json!({ "done": true })), seal: None });
+    assert_eq!(p.read(), json!({ "id": 9, "result": { "done": true } }), "nothing of the old connection's first");
+}
+
+/// Shady #254 R3-2: the desk's owner goes (its window closes) while a read
+/// made under its grant is being made: the desk's teardown ends the grant
+/// in the fences, then the lane is let go, as `Ctl`'s does. Made, the read
+/// is refused `grant_ended` at its write, its payload never written; then
+/// the lane ends.
+#[test]
+fn the_desks_teardown_refuses_a_read_being_made_and_the_lane_ends() {
+    let t = start();
+    let T { lane, fences, l, .. } = t;
+    let mut p = accept(&l, Duration::from_secs(3)).expect("the desk dialled");
+    p.through(1, &life());
+    let mut desk = crate::control::desk::Desk::new(DeskId::mint([7; 16]), life(), fences.clone(), Instant::now());
+    let w1 = WindowId::new(1).unwrap();
+    desk.enable(w1, [3; 8]).expect("Any");
+    let seal = Seal { window: w1, grant: u64::from_le_bytes([3; 8]), epoch: fences.epoch() };
+    let token = Arc::new(());
+    let (m, later) = Making::new(json!({ "panes": "SENTINEL-closed" }), token.clone());
+    assert!(lane.reply_later(answer(1, 1, Some(seal)), 64, later));
+    m.begun();
+    desk.teardown();
+    drop(lane);
+    m.go();
+    let r = p.read();
+    assert_eq!((&r["id"], &r["error"]["code"], &r["error"]["why"]), (&json!(1), &json!("not_allowed"), &json!("grant_ended")), "{r}");
+    assert!(!r.to_string().contains("SENTINEL"), "the payload never written: {r}");
+    assert!(p.closed(), "then the lane ended");
+    assert_eq!(fences.grant(w1), None);
+    let by = Instant::now() + Duration::from_secs(3);
+    while Arc::strong_count(&token) > 1 {
+        assert!(Instant::now() < by, "the snapshot never went");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// The UI is woken once its message is there, never before (a wake taken
