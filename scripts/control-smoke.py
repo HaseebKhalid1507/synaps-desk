@@ -10,7 +10,12 @@ CLI, both from synaps-cards at the desk's `cards-spec` pin.
   * `cards-ext`, this process's child, `initialize`d with `control` on;
   * the desk, its first window's Any preset (`SYNAPS_DESK_CONTROL_SMOKE=any`);
   * `synaps-desk state` until the relay routes it under the window's
-    grant; `pane split --side right`: a committed receipt with its `rev`;
+    grant; `pane split --side right --wait 0s` answered `busy: gesture`
+    (exit 6): Any started the window's watch on the pointer, which hasn't
+    seen it, so whether a button is held is unknown, and unknown is held
+    (Shady #253 B1); the pointer moved over the window through the X
+    server (XTEST, `xdotool mousemove`), as the user's hand does;
+    `pane split --side right`: a committed receipt with its `rev`;
     `state`: two panes, at that `rev`;
   * STOP, as the user presses it: Ctrl+Alt+Q through the X server (XTEST,
     `xdotool`), to the focused window; then `state`, and the next verb,
@@ -317,6 +322,20 @@ def main():
         grant, r0 = st["grant"], st["result"]["window"]["rev"]
         assert st["result"]["window"]["grant"] == grant, st
         assert len(st["result"]["panes"]) == 1, st
+
+        # The watch Any started hasn't seen the pointer: a verb is held as
+        # a press would hold it, on the real platform (B1).
+        code, out = cli("pane", "split", "--side", "right", "--wait", "0s")
+        if (code, said(out)) != (6, "busy: gesture"):
+            fail(f"before the pointer moved: split answered {said(out)} (exit {code}), not busy: gesture (exit 6): {out}")
+        print("control-smoke: before the pointer moved, a verb is busy: gesture (exit 6)")
+        # The user's hand: two moves over the window, so at least one is a
+        # move wherever the pointer was.
+        by = by_in(20)
+        for keys in (["mousemove", "--window", wid, "3", "3"], ["mousemove", "--window", wid, "6", "6"]):
+            r = x(keys, by)
+            if r.returncode != 0:
+                fail(f"xdotool {' '.join(keys)}: exit {r.returncode}: {r.stderr.strip()}")
 
         # A verb: its committed receipt, with the view's rev.
         code, out = cli("pane", "split", "--side", "right")

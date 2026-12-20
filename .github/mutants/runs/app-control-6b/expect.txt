@@ -1,0 +1,18 @@
+# Strict targeted mutants for desk #253 (app-control D2's 6b), the default
+# build: files app.rs chrome.rs control.rs control_lane.rs control_route.rs
+# reaim.rs pane.rs ask_keys.rs, re `.`, --in-diff against main, tests
+# `test(/control/) | test(/^reaim::/)`; the lane-less build's own
+# AppView::apply_event excluded here and run in its own build
+# (expect-lane-less.txt). Each site below must be caught.
+# Round 2's survivor: a frame keeps what the frames drew of the regions
+# still unpointed, and only theirs (reaim::tests::
+# a_frame_keeps_the_record_of_the_regions_still_unpointed_and_only_theirs).
+crates/synaps-desktop/src/reaim.rs: replace == with != in Aims::frame
+# B1 (Shady #253): the watch starts blind, once a run, and asks for the
+# frame that draws it ...
+crates/synaps-desktop/src/control.rs: replace AppView::lane_watch with ()
+crates/synaps-desktop/src/control.rs: delete ! in AppView::lane_watch
+# ... its first sight of the pointer ends it ...
+crates/synaps-desktop/src/control.rs: replace Lane::pointer_at with ()
+# ... and until then, unknown is held: G4's gesture.
+crates/synaps-desktop/src/control.rs:792:13: replace || with && in AppView::under_way

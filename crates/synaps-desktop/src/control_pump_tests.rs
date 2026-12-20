@@ -522,6 +522,17 @@ fn pump_child() {
         });
         let any = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).expect("the window");
         assert!(any.is_ok(), "Any: {any:?}");
+        // The user's pointer, seen once (Shady #253 B1): the frame draws
+        // the watch Any started, then a move outside the window, through
+        // the window's own dispatch: no button, no lease on any region.
+        cx.update_window(w, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let at = gpui_kit::point(gpui_kit::px(-8.), gpui_kit::px(-8.));
+            let moved = gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: gpui_kit::Modifiers::default() };
+            let _ = window.dispatch_event(gpui_kit::PlatformInput::MouseMove(moved), cx);
+        })
+        .expect("the window");
+        assert!(view.read(cx).lane.watching && !view.read(cx).lane.blind, "the pointer seen");
         println!("pump: any");
         cx.spawn(async move |cx| {
             let mut grant = None;

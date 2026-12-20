@@ -868,6 +868,12 @@ impl AppView {
         // as its blocks and its rail row say (they change together).
         let subagents = self.model.active_workers(self.panes.cur.live);
         let what = what.filter(|w| !w.is_empty());
+        // App control's chip: this window's Any (none with the lane
+        // compiled out, `lane-less`).
+        #[cfg(not(feature = "lane-less"))]
+        let chip = self.control_on();
+        #[cfg(feature = "lane-less")]
+        let chip = false;
         let input = crate::fit::TopIn {
             width: self.width,
             brand: match rail {
@@ -882,7 +888,7 @@ impl AppView {
             conn: conn.chars().count(),
             badge: if subagents > 9 { subagents.ilog10() as usize + 1 } else { 1 },
             clock: crate::clock_view::mode(cx).chars(),
-            chip: self.control_on(),
+            chip,
         };
         let fit = self.top_words.map(|w| crate::fit::fit_top(&w, &input)).unwrap_or(crate::fit::TopFit {
             brand: input.brand,
@@ -950,6 +956,10 @@ impl AppView {
                 mono(t, size::META, p.dim_ch).flex_none()
             }))
         });
+        #[cfg(not(feature = "lane-less"))]
+        let chip = self.render_chip(p, self.top_words.is_some_and(|w| fit.chip < w.chip_full()), cx);
+        #[cfg(feature = "lane-less")]
+        let chip: Option<Div> = None;
         self.probe(h_flex(), "top-bar")
             .debug_selector(|| "top-bar".into())
             .h(px(top_h(self.top_short)))
@@ -977,9 +987,7 @@ impl AppView {
             )
             // App control's chip, in the slot layout never gives away
             // (§4.5): before anything else of the bar's, after the brand.
-            .when_some(self.render_chip(p, self.top_words.is_some_and(|w| fit.chip < w.chip_full()), cx), |d, chip| {
-                d.child(chip.ml(px(crate::fit::CHIP_SPACE)))
-            })
+            .when_some(chip, |d, chip| d.child(chip.ml(px(crate::fit::CHIP_SPACE))))
             .child(div().flex_1().min_w(px(16.)))
             .child(ticker)
             .child(div().flex_1().min_w(px(16.)))

@@ -22,6 +22,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 use serde_json::json;
+use synaps_client::control::ToDesk;
 
 use super::control_lane_ui_tests::{any, call, turn};
 use super::control_route_ui_tests::{built, err, ok, panes, split_on};
@@ -124,6 +125,87 @@ fn routed_and_fenced(cx: &mut TestAppContext, lvl: Level) {
         // The marks are paint: a press on one is a press on what is under it.
         assert_eq!(panes(cx, &view), 2);
     }
+}
+
+/// B1 (Shady #253), at the boundary, on the lane's path: Any starts the
+/// watch, and until it sees the pointer the button is unknown, so the
+/// relay's verb is `busy: gesture`: in Any's own turn's wake, before a
+/// frame drew the watch; and after frames drew it, the pointer still. The
+/// first move (outside every region: no lease) ends it, and the verb runs.
+#[gpui_kit::test]
+fn any_starts_the_watch_and_a_verb_waits_for_its_first_sight_of_the_pointer(cx: &mut TestAppContext) {
+    let (w, view) = built(cx);
+    view.update(cx, |v, _| v.verbs_live = true);
+    motion_level(cx, &view, Level::Off);
+    split_on(cx, &view, true);
+    let g = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap().expect("Any");
+    let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "the first call: nothing seen");
+    settle(cx, w, 8);
+    let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2)));
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "the watch drawn, the pointer still");
+    assert_eq!(panes(cx, &view), 1, "nothing refused changed anything");
+    hover(cx, w, point(px(-8.), px(-8.)));
+    let r = ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 3)));
+    assert_eq!(r["result"], json!({ "pane": "p2" }), "seen, no button, outside every region: run");
+}
+
+/// B1 with #244's wake: a verb sent with `--wait`, held on the blind
+/// start's `busy: gesture`, runs at the pump's next look after the watch's
+/// first sight of the pointer, long before its wait is up. The move
+/// nudges the pump (nothing notifies: `pointer_watch`), and the look
+/// finds its verdict changed (`control_turn`: judged again, as the window
+/// is now). With the pointer still, an update nudges it and the look runs
+/// nothing.
+#[gpui_kit::test]
+fn a_call_held_on_the_blind_start_runs_at_the_first_sight_of_the_pointer(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (w, view) = built(cx);
+    view.update(cx, |v, _| v.verbs_live = true);
+    motion_level(cx, &view, Level::Off);
+    split_on(cx, &view, true);
+    let g = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap().expect("Any");
+    settle(cx, w, 8);
+    let mut msg = call("pane.split", json!({ "side": "right" }), g, 1);
+    let ToDesk::Call { call: c, .. } = &mut msg else { unreachable!("a call") };
+    (c.wait_ms, c.deadline_ms) = (5_000, 15_000);
+    let t0 = cx.executor().now();
+    assert!(turn(cx, w, &view, msg).is_none(), "held, not answered");
+    // The pump's looks, by hand, until it has nothing to do.
+    let looks = |cx: &mut TestAppContext| {
+        let mut n = 0;
+        while cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap() {
+            n += 1;
+            assert!(n < 16, "the pump never ran dry");
+            settle(cx, w, 8);
+        }
+        n
+    };
+    looks(cx);
+    let held = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.lane.blind, v.ctl.as_ref().expect("Any's state").kept.len()));
+    assert_eq!((held(cx), panes(cx, &view)), ((true, 0), 1), "blind: held, nothing run");
+    let nudged = Arc::new(AtomicUsize::new(0));
+    let k = nudged.clone();
+    view.update(cx, |v, _| v.ctl.as_mut().expect("Any's state").wake = Some(Arc::new(move || _ = k.fetch_add(1, Ordering::SeqCst))));
+    // An update, the pointer still: a nudge, and the look runs nothing.
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(nudged.load(Ordering::SeqCst) > 0, "an update nudges the pump");
+    assert_eq!(looks(cx), 0, "nothing it waits on changed: no run");
+    assert_eq!(held(cx), (true, 0), "still blind, still held");
+    // The watch's first sight: a move outside every region, no button.
+    let was = nudged.load(Ordering::SeqCst);
+    hover(cx, w, point(px(-8.), px(-8.)));
+    assert!(!view.read_with(cx, |v, _| v.lane.blind), "seen");
+    assert!(nudged.load(Ordering::SeqCst) > was, "the first sight nudged the pump");
+    assert!(looks(cx) > 0, "the next look runs it");
+    let r = view.update(cx, |v, _| v.ctl.as_mut().expect("Any's state").kept.pop());
+    assert_eq!(ok(r)["result"], json!({ "pane": "p2" }), "run once the pointer was seen");
+    assert_eq!(panes(cx, &view), 2);
+    assert!(cx.executor().now() < t0 + std::time::Duration::from_millis(5_000), "before its wait was up");
+    assert_eq!(looks(cx), 0, "drained: once");
+    assert_eq!(view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").kept.len()), 0, "one answer");
 }
 
 #[gpui_kit::test]

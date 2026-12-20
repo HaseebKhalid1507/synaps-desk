@@ -46,6 +46,9 @@
 // each new one (#32 `enter`, #36 `parked`, #47 `thumbs`). Linux clippy, where
 // every test module builds, stays the authority on dead code.
 #![cfg_attr(all(test, not(unix)), allow(dead_code))]
+// The lane compiled out (`lane-less`, app-control D2's 6b): what only it
+// reached is never called in that build.
+#![cfg_attr(feature = "lane-less", allow(dead_code))]
 
 // The test binary's global allocator: synaps-client's counting one
 // (#102's, one copy of it), whose accounts the kit-input gates read
@@ -85,6 +88,8 @@ mod clock_view;
 mod commands;
 mod contents;
 mod control;
+#[cfg(test)]
+mod control_alloc_tests;
 mod control_lane;
 #[cfg(all(test, target_os = "linux"))]
 mod control_pump_tests;

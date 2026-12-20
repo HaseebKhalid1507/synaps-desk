@@ -31,10 +31,13 @@ pub(super) fn window(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppVie
     (w, view)
 }
 
-/// This window's Any, switched on.
+/// This window's Any, switched on, and the user's pointer seen once
+/// (`split_motion_tests::pointer_seen`): the watch Any starts holds every
+/// verb until it has seen the pointer (Shady #253 B1).
 pub(super) fn any(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> GrantId {
     let g = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap().expect("Any");
     settle(cx, w, 8);
+    crate::split_motion_tests::pointer_seen(cx, w, view);
     g
 }
 

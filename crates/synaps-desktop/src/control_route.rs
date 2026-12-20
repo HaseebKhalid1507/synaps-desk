@@ -398,9 +398,14 @@ impl AppView {
     }
 
     /// Attach `seq` landed as `how`: the lane's receipts waiting on it say
-    /// so from now on (§3.5), first answer or replay.
-    pub(crate) fn control_landed(&mut self, seq: u64, how: &Landing) {
-        let attach = match how {
+    /// so from now on (§3.5), first answer or replay. `how` is asked only
+    /// if someone listens: with no lane and no turn holding its state
+    /// (never enabled, or its state gone), nothing is computed (§1.7).
+    pub(crate) fn control_landed(&mut self, seq: u64, how: impl FnOnce(&Self) -> Landing) {
+        if self.ctl.is_none() && self.ctl_landed.is_none() {
+            return;
+        }
+        let attach = match how(&*self) {
             Landing::Landed => Attach::Landed,
             Landing::Superseded => Attach::Failed(Failed::Superseded),
             Landing::Failed(why) if why == MOVED => Attach::Failed(Failed::Moved),

@@ -3560,10 +3560,6 @@ impl AppView {
         // ([`crate::motion::watch_window`]).
         let watched = crate::motion::watch_window(&v.fx, window, cx);
         v._subs.extend(watched);
-        // App control's summary: what this window shows, given the lane
-        // again on any change while it's up (§1.6).
-        #[cfg(unix)]
-        v._subs.push(cx.observe_self(|v, _| v.control_publish()));
         v
     }
 
@@ -3897,7 +3893,10 @@ impl AppView {
         // An attach may have named or merged a pane's visible tab. One a
         // superseded agent landing left with nothing on its way comes in
         // by the user's path, now that the agent's hold is over.
+        #[cfg(not(feature = "lane-less"))]
         let recover = std::mem::take(&mut self.lane.recover);
+        #[cfg(feature = "lane-less")]
+        let recover: Vec<crate::pane::PaneId> = Vec::new();
         for id in self.panes.ids() {
             let stranded = recover.contains(&id);
             self.in_pane(id, |v| if stranded { v.recover_tab() } else { v.reconcile(None) });
@@ -3931,6 +3930,7 @@ impl AppView {
     /// One event, handled. One of a seq an agent-origin turn released is
     /// handled under the read hold and the tripwire, and its `Detached`
     /// ends that (app-control §4.4 step 3(b): [`AppView::agent_events`]).
+    #[cfg(not(feature = "lane-less"))]
     pub(crate) fn apply_event(&mut self, ev: Event) {
         let agent = self.lane.seq_of(&ev).map(|seq| (seq, matches!(ev, Event::Detached { .. })));
         if let Some((seq, _)) = agent {
@@ -3943,6 +3943,12 @@ impl AppView {
         if let Some((seq, gone)) = agent {
             self.agent_events(seq, false, gone);
         }
+    }
+
+    /// The lane compiled out (`lane-less`): every event by the user's path.
+    #[cfg(feature = "lane-less")]
+    pub(crate) fn apply_event(&mut self, ev: Event) {
+        self.apply_event_now(ev);
     }
 
     pub(crate) fn apply_event_now(&mut self, ev: Event) {
@@ -4014,6 +4020,7 @@ impl AppView {
     pub(crate) fn effect(&mut self, fx: Effect) {
         // app-control's tripwire (§4.4 step 4): nothing an agent-origin
         // turn or event does opens, attaches by the user's path or resumes.
+        #[cfg(not(feature = "lane-less"))]
         if self.trips(&fx) {
             return;
         }
@@ -4949,6 +4956,7 @@ impl AppView {
     fn attach_tab(&mut self, session: String, hint: Option<(Option<ResumeRequest>, bool)>) {
         // The agent's navigation path (app-control §4.4 R3-2): its own
         // attach, never the gate's, a fallback's or an open by name.
+        #[cfg(not(feature = "lane-less"))]
         if self.lane.navigating {
             return self.attach_agent(session);
         }
@@ -11380,6 +11388,7 @@ impl Render for AppView {
         self.fx.set_visible(self.visible);
         self.fx.begin_frame(crate::motion::Level::current(cx), low_power, self.fx.app_tick());
         // This frame's cut: what changes armed since the last ([`crate::cut`]).
+        #[cfg(not(feature = "lane-less"))]
         self.cuts.frame();
         self.fx.set_scale(window.scale_factor());
         // The rail lays its notes out as the window's text system does.
@@ -11606,9 +11615,13 @@ impl Render for AppView {
         let layout = crate::layout::effective(&self.layout_in(window.scale_factor()));
         // Its change marks ([`crate::mark`]), on this layout: none, nothing
         // done.
+        #[cfg(not(feature = "lane-less"))]
         let marks = self.marks_frame(&layout, cx);
         // And its re-aim ([`crate::reaim`]): none unpointed, nothing done.
+        #[cfg(not(feature = "lane-less"))]
         let aims = self.aims_frame(&layout, cx);
+        #[cfg(feature = "lane-less")]
+        let (marks, aims): (Option<AnyElement>, Option<AnyElement>) = (None, None);
         let (rail, right) = self.apply_layout(layout);
         // Settings or Usage came on screen or went (a focus, a tab or pane
         // closed, a fold or an unfold: this frame's layout, its fold just
@@ -11867,6 +11880,11 @@ impl Render for AppView {
         let card_tab = self.panes.cur.card_keys.get() == Some(false) && self.allow_all_offered();
         let drop_layer = self.render_drop_layer(&p, cx);
         let retired = crate::settings_editor::render_retired(&mut self.settings_retired);
+        // The lane's watch on the pointer (`crate::reaim::pointer_watch`).
+        #[cfg(not(feature = "lane-less"))]
+        let watch = self.lane.watching;
+        #[cfg(feature = "lane-less")]
+        let watch = false;
         let root = h_flex()
             .id("root")
             .track_focus(&self.focus)
@@ -12310,7 +12328,9 @@ impl Render for AppView {
             .font_family(fonts::SANS)
             .text_px(13.)
             // G5's pointer and re-aim's, by the window itself: first.
-            .child(Self::pointer_watch(cx))
+            // Only once the lane watches (§1.7: never enabled, nothing is
+            // tracked on user actions, and nothing built for it a frame).
+            .when(watch, |d| d.child(Self::pointer_watch(cx)))
             .child(
                 v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
                     self.probe(h_flex().flex_1().min_h_0(), "body")

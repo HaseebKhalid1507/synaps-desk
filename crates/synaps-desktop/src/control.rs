@@ -41,6 +41,22 @@ use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
+// The desk built with its lane compiled out (`lane-less`, tests only):
+// the build `control_alloc_tests` measures the never-enabled desk against
+// (DESIGN v4.1 §1.7, D2's 6b). What it leaves out, each at its site:
+// every event by the user's path alone (`AppView::apply_event`), the
+// landings' recovery, the agent's navigation path, the frame's cuts,
+// marks and re-aim, the pointer's watch, the chip, the tripwire on
+// effects, a detach's remembering, the human's selection's bookkeeping
+// (I4) and a key's clearing re-aim's note. The summary's observer is made
+// with the lane's state, when Any first goes on (`AppView::control_any`):
+// neither build has it never enabled. What stays is the door the user
+// sees with the lane Off (the palette's rows, the Settings row and STOP's
+// key), and reads of the lane's state as a desk starts with it (flags and
+// empty lists).
+#[cfg(all(feature = "lane-less", not(debug_assertions)))]
+compile_error!("lane-less is the never-enabled test's debug build only");
+
 use gpui_kit::{App, Context, ListOffset, Window, px};
 use synaps_client::Event;
 
@@ -222,6 +238,22 @@ pub(crate) struct Lane {
     /// user's path once its events are handled ([`AppView::recover_tab`]).
     pub(crate) recover: Vec<PaneId>,
     pub(crate) pointer: Option<Pointer>,
+    /// The window watches the pointer for G4's press, G5 and re-aim
+    /// (`pointer_watch`): from Any's first switch on, or an agent's first
+    /// turn (the tests' way in), on for the rest of the run
+    /// ([`AppView::lane_watch`]). Never before: a desk that never enables
+    /// tracks nothing on user actions and builds nothing for it a frame
+    /// (§1.7).
+    pub(crate) watching: bool,
+    /// The watch has seen no move, press or release since it started
+    /// (Shady #253 B1). Nothing watched before it, GPUI keeps the
+    /// pointer's position but never its buttons, and the watch is only in
+    /// the frames drawn after it starts: whether a button is held is
+    /// unknown, and unknown is held. G4 answers `busy: gesture` until the
+    /// watch's first sight of the pointer, which says (its move's button,
+    /// or the press or release itself). Set once a run, as the watch
+    /// starts; nothing but the pointer clears it (no call, frame or clock).
+    pub(crate) blind: bool,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
     /// Tests: a turn whose tripwire goes off answers `internal` and
@@ -266,6 +298,7 @@ impl Lane {
     /// The root saw the pointer at `at`, a button held or not.
     pub(crate) fn pointer_at(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>, pressed: bool) {
         self.pointer = Some(Pointer { at: (f32::from(at.x), f32::from(at.y)), moved: Instant::now(), pressed });
+        self.blind = false;
     }
 
     /// `seq` was sent by the navigation path, for pane `pane`'s tab `tab`:
@@ -325,6 +358,7 @@ impl AppView {
     pub(crate) fn agent(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
         let held = self.model.read.held();
         self.model.read.set_held(true);
+        self.lane_watch(cx);
         self.lane.turn = true;
         self.bar(true);
         let answer = self.agent_step(verb, window, cx);
@@ -337,6 +371,16 @@ impl AppView {
             return Err(INTERNAL);
         }
         answer
+    }
+
+    /// The lane starts watching the pointer, once a run (Any's first
+    /// switch on, or an agent's first turn): [`Lane::blind`] until the
+    /// watch, drawn from the next frame (this asks for it), sees it.
+    pub(crate) fn lane_watch(&mut self, cx: &mut Context<Self>) {
+        if !self.lane.watching {
+            (self.lane.watching, self.lane.blind) = (true, true);
+            cx.notify();
+        }
     }
 
     fn agent_step(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
@@ -535,10 +579,13 @@ impl AppView {
         if let Some(c) = &self.client {
             let _ = c.on(seq).detach();
         }
-        self.lane.released(seq);
-        match self.lane.take_sent(seq) {
-            Some(_) => self.agent_landed(seq, Landing::Superseded),
-            None => self.control_landed(seq, &Landing::Superseded),
+        #[cfg(not(feature = "lane-less"))]
+        {
+            self.lane.released(seq);
+            match self.lane.take_sent(seq) {
+                Some(_) => self.agent_landed(seq, Landing::Superseded),
+                None => self.control_landed(seq, |_| Landing::Superseded),
+            }
         }
     }
 
@@ -564,7 +611,7 @@ impl AppView {
                     Some(_) => self.agent_landed(*attach_seq, Landing::Failed(reason.clone())),
                     // Not the agent's: a receipt that shows the chat from
                     // the store waiting on it is told too.
-                    None => self.control_landed(*attach_seq, &Landing::Failed(reason.clone())),
+                    None => self.control_landed(*attach_seq, |_| Landing::Failed(reason.clone())),
                 }
                 return true;
             }
@@ -574,8 +621,7 @@ impl AppView {
         let Some((seq, pane, tab)) = self.lane.take_sent(attach_seq) else {
             // Not the agent's: handled as ever, and a receipt waiting on
             // it told as the store takes it.
-            let how = self.store_landing(attach_seq, chat);
-            self.control_landed(attach_seq, &how);
+            self.control_landed(attach_seq, |v| v.store_landing(attach_seq, chat));
             return true;
         };
         let own = self
@@ -646,7 +692,7 @@ impl AppView {
     /// Agent-origin attach `seq` landed as `how`: remembered, and the lane's
     /// receipts waiting on it told (§3.5: a replay answers it as it is now).
     fn agent_landed(&mut self, seq: u64, how: Landing) {
-        self.control_landed(seq, &how);
+        self.control_landed(seq, |_| how.clone());
         self.lane.land(seq, how);
     }
 
@@ -666,8 +712,8 @@ impl AppView {
         let Some(p) = self.panes.get(id) else { return };
         let l = &self.model.lives[p.live];
         let mine = [l.wanted, l.held, l.active.as_ref().map(|a| a.attach_seq)];
-        if let Some(s) = l.active.as_ref().map(|a| a.session_id.clone()) {
-            self.model.read.human_selected(&s);
+        if let Some(a) = l.active.as_ref() {
+            self.model.read.human_selected(&a.session_id);
         }
         self.lane.seqs.retain(|s| !mine.contains(&Some(*s)));
     }
@@ -742,7 +788,8 @@ impl AppView {
             || self.choice.menu.is_some()
             || self.palette.is_some()
             || self.model.named.naming
-            || self.lane.pointer.is_some_and(|p| p.pressed);
+            || self.lane.pointer.is_some_and(|p| p.pressed)
+            || self.lane.blind;
         let restoring =
             !self.restore_panes.is_empty() || self.panes.iter().any(|p| self.tabs_of(p).iter().any(|t| self.tabs_of(p).restoring(t.id)));
         if gesture {
