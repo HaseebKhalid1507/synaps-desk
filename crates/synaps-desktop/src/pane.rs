@@ -1022,6 +1022,7 @@ impl crate::app::AppView {
     pub(crate) fn focus_pane(&mut self, id: PaneId, how: KeysTo, cx: &mut Context<Self>) {
         self.no_focus_here("focus_pane");
         // A human's (an agent never focuses: I4): what it shows is theirs.
+        #[cfg(not(feature = "lane-less"))]
         self.human_selects(id);
         if self.panes.focused == id && self.panes.cur.id == id {
             return;

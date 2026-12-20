@@ -171,6 +171,86 @@ jobs:
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
 
+  # App control never enabled costs no allocation (DESIGN v4.1 §1.7, §6
+  # family 5; D2's 6b): `control_alloc_tests`' scripted run, its UI
+  # thread's allocations counted, in the default build twice (the run is
+  # deterministic) and in the desk with its lane compiled out
+  # (`--features lane-less`, a test build no other lane makes). All three
+  # must be equal, phase by phase: startup, idle frames, events, keys,
+  # panes, pointer.
+  never-enabled:
+    name: never enabled, against the lane-less build (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      # The test lanes' cache, read only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: The run, in each build
+        shell: bash
+        run: |
+          set -o pipefail
+          t=control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does
+          mkdir -p never-enabled
+          failed=0
+          run() {
+            SYNAPS_NEVER_ENABLED_OUT="$PWD/never-enabled/$1.json" cargo test -p synaps-desktop --locked $2 -- --exact "$t" 2>&1 | tee "never-enabled/$1.log" || true
+            # A filter that matched nothing would pass: it ran, and passed.
+            grep -qE '^test result: ok\. 1 passed; 0 failed' "never-enabled/$1.log" || { echo "::error::$1: the test failed or didn't run"; failed=1; }
+          }
+          run default-1 ""
+          run default-2 ""
+          run lane-less "--features lane-less"
+          exit $failed
+      # Their numbers compared even when a run failed (each writes them
+      # before its own checks).
+      - name: Equal, phase by phase
+        if: always()
+        shell: python3 {0}
+        run: |
+          import json, os, sys
+          runs = {n: json.load(open(f"never-enabled/{n}.json")) for n in ("default-1", "default-2", "lane-less")}
+          builds = {n: r["build"] for n, r in runs.items()}
+          if builds != {"default-1": "default", "default-2": "default", "lane-less": "lane-less"}:
+              sys.exit(f"::error::the builds aren't what they say: {builds}")
+          rows = ["| phase | default (blocks, bytes) | again | lane-less | delta |", "|---|---|---|---|---|"]
+          bad = []
+          for k, ph in enumerate(runs["lane-less"]["phases"]):
+              a, b = runs["default-1"]["phases"][k], runs["default-2"]["phases"][k]
+              name = ph["phase"]
+              assert a["phase"] == b["phase"] == name, (a, b, ph)
+              n = lambda p: (p["blocks"], p["bytes"])
+              if n(a) != n(b):
+                  bad.append(f"{name}: the default build's two runs differ, {n(a)} and {n(b)}: not deterministic")
+              if n(a) != n(ph):
+                  bad.append(f"{name}: never enabled {n(a)}, lane-less {n(ph)}")
+              rows.append(f"| {name} | {n(a)} | {n(b)} | {n(ph)} | {(n(a)[0] - n(ph)[0], n(a)[1] - n(ph)[1])} |")
+          table = "\n".join(rows)
+          print(table)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("### Never enabled against the lane-less build (UI thread: blocks, bytes)\n\n" + table + "\n")
+          for b in bad:
+              print(f"::error::{b}")
+          sys.exit(1 if bad else 0)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: never-enabled
+          path: never-enabled/
+          if-no-files-found: ignore
+
   # The PDF helper and its parent (`--features pdf`, file-viewer
   # p3-pdf-spike.md P3a): off by default, so no other lane builds it.
   # Its clippy and tests (the real helper's code re-executed from the test
@@ -737,7 +817,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, pdf, pdf-cost, real-text, control-smoke, control-traces, release, macos]
+    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, never-enabled, pdf, pdf-cost, real-text, control-smoke, control-traces, release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

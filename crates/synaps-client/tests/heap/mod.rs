@@ -33,6 +33,17 @@ thread_local! {
     /// allocator holds it ([`cost`]), and a block moved by a reallocation
     /// as its old and new at once.
     static STRICT: Cell<bool> = const { Cell::new(false) };
+    /// [`made`]: the blocks this thread allocated while it measured, and
+    /// their bytes, whatever was freed since.
+    static MADE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// One more block of `size` made on this thread, if it measures ([`made`]).
+fn made_one(size: usize) {
+    if ACCOUNT.get() != 0 {
+        let (n, b) = MADE.get();
+        MADE.set((n + 1, b + size as u64));
+    }
 }
 
 /// A block's account word with this bit: allocated strictly ([`STRICT`]).
@@ -105,6 +116,7 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
         HERE.set(HERE.get() + counted(l.size(), strict));
         PEAK.set(PEAK.get().max(HERE.get()));
     }
+    made_one(l.size());
     unsafe { base.add(room) }
 }
 
@@ -149,6 +161,7 @@ unsafe impl GlobalAlloc for Counting {
             let q = unsafe { System.realloc(p, b, grown.size()) };
             if !q.is_null() {
                 here_moves(size as isize - l.size() as isize);
+                made_one(size);
             }
             return q;
         }
@@ -169,6 +182,7 @@ unsafe impl GlobalAlloc for Counting {
         if SPLIT && l.align() <= 8 && !(q as usize).is_multiple_of(16) {
             std::process::abort();
         }
+        made_one(size);
         // The block's account is the one it was allocated on, moved with it.
         if account != 0 {
             HELD[account].fetch_add(size as isize - l.size() as isize, Ordering::Relaxed);
@@ -226,6 +240,14 @@ pub fn rise_strict<T>(f: impl FnOnce() -> T) -> (T, isize) {
     let out = rise(f);
     STRICT.set(was);
     out
+}
+
+/// The blocks this thread allocated while it measured (since its first
+/// [`mine`]), each reallocation one more, and their bytes (a
+/// reallocation's: its new size), whatever was freed since: not a balance,
+/// a count of the allocator's work.
+pub fn made() -> (u64, u64) {
+    MADE.get()
 }
 
 /// The bytes account `a` holds.
