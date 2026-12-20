@@ -1,5 +1,5 @@
 # Throwaway (branch check/p3b-g7-shrink only, never merged): #243's size
-# miss, the shrink candidates each measured on its own. a52b8c38 plus
+# miss, the shrink candidates each measured on its own (round 1: 50583857914). a52b8c38 plus
 # per-page render times in --pdf-survival's rows (`render_ms`). Each build
 # is the release desk as CI builds it, its variant's lines appended to
 # .cargo/config.toml; then one runner measures every build's size and its
@@ -22,21 +22,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Round 2: the counting allocator out of line (.github/shrink/alloc.patch).
           # Each: variant=features=the config lines' names, in build order.
-          - group: profile
-            seq: "base-on=pdf= base-off== opts-tables-on=pdf=tables opts-fonts-on=pdf=fonts opts-syntax-on=pdf=syntax"
-          - group: simd-v3
-            seq: "simd-v3-on=pdf=v3 simd-v3-off==v3"
-          - group: simd-no512
-            seq: "simd-no512-on=pdf=no512"
-          - group: simd-v2
-            seq: "simd-v2-on=pdf=v2"
-          - group: relr
-            seq: "relr-on=pdf=relr relr-off==relr"
-          - group: combo
-            seq: "combo-on=pdf=v3,relr,fonts combo-off==v3,relr,fonts"
-          - group: fat
-            seq: "fat-on=pdf=fat fat-off==fat"
+          - group: alloc
+            seq: "base-on=pdf= base-off== alloc-on=pdf=alloc"
+          - group: alloc-relr
+            seq: "relr-off==relr alloc-relr-on=pdf=relr,alloc"
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain (rust-toolchain.toml)
@@ -78,6 +69,9 @@ jobs:
           for item in ${{ matrix.seq }}; do
             IFS== read -r v feat keys <<< "$item"
             { cat "$RUNNER_TEMP/config.orig"; echo; lines "$keys"; } > .cargo/config.toml
+            git checkout -- crates/synaps-desktop/src/pdf_alloc.rs
+            case ",$keys," in *,alloc,*) git apply .github/shrink/alloc.patch ;; esac
+            git diff --stat -- crates/
             echo "::group::$v (features: ${feat:-none}; $keys)"
             sed -n '/^\[target.x86_64-unknown-linux-gnu\]/,$p;/^\[profile.release/,+1p' .cargo/config.toml | sort -u
             t0=$(date +%s)

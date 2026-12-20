@@ -1,0 +1,42 @@
+diff --git a/crates/synaps-desktop/src/pdf_alloc.rs b/crates/synaps-desktop/src/pdf_alloc.rs
+index 7000d0b9..2ab38765 100644
+--- a/crates/synaps-desktop/src/pdf_alloc.rs
++++ b/crates/synaps-desktop/src/pdf_alloc.rs
+@@ -127,7 +127,13 @@ impl Counting {
+ 
+ // SAFETY: every block comes from `System` with the caller's layout; the
+ // counts are bookkeeping only.
++//
++// Each method is out of line (G7): it is the whole desk's allocator, and
++// thin LTO inlined it, counting and all, into every allocation and free of
++// every crate the desk links: 3.5 MB of the feature's size. A call per
++// allocation instead, as without LTO.
+ unsafe impl GlobalAlloc for Counting {
++    #[inline(never)]
+     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+         if !self.on.load(Relaxed) {
+             return unsafe { System.alloc(l) };
+@@ -142,6 +148,7 @@ unsafe impl GlobalAlloc for Counting {
+         p
+     }
+ 
++    #[inline(never)]
+     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+         if !self.on.load(Relaxed) {
+             return unsafe { System.alloc_zeroed(l) };
+@@ -156,6 +163,7 @@ unsafe impl GlobalAlloc for Counting {
+         p
+     }
+ 
++    #[inline(never)]
+     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+         unsafe { System.dealloc(p, l) };
+         if self.on.load(Relaxed) {
+@@ -165,6 +173,7 @@ unsafe impl GlobalAlloc for Counting {
+ 
+     /// The new block is charged whole while the old one still exists (a
+     /// moving realloc holds both), and the old one credited after.
++    #[inline(never)]
+     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+         if !self.on.load(Relaxed) {
+             return unsafe { System.realloc(p, l, n) };
