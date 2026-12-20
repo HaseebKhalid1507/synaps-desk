@@ -4,7 +4,8 @@
   "Checked by scripts/pdf-packaging.py pins against the manifest, Cargo.lock, cargo metadata (the feature on and off) and the release build's dep-info, and its notices against NOTICE.",
   "A change to any of it fails the check until this record is changed with it: that is the re-audit (the crates' sources, upstream's provenance for their data, NOTICE).",
   "`licences`: licence files pinned (sha256): each added crate's, as its published archive has them, and, for any crate the release build compiles, those its archive lacks (`from`, `kind`, `why`; scripts/pdf-licences/): from the repository it was published from (`repository`), the licence's canonical text (`canonical`), a note written for the package (`note`), or the licence of data it compiles in, from where that data comes from (`data`). `no-copyright`: the crates whose licence names no copyright holder, and why. `scripts/pdf-packaging.py package` puts every crate's licence files in the release package with the feature, beside NOTICE and the licences NOTICE names: these as recorded, every other crate's as its archive has them, at any depth.",
-  "`components`: each crate the release build compiles whose sources or build hold what a licence besides its own may cover, as the package's audit finds it (`found`: a `links` key; C, C++ or assembly sources; what its build script links, built or the system's; licence files below its root; XML with a <copyright>; and, from the build's dep-info, the files besides Rust and Markdown it compiles), what that is, and the licence files in the package that cover it. `package` fails on a crate found and not recorded, or recorded and found otherwise: that is the re-audit."
+  "`components`: each crate the release build compiles whose sources or build hold what a licence besides its own may cover, as the package's audit finds it (`found`: a `links` key; C, C++ or assembly sources; each library its build script links, its kind as stated and where its search paths are; notices at its root (NOTICE, COPYRIGHT, third-party notices, credits); component declarations (REUSE, SPDX, CycloneDX and the like); directories named for others' code (third_party, vendor, bundled); licence files below its root; XML with a <copyright>; and, from the build's dep-info, the files besides Rust and Markdown it compiles), what that is, and the licence files in the package that cover it; and (`links`) how the desk has each library its build script links: built in (`static`), a shared library of the system's it needs (`dynamic`: the library and symbols it imports), or not at all (`unused`: no library, symbol or string of it), checked against the desk itself; and (`hold`) a known release hold tracked apart from G7. `package` fails on a crate found and not recorded, or recorded and found otherwise: that is the re-audit. A crate the audit finds nothing in had no findings from these checks; that is no proof it holds no one else's work (a file's own header, say, is not read).",
+  "`external`: every shared library the desk needs (its DT_NEEDED), each the system's and none in the package (the package holds exactly its own files, and the desk has no RPATH or RUNPATH of its own): what it is and what links it."
  ],
  "manifest": {
   "hayro": {
@@ -857,6 +858,17 @@
     "LICENSE-MIT"
    ]
   },
+  "atomic-waker 1.1.2": {
+   "found": [
+    "notices at its root: LICENSE-THIRD-PARTY"
+   ],
+   "what": "LICENSE-THIRD-PARTY: code from futures-rs (atomic-waker is its AtomicWaker), Copyright (c) 2016 Alex Crichton and (c) 2017 The Tokio Authors: their Apache-2.0 and MIT texts; in the package.",
+   "licences": [
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
   "cards-spec 0.1.1": {
    "found": [
     "compiled data: *.json (2)"
@@ -880,6 +892,16 @@
     "LICENSE-MIT"
    ]
   },
+  "cfg_aliases 0.2.2": {
+   "found": [
+    "notices at its root: NOTICES.md"
+   ],
+   "what": "NOTICES.md: its cfg_aliases! macro uses much of tectonic_cfg_support's target_cfg! macro (MIT); NOTICES.md gives that licence's terms, in the package. It names no copyright holder for it (tectonic_cfg_support's source says 'Copyright 2019 the Tectonic Project'). It is a build script's dependency (naga's, wgpu's): run by the build, not in the desk.",
+   "licences": [
+    "NOTICES.md",
+    "LICENSE"
+   ]
+  },
   "cosmic-text 0.19.0": {
    "found": [
     "licence files below its root: fonts/FiraMono-LICENSE, fonts/Inter-LICENSE, fonts/NotoSans-LICENSE"
@@ -898,6 +920,29 @@
    "what": "Rust its build script generates (its unrolling macros): its own, under its licence.",
    "licences": [
     "LICENSE"
+   ]
+  },
+  "encoding_rs 0.8.44": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: Mozilla Foundation's; the crate includes data derived from the WHATWG Encoding Standard's data files, under BSD-3-Clause (LICENSE-WHATWG, in the package; its manifest's licence expression names BSD-3-Clause for it); test code dedicated to the public domain where so marked.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-WHATWG",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "euclid 0.22.14": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: its own licence statement (Apache-2.0 or MIT, at your option): it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
    ]
   },
   "fancy-regex 0.16.2": {
@@ -932,12 +977,35 @@
    "found": [
     "links: freetype",
     "C, C++ or assembly sources: freetype2/ (492)",
-    "its build script links the system's: freetype",
+    "its build script links freetype (kind unstated; search paths: outside its OUT_DIR)",
     "licence files below its root: freetype2/LICENSE.TXT"
    ],
-   "what": "FreeType 2's sources, bundled in freetype2/: not built. Its build script linked the system's FreeType (pkg-config, /usr/lib), which the package doesn't carry; freetype2/LICENSE.TXT, the bundled sources' licence, is carried anyway.",
+   "what": "FreeType 2's sources, bundled in freetype2/: not built. Its build script builds them only when pkg-config finds no FreeType 2 (24.3.18 or later): it found the system's, so it asked for `freetype`, of no stated kind, from /usr/lib/x86_64-linux-gnu. Built, they would be linked `static=freetype2` from its OUT_DIR, which this audit would find otherwise. The desk has nothing of FreeType (`links`); freetype2/LICENSE.TXT, the bundled sources' licence, is carried anyway.",
    "licences": [
     "freetype2/LICENSE.TXT"
+   ],
+   "links": {
+    "freetype": {
+     "mode": "unused",
+     "library": "libfreetype.so",
+     "symbols": "FT_",
+     "marks": [
+      "FREETYPE_PROPERTIES",
+      "interpreter-version"
+     ],
+     "why": "Nothing of FreeType is in the desk: it needs no libfreetype, has no FT_ symbol, and holds neither string FreeType's code has (FREETYPE_PROPERTIES, which FT_Init_FreeType reads; interpreter-version, its TrueType driver's property). Nothing the desk runs calls it, so the linker kept none of it, and (--as-needed) needs no library for it."
+    }
+   }
+  },
+  "futures-lite 2.6.1": {
+   "found": [
+    "notices at its root: LICENSE-THIRD-PARTY"
+   ],
+   "what": "LICENSE-THIRD-PARTY: code from futures-rs (atomic-waker is its AtomicWaker), Copyright (c) 2016 Alex Crichton and (c) 2017 The Tokio Authors: their Apache-2.0 and MIT texts; in the package.",
+   "licences": [
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
    ]
   },
   "gpui-component 0.12.0": {
@@ -966,6 +1034,16 @@
    "what": "Its own WGSL shaders, compiled in: its own, under its licence.",
    "licences": [
     "LICENSE-APACHE"
+   ]
+  },
+  "half 2.7.1": {
+   "found": [
+    "component declarations: .reuse/dep5"
+   ],
+   "what": "REUSE's .reuse/dep5: every file Kathryn Long's (2021), MIT OR Apache-2.0, its own licence: it declares no one else's work.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
    ]
   },
   "hayro-cmap 0.1.2": {
@@ -1057,6 +1135,28 @@
     "LICENSE"
    ]
   },
+  "jiff 1.1.0": {
+   "found": [
+    "directories named for others' code: src/tz/db/bundled/ (3)"
+   ],
+   "what": "src/tz/db/bundled/: jiff's own modules (Unlicense OR MIT) for a time zone database bundled in another crate, jiff-tzdb, which this build doesn't compile (tzdb-bundle-platform bundles it only on Windows and wasm): no one else's code.",
+   "licences": [
+    "COPYING",
+    "LICENSE-MIT",
+    "UNLICENSE"
+   ]
+  },
+  "linux-raw-sys 0.12.1": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: its contributors'; some files include code derived from Rust's libstd (Apache-2.0 or MIT, two of its three licences), as their comments say.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
   "markup5ever 0.12.1": {
    "found": [
     "compiled data: OUT_DIR/*.rs (2)"
@@ -1086,18 +1186,47 @@
     "LICENSE"
    ]
   },
+  "multiversion_no_op 1.0.0": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: Mozilla Foundation's, under its own licence (Apache-2.0 or MIT); test code dedicated to the public domain where so marked: it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "normpath 1.5.2": {
+   "found": [
+    "notices at its root: COPYRIGHT, LICENSE-THIRD-PARTY"
+   ],
+   "what": "COPYRIGHT: dylni's; some of its files carry their own notices, which LICENSE-THIRD-PARTY gives: the Rust programming language's MIT and Apache-2.0 texts (rust-lang/rust b1277d04), and Fruity's (Nikolai Vazquez, MIT and Apache-2.0); in the package.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
   "onig_sys 69.9.3": {
    "found": [
     "links: onig",
     "C, C++ or assembly sources: oniguruma/ (95)",
-    "its build script builds and links: static=onig",
+    "its build script links onig (static; search paths: its OUT_DIR)",
     "licence files below its root: oniguruma/AUTHORS, oniguruma/COPYING"
    ],
    "what": "Oniguruma (C, K.Kosako), bundled in oniguruma/ and built by its build script into the static library it links into the desk (onig): oniguruma/COPYING (BSD-2-Clause, its copyright and conditions) and oniguruma/AUTHORS cover it; the crate's own code is MIT (LICENSE.md).",
    "licences": [
     "oniguruma/COPYING",
     "oniguruma/AUTHORS"
-   ]
+   ],
+   "links": {
+    "onig": {
+     "mode": "static",
+     "why": "Stated static, from its OUT_DIR, where its build script builds Oniguruma: built into the desk (which holds Oniguruma's own strings). Its licence files cover it."
+    }
+   }
   },
   "open 5.4.5": {
    "found": [
@@ -1108,12 +1237,78 @@
     "LICENSE.md"
    ]
   },
+  "parking 2.2.1": {
+   "found": [
+    "notices at its root: LICENSE-THIRD-PARTY"
+   ],
+   "what": "LICENSE-THIRD-PARTY: code from the Rust project (Copyright 2014-2020 The Rust Project Developers, Apache-2.0 or MIT), its notice; in the package.",
+   "licences": [
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
   "qoi 0.4.1": {
    "found": [
     "C, C++ or assembly sources: ext/ (4)"
    ],
    "what": "ext/qoi: the reference C implementation, for its benchmarks: not built.",
    "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "rand 0.8.8": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: the Rand project's contributors'; Rand includes code from the Rust project under the same licences (Apache-2.0 or MIT): its LICENSE-MIT names both (the Developers of the Rand project, The Rust Project Developers).",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "rand 0.9.5": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: the Rand project's contributors'; Rand includes code from the Rust project under the same licences (Apache-2.0 or MIT): its LICENSE-MIT names both (the Developers of the Rand project, The Rust Project Developers).",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "rand_chacha 0.9.0": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: the Rand project's contributors'; Rand includes code from the Rust project under the same licences (Apache-2.0 or MIT): its LICENSE-MIT names both (the Developers of the Rand project, The Rust Project Developers).",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "rand_core 0.6.4": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: the Rand project's contributors'; Rand includes code from the Rust project under the same licences (Apache-2.0 or MIT): its LICENSE-MIT names both (the Developers of the Rand project, The Rust Project Developers).",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "rand_core 0.9.5": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: the Rand project's contributors'; Rand includes code from the Rust project under the same licences (Apache-2.0 or MIT): its LICENSE-MIT names both (the Developers of the Rand project, The Rust Project Developers).",
+   "licences": [
+    "COPYRIGHT",
     "LICENSE-APACHE",
     "LICENSE-MIT"
    ]
@@ -1145,6 +1340,17 @@
    "what": "Unicode tables (src/unicode_tables/), generated from the UCD, compiled in: src/unicode_tables/LICENSE-UNICODE covers them.",
    "licences": [
     "src/unicode_tables/LICENSE-UNICODE"
+   ]
+  },
+  "rustix 1.1.6": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: its contributors'; some files include code derived from Rust's libstd (Apache-2.0 or MIT, two of its three licences), as their comments say.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
    ]
   },
   "rustversion 1.0.23": {
@@ -1256,6 +1462,73 @@
     "generated/acknowledgements_full.md"
    ]
   },
+  "unicode-bidi 0.3.18": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: The Servo Project Developers' (named in AUTHORS), under its own licence: it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "AUTHORS",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "unicode-id 0.3.7": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: its own licence statement (Apache-2.0 or MIT, at your option): it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "unicode-segmentation 1.13.3": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: its own licence statement (Apache-2.0 or MIT, at your option): it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "unicode-width 0.2.3": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: its own licence statement (Apache-2.0 or MIT, at your option): it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "utf8_iter 1.1.0": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: Mozilla Foundation's; Utf8CharIndices is adapted from the Rust standard library's CharIndices (rust-lang/rust ab325485), Apache-2.0 or MIT as the crate is, whose COPYRIGHT it quotes; test code dedicated to the public domain where so marked.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "utf_types 1.0.0": {
+   "found": [
+    "notices at its root: COPYRIGHT"
+   ],
+   "what": "COPYRIGHT: Mozilla Foundation's, under its own licence (Apache-2.0 or MIT); test code dedicated to the public domain where so marked: it declares no one else's work.",
+   "licences": [
+    "COPYRIGHT",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
   "walkdir 2.5.0": {
    "found": [
     "C, C++ or assembly sources: compare/ (1)"
@@ -1270,13 +1543,23 @@
   "wayland-backend 0.3.17": {
    "found": [
     "C, C++ or assembly sources: src/ (2)",
-    "its build script builds and links: static=log_shim_client",
-    "its build script builds and links: static=log_shim_server"
+    "its build script links log_shim_client (static; search paths: its OUT_DIR)",
+    "its build script links log_shim_server (static; search paths: its OUT_DIR)"
    ],
    "what": "Its own C log shims (src/), built by its build script into the static libraries it links: its own, under its licence (MIT).",
    "licences": [
     "LICENSE.txt"
-   ]
+   ],
+   "links": {
+    "log_shim_client": {
+     "mode": "static",
+     "why": "Stated static, from its OUT_DIR, where its build script builds its own C shim: built into the desk. Its own, under its licence."
+    },
+    "log_shim_server": {
+     "mode": "static",
+     "why": "Stated static, from its OUT_DIR, where its build script builds its own C shim: built into the desk. Its own, under its licence."
+    }
+   }
   },
   "wayland-client 0.31.15": {
    "found": [
@@ -1313,7 +1596,8 @@
     "plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt",
     "plasma-wayland-protocols/LICENSES/MIT-CMU.txt",
     "plasma-wayland-protocols/LICENSES/MIT.txt"
-   ]
+   ],
+   "hold": "A known Linux release hold, project-wide, pending a licensing disposition: tracked apart from G7, not the `pdf` feature's (every Linux desk build has it, the feature on or off). 17 of these XML files are LGPL-2.1-or-later, blur.xml among them, and its binding is in the desk (the desk, with the feature and without, holds org_kde_kwin_blur_manager; no other Plasma protocol's names): gpui-pre-linux 0.3.15 binds and uses KDE's blur (src/linux/wayland/client.rs:80, 311; window.rs:2533-2545). No upstream feature drops it: gpui-kit 0.12.0 enables gpui-pre-platform's `wayland` in its own dependency on it (features font-kit, wayland, runtime_shaders, whenever its default `gpui-pre` feature is on), gpui-pre-platform's `wayland` enables gpui-pre-linux's, which includes wayland-protocols-plasma, and that crate generates every protocol, with no feature for one. The same in gpui-kit 0.13.0 and 1.0.0, gpui-pre-linux 0.3.16 and gpui-fast-linux 0.1.23."
   },
   "wayland-protocols-wlr 0.3.12": {
    "found": [
@@ -1367,12 +1651,46 @@
   "yeslogic-fontconfig-sys 6.0.1": {
    "found": [
     "links: fontconfig",
-    "its build script links the system's: fontconfig"
+    "its build script links fontconfig (kind unstated; search paths: outside its OUT_DIR)",
+    "its build script links freetype (kind unstated; search paths: outside its OUT_DIR)"
    ],
-   "what": "Its build script linked the system's Fontconfig (pkg-config, /usr/lib), which the package doesn't carry; no sources of it are bundled.",
+   "what": "Its build script asks pkg-config for the system's Fontconfig, which names FreeType with it: `fontconfig` and `freetype`, of no stated kind, from /usr/lib/x86_64-linux-gnu. No sources of either are bundled, it has no fallback that builds one (without pkg-config's answer it fails), and neither library is in the package. The desk needs Fontconfig, a shared library, and has nothing of FreeType (`links`).",
    "licences": [
     "LICENSE"
-   ]
+   ],
+   "links": {
+    "fontconfig": {
+     "mode": "dynamic",
+     "needed": "libfontconfig.so.1",
+     "imports": [
+      "FcFontList",
+      "FcFontSort",
+      "FcInitLoadConfigAndFonts",
+      "FcPatternCreate"
+     ],
+     "why": "The desk needs libfontconfig.so.1 (DT_NEEDED) and imports Fontconfig's functions from it (undefined in it): the system's, loaded when the desk runs, not built in."
+    },
+    "freetype": {
+     "mode": "unused",
+     "library": "libfreetype.so",
+     "symbols": "FT_",
+     "marks": [
+      "FREETYPE_PROPERTIES",
+      "interpreter-version"
+     ],
+     "why": "Nothing of FreeType is in the desk: it needs no libfreetype, has no FT_ symbol, and holds neither string FreeType's code has (FREETYPE_PROPERTIES, which FT_Init_FreeType reads; interpreter-version, its TrueType driver's property). Nothing the desk runs calls it, so the linker kept none of it, and (--as-needed) needs no library for it."
+    }
+   }
   }
+ },
+ "external": {
+  "libfontconfig.so.1": "Fontconfig, the system's: yeslogic-fontconfig-sys's build script links it (`components`, `links`).",
+  "libxcb.so.1": "libxcb, the system's: x11rb links it (#[link(name = \"xcb\")], src/xcb_ffi/raw_ffi/ffi.rs).",
+  "libxkbcommon.so.0": "libxkbcommon, the system's: xkbcommon links it (#[link(name = \"xkbcommon\")], src/xkb/ffi.rs).",
+  "libxkbcommon-x11.so.0": "libxkbcommon-x11, the system's: xkbcommon links it (#[link(name = \"xkbcommon-x11\")], src/xkb/x11/ffi.rs).",
+  "libgcc_s.so.1": "GCC's runtime library, the system's: Rust's standard library links it.",
+  "libm.so.6": "The GNU C Library's maths library, the system's: Rust's standard library links it.",
+  "libc.so.6": "The GNU C Library, the system's: Rust's standard library links it.",
+  "ld-linux-x86-64.so.2": "The GNU C Library's dynamic loader, the system's."
  }
 }

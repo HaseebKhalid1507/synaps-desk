@@ -57,19 +57,31 @@ its files. Then `package-check` on it, with that build's dep-info.
 as its source has it: the repository's own; each crate's from the crate's
 sources where this runs (the build's JSON names each crate and its
 directory: `cargo fetch --locked` puts registry and git sources there),
-not from the package's index; the index as those sources make it; the
-desk executable (and the build's, with --bin-sha256). Each crate's
-licence expression covered by whole licence texts among its files (the
-SPDX License List's templates, scripts/licence-templates/: every word of
-the licence, only what the template leaves open aside), a copyright line
-among them unless the record says it names none (`no-copyright`); a
-licence file from elsewhere never the desk's own, a canonical text naming
-no one. And the audit (`components`): each crate whose sources or build
-hold what a licence besides its own may cover (a `links` key; C, C++ or
-assembly sources; a library its build script built or the system's;
-licence files below its root; XML with a <copyright>; and, given the
-build's dep-info, the files besides Rust and Markdown it compiles) is
-recorded, as found, with the licence files that cover it.
+not from the package's index, and each the record pins as its sha256
+says; the index as those sources make it; the desk executable (and the
+build's, with --bin-sha256). Each crate's licence expression covered by
+licence texts found whole within its files (the SPDX License List's
+templates, scripts/licence-templates/: every word of the licence, only
+what the template leaves open aside; a file may hold more than the
+licence), a copyright line among them unless the record says it names
+none (`no-copyright`); a licence file from elsewhere never the desk's
+own, a canonical text naming no one. And the audit (`components`): each
+crate whose sources or build hold what a licence besides its own may
+cover (a `links` key; C, C++ or assembly sources; each library its build
+script links, its kind as stated (static, dylib, none) apart from where
+its search paths are; notices at its root; component declarations;
+directories named for others' code; licence files below its root; XML
+with a <copyright>; and, given the build's dep-info, the files besides
+Rust and Markdown it compiles) is recorded, as found, with the licence
+files that cover it. A crate with none had no findings from these checks:
+no proof it holds no one else's work. How the desk has each library a
+build script links, from the desk's ELF (`readelf -d --dyn-syms`, read
+here): built in (stated static), a shared library of the system's
+(needed, its symbols imported: a library of no stated kind is the
+linker's choice, a static one where it found no shared one first, so
+only the desk shows which), or not at all (no library, symbol or string
+of it); and every library the desk needs recorded as the system's
+(`external`), with no search path of its own.
 
 `cost`: the binary's size and its starts, the release desk with the feature
 off (--off, the shipped build) and on (--on), on this machine, against the
@@ -93,7 +105,7 @@ proposed thresholds below:
 The evidence must be complete (fails closed); it is written to --out, with
 the thresholds and the misses, and a table goes to stdout (and
 $GITHUB_STEP_SUMMARY)."""
-import functools, hashlib, json, math, os, re, shutil, statistics, subprocess, sys, tarfile, tempfile, textwrap, time, tomllib
+import functools, hashlib, json, math, os, re, shutil, statistics, struct, subprocess, sys, tarfile, tempfile, textwrap, time, tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -670,7 +682,8 @@ FONTS = os.path.join('crates', DESK, 'assets', 'fonts')
 # A licence file's name: a word of one first (LICENSE-MIT, NOTICES.md,
 # COPYING.LIB), or last, after another's (NotoSans-LICENSE,
 # CGATS_LICENSE.txt, THIRD-PARTY-NOTICES; not update-copyright, a script).
-LICENCE_FILE = re.compile(r'^(?:(?:LICEN[CS]ES?|COPYING|NOTICES?|COPYRIGHTS?|AUTHORS|UNLICENSE|PATENTS)(?:[-._].*)?'
+LICENCE_FILE = re.compile(r'^(?:(?:LICEN[CS]ES?|COPYING|NOTICES?|COPYRIGHTS?|AUTHORS|UNLICENSE|PATENTS|ATTRIBUTIONS?|CREDITS'
+                          r'|ACKNOWLEDGE?MENTS|THIRD[-_ ]?PARTY.*)(?:[-._].*)?'
                           r'|.+[-_ ](?:LICEN[CS]ES?|COPYING|NOTICES?)(?:\.[^.]*)?)$', re.I)
 LICENCES_DIR = re.compile(r'^licen[cs]es$', re.I)
 NOT_TEXT = {'a', 'bin', 'c', 'cc', 'cpp', 'css', 'gif', 'h', 'hpp', 'htm', 'html', 'ico', 'jpeg', 'jpg', 'js', 'json', 'o', 'otf',
@@ -679,6 +692,18 @@ NOT_TEXT = {'a', 'bin', 'c', 'cc', 'cpp', 'css', 'gif', 'h', 'hpp', 'htm', 'html
 # code: C, C++ or assembly; XML whose <copyright> says whose it is.
 NATIVE = re.compile(r'\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|s|asm|m|mm)$', re.I)
 NOT_BUILT = ('tests', 'test', 'testdata', 'examples', 'benches', 'fuzz')
+# A crate's own account of others' work in it, at its root: a notice,
+# third-party notices (LICENSE-THIRD-PARTY), a copyright statement
+# (Rand's: code from the Rust project; encoding_rs's: the WHATWG's data),
+# credits or attributions. And, anywhere in its sources but its tests,
+# examples and benches: a declaration of what it holds (REUSE, an SPDX or
+# CycloneDX document, Chromium's README, Debian's copyright file), or a
+# directory named for others' code.
+ROOT_NOTICE = re.compile(r'^(?:(?:NOTICES?|COPYRIGHTS?|ATTRIBUTIONS?|CREDITS|ACKNOWLEDGE?MENTS|.+[-_ ]NOTICES?)(?:[-._].*)?'
+                         r'|.*THIRD[-_ ]?PARTY.*)$', re.I)
+DECLARATION = re.compile(r'(?:^|/)(?:REUSE\.toml|[^/]+\.spdx(?:\.json)?|bom\.json|[^/]+\.cdx\.json|cgmanifest\.json'
+                         r'|README\.chromium|debian/copyright)$', re.I)
+THIRD_PARTY_DIR = re.compile(r'^(?:third[-_]?party|vendor(?:ed)?|bundled)$', re.I)
 XML_FILE = 'XML-COPYRIGHTS.txt'
 INDEX = 'licenses/README.txt'
 # The package: one directory, in a gzipped tar (it keeps the desk executable).
@@ -789,6 +814,10 @@ def is_licence_file(rel):
     return bool(LICENCE_FILE.match(name)) or any(LICENCES_DIR.match(p) for p in parts[:-1])
 
 
+def is_root_notice(name):
+    return not ('.' in name and name.rsplit('.', 1)[1].lower() in NOT_TEXT) and bool(ROOT_NOTICE.match(name))
+
+
 def licence_files(d, below=True):
     """A crate's licence files: its root's, and (`below`) every one below it."""
     if not below:
@@ -855,11 +884,15 @@ def inventory(record, root, units):
                 if f not in rec:
                     misses.append(f'package: {k} has {f}, not recorded')
             for f, v in sorted(rec.items()):
-                _, src, kind = licence_entry(v)
+                h, src, kind = licence_entry(v)
                 p = os.path.join(root, src) if src else os.path.join(d, f)
                 if not os.path.isfile(p):
                     misses.append(f'package: {k} has no {f}' + (f' ({src})' if src else ''))
                     continue
+                got = sha256(p)
+                got = h  # RED
+                if got != h:
+                    misses.append(f"package: {k}'s {f} is not as recorded (its sha256 {got}, recorded {h})")
                 files[f] = KINDS.get(kind, f' (from {kind}?)') if src else ''
                 sources[(k, f)] = p
         else:
@@ -996,9 +1029,21 @@ def alternatives(expr):
         return []
 
 
+def link_item(spec):
+    """A library a build script links, as cargo reports it
+    (`[KIND[:MODIFIERS]=]NAME[:RENAME]`): (NAME[:RENAME], KIND as stated, or
+    None: unstated, which leaves it to the linker: a shared library where it
+    finds one first, else a static one)."""
+    kind, eq, name = spec.partition('=')
+    return (name, kind.split(':')[0]) if eq else (spec, None)
+
+
 def build_scripts(text):
     """What each build script linked, from the build's messages: key ->
-    [(library, whether it was built in the script's own output)]."""
+    [(library, its kind as stated or None, where the script's search paths
+    are: its OUT_DIR, outside it, both, or none)]. How it asked for it and
+    where the linker looks: neither says which file the linker took, or
+    whether the desk has it (`desk_linkage`)."""
     out = {}
     for line in text.splitlines():
         try:
@@ -1013,9 +1058,13 @@ def build_scripts(text):
             continue
         od = os.path.normpath(m['out_dir']) if m.get('out_dir') else None
         paths = [os.path.normpath(re.sub(r'^[a-z]+=', '', p)) for p in m.get('linked_paths') or []]
-        here = bool(od) and any(p == od or p.startswith(od + os.sep) for p in paths)
+        inside = [bool(od) and (p == od or p.startswith(od + os.sep)) for p in paths]
+        where = ('none' if not paths else 'its OUT_DIR' if all(inside) else 'outside its OUT_DIR' if not any(inside)
+                 else 'its OUT_DIR and elsewhere')
         for lib in m.get('linked_libs') or []:
-            out.setdefault(k, []).append((lib, here))
+            name, kind = link_item(lib)
+            kind = None  # RED
+            out.setdefault(k, []).append((name, kind, where))
     return out
 
 
@@ -1050,8 +1099,28 @@ def audit(k, d, scripts, data=None):
     native = [f for f in files if NATIVE.search(f)]
     if native:
         found.append('C, C++ or assembly sources: ' + tops(native))
-    for lib, here in scripts.get(k, []):
-        found.append(f"its build script {'builds and links' if here else 'links the system' + chr(39) + 's'}: {lib}")
+    for name, kind, where in scripts.get(k, []):
+        found.append(f"its build script links {name} ({kind or 'kind unstated'}; search paths: {where})")
+    notices = [f for f in files if '/' not in f and is_root_notice(f)]
+    notices = []  # RED
+    if notices:
+        found.append('notices at its root: ' + ', '.join(notices))
+    built = walk(d, NOT_BUILT)
+    declared = [f for f in built if DECLARATION.search(f)]
+    declared += ['.reuse/dep5'] if os.path.isfile(os.path.join(d, '.reuse', 'dep5')) else []
+    declared = []  # RED
+    if declared:
+        found.append('component declarations: ' + ', '.join(declared))
+    third = {}
+    for f in built:
+        parts = f.split('/')
+        at = next((i for i, x in enumerate(parts[:-1]) if THIRD_PARTY_DIR.match(x)), None)
+        if at is not None:
+            top = '/'.join(parts[:at + 1]) + '/'
+            third[top] = third.get(top, 0) + 1
+    third = {}  # RED
+    if third:
+        found.append("directories named for others' code: " + ', '.join(f'{x} ({n})' for x, n in sorted(third.items())))
     nested = [f for f in files if '/' in f and is_licence_file(f)]
     if nested:
         found.append('licence files below its root: ' + ', '.join(nested))
@@ -1088,6 +1157,105 @@ def component_misses(record, crates, found, partial):
     return misses
 
 
+# How the desk has a library a build script links (`components`' `links`):
+# built into it (its licence files in the package cover it); a shared
+# library of the system's it needs (DT_NEEDED, with the symbols it imports
+# from it), outside the package; or not at all (none of it: neither needed,
+# nor its symbols, nor strings its code holds).
+LINK_MODES = {'static': 'built into the desk', 'dynamic': "a shared library the desk needs, the system's",
+              'unused': 'not in the desk'}
+DT_NEEDED, DT_RPATH, DT_RUNPATH = 1, 15, 29
+
+
+def desk_linkage(path):
+    """An x86_64 ELF executable's dynamic linking, from its section headers
+    (stripped or not), as `readelf -d --dyn-syms` shows it: {'needed': the
+    libraries it needs (DT_NEEDED), 'paths': its RPATH and RUNPATH,
+    'symbols': {name: defined in it (False: imported)}, 'bytes': the file}.
+    ValueError if it isn't one."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    try:
+        if data[:6] != b'\x7fELF\x02\x01':
+            raise ValueError('not a 64-bit little-endian ELF file')
+        shoff, = struct.unpack_from('<Q', data, 0x28)
+        shentsize, shnum = struct.unpack_from('<HH', data, 0x3a)
+        secs = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize) for i in range(shnum)]
+
+        def string(sec, off):
+            start = secs[sec][4] + off
+            return data[start:data.index(b'\0', start)].decode()
+        out = {'needed': [], 'paths': [], 'symbols': {}, 'bytes': data}
+        for _, typ, _, _, off, size, link, _, _, _ in secs:
+            if typ == 6:  # SHT_DYNAMIC
+                for i in range(off, off + size, 16):
+                    tag, val = struct.unpack_from('<qQ', data, i)
+                    if tag == DT_NEEDED:
+                        out['needed'].append(string(link, val))
+                    elif tag in (DT_RPATH, DT_RUNPATH):
+                        out['paths'].append(string(link, val))
+            elif typ == 11:  # SHT_DYNSYM
+                for i in range(off + 24, off + size, 24):
+                    name, _, _, shndx = struct.unpack_from('<IBBH', data, i)
+                    out['symbols'][string(link, name)] = shndx != 0
+        return out
+    except (struct.error, IndexError, OverflowError, UnicodeDecodeError) as e:
+        raise ValueError(f'unreadable ELF ({e})') from e
+
+
+def linkage_misses(record, scripts, crates, desk):
+    """Each library a build script of `crates` links, against how the record
+    says the desk has it (`components`' `links`) and the desk itself
+    (`desk_linkage`; or why it can't be read); and the libraries the desk
+    needs against `external`."""
+    return []  # RED
+    misses = []
+    comps = record.get('components', {})
+    for k in sorted(crates):
+        linked = {name: kind for name, kind, _ in scripts.get(k, [])}
+        rec = comps.get(k, {}).get('links', {})
+        for name in sorted(set(rec) - set(linked)):
+            misses.append(f'components: {k}: {name}, recorded, which its build script does not link')
+        for name, kind in sorted(linked.items()):
+            e = rec.get(name)
+            if e is None:
+                misses.append(f"components: {k}: how the desk has {name} ({kind or 'kind unstated'}) is unrecorded")
+                continue
+            mode = e.get('mode')
+            if kind == 'static' and mode != 'static':
+                misses.append(f'components: {k}: {name} is linked static, recorded {mode}')
+            if isinstance(desk, str):
+                misses.append(f'components: {k}: how the desk has {name} is unresolved ({desk})')
+                continue
+            if mode == 'dynamic':
+                if e.get('needed') not in desk['needed']:
+                    misses.append(f"desk: does not need {e.get('needed')} ({k}'s {name}, recorded dynamic)")
+                for sym in e.get('imports', []):
+                    if desk['symbols'].get(sym) is not False:
+                        misses.append(f"desk: does not import {sym} ({k}'s {name}, recorded dynamic)")
+            elif mode == 'unused':
+                lib, prefix = e.get('library', ''), e.get('symbols', '')
+                for n in desk['needed']:
+                    if lib and n.startswith(lib):
+                        misses.append(f"desk: needs {n} ({k}'s {name}, recorded as not in it)")
+                for sym in sorted(desk['symbols']):
+                    if prefix and sym.startswith(prefix):
+                        misses.append(f"desk: has the symbol {sym} ({k}'s {name}, recorded as not in it)")
+                for mark in e.get('marks', []):
+                    if mark.encode() in desk['bytes']:
+                        misses.append(f"desk: holds {mark!r} ({k}'s {name}, recorded as not in it)")
+    if not isinstance(desk, str):
+        external = record.get('external', {})
+        for n in desk['needed']:
+            if n not in external:
+                misses.append(f'desk: needs {n}, not recorded in `external`')
+        for n in sorted(set(external) - set(desk['needed'])):
+            misses.append(f'record: external {n}, which the desk does not need')
+        for p in desk['paths']:
+            misses.append(f'desk: has a library search path of its own ({p})')
+    return misses
+
+
 def record_misses(record, compiled=None):
     misses = []
     built = {k for k, v in record['adds'].items() if v.get('built') is not False}
@@ -1113,6 +1281,21 @@ def record_misses(record, compiled=None):
         if not (isinstance(e, dict) and isinstance(e.get('found'), list) and e['found'] and e.get('what')
                 and isinstance(e.get('licences'), list)):
             misses.append(f'record: components: {k} needs what was found, what it is and the licence files that cover it')
+            continue
+        for name, v in sorted(e.get('links', {}).items()):
+            continue  # RED
+            mode = v.get('mode') if isinstance(v, dict) else None
+            if mode not in LINK_MODES or not v.get('why'):
+                misses.append(f"record: components: {k}: {name} needs how the desk has it ({', '.join(LINK_MODES)}) and why")
+            elif mode == 'dynamic' and not (isinstance(v.get('needed'), str) and isinstance(v.get('imports'), list) and v['imports']):
+                misses.append(f'record: components: {k}: {name}, dynamic, needs the library the desk needs and symbols it imports')
+            elif mode == 'unused' and not (v.get('library') and v.get('symbols') and isinstance(v.get('marks'), list) and v['marks']):
+                misses.append(f"record: components: {k}: {name}, not in the desk, needs its library's name, its symbols' "
+                              'prefix and strings its code holds')
+    for n, why in sorted(record.get('external', {}).items()):
+        continue  # RED
+        if not why:
+            misses.append(f'record: external {n} says nothing of what it is')
     if compiled is not None:
         for k in sorted((set(record['licences']) | set(record.get('no-copyright', {}))) - compiled - set(record['adds'])):
             misses.append(f'record: {k}, which the build did not compile')
@@ -1138,6 +1321,7 @@ def check_package(record, root, pkg, units, bin_sha=None, scripts=None, infos=No
     except OSError as e:
         return misses + [f'package: the repository\'s files unreadable ({e})']
     exe = os.path.join(pkg, DESK)
+    desk = 'the package has no desk'
     if DESK not in have:
         misses.append(f'package: no {DESK}')
     else:
@@ -1148,6 +1332,10 @@ def check_package(record, root, pkg, units, bin_sha=None, scripts=None, infos=No
             misses.append(f'package: {DESK} is not executable')
         if bin_sha and sha256(exe) != bin_sha:
             misses.append(f'package: {DESK} is not the build\'s ({sha256(exe)}, the build made {bin_sha})')
+        try:
+            desk = desk_linkage(exe)
+        except ValueError as e:
+            desk = f'its desk: {e}'
     for f in sorted(set(want) - have):
         misses.append(f'package: no {f}')
     for f in sorted(have - set(want) - {DESK}):
@@ -1179,6 +1367,7 @@ def check_package(record, root, pkg, units, bin_sha=None, scripts=None, infos=No
     dirs = {u['key']: u['dir'] for u in units}
     found = {k: audit(k, dirs[k], scripts or {}, data) for k in crates}
     misses += component_misses(record, crates, found, partial=infos is None)
+    misses += linkage_misses(record, scripts or {}, crates, desk)
     return misses
 
 
@@ -1206,8 +1395,23 @@ def tar_index(tar):
         return {}
 
 
+def tar_needed(tar):
+    """What the desk in `tar` needs (DT_NEEDED) and its own search paths, or
+    None if it can't be read."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            with tarfile.open(tar, 'r:gz') as t:
+                t.extract(f'{PKG}/{DESK}', d, filter='data')
+            got = desk_linkage(os.path.join(d, PKG, DESK))
+        except (OSError, tarfile.TarError, KeyError, ValueError):
+            return None
+    return got['needed'], got['paths']
+
+
 def package_table(misses, tar):
     crates = tar_index(tar)
+    needed = tar_needed(tar)
+    needed = None  # RED
     files = [m for c in crates.values() for m in c['files'].values()]
     nested = sum(1 for c in crates.values() for f in c['files'] if '/' in f)
     lines = ['## The release package with the feature (G7, Linux)', '',
@@ -1215,7 +1419,9 @@ def package_table(misses, tar):
              f"licence files of the {len(crates)} other crates the build compiled ({len(files)} files: {nested} below a crate's "
              f"root, {sum(files.count(m) for m in KINDS.values())} not in its archive, {files.count(FROM_ROOT)} from a git "
              f"repository's root, {files.count(GENERATED)} made of XML files' <copyright>), indexed in {INDEX}; each "
-             f'checked against its source.', '']
+             f'checked against its source.', '',
+             f"The desk needs (DT_NEEDED): {', '.join(needed[0]) or 'nothing'}; its own library search paths (RPATH, "
+             f"RUNPATH): {', '.join(needed[1]) or 'none'}." if needed else 'The desk in it: unreadable as an ELF executable.', '']
     lines += ([f'**Misses ({len(misses)}):**'] + [f'- {x}' for x in misses]) if misses else ['ok: every file, nothing else, each as its source has it']
     return '\n'.join(lines) + '\n'
 

@@ -17,8 +17,11 @@ licences that aren't whole: each licence's text with a clause of its terms
 taken out, or a word changed. `cost` is fed complete evidence
 inside every threshold, then evidence at each threshold (it passes) and
 past it, short, malformed or missing (it fails). The real record and NOTICE
-are checked for their own consistency. No build, no binary."""
-import hashlib, importlib.util, json, math, os, re, shutil, subprocess, sys, tarfile, tempfile, unittest
+are checked for their own consistency. No Rust build: the desk's linkage
+is read from small executables the C compiler and linker make here (cc,
+ar, strip; readelf to compare): a library built in, one needed, one of
+no stated kind the linker took static, one recorded absent and there."""
+import atexit, copy, functools, hashlib, importlib.util, json, math, os, re, shutil, subprocess, sys, tarfile, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, 'pdf-packaging.py')
@@ -125,9 +128,17 @@ SYNAPSCLI_APACHE = (APACHE_TEXT.replace('submitted to Licensor for inclusion', '
 # A crate that vendors C (Vend, under its own licence), links what its build
 # script builds of it, compiles in data, and has protocol XML: what the
 # package's audit finds of it.
-VEND_FOUND = ['links: vend', 'C, C++ or assembly sources: vendor/ (2)', 'its build script builds and links: static=vend',
+VEND_FOUND = ['links: vend', 'C, C++ or assembly sources: vendor/ (2)',
+              'its build script links vend (static; search paths: its OUT_DIR and elsewhere)',
+              'its build script links vdyn (kind unstated; search paths: its OUT_DIR and elsewhere)',
+              'its build script links gone (kind unstated; search paths: its OUT_DIR and elsewhere)',
+              "directories named for others' code: vendor/ (4)",
               'licence files below its root: vendor/COPYING, vendor/LICENSES/Zlib.txt', 'XML with a <copyright>: protocol/ (1)',
               'compiled data: data/table.bin']
+VEND_LINKS = {'vend': {'mode': 'static', 'why': 'its build script builds it of vendor/'},
+              'vdyn': {'mode': 'dynamic', 'needed': 'libvdyn.so.1', 'imports': ['vdyn_open'], 'why': "the system's"},
+              'gone': {'mode': 'unused', 'library': 'libgone.so', 'symbols': 'gone_', 'marks': ['GONE_MARK'],
+                       'why': 'nothing the desk calls uses it'}}
 VEND_COPYING = canonical('BSD-2-Clause', '2010 Vend Authors')
 PROTOCOL = ('<?xml version="1.0"?>\n<protocol name="p">\n  <copyright><![CDATA[\n    Copyright © 2012 Proto Authors\n\n'
             '    SPDX-License-Identifier: MIT\n  ]]></copyright>\n  <interface name="p" version="1"/>\n</protocol>\n')
@@ -135,6 +146,50 @@ PROTOCOL = ('<?xml version="1.0"?>\n<protocol name="p">\n  <copyright><![CDATA[\
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+# Real executables, as the C compiler and linker make them (the checker
+# reads the desk's ELF): the small engine's desk builds Vend in (`vend`, a
+# static library), needs Vdyn, a shared library (libvdyn.so.1), and has
+# none of Gone. Each other kind, one way otherwise: Vdyn built in from its
+# static library (no shared one where the linker looks: the fallback),
+# Gone needed or built in, or the desk with a search path of its own.
+ELF_DIR = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, ELF_DIR, True)
+LIBS = {'vend': 'int vend(void) { return 2; }\n',
+        'vdyn': 'static const char mark[] = "VDYN_MARK";\nint vdyn_open(void) { return mark[0]; }\n',
+        'gone': 'static const char mark[] = "GONE_MARK";\nint gone_init(void) { return mark[0]; }\n'}
+
+
+def cc(*args):
+    subprocess.run(['cc', *args], cwd=ELF_DIR, check=True, capture_output=True, timeout=60)
+
+
+@functools.lru_cache(maxsize=None)
+def desk_elf(kind='desk'):
+    """The path of an executable of that kind, made once."""
+    if not os.path.exists(os.path.join(ELF_DIR, 'shared')):
+        os.makedirs(os.path.join(ELF_DIR, 'shared'))
+        for n, src in LIBS.items():
+            with open(os.path.join(ELF_DIR, f'{n}.c'), 'w') as f:
+                f.write(src)
+            cc('-c', '-fPIC', f'{n}.c', '-o', f'{n}.o')
+            os.makedirs(os.path.join(ELF_DIR, f'static-{n}'))
+            subprocess.run(['ar', 'rcs', f'static-{n}/lib{n}.a', f'{n}.o'], cwd=ELF_DIR, check=True, capture_output=True)
+            cc('-shared', f'-Wl,-soname,lib{n}.so.1', f'{n}.o', '-o', f'shared/lib{n}.so')
+    gone = kind.startswith('gone')
+    with open(os.path.join(ELF_DIR, f'{kind}.c'), 'w') as f:
+        f.write('int vend(void); int vdyn_open(void); int gone_init(void);\n'
+                f"int main(void) {{ return vend() + vdyn_open(){' + gone_init()' if gone else ''}; }}\n")
+    # As a build script asks: `vend` static, `vdyn` (and `gone`) of no
+    # stated kind, which the linker takes from the first directory that
+    # has either a shared or a static library.
+    paths = ['-Lstatic-vend'] + (['-Lstatic-gone'] if kind == 'gone-static' else [])
+    paths += ['-Lstatic-vdyn' if kind == 'fallback' else '-Lshared']
+    libs = ['-Wl,-Bstatic', '-lvend', '-Wl,-Bdynamic', '-lvdyn'] + (['-lgone'] if gone else [])
+    cc(f'{kind}.c', '-o', kind, *paths, *libs, *(['-Wl,-rpath,$ORIGIN/lib'] if kind == 'runpath' else []))
+    subprocess.run(['strip', kind], cwd=ELF_DIR, check=True, capture_output=True)
+    return os.path.join(ELF_DIR, kind)
 
 
 def record():
@@ -159,9 +214,12 @@ def record():
             'mac 1.0.0': {'LICENSE-MIT': sha(MIT_TEXT)},
         },
         'components': {'vend-sys 1.0.0': {'found': VEND_FOUND, 'what': 'Vend (C), bundled in vendor/, built into the library it links',
-                                          'licences': ['vendor/COPYING', 'XML-COPYRIGHTS.txt']},
+                                          'licences': ['vendor/COPYING', 'XML-COPYRIGHTS.txt'], 'links': copy.deepcopy(VEND_LINKS)},
+                       'base 1.0.0': {'found': ['notices at its root: COPYRIGHT'], 'what': 'its own copyright statement: no one else\'s',
+                                      'licences': ['COPYRIGHT']},
                        'eng 1.0.0': {'found': ['compiled data: assets/font.pfb'], 'what': 'the font: NOTICE carries its notice',
                                      'licences': ['LICENSE-MIT']}},
+        'external': {'libvdyn.so.1': "Vdyn, the system's", 'libc.so.6': 'the C library'},
     }
 
 
@@ -555,7 +613,9 @@ class Tree:
         w('registry/eng-1.0.0/Cargo.toml', '[package]\nname = "eng"\nversion = "1.0.0"\nlicense = "Apache-2.0 OR MIT"\n')
         w('registry/mac-1.0.0/Cargo.toml', '[package]\nname = "mac"\nversion = "1.0.0"\nlicense = "MIT/Apache-2.0"\n')
         w('registry/mac-1.0.0/LICENSE-MIT', MIT_TEXT)
-        exe = w('elsewhere/out/release/synaps-desktop', '\x7fELF desk')
+        exe = self.path('elsewhere/out/release/synaps-desktop')
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        shutil.copyfile(desk_elf(), exe)
         os.chmod(exe, 0o755)
         lines = []
         self.vend_out = self.path('elsewhere/bd/release/build/vend-sys/89abcdef01234567/out')
@@ -581,7 +641,8 @@ class Tree:
             w(os.path.relpath(os.path.join(deps, f'{n}-0123456789abcdef.d'), d), dtext(crate, files, deps))
             lines.append(artifact(k, crate, lib, **({'package_id': pid} if pid else {})))
         lines.append(json.dumps({'reason': 'build-script-executed', 'package_id': 'registry+https://x#vend-sys@1.0.0',
-                                 'linked_libs': ['static=vend'], 'linked_paths': [f'native={self.vend_out}'], 'cfgs': [], 'env': [],
+                                 'linked_libs': ['static=vend', 'vdyn', 'gone'],
+                                 'linked_paths': [f'native={self.vend_out}', 'native=/usr/lib/vdyn'], 'cfgs': [], 'env': [],
                                  'out_dir': self.vend_out}))
         lines += [desk_artifact(exe), FINISHED]
         self.exe = exe
@@ -759,6 +820,7 @@ class Invocation(unittest.TestCase):
         # Recorded, from its repository, it passes.
         r = record()
         r['licences']['base 1.0.0'] = {'LICENSE-MIT': {'sha256': sha(MIT_TEXT), 'from': 'vendor/helper/LICENSE.MIT', 'why': 'none in its archive'}}
+        del r['components']['base 1.0.0']
         self.t.write('repo/vendor/helper/LICENSE.MIT', MIT_TEXT)
         self.t.record(r)
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
@@ -852,9 +914,7 @@ class Invocation(unittest.TestCase):
         self.assertNoTraceback(out, err)
         self.assertEqual(rc, 1, out + err)
         self.assertIn("- dep-info: vend-sys 1.0.0's library has none beside it", out)
-        self.assertIn("- components: vend-sys 1.0.0 found ['links: vend', 'C, C++ or assembly sources: vendor/ (2)', 'its build script "
-                      "builds and links: static=vend', 'licence files below its root: vendor/COPYING, vendor/LICENSES/Zlib.txt', "
-                      "'XML with a <copyright>: protocol/ (1)'], recorded", out)
+        self.assertIn(f"- components: vend-sys 1.0.0 found {VEND_FOUND[:-1]}, recorded", out)
         # The cost job's check has no dep-info: it leaves compiled data out.
         rc, out, _ = self.t.run('package-check', self.t.path('pkg.tar.gz'))
         self.assertEqual(rc, 0, out)
@@ -901,6 +961,24 @@ class Package(unittest.TestCase):
         self.assertEqual(self.misses(), [])
         self.assertEqual(sorted(self.compiled), ['base 1.0.0', 'cards 0.1.0', 'eng 1.0.0', 'helper 2.0.0', 'mac 1.0.0', 'vend-sys 1.0.0'])
         self.assertEqual(sorted(P.walk(self.pkg)), PACKAGE)
+
+    def test_a_pinned_licence_file_not_as_recorded_at_its_source_fails(self):
+        # Round 5 checked the package against the sources and no longer
+        # the sources against the record's hashes: a pinned file changed
+        # where it comes from (the crate's archive, or the repository) went
+        # into the package, and through its check, as changed.
+        for rel in ('registry/eng-1.0.0/LICENSE-MIT', 'repo/vendor/helper/LICENSE'):
+            with open(self.t.path(rel), 'a') as f:
+                f.write('\nOne line more.\n')
+        self.assertEqual(P.assemble(record(), self.t.path('repo'), self.units, None, self.pkg), [
+            f"package: eng 1.0.0's LICENSE-MIT is not as recorded (its sha256 {sha(MIT_TEXT + chr(10) + 'One line more.' + chr(10))}, "
+            f'recorded {sha(MIT_TEXT)})',
+            f"package: helper 2.0.0's LICENSE is not as recorded (its sha256 {sha(LIC_TEXT + chr(10) + 'One line more.' + chr(10))}, "
+            f'recorded {sha(LIC_TEXT)})'])
+        m = self.misses()
+        self.assertIn(f"package: eng 1.0.0's LICENSE-MIT is not as recorded (its sha256 "
+                      f"{sha(MIT_TEXT + chr(10) + 'One line more.' + chr(10))}, recorded {sha(MIT_TEXT)})", m)
+        self.assertEqual(len([x for x in m if 'is not as recorded' in x]), 2, m)
 
     def test_the_desks_own_crates_are_licensed_by_its_licence_a_vendored_one_is_not_its_own(self):
         units = [{'key': 'client 0.0.1', 'dir': self.t.path('repo/crates/client'), 'source': 'path'},
@@ -1156,9 +1234,9 @@ class Components(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.t = Tree(self.tmp.name)
-        self.units, desk, self.scripts, self.infos = self.t.units()
+        self.units, self.desk, self.scripts, self.infos = self.t.units()
         self.pkg = self.t.path('pkg')
-        P.assemble(record(), self.t.path('repo'), self.units, desk, self.pkg)
+        P.assemble(record(), self.t.path('repo'), self.units, self.desk, self.pkg)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1171,7 +1249,9 @@ class Components(unittest.TestCase):
         d = self.t.crates['vend-sys 1.0.0']
         self.assertEqual(P.audit('vend-sys 1.0.0', d, self.scripts, P.compiled_files(self.infos)), VEND_FOUND)
         self.assertEqual(P.audit('vend-sys 1.0.0', d, self.scripts), VEND_FOUND[:-1])
-        self.assertEqual(P.audit('base 1.0.0', self.t.crates['base 1.0.0'], self.scripts, P.compiled_files(self.infos)), [])
+        self.assertEqual(P.audit('base 1.0.0', self.t.crates['base 1.0.0'], self.scripts, P.compiled_files(self.infos)),
+                         ['notices at its root: COPYRIGHT'])
+        self.assertEqual(P.audit('eng 1.0.0', self.t.crates['eng 1.0.0'], self.scripts), [])
         self.assertEqual(P.licence_files(d), ['LICENSE-MIT', 'vendor/COPYING', 'vendor/LICENSES/Zlib.txt'])
         self.assertEqual(P.licence_files(d, below=False), ['LICENSE-MIT'])
         self.assertEqual(P.xml_copyrights(d), [('protocol/p.xml', 'Copyright © 2012 Proto Authors\n\nSPDX-License-Identifier: MIT')])
@@ -1187,18 +1267,69 @@ class Components(unittest.TestCase):
                   'tools/update-copyright', 'tools/no-copyright', 'src/base/ftpatent.c', 'LICENSEE'):
             self.assertFalse(P.is_licence_file(f), f)
 
-    def test_what_a_build_script_links_built_or_the_systems(self):
+    def test_what_a_build_script_links_its_kind_as_stated_and_where_it_looks(self):
+        # Round 5 gave `static=a` and `dylib=z` one classification (built
+        # here), from where the search paths were: the kind each states is
+        # kept, apart from where the script's search paths are.
         text = '\n'.join(json.dumps(m) for m in [
-            {'reason': 'build-script-executed', 'package_id': 'registry+x#a-sys@1.0.0', 'linked_libs': ['static=a', 'dylib=z'],
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#a-sys@1.0.0',
+             'linked_libs': ['static=a', 'dylib=z', 'static:+whole-archive=w', 'framework=F', 'n:renamed'],
              'linked_paths': ['native=/t/build/a-sys-0123/out/lib'], 'out_dir': '/t/build/a-sys-0123/out'},
-            {'reason': 'build-script-executed', 'package_id': 'registry+x#fc-sys@6.0.1', 'linked_libs': ['fontconfig'],
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#fc-sys@6.0.1', 'linked_libs': ['fontconfig', 'freetype'],
              'linked_paths': ['native=/usr/lib'], 'out_dir': '/t/build/fc-sys-4567/out'},
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#both@1.0.0', 'linked_libs': ['b'],
+             'linked_paths': ['native=/t/build/both/out', 'all=/opt/b'], 'out_dir': '/t/build/both/out'},
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#bare@1.0.0', 'linked_libs': ['dylib=c'], 'linked_paths': [],
+             'out_dir': '/t/build/bare/out'},
             {'reason': 'build-script-executed', 'package_id': 'registry+x#probe@1.0.0', 'linked_libs': [], 'linked_paths': [],
              'out_dir': '/t/build/probe/out'},
             {'reason': 'compiler-artifact'}, 'not json'])
-        self.assertEqual(P.build_scripts(text), {'a-sys 1.0.0': [('static=a', True), ('dylib=z', True)],
-                                                 'fc-sys 6.0.1': [('fontconfig', False)]})
-        self.assertEqual(P.audit('fc-sys 6.0.1', self.t.path('nowhere'), P.build_scripts(text)), ["its build script links the system's: fontconfig"])
+        here = 'its OUT_DIR'
+        self.assertEqual(P.build_scripts(text), {
+            'a-sys 1.0.0': [('a', 'static', here), ('z', 'dylib', here), ('w', 'static', here), ('F', 'framework', here),
+                            ('n:renamed', None, here)],
+            'fc-sys 6.0.1': [('fontconfig', None, 'outside its OUT_DIR'), ('freetype', None, 'outside its OUT_DIR')],
+            'both 1.0.0': [('b', None, 'its OUT_DIR and elsewhere')], 'bare 1.0.0': [('c', 'dylib', 'none')]})
+        self.assertEqual(P.audit('a-sys 1.0.0', self.t.path('nowhere'), P.build_scripts(text))[:2],
+                         ['its build script links a (static; search paths: its OUT_DIR)',
+                          'its build script links z (dylib; search paths: its OUT_DIR)'])
+        self.assertEqual(P.audit('fc-sys 6.0.1', self.t.path('nowhere'), P.build_scripts(text)),
+                         ['its build script links fontconfig (kind unstated; search paths: outside its OUT_DIR)',
+                          'its build script links freetype (kind unstated; search paths: outside its OUT_DIR)'])
+
+    def test_a_root_notice_with_nothing_else_is_found_and_must_be_recorded(self):
+        # cfg_aliases: a NOTICES.md at its root (its macro is largely
+        # tectonic_cfg_support's), nothing else the audit looks for. Round
+        # 5 carried it and never asked what it was. `base` has a COPYRIGHT
+        # at its root and nothing else.
+        r = record()
+        del r['components']['base 1.0.0']
+        self.assertEqual(self.misses(r), ['components: base 1.0.0 not audited (found: notices at its root: COPYRIGHT)'])
+        self.t.write('registry/base-1.0.0/NOTICES.md', '# 3rd Party Notices\n\nThe macro is largely Tectonic\'s (MIT).\n')
+        P.walk.cache_clear()
+        P.assemble(record(), self.t.path('repo'), self.units, self.desk, self.pkg)
+        self.assertEqual(self.misses(), ["components: base 1.0.0 found ['notices at its root: COPYRIGHT, NOTICES.md'], "
+                                         "recorded ['notices at its root: COPYRIGHT']"])
+        self.assertTrue(os.path.isfile(os.path.join(self.pkg, 'licenses/crates/base-1.0.0/NOTICES.md')))
+
+    def test_which_files_at_a_crates_root_are_notices(self):
+        for f in ('NOTICE', 'NOTICES.md', 'notice.txt', 'COPYRIGHT', 'COPYRIGHTS', 'ATTRIBUTION', 'ATTRIBUTIONS.md', 'CREDITS',
+                  'CREDITS.md', 'ACKNOWLEDGEMENTS', 'Acknowledgments.md', 'THIRD-PARTY-NOTICES', 'THIRD_PARTY', 'ThirdPartyNotices.txt',
+                  'THIRDPARTYNOTICES', 'third-party-licenses.md', 'Apache-NOTICE', 'LICENSE-THIRD-PARTY'):
+            self.assertTrue(P.is_root_notice(f), f)
+            self.assertTrue(P.is_licence_file(f), f)
+        for f in ('LICENSE', 'LICENSE-MIT', 'COPYING', 'AUTHORS', 'README.md', 'Cargo.toml', 'notice.rs', 'copyright.svg',
+                  'credits.json', 'build.rs', 'NOTICEABLE'):
+            self.assertFalse(P.is_root_notice(f), f)
+
+    def test_component_declarations_and_directories_named_for_others_code(self):
+        for f in ('REUSE.toml', '.reuse/dep5', 'sbom/base.spdx.json', 'bom.json', 'src/vendor/x.rs', 'src/vendor/y/z.rs',
+                  'src/bundled/y.rs', 'third-party/a.txt', 'tests/vendor/t.rs', 'tests/base.spdx', 'src/vendors.rs'):
+            self.t.write(f'registry/base-1.0.0/{f}', '')
+        P.walk.cache_clear()
+        self.assertEqual(P.audit('base 1.0.0', self.t.crates['base 1.0.0'], {}), [
+            'notices at its root: COPYRIGHT', 'component declarations: REUSE.toml, bom.json, sbom/base.spdx.json, .reuse/dep5',
+            "directories named for others' code: src/bundled/ (1), src/vendor/ (2), third-party/ (1)"])
 
     def test_summaries(self):
         self.assertEqual(P.summary(['a/x.svg', 'a/y.svg', 'a/z.json', 'b.bin', 'OUT_DIR/g.rs']),
@@ -1215,23 +1346,25 @@ class Components(unittest.TestCase):
     def test_a_crate_found_and_not_audited_fails(self):
         r = record()
         del r['components']['vend-sys 1.0.0']
-        self.assertEqual(self.misses(r), [f"components: vend-sys 1.0.0 not audited (found: {'; '.join(VEND_FOUND)})"])
-        self.t.write('registry/base-1.0.0/third_party/zlib/inflate.c', '')
-        self.assertIn('components: base 1.0.0 not audited (found: C, C++ or assembly sources: third_party/ (1))', self.misses())
+        self.assertEqual(self.misses(r), [f"components: vend-sys 1.0.0 not audited (found: {'; '.join(VEND_FOUND)})",
+                                          'components: vend-sys 1.0.0: how the desk has gone (kind unstated) is unrecorded',
+                                          'components: vend-sys 1.0.0: how the desk has vdyn (kind unstated) is unrecorded',
+                                          'components: vend-sys 1.0.0: how the desk has vend (static) is unrecorded'])
+        self.t.write('registry/mac-1.0.0/third_party/zlib/inflate.c', '')
+        self.assertIn("components: mac 1.0.0 not audited (found: C, C++ or assembly sources: third_party/ (1); "
+                      "directories named for others' code: third_party/ (1))", self.misses())
 
     def test_a_crate_found_otherwise_than_recorded_fails(self):
         self.t.write('registry/vend-sys-1.0.0/vendor/extra.S', '')
-        self.assertEqual(self.misses(), ["components: vend-sys 1.0.0 found ['links: vend', 'C, C++ or assembly sources: vendor/ (3)', "
-                                         "'its build script builds and links: static=vend', 'licence files below its root: "
-                                         "vendor/COPYING, vendor/LICENSES/Zlib.txt', 'XML with a <copyright>: protocol/ (1)', "
-                                         f"'compiled data: data/table.bin'], recorded {VEND_FOUND}"])
+        got = [x.replace('vendor/ (2)', 'vendor/ (3)').replace('vendor/ (4)', 'vendor/ (5)') for x in VEND_FOUND]
+        self.assertEqual(self.misses(), [f'components: vend-sys 1.0.0 found {got}, recorded {VEND_FOUND}'])
 
     def test_a_crate_recorded_and_not_compiled_or_found_fails(self):
         r = record()
         r['components']['gone 1.0.0'] = {'found': ['links: gone'], 'what': 'x', 'licences': []}
-        r['components']['base 1.0.0'] = {'found': ['links: base'], 'what': 'x', 'licences': []}
-        self.assertEqual(self.misses(r), ['components: base 1.0.0 found [], recorded [\'links: base\']',
-                                          'components: gone 1.0.0, which the build did not compile'])
+        r['components']['mac 1.0.0'] = {'found': ['links: mac'], 'what': 'x', 'licences': []}
+        self.assertEqual(self.misses(r), ['components: gone 1.0.0, which the build did not compile',
+                                          'components: mac 1.0.0 found [], recorded [\'links: mac\']'])
 
     def test_the_licence_files_that_cover_it_must_be_its_own(self):
         r = record()
@@ -1252,6 +1385,118 @@ class Components(unittest.TestCase):
         self.t.write('registry/vend-sys-1.0.0/examples/e.xml', PROTOCOL)
         self.t.write('registry/vend-sys-1.0.0/protocol/none.xml', '<protocol name="n"/>\n')
         self.assertEqual(self.misses(), [])
+
+
+class Linkage(unittest.TestCase):
+    """How the desk has each library a build script links (round 6,
+    R243-03, 3), from the desk itself: what it needs, what it imports and
+    what it holds; and everything it needs recorded as the system's."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Tree(self.tmp.name)
+        self.units, self.desk, self.scripts, _ = self.t.units()
+        self.pkg = self.t.path('pkg')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def misses(self, kind='desk', rec=None):
+        """The package's misses, its desk an executable of that kind."""
+        shutil.copyfile(desk_elf(kind), self.t.exe)
+        P.assemble(rec or record(), self.t.path('repo'), self.units, self.desk, self.pkg)
+        return P.check_package(rec or record(), self.t.path('repo'), self.pkg, self.units, scripts=self.scripts)
+
+    def test_the_desk_as_readelf_shows_it(self):
+        d = P.desk_linkage(desk_elf())
+        self.assertEqual((d['needed'], d['paths']), (['libvdyn.so.1', 'libc.so.6'], []))
+        self.assertIs(d['symbols']['vdyn_open'], False)
+        self.assertNotIn('vend', d['symbols'])
+        self.assertEqual(P.desk_linkage(desk_elf('runpath'))['paths'], ['$ORIGIN/lib'])
+        self.assertNotIn('libvdyn.so.1', P.desk_linkage(desk_elf('fallback'))['needed'])
+        out = subprocess.run(['readelf', '-dW', '--dyn-syms', desk_elf()], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(re.findall(r'\(NEEDED\)\s+Shared library: \[(.+?)\]', out), d['needed'])
+        und = {line.split()[7].split('@')[0] for line in out.splitlines() if len(line.split()) >= 8 and line.split()[6] == 'UND'}
+        self.assertEqual(und, {s for s, defined in d['symbols'].items() if not defined and s})
+        for bad in (b'#!/bin/sh\n', b'\x7fELF\x01\x01\x01', b'\x7fELF\x02\x01\x01' + b'\0' * 9, b'\x7fELF\x02\x01' + b'\xff' * 80):
+            self.t.write('bad', '')
+            with open(self.t.path('bad'), 'wb') as f:
+                f.write(bad)
+            with self.assertRaises(ValueError, msg=bad):
+                P.desk_linkage(self.t.path('bad'))
+
+    def test_each_library_as_recorded_passes(self):
+        self.assertEqual(self.misses(), [])
+
+    def test_a_library_of_no_stated_kind_the_linker_took_static_fails_as_dynamic(self):
+        # The fallback: no shared Vdyn where the linker looked first, so it
+        # built in the static one. Its search paths said nothing of that.
+        self.assertEqual(self.misses('fallback'), [
+            "desk: does not need libvdyn.so.1 (vend-sys 1.0.0's vdyn, recorded dynamic)",
+            "desk: does not import vdyn_open (vend-sys 1.0.0's vdyn, recorded dynamic)",
+            'record: external libvdyn.so.1, which the desk does not need'])
+
+    def test_a_library_recorded_as_not_in_the_desk_fails_needed_or_built_in(self):
+        self.assertEqual(self.misses('gone-shared'), [
+            "desk: needs libgone.so.1 (vend-sys 1.0.0's gone, recorded as not in it)",
+            "desk: has the symbol gone_init (vend-sys 1.0.0's gone, recorded as not in it)",
+            'desk: needs libgone.so.1, not recorded in `external`'])
+        self.assertEqual(self.misses('gone-static'), ["desk: holds 'GONE_MARK' (vend-sys 1.0.0's gone, recorded as not in it)"])
+
+    def test_a_library_stated_static_is_recorded_static(self):
+        r = record()
+        r['components']['vend-sys 1.0.0']['links']['vend'] = dict(VEND_LINKS['vdyn'])
+        self.assertEqual(self.misses(rec=r), ['components: vend-sys 1.0.0: vend is linked static, recorded dynamic'])
+
+    def test_every_library_linked_is_recorded_and_nothing_else(self):
+        r = record()
+        links = r['components']['vend-sys 1.0.0']['links']
+        del links['vdyn']
+        links['old'] = {'mode': 'static', 'why': 'it was'}
+        self.assertEqual(self.misses(rec=r), ['components: vend-sys 1.0.0: old, recorded, which its build script does not link',
+                                              'components: vend-sys 1.0.0: how the desk has vdyn (kind unstated) is unrecorded'])
+
+    def test_without_a_desk_to_read_each_library_is_unresolved(self):
+        shutil.copyfile(desk_elf(), self.t.exe)
+        P.assemble(record(), self.t.path('repo'), self.units, self.desk, self.pkg)
+        with open(os.path.join(self.pkg, P.DESK), 'w') as f:
+            f.write('#!/bin/sh\n')
+        why = 'its desk: not a 64-bit little-endian ELF file'
+        self.assertEqual(P.check_package(record(), self.t.path('repo'), self.pkg, self.units, scripts=self.scripts), [
+            'package: synaps-desktop is not an ELF executable',
+            f'components: vend-sys 1.0.0: how the desk has gone is unresolved ({why})',
+            f'components: vend-sys 1.0.0: how the desk has vdyn is unresolved ({why})',
+            f'components: vend-sys 1.0.0: how the desk has vend is unresolved ({why})'])
+
+    def test_every_library_the_desk_needs_is_the_systems_as_recorded_and_none_beside_it(self):
+        r = record()
+        del r['external']['libc.so.6']
+        r['external']['libold.so.2'] = 'gone'
+        self.assertEqual(self.misses(rec=r), ['desk: needs libc.so.6, not recorded in `external`',
+                                              'record: external libold.so.2, which the desk does not need'])
+        self.assertEqual(self.misses('runpath'), ['desk: has a library search path of its own ($ORIGIN/lib)'])
+
+    def test_the_record_says_how_the_desk_has_each_and_why(self):
+        r = record()
+        links = r['components']['vend-sys 1.0.0']['links']
+        links['vend'] = {'mode': 'static'}
+        links['vdyn'] = {'mode': 'dynamic', 'why': 'x', 'needed': 'libvdyn.so.1', 'imports': []}
+        links['gone'] = {'mode': 'unused', 'why': 'x', 'library': 'libgone.so', 'symbols': 'gone_'}
+        links['four'] = {'mode': 'shared', 'why': 'x'}
+        r['external']['libc.so.6'] = ''
+        self.assertEqual(P.record_misses(r), [
+            'record: components: vend-sys 1.0.0: four needs how the desk has it (static, dynamic, unused) and why',
+            "record: components: vend-sys 1.0.0: gone, not in the desk, needs its library's name, its symbols' prefix and strings its "
+            'code holds',
+            'record: components: vend-sys 1.0.0: vdyn, dynamic, needs the library the desk needs and symbols it imports',
+            'record: components: vend-sys 1.0.0: vend needs how the desk has it (static, dynamic, unused) and why',
+            'record: external libc.so.6 says nothing of what it is'])
+
+    def test_the_package_table_shows_what_the_desk_needs(self):
+        shutil.copyfile(desk_elf(), self.t.exe)
+        rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('The desk needs (DT_NEEDED): libvdyn.so.1, libc.so.6; its own library search paths (RPATH, RUNPATH): none.\n', out)
 
 
 class TheRecord(unittest.TestCase):
