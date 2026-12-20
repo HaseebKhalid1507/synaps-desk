@@ -33,6 +33,8 @@ pub(crate) const B: &str = "20261121-020000-bbbb";
 pub(crate) struct Conn {
     pub(crate) r: BufReader<UnixStream>,
     pub(crate) w: UnixStream,
+    /// The attach frame the daemon read on it (null before one).
+    pub(crate) asked: Value,
 }
 
 impl Conn {
@@ -62,7 +64,7 @@ fn start_listing(name: &str, lists: bool) -> (PathBuf, mpsc::Receiver<Conn>) {
         for stream in listener.incoming().flatten() {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let mut c = Conn { w: stream.try_clone().unwrap(), r: BufReader::new(stream) };
+                let mut c = Conn { w: stream.try_clone().unwrap(), r: BufReader::new(stream), asked: Value::Null };
                 let mut line = String::new();
                 if !c.r.read_line(&mut line).is_ok_and(|n| n > 0) {
                     return;
@@ -77,6 +79,7 @@ fn start_listing(name: &str, lists: bool) -> (PathBuf, mpsc::Receiver<Conn>) {
                     match f["type"].as_str() {
                         Some("sessions") if lists => c.send(json!({"type": "session_list", "sessions": []})),
                         Some("attach") => {
+                            c.asked = f;
                             let _ = tx.send(c);
                             return;
                         }
