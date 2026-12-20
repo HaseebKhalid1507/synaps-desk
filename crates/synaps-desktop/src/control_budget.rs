@@ -23,17 +23,36 @@
 //! `--samples`. A turn's sample is matched to its call by the lane's
 //! frame id (each send its own): nothing is dropped, and a sample of
 //! another outcome (a reservation's `rate_limited`, say) is its own case,
-//! said and gated like the rest. A wake that ran no call is the `wake`
-//! case.
+//! said and gated like the rest. Every expected case must come out with
+//! at least 90 % of `--samples` in its expected outcome, or the run is an
+//! error (exit 2): a case can't disappear and pass.
 //!
-//! - **items:** one pane, its chat 10k items or more (synthetic history):
-//!   `state`; `scroll.to` top and bottom in turn; a refusal (`pane.close`
-//!   of a pane there isn't: `not_found`); a committed call's replay; a
-//!   `pane.split` and the `pane.close` of the pane it made, in turn.
-//! - **tabs:** then 9 panes × 500 tabs (the first pane keeps its 10k
-//!   items): `state` (cut to its 64 KiB, said), `scroll.to`, a refusal, a
-//!   replay. The audit's ring is full (512) by then, and each case says
-//!   how full it was when it began.
+//! - **items:** two panes, as the user split them: the first holds the
+//!   chat of 10k items or more (synthetic history) and is the agent's
+//!   target; the second, empty, has the focus (G1 refuses an agent's call
+//!   that touches the focused pane, rightly). `state`; `scroll.to` top and
+//!   bottom of the first pane in turn, each checked to have moved its list
+//!   there with the chat unchanged; a refusal (`pane.close` of a pane
+//!   there isn't: `not_found`); the replay of a `scroll.to` checked to
+//!   have committed; a `pane.split` of the first pane and the `pane.close`
+//!   of the pane it made, in turn.
+//! - **tabs:** then 9 panes × 500 tabs (the first pane still showing its
+//!   10k items, checked; the focus where the user left it): `state` (cut
+//!   to its 64 KiB, checked), `scroll.to`, a refusal, a replay. Each case
+//!   says how full the audit's ring was when it began (reported, not a
+//!   claim of the ring at its cap).
+//!
+//! **Not measured here** (open under 8a): the control timer's work
+//! (`control_timer`, `Desk::tick`, expiry), which runs in its own update
+//! outside the pump; pump turns that took no call are counted and said,
+//! never called timer samples. Nor an attach's landing, a call that waits
+//! and is woken, or the replay table at its cap.
+//!
+//! **Isolated:** before the app starts, the harness points `HOME` and the
+//! XDG directories into its own temporary directory, and checks the
+//! settings path (beside it the audit file) is in there: the audit's real
+//! work (its lines serialised and handed to the file's thread, the file
+//! written and rotated) runs on that copy, never the user's.
 //!
 //! The gate: every case's median (nearest rank) at most 1 ms, never one
 //! pooled across cases; `--max-us` (the manual acceptance's, 4 ms) gates
@@ -45,8 +64,8 @@
 /// The typical turn's budget, per case (§5.3).
 pub(crate) const P50_US: f64 = 1_000.;
 
-/// A timed turn: the lane's frame id of the call it took (none: a wake),
-/// and its µs.
+/// A timed turn: the lane's frame id of the call it took (none: a pump
+/// turn that took no call), and its µs.
 pub(crate) type Turn = (Option<u64>, f64);
 
 /// A case's numbers, in µs: nearest-rank percentiles of every sample.
@@ -87,26 +106,35 @@ pub(crate) fn over(s: &Stats, max_us: Option<f64>) -> Option<String> {
     }
 }
 
+/// A case's turns, paired with their calls ([`pair`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Paired {
+    /// Each call's outcome and its turn's µs, in the turns' order.
+    pub(crate) by: Vec<(String, f64)>,
+    /// The µs of each pump turn that took no call: said, never a case.
+    pub(crate) no_call: Vec<f64>,
+}
+
 /// Each turn's call's outcome, by the frame that brought it (`sends`:
 /// each send's frame id and outcome), in the turns' order; a turn of no
-/// call (a wake) goes apart. A send with no turn was answered by the lane
-/// itself. A turn of a frame not sent, or two of one, is an error.
-pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<(Vec<(String, f64)>, Vec<f64>), String> {
+/// call goes apart. A send with no turn was answered by the lane itself.
+/// A turn of a frame not sent, or two of one, is an error.
+pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<Paired, String> {
     let of: std::collections::HashMap<u64, &String> = sends.iter().map(|(f, o)| (*f, o)).collect();
     let mut once = std::collections::HashSet::new();
-    let (mut by, mut wakes) = (Vec::new(), Vec::new());
+    let mut out = Paired::default();
     for (id, us) in turns {
         let Some(f) = id else {
-            wakes.push(us);
+            out.no_call.push(us);
             continue;
         };
         let outcome = of.get(&f).ok_or_else(|| format!("a turn of frame {f}, which wasn't sent"))?;
         if !once.insert(f) {
             return Err(format!("two turns of frame {f}"));
         }
-        by.push(((*outcome).clone(), us));
+        out.by.push(((*outcome).clone(), us));
     }
-    Ok((by, wakes))
+    Ok(out)
 }
 
 #[cfg(feature = "control-budget")]
@@ -115,7 +143,7 @@ pub(crate) use run::{end, identity, main, message, start};
 /// The harness itself: the `control-budget` feature's alone.
 #[cfg(feature = "control-budget")]
 mod run {
-    use super::{P50_US, Stats, Turn, over, pair, stats};
+    use super::{P50_US, Paired, Stats, Turn, over, pair, stats};
 
     use std::cell::RefCell;
     use std::io::{BufRead as _, BufReader, Write as _};
@@ -143,6 +171,16 @@ mod run {
     /// its reads' (10 a second).
     const GAP: Duration = Duration::from_millis(30);
     const READ_GAP: Duration = Duration::from_millis(110);
+
+    /// Where the run keeps what the app would keep in the user's
+    /// directories: each variable, its directory in the run's own.
+    const ISOLATED: [(&str, &str); 5] = [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_STATE_HOME", "state"),
+    ];
 
     /// The daemon this desk says it has: the harness's own, set only by it.
     static DAEMON: OnceLock<(DeskId, DaemonLife)> = OnceLock::new();
@@ -229,6 +267,12 @@ mod run {
         Tabs(mpsc::Sender<(usize, usize)>),
         /// The audit ring's lines.
         Ring(mpsc::Sender<usize>),
+        /// The items pane's wire name (none until a turn settles the
+        /// names), and whether it has the focus.
+        Target(mpsc::Sender<(Option<String>, bool)>),
+        /// The items pane's list: its top row, its rows, whether it
+        /// follows its end; and its chat's items.
+        Scroll(mpsc::Sender<(usize, usize, bool, usize)>),
     }
 
     pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
@@ -245,6 +289,26 @@ mod run {
             eprintln!("control-budget: {}: {e}", dir.display());
             return 2;
         }
+        // Isolated (Shady #251 R251-03): the app's settings, the audit file
+        // beside them, and whatever it keeps under HOME or the XDG
+        // directories, all in `dir`, never the user's.
+        for (k, sub) in ISOLATED {
+            let d = dir.join(sub);
+            if let Err(e) = std::fs::create_dir_all(&d) {
+                eprintln!("control-budget: {}: {e}", d.display());
+                return 2;
+            }
+            // SAFETY: main's first branch, before the process has a
+            // second thread.
+            unsafe { std::env::set_var(k, &d) };
+        }
+        let audit = match crate::theme::settings_path() {
+            Some(p) if p.starts_with(&dir) => p.with_file_name(crate::control_lane::AUDIT_FILE),
+            other => {
+                eprintln!("control-budget: the settings path {other:?} isn't in {}", dir.display());
+                return 2;
+            }
+        };
         let sock = dir.join("c.sock");
         let l = match UnixListener::bind(&sock) {
             Ok(l) => l,
@@ -258,7 +322,7 @@ mod run {
         let (ask, asked) = async_channel::unbounded::<Ask>();
         let (items_tx, items_rx) = mpsc::channel::<usize>();
         std::thread::spawn(move || {
-            let code = match relay(&l, &life, &ask, &items_rx, &o) {
+            let code = match relay(&l, &life, &ask, &items_rx, &o, &audit) {
                 Ok(code) => code,
                 Err(e) => {
                     eprintln!("control-budget: {e}");
@@ -312,6 +376,24 @@ mod run {
                 v.verbs_live = true;
                 v.model.lives[live].transcript.len()
             });
+            // The user's split, and the focus to its new, empty pane: the
+            // items pane is the agent's to act on (G1 refuses the focused).
+            let first = view.read(cx).panes.cur.id;
+            let split = cx
+                .update_window(w, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        let made = v.split_into(first, Some(crate::split::Side::Right), None, window, cx).ok();
+                        if let Some(p) = made {
+                            v.focus_pane(p, crate::pane::KeysTo::Pane, cx);
+                        }
+                        made.map(|p| v.panes.focused == p)
+                    })
+                })
+                .expect("the window");
+            if split != Some(true) {
+                eprintln!("control-budget: the items fixture's split and focus: {split:?}");
+                std::process::exit(2);
+            }
             let _ = items.send(n);
             let any = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).expect("the window");
             if let Err(e) = any {
@@ -347,12 +429,18 @@ mod run {
                                 }
                                 for p in v.panes.iter().map(|p| p.id).collect::<Vec<_>>() {
                                     v.in_pane(p, |v| {
+                                        let shown = v.model.tabs.current().and_then(|t| t.session.clone().map(|s| (s, t.label.clone())));
                                         for i in 0..TABS {
                                             v.model.tabs.open(
                                                 &format!("20261121-{:06}-{:04x}", p.index(), i),
                                                 "t",
                                                 crate::tabs::Place::New,
                                             );
+                                        }
+                                        // The tab it showed, shown again (each pane's
+                                        // chat stays on screen; the first's is the 10k).
+                                        if let Some((s, label)) = shown {
+                                            v.model.tabs.open(&s, &label, crate::tabs::Place::Current);
                                         }
                                     });
                                 }
@@ -363,6 +451,25 @@ mod run {
                         }
                         Ask::Ring(tx) => {
                             let _ = tx.send(view.read(cx).ctl.as_ref().map_or(0, |c| c.desk.audit().len()));
+                        }
+                        Ask::Target(tx) => {
+                            let v = view.read(cx);
+                            let named = v.panes.get(first).and_then(|p| v.ctl_names.pane(p));
+                            let name = named.and_then(|n| serde_json::to_value(n).ok()).and_then(|n| n.as_str().map(str::to_string));
+                            let _ = tx.send((name, v.panes.focused == first));
+                        }
+                        Ask::Scroll(tx) => {
+                            let v = view.read(cx);
+                            let got = v.panes.get(first).map_or((0, 0, false, 0), |p| {
+                                let l = &p.list;
+                                (
+                                    l.logical_scroll_top().item_ix,
+                                    l.item_count(),
+                                    l.is_following_tail(),
+                                    v.model.lives[p.live].transcript.len(),
+                                )
+                            });
+                            let _ = tx.send(got);
                         }
                     });
                 }
@@ -487,6 +594,7 @@ mod run {
         ask: &async_channel::Sender<Ask>,
         items: &mpsc::Receiver<usize>,
         o: &Opts,
+        audit: &std::path::Path,
     ) -> Result<i32, String> {
         let n_items = items.recv_timeout(Duration::from_secs(120)).map_err(|e| format!("the items fixture: {e}"))?;
         if n_items < ITEMS {
@@ -524,8 +632,32 @@ mod run {
         relay.grant =
             Some(serde_json::from_value(first["params"]["windows"][0]["grant"].clone()).map_err(|e| format!("w1's grant: {e}: {first}"))?);
 
+        // One read, untimed: the names settle, and the items pane's is the
+        // agent's target, not the focused pane.
+        let id = relay.mint();
+        relay.ask(&relay.call(&id, "state", json!({}), None), &mut Vec::new(), "")?;
+        let (target, focused) = window(ask, Ask::Target)?;
+        let Some(target) = target else {
+            return Err("the items pane has no name after a turn".into());
+        };
+        if focused {
+            return Err(format!("the items pane {target} has the focus: G1 would refuse every call on it"));
+        }
+        let target = target.as_str();
+        // `scroll.to` moved the items pane's list `to`, its chat unchanged.
+        let moved = |to: &str, what: &str| -> Result<(), String> {
+            let (top, rows, following, chat) = window(ask, Ask::Scroll)?;
+            let there = if to == "top" { top == 0 && !following } else { following || top + 100 >= rows };
+            if !there || rows < 100 || chat != n_items {
+                return Err(format!(
+                    "{what}: scroll.to {to} left the list at row {top} of {rows} (following: {following}), the chat at {chat} items of {n_items}"
+                ));
+            }
+            Ok(())
+        };
+
         let mut cases: Vec<Case> = Vec::new();
-        let mut wakes: Vec<f64> = Vec::new();
+        let mut no_call: Vec<f64> = Vec::new();
         for fixture in ["items", "tabs"] {
             if fixture == "tabs" {
                 let (tabs, panes) = window(ask, Ask::Tabs)?;
@@ -536,11 +668,15 @@ mod run {
                     return Err("the tabs fixture: still under way after 8 frames".into());
                 }
             }
-            // A committed call to replay.
+            // A committed call to replay: checked committed, and done.
             let r = relay.mint();
-            let replay = relay.call(&r, "scroll.to", json!({ "_": ["bottom"] }), Some("p1"));
-            relay.ask(&replay, &mut Vec::new(), "")?;
+            let replay = relay.call(&r, "scroll.to", json!({ "_": ["bottom"] }), Some(target));
+            let v = relay.ask(&replay, &mut Vec::new(), "")?;
+            if v.get("result").is_none() || v["result"]["replayed"] == json!(true) {
+                return Err(format!("{fixture}: the replay's first call didn't commit: {v}"));
+            }
             window(ask, Ask::Frames)?;
+            moved("bottom", &format!("{fixture}: the replay's first call"))?;
             let mut kinds = vec!["state", "scroll", "refuse", "replay"];
             if fixture == "items" {
                 // Each split, then the close of the pane it made: two cases.
@@ -563,8 +699,9 @@ mod run {
                         "scroll" => {
                             let id = relay.mint();
                             let to = if i % 2 == 0 { "top" } else { "bottom" };
-                            relay.ask(&relay.call(&id, "scroll.to", json!({ "_": [to] }), Some("p1")), &mut sends, "")?;
+                            relay.ask(&relay.call(&id, "scroll.to", json!({ "_": [to] }), Some(target)), &mut sends, "")?;
                             window(ask, Ask::Frames)?;
+                            moved(to, &format!("{fixture} scroll {i}"))?;
                         }
                         "refuse" => {
                             let id = relay.mint();
@@ -575,7 +712,7 @@ mod run {
                         }
                         _ => {
                             let id = relay.mint();
-                            let v = relay.ask(&relay.call(&id, "pane.split", json!({ "side": "right" }), Some("p1")), &mut sends, "")?;
+                            let v = relay.ask(&relay.call(&id, "pane.split", json!({ "side": "right" }), Some(target)), &mut sends, "")?;
                             let Some(p) = v["result"]["result"]["pane"].as_str().map(str::to_string) else {
                                 return Err(format!("items: the split made no pane: {v}"));
                             };
@@ -590,8 +727,8 @@ mod run {
                         }
                     }
                 }
-                let (by, w) = pair(&sends, window(ask, Ask::Take)?)?;
-                wakes.extend(w);
+                let Paired { by, no_call: none } = pair(&sends, window(ask, Ask::Take)?)?;
+                no_call.extend(none);
                 // Each name's first `--warm` turns, whatever their outcome,
                 // aren't counted.
                 let mut seen: std::collections::BTreeMap<(String, String), Vec<f64>> = Default::default();
@@ -626,8 +763,11 @@ mod run {
                 }
             }
         }
-        if let Some(stats) = stats(&wakes) {
-            cases.push(Case { fixture: "both", name: "wake".into(), outcome: "-".into(), ring: 0, stats });
+        // The audit's real work ran, on the run's own copy.
+        let lines = |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |s| s.lines().count());
+        let audit_lines = lines(audit) + lines(&audit.with_extension("jsonl.1"));
+        if audit_lines == 0 {
+            return Err(format!("the audit wrote nothing to {}", audit.display()));
         }
 
         let mut over_any = Vec::new();
@@ -661,6 +801,11 @@ mod run {
             }));
         }
         let report = json!({
+            "measures": "each control pump turn that took a call: the update_in around AppView::control_turn, effects flushed",
+            "not_measured": ["the control timer's work (control_timer, Desk::tick, expiry)", "an attach's landing", "a call that waits and is woken", "the replay table at its cap"],
+            "pump_turns_without_a_call": { "n": no_call.len(), "note": "said, not gated, not timer work" },
+            "isolated": { "audit": audit.display().to_string(), "audit_lines": audit_lines },
+            "target": target,
             "budget": { "p50_us": P50_US, "max_us": o.max_us },
             "samples": o.samples, "warm": o.warm,
             "slow_turn_us": SLOW_US.load(Ordering::Relaxed),
@@ -718,9 +863,9 @@ mod tests {
         let sends: Vec<(u64, String)> =
             [(1, "ok"), (2, "rate_limited"), (3, "ok"), (4, "close:not_found")].iter().map(|(f, o)| (*f, o.to_string())).collect();
         // Frame 2's answer was the lane's own: no turn.
-        let (by, wakes) = pair(&sends, vec![(Some(1), 1.), (None, 9.), (Some(3), 2.), (Some(4), 3.)]).unwrap();
-        assert_eq!(by, vec![("ok".into(), 1.), ("ok".into(), 2.), ("close:not_found".into(), 3.)]);
-        assert_eq!(wakes, vec![9.]);
+        let p = pair(&sends, vec![(Some(1), 1.), (None, 9.), (Some(3), 2.), (Some(4), 3.)]).unwrap();
+        assert_eq!(p.by, vec![("ok".into(), 1.), ("ok".into(), 2.), ("close:not_found".into(), 3.)]);
+        assert_eq!(p.no_call, vec![9.]);
         assert!(pair(&sends, vec![(Some(7), 1.)]).is_err(), "a turn of a frame not sent");
         assert!(pair(&sends, vec![(Some(1), 1.), (Some(1), 2.)]).is_err(), "two turns of one frame");
     }
