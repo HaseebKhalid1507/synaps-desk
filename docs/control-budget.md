@@ -22,7 +22,7 @@ DESIGN §5.3 ("Budget") allows a control turn at most **1 ms typical and 4 ms wo
 - the settle;
 - the effects gpui flushes at the end of the update.
 
-The socket's waits, the lane's thread and the frames drawn between calls are not timed; they have their own tests. The harness adds two `Instant::now()` calls and a thread-local push per turn. The `cfg(test)` oracle isn't built: this is a binary, not a test.
+The socket's waits, the lane's thread and the frames drawn between calls are not timed; they have their own tests. One exception is said beside the turns, never gated: `state`'s answer is made on the lane's thread as it takes it (#254 round 4: its export, read in the turn, fitted to its room and made JSON there, off the window's turn). The lane's thread times each one, and each `state` case reports their p50 and maximum after its warm-up (the table's `lane` columns, the JSON's `lane`), so the work moved off the window's thread is shown, not hidden. The harness adds two `Instant::now()` calls and a thread-local push per turn. The `cfg(test)` oracle isn't built: this is a binary, not a test.
 
 **How calls are sent:**
 - Each case is one kind of call on one fixture. Calls go one at a time, each answered before the next, paced under the lane's arrival bucket.

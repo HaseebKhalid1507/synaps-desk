@@ -184,7 +184,14 @@ impl Ctl {
         #[cfg(unix)]
         if let Some(l) = &self.lane {
             match state {
-                Some(s) => l.reply_later(r, Box::new(move || s.value())),
+                Some(s) => {
+                    // The budget's telemetry: each made there, timed.
+                    #[cfg(feature = "control-budget")]
+                    let later: synaps_client::control::lane::Later = Box::new(move || crate::control_budget::made(move || s.value()));
+                    #[cfg(not(feature = "control-budget"))]
+                    let later: synaps_client::control::lane::Later = Box::new(move || s.value());
+                    l.reply_later(r, later);
+                }
                 None => l.reply(r),
             }
             return;
