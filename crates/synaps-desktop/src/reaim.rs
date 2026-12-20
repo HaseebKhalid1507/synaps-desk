@@ -391,8 +391,9 @@ impl AppView {
     /// hovered (gpui-pre 0.3.15 `elements/div.rs:152`). So the window's,
     /// registered by the root's first child as it paints: their capture
     /// phase runs right after the root's own listeners, ahead of every
-    /// other element's. G5 (§4.4): where the pointer is and whether a
-    /// button is held (nothing drawn changes: no notify). Re-aim (I7): a
+    /// other element's. G4 and G5 (§4.4): where the pointer is and whether
+    /// a button is held, the first of them ending the lane's blind start
+    /// (`Lane::blind`; nothing drawn changes: no notify). Re-aim (I7): a
     /// move re-aims a region a frame showed still; a press in one not
     /// re-aimed reaches no target, nor does its release. Keys are never
     /// refused (a key clears the note: `intercept_keys`).

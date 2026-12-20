@@ -238,13 +238,22 @@ pub(crate) struct Lane {
     /// user's path once its events are handled ([`AppView::recover_tab`]).
     pub(crate) recover: Vec<PaneId>,
     pub(crate) pointer: Option<Pointer>,
-    /// The window watches the pointer for G5 and re-aim (`pointer_watch`):
-    /// from Any's first switch on, or an agent's first turn (the tests'
-    /// way in), on for the rest of the run. Never before: a desk that
-    /// never enables tracks nothing on user actions and builds nothing
-    /// for it a frame (§1.7). A pointer that moved before and hasn't since
-    /// is never seen; one moving is, at its next move.
+    /// The window watches the pointer for G4's press, G5 and re-aim
+    /// (`pointer_watch`): from Any's first switch on, or an agent's first
+    /// turn (the tests' way in), on for the rest of the run
+    /// ([`AppView::lane_watch`]). Never before: a desk that never enables
+    /// tracks nothing on user actions and builds nothing for it a frame
+    /// (§1.7).
     pub(crate) watching: bool,
+    /// The watch has seen no move, press or release since it started
+    /// (Shady #253 B1). Nothing watched before it, GPUI keeps the
+    /// pointer's position but never its buttons, and the watch is only in
+    /// the frames drawn after it starts: whether a button is held is
+    /// unknown, and unknown is held. G4 answers `busy: gesture` until the
+    /// watch's first sight of the pointer, which says (its move's button,
+    /// or the press or release itself). Set once a run, as the watch
+    /// starts; nothing but the pointer clears it (no call, frame or clock).
+    pub(crate) blind: bool,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
     /// Tests: a turn whose tripwire goes off answers `internal` and
@@ -289,6 +298,7 @@ impl Lane {
     /// The root saw the pointer at `at`, a button held or not.
     pub(crate) fn pointer_at(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>, pressed: bool) {
         self.pointer = Some(Pointer { at: (f32::from(at.x), f32::from(at.y)), moved: Instant::now(), pressed });
+        self.blind = false;
     }
 
     /// `seq` was sent by the navigation path, for pane `pane`'s tab `tab`:
@@ -348,7 +358,7 @@ impl AppView {
     pub(crate) fn agent(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
         let held = self.model.read.held();
         self.model.read.set_held(true);
-        self.lane.watching = true;
+        self.lane_watch(cx);
         self.lane.turn = true;
         self.bar(true);
         let answer = self.agent_step(verb, window, cx);
@@ -361,6 +371,16 @@ impl AppView {
             return Err(INTERNAL);
         }
         answer
+    }
+
+    /// The lane starts watching the pointer, once a run (Any's first
+    /// switch on, or an agent's first turn): [`Lane::blind`] until the
+    /// watch, drawn from the next frame (this asks for it), sees it.
+    pub(crate) fn lane_watch(&mut self, cx: &mut Context<Self>) {
+        if !self.lane.watching {
+            (self.lane.watching, self.lane.blind) = (true, true);
+            cx.notify();
+        }
     }
 
     fn agent_step(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
@@ -768,7 +788,8 @@ impl AppView {
             || self.choice.menu.is_some()
             || self.palette.is_some()
             || self.model.named.naming
-            || self.lane.pointer.is_some_and(|p| p.pressed);
+            || self.lane.pointer.is_some_and(|p| p.pressed)
+            || self.lane.blind;
         let restoring =
             !self.restore_panes.is_empty() || self.panes.iter().any(|p| self.tabs_of(p).iter().any(|t| self.tabs_of(p).restoring(t.id)));
         if gesture {

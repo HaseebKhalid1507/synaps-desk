@@ -13,14 +13,18 @@ use synaps_client::{Client, Event};
 
 use super::policy::{self, Code, Refusal};
 use super::*;
-use crate::split_motion_tests::{A, B, Conn, after, attached, frame, level, moves, on_a_listing, open_wide, rest};
+use crate::split_motion_tests::{A, B, Conn, after, attached, frame, level, moves, on_a_listing, open_wide, pointer_seen, rest};
 use crate::test_waits;
 
 pub(super) const P0: PaneId = PaneId::FIRST;
 pub(super) const P1: PaneId = PaneId::nth(1);
 
-/// One agent call, in its own turn.
+/// One agent call, in its own turn. The run's first, after the user's
+/// part: the pointer seen once ([`pointer_seen`]; [`first`] is without).
 pub(super) fn agent(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: &Verb) -> Result<Receipt, Refusal> {
+    if !view.read_with(cx, |v, _| v.lane.watching) {
+        pointer_seen(cx, w, view);
+    }
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.agent(verb.clone(), window, cx))).expect("the window")
 }
 
@@ -274,6 +278,7 @@ fn a_remembered_seqs_detached_leaves_the_baseline(cx: &mut TestAppContext) {
 fn the_agents_panel_set_never_folds_the_other_side(cx: &mut TestAppContext) {
     let (w, view, _client, _a, _attaches, _events) = on_a_listing(cx, "d2b-panels", (1920., 1080.), false);
     open_wide(cx, w, &view);
+    pointer_seen(cx, w, &view);
     let s = after(cx, w, &view, 2, |v, _, cx| v.toggle_panel(true, cx));
     assert!(s[0].panels[0].1, "the user's fold flies: {s:?}");
     rest(cx, w, &view);
@@ -612,6 +617,7 @@ fn a_split_that_yields_a_side_cuts_it(cx: &mut TestAppContext) {
         cx.notify();
     });
     frame(cx, w);
+    pointer_seen(cx, w, &view);
     let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
     let d = view.read_with(cx, |v, _| {
         let p = v.plan(&split, 1.).expect("planned");
@@ -895,14 +901,16 @@ fn the_root_tracks_the_pointer_for_the_lease(cx: &mut TestAppContext) {
     let at = point(px(700.), px(450.));
     VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
     assert_eq!(view.read_with(cx, |v, _| v.lane.pointer), None, "never enabled: not watched");
-    // An agent's turn (refused: P0 is the user's) and the lane watches.
-    assert!(agent(cx, w, &view, &Verb::PaneClose { pane: P0 }).is_err());
-    assert!(view.read_with(cx, |v, _| v.lane.watching), "watching");
+    // An agent's turn (refused: P0 is the user's, G1 before G4) and the
+    // lane watches, blind until the watch sees the pointer.
+    assert_eq!(first(cx, w, &view, &Verb::PaneClose { pane: P0 }), Err(policy::FOCUSED_PANE));
+    assert_eq!(view.read_with(cx, |v, _| (v.lane.watching, v.lane.blind)), (true, true), "watching, blind");
     frame(cx, w);
     let mut vcx = VisualTestContext::from_window(w, cx);
     vcx.simulate_mouse_move(at, None, Modifiers::none());
     let p = view.read_with(&vcx, |v, _| v.lane.pointer).expect("seen");
     assert_eq!((p.at, p.pressed), ((700., 450.), false), "moved");
+    assert!(!view.read_with(&vcx, |v, _| v.lane.blind), "seen: no longer blind");
     vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     assert!(view.read_with(&vcx, |v, _| v.lane.pointer.is_some_and(|p| p.pressed)), "pressed");
     vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
@@ -949,7 +957,7 @@ fn a_press_held_as_the_lane_starts_watching_holds_every_call_until_its_release(c
     assert_eq!(view.read_with(cx, |v, _| (v.lane.watching, v.lane.pointer)), (false, None), "Off: nothing watched");
     let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
     let gesture = Err(Refusal::new(Code::Busy, policy::GESTURE));
-    assert_eq!(first(cx, w, &view, &split), gesture, "the first call, before any frame drew the watch");
+    assert_eq!(first(cx, w, &view, &split), gesture, "the first call, in the turn the watch starts in: before any frame");
     assert!(view.read_with(cx, |v, _| v.lane.watching), "watching from that call on");
     for n in 0..3 {
         frame(cx, w);

@@ -189,6 +189,7 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         let l = &v.lane;
         assert!(!l.agent() && l.seqs.is_empty() && l.sent.is_empty() && l.landed.is_empty() && l.recover.is_empty(), "no agent seq: {l:?}");
         assert_eq!(l.pointer, None, "the pointer, untracked (§1.7: nothing tracked on user actions)");
+        assert!(!l.watching && !l.blind, "no watch started");
         assert!(v.aims.is_empty() && v.marks.is_empty(), "no region unpointed or marked");
     });
 }

@@ -442,8 +442,8 @@ impl AppView {
             self.ctl = None;
         }
         let now = cx.background_executor().now();
-        // G5's pointer and re-aim's, watched from now on.
-        self.lane.watching = true;
+        // G4's press, G5's pointer and re-aim's, watched from now on.
+        self.lane_watch(cx);
         let ctl = self.ctl.get_or_insert_with(|| Box::new(Ctl::new(me, daemon, now)));
         if ctl.publish.is_none() {
             ctl.publish = Some(cx.observe_self(|v, _| v.control_publish()));
