@@ -52,12 +52,19 @@
 //!   to its 64 KiB, checked), `scroll.to`, a refusal, a replay. Each case
 //!   says how full the audit's ring was when it began (reported, not a
 //!   claim of the ring at its cap).
+//! - **parked**, on each fixture (Shady #244 R3): the worst parked turn,
+//!   the window's every waiting call judged again, dry, then one attempted
+//!   for real (`run::parked`).
 //!
 //! **Not measured here** (open under 8a): the control timer's work
 //! (`control_timer`, `Desk::tick`, expiry), which runs in its own update
 //! outside the pump; pump turns that took no call are counted and said,
-//! never called timer samples. Nor an attach's landing, a call that waits
-//! and is woken, or the replay table at its cap.
+//! never called timer samples. Nor an attach's landing, the replay table
+//! at its cap, or the rest of a parked call's life: a look that judges
+//! the parked calls unchanged and runs nothing (untimed: the turn returns
+//! false), the sweep's later turns, one verdict changing among the rest,
+//! a call arriving while the window's are all parked, a call woken by its
+//! time.
 //!
 //! **Isolated:** before the app starts, the harness points `HOME` and the
 //! XDG directories into its own temporary directory, and checks the
@@ -76,8 +83,9 @@
 pub(crate) const P50_US: f64 = 1_000.;
 
 /// A timed turn: the lane's frame id of the call it took (none: a pump
-/// turn that took no call), and its µs.
-pub(crate) type Turn = (Option<u64>, f64);
+/// turn that took no call), the parked calls it judged again, dry, before
+/// anything else (Shady #244 R3), and its µs.
+pub(crate) type Turn = (Option<u64>, usize, f64);
 
 /// A case's numbers, in µs: nearest-rank percentiles of every sample.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,20 +126,23 @@ pub(crate) fn over(s: &Stats, max_us: Option<f64>) -> Option<String> {
 }
 
 /// The cases a run must say, each with its calls' outcome: the items
-/// fixture's six (a split and the close of the pane it made are two) and
-/// the tabs fixture's four. Every call of a case answers its outcome, or
-/// the run is an error (exit 2).
-pub(crate) const CASES: [(&str, &str, &str); 10] = [
+/// fixture's seven (a split and the close of the pane it made are two) and
+/// the tabs fixture's five, each with the worst parked turn (`parked`).
+/// Every call of a case answers its outcome, or the run is an error (exit
+/// 2).
+pub(crate) const CASES: [(&str, &str, &str); 12] = [
     ("items", "state", "ok"),
     ("items", "scroll", "ok"),
     ("items", "refuse", "not_found"),
     ("items", "replay", "replayed"),
     ("items", "split", "ok"),
     ("items", "close", "ok"),
+    ("items", "parked", "ok"),
     ("tabs", "state", "ok"),
     ("tabs", "scroll", "ok"),
     ("tabs", "refuse", "not_found"),
     ("tabs", "replay", "replayed"),
+    ("tabs", "parked", "ok"),
 ];
 
 /// The outcome every call of case `name` on `fixture` must answer.
@@ -183,7 +194,7 @@ pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<Paired, 
     let of: std::collections::HashMap<u64, &String> = sends.iter().map(|(f, o)| (*f, o)).collect();
     let mut once = std::collections::HashSet::new();
     let mut out = Paired::default();
-    for (id, us) in turns {
+    for (id, _, us) in turns {
         let Some(f) = id else {
             out.no_call.push(us);
             continue;
@@ -231,6 +242,12 @@ mod run {
     /// its reads' (10 a second).
     const GAP: Duration = Duration::from_millis(30);
     const READ_GAP: Duration = Duration::from_millis(110);
+    /// The worst parked turn (Shady #244 R3): a window's every waiting
+    /// call parked, each judged again in the turn the user lets go.
+    const PARKED: usize = cards_spec::control::WAITING_PER_WINDOW;
+    /// Before each parked round: the reservation bucket (2 new ids a
+    /// second) has room for its calls again.
+    const PARKED_GAP: Duration = Duration::from_millis(4_500);
 
     /// Where the run keeps what the app would keep in the user's
     /// directories: each variable, its directory in the run's own.
@@ -248,8 +265,9 @@ mod run {
     static SLOW_US: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
-        /// The call the turn under way took, if it took one.
-        static LAST: RefCell<Option<u64>> = const { RefCell::new(None) };
+        /// The call the turn under way took, if it took one, and the parked
+        /// calls it judged again first.
+        static LAST: RefCell<(Option<u64>, usize)> = const { RefCell::new((None, 0)) };
         static TURNS: RefCell<Vec<Turn>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -263,19 +281,20 @@ mod run {
         Instant::now()
     }
 
-    /// `control_turn`: the message it took.
-    pub(crate) fn message(m: Option<&ToDesk>) {
+    /// `control_turn`: the message it took, and the parked calls it judged
+    /// again, dry, before it (none if nothing waits).
+    pub(crate) fn message(m: Option<&ToDesk>, judged: usize) {
         let id = match m {
             Some(ToDesk::Call { id, .. }) => Some(*id),
             _ => None,
         };
-        LAST.with(|l| *l.borrow_mut() = id);
+        LAST.with(|l| *l.borrow_mut() = (id, judged));
     }
 
     /// The pump, after the turn it began at `t`: a turn that did something is
     /// a sample, `--slow-turn-us` spun into it first.
     pub(crate) fn end<E>(t: Instant, took: &Result<bool, E>) {
-        let id = LAST.with(|l| l.borrow_mut().take());
+        let (id, judged) = LAST.with(|l| std::mem::take(&mut *l.borrow_mut()));
         if !matches!(took, Ok(true)) {
             return;
         }
@@ -284,7 +303,7 @@ mod run {
             std::hint::spin_loop();
         }
         let us = t.elapsed().as_secs_f64() * 1e6;
-        TURNS.with(|s| s.borrow_mut().push((id, us)));
+        TURNS.with(|s| s.borrow_mut().push((id, judged, us)));
     }
 
     fn take() -> Vec<Turn> {
@@ -294,22 +313,26 @@ mod run {
     struct Opts {
         samples: usize,
         warm: usize,
+        /// The parked case's rounds: each one's calls are new ids, at the
+        /// reservation bucket's 2 a second, so fewer than `samples`.
+        parked: usize,
         max_us: Option<f64>,
         json: Option<PathBuf>,
     }
 
     fn opts(mut args: impl Iterator<Item = String>) -> Result<Opts, String> {
-        let mut o = Opts { samples: 50, warm: 5, max_us: None, json: None };
+        let mut o = Opts { samples: 50, warm: 5, parked: 20, max_us: None, json: None };
         while let Some(a) = args.next() {
             let mut v = |name: &str| args.next().ok_or_else(|| format!("{name}: a value"));
             let n = |s: String, name: &str| s.parse::<u64>().map_err(|_| format!("{name}: a number"));
             match a.as_str() {
                 "--samples" => o.samples = n(v("--samples")?, "--samples")?.max(1) as usize,
                 "--warm" => o.warm = n(v("--warm")?, "--warm")? as usize,
+                "--parked" => o.parked = n(v("--parked")?, "--parked")?.max(1) as usize,
                 "--max-us" => o.max_us = Some(n(v("--max-us")?, "--max-us")? as f64),
                 "--slow-turn-us" => SLOW_US.store(n(v("--slow-turn-us")?, "--slow-turn-us")?, Ordering::Relaxed),
                 "--json" => o.json = Some(PathBuf::from(v("--json")?)),
-                other => return Err(format!("{other}: unknown (--samples N --warm N --max-us N --slow-turn-us N --json PATH)")),
+                other => return Err(format!("{other}: unknown (--samples N --warm N --parked N --max-us N --slow-turn-us N --json PATH)")),
             }
         }
         Ok(o)
@@ -327,6 +350,11 @@ mod run {
         Tabs(mpsc::Sender<(usize, usize)>),
         /// The audit ring's lines.
         Ring(mpsc::Sender<usize>),
+        /// The user's button, outside the window: pressed (`true`) or let
+        /// go; whether the window's watch has it held.
+        Press(bool, mpsc::Sender<bool>),
+        /// The calls parked on the desk, and whether one is due a turn.
+        Parked(mpsc::Sender<(usize, bool)>),
         /// The items pane's wire name (none until a turn settles the
         /// names), and whether it has the focus.
         Target(mpsc::Sender<(Option<String>, bool)>),
@@ -478,6 +506,12 @@ mod run {
                     if view.read(cx).lane.pointer.is_none() {
                         return Err("the pointer's move never reached the window's watch".to_string());
                     }
+                    // Any's switch started the watch blind (#253: G4 says
+                    // `gesture` until the watch has seen the pointer); the
+                    // move ended it.
+                    if !view.read(cx).lane.watching || view.read(cx).lane.blind {
+                        return Err("the lane's watch isn't watching, or still blind after the move".to_string());
+                    }
                     match settle(&view, window, cx) {
                         None => Ok(()),
                         Some(why) => Err(format!("still under way after 8 frames (busy: {why})")),
@@ -530,6 +564,27 @@ mod run {
                         }
                         Ask::Ring(tx) => {
                             let _ = tx.send(view.read(cx).ctl.as_ref().map_or(0, |c| c.desk.audit().len()));
+                        }
+                        Ask::Press(down, tx) => {
+                            let (position, modifiers, button) =
+                                (gpui_kit::point(px(-8.), px(-8.)), gpui_kit::Modifiers::default(), gpui_kit::MouseButton::Left);
+                            let ev = if down {
+                                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                                    button,
+                                    position,
+                                    modifiers,
+                                    click_count: 1,
+                                    first_mouse: false,
+                                })
+                            } else {
+                                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button, position, modifiers, click_count: 1 })
+                            };
+                            let _ = window.dispatch_event(ev, cx);
+                            let _ = tx.send(view.read(cx).lane.pointer.is_some_and(|p| p.pressed));
+                        }
+                        Ask::Parked(tx) => {
+                            let now = cx.background_executor().now();
+                            let _ = tx.send(view.read(cx).ctl.as_ref().map_or((0, false), |c| (c.desk.parked().count(), c.desk.due(now))));
                         }
                         Ask::Target(tx) => {
                             let v = view.read(cx);
@@ -605,6 +660,29 @@ mod run {
             }
         }
 
+        /// `call` sent, its answer not waited for: its frame id.
+        fn post(&mut self, call: &DeskCall) -> Result<u64, String> {
+            self.frame += 1;
+            let id = self.frame;
+            self.send(&json!({ "id": id, "method": "desk.call", "params": call }))?;
+            Ok(id)
+        }
+
+        /// The replies to `frames`, in their order, however they come;
+        /// summaries passed over.
+        fn replies(&mut self, frames: &[u64]) -> Result<Vec<Value>, String> {
+            let mut got: Vec<Option<Value>> = vec![None; frames.len()];
+            while got.iter().any(Option::is_none) {
+                let v = self.next()?;
+                match frames.iter().position(|f| v["id"] == json!(f)) {
+                    Some(i) if got[i].is_none() => got[i] = Some(v),
+                    _ if v["method"] == "desk.summary" => {}
+                    _ => return Err(format!("from the desk, not a reply awaited or a summary: {v}")),
+                }
+            }
+            Ok(got.into_iter().flatten().collect())
+        }
+
         /// A fresh request id.
         fn mint(&mut self) -> RequestId {
             self.minted += 1;
@@ -671,6 +749,71 @@ mod run {
             None => Ok(()),
             Some(why) => Err(format!("{what}: still under way after 8 frames (busy: {why})")),
         }
+    }
+
+    /// The worst parked turn (Shady #244 R3), `o.parked` times after one
+    /// round not counted: its µs, each round's.
+    ///
+    /// The user presses a button, outside the window (G4: a gesture), and
+    /// [`PARKED`] calls on `target` park, each a `scroll.to` that answers
+    /// `busy: gesture` and has its wait, the window's every waiting call;
+    /// the harness checks each parked and the desk quiet. The user lets go,
+    /// and the pump's next turn judges each parked call again, dry (its
+    /// plan and the gates, nothing run), finds them changed, and attempts
+    /// one for real: it commits. That turn is the sample; the next ones,
+    /// each one call fewer, aren't. Every call must answer `ok`, and
+    /// exactly one turn after the release must have judged [`PARKED`]
+    /// calls, or the run is an error.
+    fn parked(relay: &mut Relay, ask: &async_channel::Sender<Ask>, o: &Opts, fixture: &str, target: &str) -> Result<Vec<f64>, String> {
+        let mut us = Vec::new();
+        for round in 0..=o.parked {
+            let what = format!("{fixture} parked, round {round}");
+            std::thread::sleep(PARKED_GAP);
+            if !window(ask, |tx| Ask::Press(true, tx))? {
+                return Err(format!("{what}: the press never reached the window's watch"));
+            }
+            let mut frames = Vec::new();
+            for k in 0..PARKED {
+                let id = relay.mint();
+                let to = if k % 2 == 0 { "top" } else { "bottom" };
+                let mut call = relay.call(&id, "scroll.to", json!({ "_": [to] }), Some(target));
+                call.wait_ms = 20_000;
+                frames.push(relay.post(&call)?);
+                // Parked, and the desk quiet (no parked call due a turn).
+                let by = Instant::now() + Duration::from_secs(10);
+                loop {
+                    std::thread::sleep(GAP);
+                    let (n, due) = window(ask, Ask::Parked)?;
+                    if n == k + 1 && !due {
+                        break;
+                    }
+                    if Instant::now() > by {
+                        let _ = window(ask, |tx| Ask::Press(false, tx));
+                        let said = relay.replies(&frames[k..]).map_or_else(|e| e, |v| v[0].to_string());
+                        return Err(format!("{what}: call {k} never parked ({n} parked, due: {due}); it answered {said}"));
+                    }
+                }
+            }
+            let _ = window(ask, Ask::Take)?;
+            if window(ask, |tx| Ask::Press(false, tx))? {
+                return Err(format!("{what}: the release never reached the window's watch"));
+            }
+            for (k, v) in relay.replies(&frames)?.iter().enumerate() {
+                if outcome(v) != "ok" {
+                    return Err(format!("{what}: parked call {k} answered {}, not ok: {v}", outcome(v)));
+                }
+            }
+            let turns = window(ask, Ask::Take)?;
+            let worst: Vec<f64> = turns.iter().filter(|t| t.0.is_none() && t.1 == PARKED).map(|t| t.2).collect();
+            if worst.len() != 1 {
+                return Err(format!("{what}: {} turns judged {PARKED} parked calls after the release, not 1: {turns:?}", worst.len()));
+            }
+            settled(ask, &what)?;
+            if round > 0 {
+                us.push(worst[0]);
+            }
+        }
+        Ok(us)
     }
 
     /// One case's result.
@@ -864,6 +1007,10 @@ mod run {
                     cases.push(Case { fixture, name, outcome, ring, stats });
                 }
             }
+            let ring = window(ask, Ask::Ring)?;
+            let us = parked(&mut relay, ask, o, fixture, target)?;
+            let stats = stats(&us).expect("a sample");
+            cases.push(Case { fixture, name: "parked".into(), outcome: "ok".into(), ring, stats });
         }
         // Every case said, and none else (Shady #253's per-phase check, here).
         exactly(&cases.iter().map(|c| (c.fixture, c.name.as_str(), c.outcome.as_str())).collect::<Vec<_>>())?;
@@ -906,12 +1053,12 @@ mod run {
         }
         let report = json!({
             "measures": "each control pump turn that took a call: the update_in around AppView::control_turn, effects flushed",
-            "not_measured": ["the control timer's work (control_timer, Desk::tick, expiry)", "an attach's landing", "a call that waits and is woken", "the replay table at its cap"],
+            "not_measured": ["the control timer's work (control_timer, Desk::tick, expiry)", "an attach's landing", "the replay table at its cap", "of a parked call's life, all but the worst turn: an unchanged look (untimed), the sweep's later turns, one verdict changing, a call arriving with the window's all parked, a wake by its time"],
             "pump_turns_without_a_call": { "n": no_call.len(), "note": "said, not gated, not timer work" },
             "isolated": { "audit": audit.display().to_string(), "audit_lines": audit_lines },
             "target": target,
             "budget": { "p50_us": P50_US, "max_us": o.max_us },
-            "samples": o.samples, "warm": o.warm,
+            "samples": o.samples, "warm": o.warm, "parked_rounds": o.parked, "parked_calls": PARKED,
             "slow_turn_us": SLOW_US.load(Ordering::Relaxed),
             "items": n_items, "panes": PANES, "tabs_per_pane": TABS,
             "cases": out, "over": over_any,
@@ -978,6 +1125,7 @@ mod tests {
         assert_eq!(want("items", "close"), Some("ok"));
         assert_eq!(want("tabs", "split"), None, "no split on the tabs fixture");
         assert_eq!(want("items", "wake"), None);
+        assert_eq!((want("items", "parked"), want("tabs", "parked")), (Some("ok"), Some("ok")), "the worst parked turn, each fixture");
     }
 
     #[test]
@@ -1007,10 +1155,10 @@ mod tests {
         let sends: Vec<(u64, String)> =
             [(1, "ok"), (2, "rate_limited"), (3, "ok"), (4, "close:not_found")].iter().map(|(f, o)| (*f, o.to_string())).collect();
         // Frame 2's answer was the lane's own: no turn.
-        let p = pair(&sends, vec![(Some(1), 1.), (None, 9.), (Some(3), 2.), (Some(4), 3.)]).unwrap();
+        let p = pair(&sends, vec![(Some(1), 0, 1.), (None, 8, 9.), (Some(3), 2, 2.), (Some(4), 0, 3.)]).unwrap();
         assert_eq!(p.by, vec![("ok".into(), 1.), ("ok".into(), 2.), ("close:not_found".into(), 3.)]);
         assert_eq!(p.no_call, vec![9.]);
-        assert!(pair(&sends, vec![(Some(7), 1.)]).is_err(), "a turn of a frame not sent");
-        assert!(pair(&sends, vec![(Some(1), 1.), (Some(1), 2.)]).is_err(), "two turns of one frame");
+        assert!(pair(&sends, vec![(Some(7), 0, 1.)]).is_err(), "a turn of a frame not sent");
+        assert!(pair(&sends, vec![(Some(1), 0, 1.), (Some(1), 0, 2.)]).is_err(), "two turns of one frame");
     }
 }

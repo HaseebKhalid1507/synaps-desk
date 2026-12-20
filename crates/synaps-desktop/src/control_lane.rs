@@ -677,7 +677,7 @@ impl AppView {
         }
         let msg = c.rx.as_ref().and_then(|rx| rx.try_recv().ok());
         #[cfg(all(feature = "control-budget", unix))]
-        crate::control_budget::message(msg.as_ref());
+        crate::control_budget::message(msg.as_ref(), if c.desk.waiting() { c.judged.len() } else { 0 });
         if msg.is_none() && !c.desk.due(now) {
             self.ctl = Some(c);
             return false;
