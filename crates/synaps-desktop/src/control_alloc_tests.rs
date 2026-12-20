@@ -6,6 +6,17 @@
 //! counting one (`crate::heap`): every block this thread allocates while
 //! it measures, and its bytes, whatever is freed after.
 //!
+//! **But gpui's frame timings** ([`frame_timings`]), set aside and counted
+//! apart (`heap::set_aside`): gpui's profiler (on in every build) keeps
+//! each window's draw durations, in nanoseconds, in histograms that grow
+//! to cover the slowest draw yet. How big they grow, and in which frame,
+//! is the wall clock's: a run whose first draw was slow (a cold page
+//! cache, a loaded machine) grows them once, in startup; another grows
+//! them again in whichever later frame first outlasts the rest
+//! (#255's CI 50629650260: startup −2 blocks, −458,752 B; panes +2,
+//! +458,752 B). Each build reports them beside its numbers; neither the
+//! comparison nor the check counts them.
+//!
 //! **Never enabled** is a window whose Any was never switched on and that
 //! never ran an agent turn: no daemon client, the synthetic transport's
 //! demo session (deterministic: every event on this thread, the motion
@@ -25,9 +36,11 @@
 //! The door the user sees with the lane Off (the palette's Agent control
 //! and STOP rows, STOP's key) is in both builds: the palette's static data
 //! (§1.7). Each build writes its numbers to `$SYNAPS_NEVER_ENABLED_OUT`;
-//! CI's `never-enabled` job runs the default build twice (the run is
-//! deterministic) and the lane-less build, and requires all three equal,
-//! phase by phase (each build writes its numbers before its own checks).
+//! CI's `never-enabled` job runs the default build 24 times (the run is
+//! deterministic; two of them with the page cache dropped first, a slow
+//! first draw) and the lane-less build twice, and requires them all
+//! equal, phase by phase (each build writes its numbers before its own
+//! checks).
 //! In either build, the test itself requires the lane's state as a desk
 //! starts with it to allocate nothing, nothing of the lane's to exist
 //! after the run, and the run's events applied (the demo's list).
@@ -87,22 +100,35 @@ fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 /// The phases' names, in order.
 const PHASES: [&str; 6] = ["startup", "idle", "events", "keys", "panes", "pointer"];
 
+/// gpui's frame timings: an hdrhistogram of its profiler's growing (each
+/// window's draw durations and the like, `gpui::profiler`), sized by the
+/// largest duration it has held.
+fn frame_timings(stack: &str) -> bool {
+    stack.contains("<hdrhistogram::Histogram<u64>>::resize") && stack.contains("gpui::profiler::")
+}
+
 #[gpui_kit::test]
 fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext) {
     heap::mine();
+    heap::set_aside(frame_timings);
     let mut at = [(0u64, 0u64); PHASES.len() + 1];
-    at[0] = heap::made();
+    let mut aside = [(0u64, 0u64); PHASES.len() + 1];
+    let mut mark = |i: usize| {
+        at[i] = heap::made();
+        aside[i] = heap::aside();
+    };
+    mark(0);
     // Startup.
     let (w, view) = open(cx);
     for _ in 0..3 {
         frame(cx, w);
     }
-    at[1] = heap::made();
+    mark(1);
     // Idle.
     for _ in 0..30 {
         frame(cx, w);
     }
-    at[2] = heap::made();
+    mark(2);
     // Events: another session's attach and history, a detach nobody asked
     // for, and the first tab again.
     view.update(cx, |v, cx| {
@@ -119,7 +145,7 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
     });
     frame(cx, w);
     act(cx, w, crate::app::PrevTab);
-    at[3] = heap::made();
+    mark(3);
     // Keys.
     VisualTestContext::from_window(w, cx).simulate_input("a draft, typed");
     frame(cx, w);
@@ -135,12 +161,12 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         act(cx, w, crate::app::ToggleRail);
         act(cx, w, crate::app::ToggleRight);
     }
-    at[4] = heap::made();
+    mark(4);
     // Panes.
     act(cx, w, crate::app::SplitRight);
     act(cx, w, crate::app::FocusNextPane);
     act(cx, w, crate::app::FocusPrevPane);
-    at[5] = heap::made();
+    mark(5);
     // Pointer.
     {
         let mut vcx = VisualTestContext::from_window(w, cx);
@@ -154,19 +180,35 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         vcx.simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
     }
     frame(cx, w);
-    at[6] = heap::made();
+    mark(6);
 
     let build = if cfg!(feature = "lane-less") { "lane-less" } else { "default" };
     let phases: Vec<_> = PHASES
         .iter()
         .enumerate()
-        .map(|(i, p)| serde_json::json!({ "phase": p, "blocks": at[i + 1].0 - at[i].0, "bytes": at[i + 1].1 - at[i].1 }))
+        .map(|(i, p)| {
+            serde_json::json!({
+                "phase": p,
+                "blocks": at[i + 1].0 - at[i].0,
+                "bytes": at[i + 1].1 - at[i].1,
+                "frame_timings": [aside[i + 1].0 - aside[i].0, aside[i + 1].1 - aside[i].1],
+            })
+        })
         .collect();
     let out = serde_json::json!({ "build": build, "phases": phases });
     eprintln!("never-enabled {out}");
     if let Some(p) = std::env::var_os("SYNAPS_NEVER_ENABLED_OUT") {
         std::fs::write(&p, format!("{out:#}\n")).expect("the numbers written");
     }
+
+    // gpui's frame timings, found where they must grow: the window's first
+    // draw (its duration, kept twice). Named nowhere, they would be counted
+    // again, and drift with the wall clock.
+    let found = (aside[1].0 - aside[0].0, aside[1].1 - aside[0].1);
+    assert!(found.0 >= 2, "gpui's frame timings, set aside in startup: {found:?}");
+    // And few: each set aside grew one of a handful of histograms at least
+    // twofold.
+    assert!(aside[PHASES.len()].0 <= 16, "gpui's frame timings, set aside: {:?}", aside[PHASES.len()]);
 
     // The lane's state as a desk starts with it (`AppView::new`'s fields)
     // allocates nothing: both builds make it, so the comparison can't.
@@ -202,4 +244,31 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         assert!(v.model.sessions_listed, "the demo's list applied");
         assert!(listed(crate::demo::SID) && listed(crate::demo::IDLE_CPU), "both sessions of the run listed");
     });
+}
+
+/// `heap::set_aside` takes a reallocation its predicate names, from
+/// [`heap::ASIDE_FROM`] up, and only that: any other, or a smaller one
+/// named, is `made`'s. Its own reading of the stack is no one's.
+#[test]
+fn set_aside_takes_only_what_it_names() {
+    #[inline(never)]
+    fn named_grow(v: &mut Vec<u8>, to: usize) {
+        v.reserve_exact(to);
+    }
+    #[inline(never)]
+    fn other_grow(v: &mut Vec<u8>, to: usize) {
+        v.reserve_exact(to);
+    }
+    heap::mine();
+    heap::set_aside(|stack| stack.contains("::named_grow"));
+    let mut v: Vec<Vec<u8>> = (0..3).map(|_| Vec::with_capacity(16)).collect();
+    let (made, aside) = (heap::made(), heap::aside());
+    named_grow(&mut v[0], heap::ASIDE_FROM);
+    assert_eq!(heap::aside(), (aside.0 + 1, aside.1 + heap::ASIDE_FROM as u64), "named: set aside, at its new size");
+    assert_eq!(heap::made(), made, "named: not made's, nor is reading the stack");
+    other_grow(&mut v[1], 64 << 10);
+    assert_eq!(heap::made(), (made.0 + 1, made.1 + (64 << 10)), "not named: made's");
+    named_grow(&mut v[2], heap::ASIDE_FROM - 64);
+    assert_eq!(heap::made(), (made.0 + 2, made.1 + (64 << 10) + (heap::ASIDE_FROM - 64) as u64), "named, but too small to look at: made's");
+    assert_eq!(heap::aside().0, aside.0 + 1, "set aside once");
 }

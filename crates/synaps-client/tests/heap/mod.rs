@@ -11,6 +11,10 @@
 //! own, with no room before them ([`bare`]), so a whole test binary on this
 //! allocator runs at about the system allocator's speed. A thread's [`here`]
 //! counts from its first [`mine`]; account 0 holds nothing.
+//!
+//! A test may set aside, from [`made`], the reallocations its own call
+//! stacks name ([`set_aside`]): ones whose size the wall clock decides,
+//! counted apart ([`aside`]).
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -36,7 +40,16 @@ thread_local! {
     /// [`made`]: the blocks this thread allocated while it measured, and
     /// their bytes, whatever was freed since.
     static MADE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// [`set_aside`]: what names a reallocation set aside, by its call
+    /// stack; [`aside`]: the blocks set aside, and their bytes.
+    static ASIDE_IF: Cell<Option<fn(&str) -> bool>> = const { Cell::new(None) };
+    static ASIDE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
+
+/// The least a reallocation [`set_aside`] reads the stack of: one smaller
+/// is [`made`]'s without a look. (A frame histogram of gpui's, the one
+/// set aside, starts at 16 KiB and grows at least twofold.)
+pub const ASIDE_FROM: usize = 32 << 10;
 
 /// One more block of `size` made on this thread, if it measures ([`made`]).
 fn made_one(size: usize) {
@@ -44,6 +57,32 @@ fn made_one(size: usize) {
         let (n, b) = MADE.get();
         MADE.set((n + 1, b + size as u64));
     }
+}
+
+/// One more block of `size` reallocated on this thread, if it measures:
+/// [`made`]'s, or [`aside`]'s if its call stack is what [`set_aside`]
+/// names.
+fn remade_one(size: usize) {
+    if ACCOUNT.get() != 0
+        && size >= ASIDE_FROM
+        && let Some(f) = ASIDE_IF.get()
+        && looks(f)
+    {
+        let (n, b) = ASIDE.get();
+        ASIDE.set((n + 1, b + size as u64));
+        return;
+    }
+    made_one(size);
+}
+
+/// Whether `f` names this thread's call stack, as `std::backtrace` writes
+/// it. Read with the thread's account off: what reading it allocates is
+/// no one's, and never looked at again.
+fn looks(f: fn(&str) -> bool) -> bool {
+    let account = ACCOUNT.replace(0);
+    let named = f(&std::backtrace::Backtrace::force_capture().to_string());
+    ACCOUNT.set(account);
+    named
 }
 
 /// A block's account word with this bit: allocated strictly ([`STRICT`]).
@@ -161,7 +200,7 @@ unsafe impl GlobalAlloc for Counting {
             let q = unsafe { System.realloc(p, b, grown.size()) };
             if !q.is_null() {
                 here_moves(size as isize - l.size() as isize);
-                made_one(size);
+                remade_one(size);
             }
             return q;
         }
@@ -182,7 +221,7 @@ unsafe impl GlobalAlloc for Counting {
         if SPLIT && l.align() <= 8 && !(q as usize).is_multiple_of(16) {
             std::process::abort();
         }
-        made_one(size);
+        remade_one(size);
         // The block's account is the one it was allocated on, moved with it.
         if account != 0 {
             HELD[account].fetch_add(size as isize - l.size() as isize, Ordering::Relaxed);
@@ -248,6 +287,21 @@ pub fn rise_strict<T>(f: impl FnOnce() -> T) -> (T, isize) {
 /// a count of the allocator's work.
 pub fn made() -> (u64, u64) {
     MADE.get()
+}
+
+/// From now on, a reallocation on this thread of [`ASIDE_FROM`] or more
+/// whose call stack `f` names (as `std::backtrace` writes it) is set aside:
+/// counted in [`aside`], not in [`made`]. Only for blocks whose size and
+/// moment the wall clock decides, never the run: `f` names them by the
+/// code that makes them.
+pub fn set_aside(f: fn(&str) -> bool) {
+    ASIDE_IF.set(Some(f));
+}
+
+/// The reallocations set aside on this thread ([`set_aside`]), and their
+/// bytes (each its new size), as [`made`] would have counted them.
+pub fn aside() -> (u64, u64) {
+    ASIDE.get()
 }
 
 /// The bytes account `a` holds.
