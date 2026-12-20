@@ -1135,3 +1135,98 @@ fn the_desks_plans_keep_the_users_attach_only_for_its_own_chat(cx: &mut TestAppC
         );
     });
 }
+
+/// What the pump looked at before Shady #244 R2: G2's, G4's and G5's
+/// inputs, each pane with the user's attach on its way with the chats its
+/// store has (`AppView::has`). A change that leaves this as it was woke
+/// no held call then.
+type Looked = (Vec<PaneId>, [bool; 2], Option<crate::control::policy::Why>, Vec<(PaneId, [Option<String>; 2])>, Option<(f32, f32)>);
+fn looked(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Looked {
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let world = v.world(window, cx);
+            let on = v.panes.iter().filter(|p| v.attaching(p)).map(|p| (p.id, v.has(p).map(|s| s.map(str::to_owned)))).collect();
+            (world.frozen, world.attention, world.under_way, on, world.lease)
+        })
+    })
+    .unwrap()
+}
+
+/// Shady #244 R2, B1's remainder: what wakes a held call is its verdict,
+/// not the attachment alone. The user's worker tab of C shows in P1, C on
+/// its way (the user's); the agent's `tab.close` of that tab would reveal
+/// B there, a SHOW that releases the user's attach: `busy: attaching`, and
+/// held. The agent's own `session.open C --pane P1` (the same chat: it
+/// keeps the user's attach and sends none; `--wait 0`, answered at once,
+/// `pending`) opens C's session tab and shows it. The worker tab is no
+/// longer shown: closing it shows nothing, and the held close can run.
+/// Nothing the pump looked at changed (frozen panes, attention, under
+/// way, each attaching pane with its store's chats, the lease): the next
+/// look runs it once all the same, C still on its way, before its wait is
+/// up, no attach sent, the user's focus where it was; its id again is its
+/// receipt.
+#[gpui_kit::test]
+fn a_held_close_runs_when_the_tab_it_closes_is_no_longer_shown(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "g4-attaching-reveal");
+    let (c_seq, _c) = workers_tab_of_c(cx, w, &view, &attaches);
+    let worker = view.read_with(cx, |v, _| {
+        let t = v.tabs_of(v.panes.get(P1).expect("P1")).current().expect("P1's tab");
+        assert_eq!(t.kind, crate::tabs::Kind::Worker, "C's worker tab, shown");
+        t.id
+    });
+    let (p, wt) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, move |t| t.id == worker));
+    let close = |n: u8| desk_call("tab.close", json!({ "_": [wt] }), Value::Null, g, n);
+    let e = ask(&mut relay, cx, w, &view, 1, &close(1)).expect_err("refused");
+    assert_eq!(said(&e), ("busy", Some("attaching")), "--wait 0: it would reveal B: {e}");
+    let call = waiting(close(2), 5_000);
+    held(&mut relay, cx, w, &view, 2, &call);
+    let nudged = nudges(cx, &view);
+    assert!(!turn(cx, w, &view), "drained: nothing it waits on changed");
+    let before = looked(cx, w, &view);
+    let asks: Vec<(PaneId, Option<String>)> = before.3.iter().map(|(p, has)| (*p, has[1].clone())).collect();
+    assert_eq!(asks, vec![(P1, Some(C.to_string()))], "P1 attaching, its store asking for C");
+    // The agent's open of C in P1, answered at once.
+    let open_c = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 3);
+    relay.send(json!({ "id": 3, "method": "desk.call", "params": open_c }));
+    let by = std::time::Instant::now() + Duration::from_secs(5);
+    let mut early = None;
+    let opened = loop {
+        assert!(std::time::Instant::now() < by, "no answer to the open");
+        let _ = turn(cx, w, &view);
+        match relay.next(50) {
+            Ok(v) if v["id"] == json!(3) => break v,
+            // A later turn ran the close before the open's answer came.
+            Ok(v) if v["id"] == json!(2) => early = Some(v),
+            Ok(v) => assert_eq!(v["method"], "desk.summary", "{v}"),
+            Err(closed) => assert!(!closed, "the lane closed"),
+        }
+    };
+    let c = tab_name(cx, &view, P1, session_tab(C));
+    assert_eq!(opened["result"]["result"], json!({ "pane": p, "tab": c, "attach": "pending" }), "{opened}");
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C), "C's session tab, shown");
+    assert!(nudged.load(Ordering::SeqCst) > 0, "the open nudged the pump");
+    assert_eq!(looked(cx, w, &view), before, "what the pump looked at: as it was");
+    let r = match early {
+        Some(r) => r,
+        None => {
+            assert!(turn(cx, w, &view), "the next look runs it");
+            answered(&mut relay, 2)
+        }
+    };
+    assert_eq!((&r["result"]["result"], &r["result"]["target"]["tab"], r["result"].get("replayed")), (&json!({}), &json!(wt), None), "{r}");
+    assert!(!turn(cx, w, &view), "drained: once");
+    view.read_with(cx, |v, _| {
+        let pane = v.panes.get(P1).expect("P1");
+        assert!(v.tabs_of(pane).iter().all(|t| t.id != worker), "the worker tab closed");
+        let l = &v.model.lives[pane.live];
+        assert_eq!((l.landing(), l.active.as_ref().map(|a| a.session_id.clone())), (Some(c_seq), None), "the user's C on its way");
+        assert!(v.lane.sent.is_empty(), "no attach of the agent's");
+    });
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C), "C's session tab, still shown");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach sent");
+    let r0 = rev(cx, &view);
+    let again = ask(&mut relay, cx, w, &view, 4, &call).expect("its receipt");
+    assert_eq!((&again["result"], &again["replayed"]), (&json!({}), &json!(true)), "{again}");
+    assert_eq!(rev(cx, &view), r0, "nothing ran again");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
