@@ -3,27 +3,38 @@
 # must be caught (control_lane_ui_tests::
 # the_names_rebuild_only_when_the_tabs_change, and the names tests).
 # Unchanged tabs, in order: nothing rebuilt ...
-crates/synaps-desktop/src/control_state.rs:93:29: replace && with || in Names::settle
-crates/synaps-desktop/src/control_state.rs:93:50: replace == with != in Names::settle
-crates/synaps-desktop/src/control_state.rs:97:17: replace && with || in Names::settle
-crates/synaps-desktop/src/control_state.rs:97:23: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:95:29: replace && with || in Names::settle
+crates/synaps-desktop/src/control_state.rs:95:50: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:99:17: replace && with || in Names::settle
+crates/synaps-desktop/src/control_state.rs:99:23: replace == with != in Names::settle
 # ... a change rebuilds once, and keeps only the window's tabs ...
-crates/synaps-desktop/src/control_state.rs:107:20: replace += with *= in Names::settle
-crates/synaps-desktop/src/control_state.rs:118:45: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:109:20: replace += with *= in Names::settle
+crates/synaps-desktop/src/control_state.rs:120:45: replace == with != in Names::settle
 # ... and a tab's name is its lookup.
 crates/synaps-desktop/src/control_state.rs: replace Names::tab_of -> Option<u64> with None
 # Round 2: state built to its cap (Export::tabs) and fit past it unsized
 # (Export::fit_to). Each must be caught (control_state::tests::
 # state_built_to_its_cap_says_what_every_tab_built_said, the cap's own
 # test, the bound's).
-# The cap: the largest count whose bound fits, current tabs past it counted ...
-crates/synaps-desktop/src/control_state.rs:618:103: replace >= with < in Export::tabs
-crates/synaps-desktop/src/control_state.rs:619:100: replace <= with > in Export::tabs
-# ... only its tabs built ...
-crates/synaps-desktop/src/control_state.rs:621:62: replace < with <= in Export::tabs
-crates/synaps-desktop/src/control_state.rs:621:67: replace || with && in Export::tabs
+# The cap: the largest count whose bound fits, a current tab past it counted ...
+crates/synaps-desktop/src/control_state.rs:633:112: replace >= with < in Export::tabs
+crates/synaps-desktop/src/control_state.rs:634:100: replace <= with > in Export::tabs
+# ... only its tabs built (round 3: read by place, the current one past the
+# cap after them, each built as current or not) ...
+crates/synaps-desktop/src/control_state.rs:636:48: replace >= with < in Export::tabs
+crates/synaps-desktop/src/control_state.rs:637:90: replace == with != in Export::tabs
 # ... every count past it cut unsized, the cap's own sized.
-crates/synaps-desktop/src/control_state.rs:642:38: replace > with >= in Export::fit_to
-crates/synaps-desktop/src/control_state.rs:643:29: replace && with || in Export::fit_to
-crates/synaps-desktop/src/control_state.rs:647:31: replace || with && in Export::fit_to
-crates/synaps-desktop/src/control_state.rs:658:28: replace && with || in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:687:38: replace > with >= in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:688:29: replace && with || in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:692:31: replace || with && in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:703:28: replace && with || in Export::fit_to
+# Round 3: state reads of each strip only the tabs it builds (AppView::
+# tab_out, control_state::text::Strip). Each must be caught
+# (control_lane_ui_tests::state_read_by_place_says_what_every_tab_read_said,
+# state_reads_only_the_tabs_it_builds, the state tests).
+crates/synaps-desktop/src/control_state.rs: replace AppView::tab_out -> Option<TabOut> with None
+crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::current -> Option<usize> with None
+crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::tab -> Option<TabRef<'a>> with None
+crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::len -> usize with 0
+crates/synaps-desktop/src/control_state/text.rs: replace Strip<'a>::len -> usize with 1
+crates/synaps-desktop/src/tabs.rs: replace Tabs::get -> Option<&Tab> with None

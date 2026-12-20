@@ -1319,6 +1319,105 @@ fn state_reads_only_the_tabs_it_builds(cx: &mut TestAppContext) {
     assert_eq!(walked, built, "{walked} of the window's {all} tabs read, {built} built, {sent} sent");
 }
 
+/// D2's 8a, round 3: `state`, reading each strip's tabs by place (its
+/// first ones to its cap, and its current one), says what it said
+/// reading, naming and building every tab, byte for byte
+/// (`control_state_as_was`, the oracle). One pane's current tab first,
+/// the last before the cap, at it, just past it, around the cut `fit`
+/// makes, farther, last; a view on screen (the current tab is the chat
+/// shown last, found by its id); a strip that fits whole; two panes.
+#[gpui_kit::test]
+fn state_read_by_place_says_what_every_tab_read_said(cx: &mut TestAppContext) {
+    use crate::control_state::BUILT;
+    let (w, view) = window(cx);
+    let tag = std::cell::Cell::new(0usize);
+    // `state` both ways, the window as it is; the tabs it built.
+    let both = |cx: &mut TestAppContext, what: &str| -> (Value, usize) {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.control_names();
+                BUILT.with(|b| b.set(0));
+                let now = v.control_state(&v.ctl_names, None, &serde_json::Map::new(), window, cx).expect("state");
+                let built = BUILT.with(std::cell::Cell::get);
+                let was = v.control_state_as_was(&v.ctl_names, None, window, cx);
+                let (a, b) = (serde_json::to_vec(&was).unwrap(), serde_json::to_vec(&now).unwrap());
+                assert!(
+                    a == b,
+                    "{what}: {} bytes as it was, {} as it is: {} against {}",
+                    a.len(),
+                    b.len(),
+                    was["truncated"],
+                    now["truncated"]
+                );
+                (now, built)
+            })
+        })
+        .unwrap()
+    };
+    let grow = |cx: &mut TestAppContext, to: usize| {
+        view.update(cx, |v, _| {
+            while v.model.tabs.len() < to {
+                tag.set(tag.get() + 1);
+                v.model.tabs.open(&format!("20261220-{:06}-8a8e", tag.get()), "t", crate::tabs::Place::New);
+            }
+        });
+    };
+    // The chat tab at `ix` or the nearest after it (before, at the end)
+    // made current: where it is.
+    let focus = |cx: &mut TestAppContext, ix: usize| -> usize {
+        view.update(cx, |v, _| {
+            let t = &v.model.tabs;
+            let ix = (ix..t.len()).chain((0..ix).rev()).find(|&i| t.get(i).is_some_and(|t| t.kind.attaches())).expect("a chat tab");
+            v.model.tabs.focus(ix);
+            assert_eq!(v.model.tabs.current_index(), Some(ix), "tab {ix} current");
+            ix
+        })
+    };
+    // A strip that fits whole: nothing cut, every tab built.
+    grow(cx, 30);
+    let len = view.read_with(cx, |v, _| v.model.tabs.len());
+    for ix in [0, len / 2, len - 1] {
+        let ix = focus(cx, ix);
+        let (st, built) = both(cx, &format!("{len} tabs, {ix} current"));
+        assert_eq!((st["truncated"].clone(), built), (Value::Null, len), "fits whole");
+    }
+    // One pane past its room: the cap from the first tab current (none
+    // past it), and the cut `fit` makes below it.
+    grow(cx, 8 * 560);
+    let len = view.read_with(cx, |v, _| v.model.tabs.len());
+    let first = focus(cx, 0);
+    let (st, cap) = both(cx, "the first current");
+    let per = st["truncated"]["tabs_per_pane"].as_u64().expect("cut") as usize;
+    assert!(first < per && per <= cap && cap < len, "{first} current, cut to {per}, built to {cap}, of {len}");
+    for ix in [per - 1, per, per + 1, cap - 1, cap, cap + 1, len / 2, len - 1] {
+        let ix = focus(cx, ix);
+        let (_, built) = both(cx, &format!("{ix} current, the cap {cap}, the cut {per}"));
+        assert_eq!(built, cap + usize::from(ix >= cap), "{ix} current: built to the cap, and it past");
+    }
+    // A view on screen: the current tab is the chat shown last, past the cap.
+    let ix = focus(cx, cap + 7);
+    view.update(cx, |v, _| v.model.tabs.open_view(crate::tabs::Kind::Settings));
+    let shown = view.read_with(cx, |v, _| v.model.tabs.current_index());
+    assert_eq!(shown, Some(ix), "the chat shown last");
+    let (_, built) = both(cx, "a view on screen");
+    assert_eq!(built, cap + 1);
+    // Two panes: the first as it was, the second of its own tabs.
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(crate::split::Side::Right), window, cx))).unwrap();
+    wait(cx, w, &view, 1_000);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.iter().count()), 2, "split");
+    grow(cx, 1500);
+    let len = view.read_with(cx, |v, _| v.model.tabs.len());
+    for ix in [0, len / 3, len - 1] {
+        let ix = focus(cx, ix);
+        both(cx, &format!("two panes, the second's {ix} current"));
+    }
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
