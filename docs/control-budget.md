@@ -27,26 +27,35 @@ The socket's waits, the lane's thread and the frames drawn between calls are not
 **How calls are sent:**
 - Each case is one kind of call on one fixture. Calls go one at a time, each answered before the next, paced under the lane's arrival bucket.
 - Each case starts with a warm-up (`--warm`, default 5) that isn't counted, then takes `--samples` (default 50).
-- A turn is matched to its call by the lane's frame id, so nothing is dropped. A turn with another outcome (a reservation's `rate_limited`) is its own case, reported and gated like the rest. A turn that ran no call is the `wake` case.
+- A turn is matched to its call by the lane's frame id, so nothing is dropped. A turn with another outcome (a reservation's `rate_limited`) is its own case, reported and gated like the rest.
+- Every expected case must come out with at least 90 % of `--samples` in its expected outcome, or the run is an error (exit 2), so a case can't disappear and pass.
+- Pump turns that took no call are counted and reported (`pump_turns_without_a_call`). They are not a case and not timer work.
 
 | Fixture | What it is | Cases |
 |---|---|---|
-| items | one pane, its chat 10k items or more (`synaps_client::synthetic::history`) | `state`; `scroll.to` top and bottom in turn; a refusal (`pane.close p99`: `not_found`); a committed call's replay; a `pane.split` and then the `pane.close` of the pane it made, as two cases |
-| tabs | then 9 panes × 500 tabs; the first pane keeps its 10k items | `state` (cut to its 64 KiB, checked); `scroll.to`; a refusal; a replay |
+| items | two panes, as the user split them: the first holds the chat of 10k items or more (`synaps_client::synthetic::history`) and is the agent's target; the second, empty, has the focus. G1 refuses an agent's call that touches the focused pane, so the target is never the focused one (the harness checks). | `state`; `scroll.to` top and bottom of the first pane in turn, each checked to have moved its list there with the chat unchanged; a refusal (`pane.close p99`: `not_found`); the replay of a `scroll.to` checked to have committed; a `pane.split` of the first pane and then the `pane.close` of the pane it made, as two cases |
+| tabs | then 9 panes × 500 tabs; the first pane still shows its 10k items (checked); the focus stays where the user left it | `state` (cut to its 64 KiB, checked); `scroll.to` (checked as above); a refusal; a replay |
 
-Each case reports how full the audit ring (512) was when it began. The ring is full for the later cases.
+Each case reports how full the audit ring (512) was when it began. That is reported, not a claim of the ring at its cap.
+
+**Isolated:** before the app starts, the harness points `HOME` and the XDG directories into its own temporary directory and checks that the settings path, and the audit file beside it, are in there. The audit's real work (lines serialised and handed to the file's thread, the file written and rotated) runs on that copy, never on the user's. The run fails if the audit wrote nothing. The JSON names the audit file and its line count.
 
 **Output:** a table on stderr (n, p50, p95, p99, maximum, in µs, nearest rank) and one JSON object on stdout (`--json PATH` writes it too). **Exit codes:** 0 within the budget, 1 past it (each case named), 2 if the run itself went wrong (a fixture short, an outcome other than the case's, a turn that matches no call).
 
-**Not covered:**
+**Not covered (open under 8a):**
+- **The control timer's work** (`control_timer`, `Desk::tick`, expiry). It runs in its own update, outside the pump's stopwatch.
 - **The landing path.** With no daemon nothing attaches, so `ctl_landed` stays empty.
-- **A call that waits and is woken later.** The `wake` case is only timer wakes.
-- **The replay table at its cap.** That is #247's component test and the real pump's STOP.
+- **A call that waits and is woken later.**
+- **The replay table at its cap.** #247's component test and the real pump's STOP cover its correctness, not its turn cost.
 - **Painting.** The window never paints. Frames are drawn between calls, outside the timed span.
+
+Five warm-ups and 50 samples a case make a warm smoke distribution, not a tail study: at 50 samples the nearest-rank p99 is the maximum, and each case reports its real `n`.
 
 ## In CI
 
 CI's `control-budget` job builds the harness in release. It then runs it with the defaults and fails if any case's p50 is over 1000 µs. p95, p99 and the maximum go in the job summary as telemetry.
+
+The job itself records its machine and build (`scripts/bench-provenance.sh`): the checkout (a PR's merge commit) and the PR head, the toolchain, the release profile and build command, the CPU model and count, the governor if exposed, memory, and the load before and after. These go into the summary and the `control-budget` artifact with the JSON and both logs, whether the run passed or failed. Before the run it writes a sentinel where the user's audit would be, and fails if the harness changed it or rotated it.
 
 Then it checks the gate itself: `--slow-turn-us 1500` spins every timed turn to 1.5 ms, and the run must exit 1, with every case over its median.
 
@@ -61,8 +70,8 @@ scripts/control-budget-manual.sh [OUT_DIR]
 The script builds the harness and runs it once, with fixed settings: 20 warm-ups and 200 samples a case. It gates every case's median at 1 ms and its maximum at 4 ms (`--max-us 4000`).
 
 It writes three files to `OUT_DIR`:
-- `machine.txt`: host, kernel, CPU, governor, memory, the load before and after, rustc, the commit and whether the tree was dirty, the exact build and run lines, and the exit;
-- `budget.json`: every case's n, p50, p95, p99 and maximum;
+- `machine.txt`: host, kernel, CPU, governor, memory, the load before and after, rustc, the commit and whether the tree was dirty, the exact build and run lines, the user's real audit files' hashes before and whether they changed (exit 3 if they did), and the exit;
+- `budget.json`: every case's n, p50, p95, p99 and maximum, and where the run kept its isolated audit;
 - `table.txt`.
 
 Rules for the run:
