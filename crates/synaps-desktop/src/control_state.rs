@@ -235,6 +235,114 @@ impl AppView {
     }
 }
 
+/// PROBE (throwaway, never merge): each piece of a turn's names and
+/// `state` work on the fixture as it is, median of `n` runs, in µs.
+#[cfg(feature = "control-budget")]
+impl AppView {
+    pub(crate) fn probe_names_state(&mut self, window: &Window, cx: &App) -> String {
+        use std::time::Instant;
+        fn med(mut v: Vec<f64>) -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        }
+        let n = 21;
+        let mut out = String::new();
+        let tabs: usize = self.panes.iter().map(|p| self.tabs_of(p).iter().count()).sum();
+        out += &format!(
+            "probe: {} panes, {} tabs; names hold {:?}\n",
+            self.panes.iter().count(),
+            tabs,
+            (self.ctl_names.panes.len(), self.ctl_names.tabs.len())
+        );
+        let mut t = Vec::new();
+        for _ in 0..n {
+            let a = Instant::now();
+            let mut names = std::mem::take(&mut self.ctl_names);
+            names.settle(self);
+            self.ctl_names = names;
+            t.push(a.elapsed().as_secs_f64() * 1e6);
+        }
+        out += &format!("probe: Names::settle (nothing changed): {:.1} us\n", med(t));
+        // Its two halves, as settle runs them.
+        let mut t1 = Vec::new();
+        let mut t2 = Vec::new();
+        for _ in 0..n {
+            let names = &self.ctl_names;
+            let a = Instant::now();
+            let mut cur = Vec::new();
+            for p in self.panes.iter() {
+                let k = names.pane(p).map_or(0, Pid::get);
+                cur.extend(self.tabs_of(p).iter().map(|t| (k, t.id)));
+            }
+            let kept = names.tabs.iter().filter(|(k, id, _)| cur.contains(&(*k, *id))).count();
+            t1.push(a.elapsed().as_secs_f64() * 1e6);
+            let b = Instant::now();
+            let found = cur.iter().filter(|(k, id)| names.tab_of(*k, *id).is_some()).count();
+            t2.push(b.elapsed().as_secs_f64() * 1e6);
+            std::hint::black_box((kept, found));
+        }
+        out += &format!("probe:   settle's retain (contains): {:.1} us; its tab_of per tab: {:.1} us\n", med(t1), med(t2));
+        let mut t = Vec::new();
+        for _ in 0..n {
+            let names = &self.ctl_names;
+            let a = Instant::now();
+            let mut k = 0;
+            for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
+                let Some(pn) = names.pane(p) else { continue };
+                k += self.tabs_of(p).iter().filter(|t| names.tab(pn, t.id).is_some()).count();
+            }
+            std::hint::black_box(k);
+            t.push(a.elapsed().as_secs_f64() * 1e6);
+        }
+        out += &format!("probe: export's names.tab per tab: {:.1} us\n", med(t));
+        let (mut tb, mut tf, mut tv, mut tw) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut sizes = (0, 0);
+        for _ in 0..n {
+            let names = &self.ctl_names;
+            let a = Instant::now();
+            let mut e = self.control_export(names, None, window, cx);
+            tb.push(a.elapsed().as_secs_f64() * 1e6);
+            let full = e.size();
+            let b = Instant::now();
+            e.fit();
+            tf.push(b.elapsed().as_secs_f64() * 1e6);
+            let c = Instant::now();
+            let v = serde_json::to_value(&e).expect("serializes");
+            tv.push(c.elapsed().as_secs_f64() * 1e6);
+            sizes = (full, e.size());
+            std::hint::black_box(v);
+            let d = Instant::now();
+            let r = self.control_state(names, None, &Map::new(), window, cx);
+            tw.push(d.elapsed().as_secs_f64() * 1e6);
+            std::hint::black_box(r.is_ok());
+        }
+        out += &format!(
+            "probe: control_export (build): {:.1} us; fit: {:.1} us (JSON {} -> {} bytes); to_value: {:.1} us; control_state whole: {:.1} us\n",
+            med(tb),
+            med(tf),
+            sizes.0,
+            sizes.1,
+            med(tv),
+            med(tw)
+        );
+        let mut t = Vec::new();
+        for _ in 0..n {
+            let a = Instant::now();
+            std::hint::black_box(self.rev());
+            t.push(a.elapsed().as_secs_f64() * 1e6);
+        }
+        out += &format!("probe: rev(): {:.1} us\n", med(t));
+        let mut t = Vec::new();
+        for _ in 0..n {
+            let a = Instant::now();
+            self.control_publish();
+            t.push(a.elapsed().as_secs_f64() * 1e6);
+        }
+        out += &format!("probe: control_publish(): {:.1} us\n", med(t));
+        out
+    }
+}
+
 /// The window's minimized state as the platform knows it natively (§3.4
 /// as amended for D2's 5a: `true`, `false`, or `null` where the platform
 /// can't tell). At GPUI-pre 0.3.15 none the lane runs on can, so it is

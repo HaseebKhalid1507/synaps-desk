@@ -327,6 +327,8 @@ mod run {
         Tabs(mpsc::Sender<(usize, usize)>),
         /// The audit ring's lines.
         Ring(mpsc::Sender<usize>),
+        /// PROBE (throwaway): the names' and state's pieces, timed.
+        Probe(mpsc::Sender<String>),
         /// The items pane's wire name (none until a turn settles the
         /// names), and whether it has the focus.
         Target(mpsc::Sender<(Option<String>, bool)>),
@@ -527,6 +529,10 @@ mod run {
                                 (v.panes.iter().map(|p| v.tabs_of(p).iter().count()).sum::<usize>(), v.panes.len())
                             });
                             let _ = tx.send(made);
+                        }
+                        Ask::Probe(tx) => {
+                            let s = view.update(cx, |v, cx| v.probe_names_state(window, cx));
+                            let _ = tx.send(s);
                         }
                         Ask::Ring(tx) => {
                             let _ = tx.send(view.read(cx).ctl.as_ref().map_or(0, |c| c.desk.audit().len()));
@@ -759,6 +765,9 @@ mod run {
                     return Err(format!("the tabs fixture: {panes} panes, {tabs} tabs"));
                 }
                 settled(ask, "the tabs fixture")?;
+                // PROBE (throwaway): before the first call (names unsettled),
+                // then after the replay's first call below.
+                eprint!("{}", window(ask, Ask::Probe)?);
             }
             // A committed call to replay: checked committed, and done.
             let r = relay.mint();
@@ -768,6 +777,8 @@ mod run {
                 return Err(format!("{fixture}: the replay's first call didn't commit: {v}"));
             }
             settled(ask, &format!("{fixture}: the replay's first call"))?;
+            eprintln!("probe: {fixture}, after its first call:");
+            eprint!("{}", window(ask, Ask::Probe)?);
             moved("bottom", &format!("{fixture}: the replay's first call"))?;
             let mut kinds = vec!["state", "scroll", "refuse", "replay"];
             if fixture == "items" {
