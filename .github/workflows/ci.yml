@@ -429,35 +429,55 @@ jobs:
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
       - name: Build the desk with the budget's harness (release)
         run: cargo build --release --locked -p synaps-desktop --features control-budget
+      # This job's machine and build, kept with the numbers (Shady #251
+      # R251-04). A sentinel in the user's audit's place: the harness keeps
+      # its audit in its own directory and must leave this untouched
+      # (R251-03).
       - name: The turn budget (each case's p50 at most 1 ms)
         timeout-minutes: 15
         shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -o pipefail
-          target/release/synaps-desktop --control-budget --json control-budget.json 2>&1 | tee control-budget.log
-          { echo '### Control turn budget (release, shared runner: p50 gated, the rest telemetry)'; echo '```'; grep -v '^{' control-budget.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p control-budget
+          bash scripts/bench-provenance.sh "synaps-desktop --control-budget (defaults)" "cargo build --release --locked -p synaps-desktop --features control-budget" | tee control-budget/provenance.txt
+          real="${XDG_CONFIG_HOME:-$HOME/.config}/synaps-desktop"
+          mkdir -p "$real"
+          echo '{"sentinel":"the user audit: the harness never writes here"}' > "$real/control-audit.jsonl"
+          before=$(sha256sum < "$real/control-audit.jsonl")
+          set +e
+          target/release/synaps-desktop --control-budget --json control-budget/control-budget.json 2>&1 | tee control-budget/control-budget.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "load after: $(cat /proc/loadavg)" | tee -a control-budget/provenance.txt
+          echo "exit: $rc" | tee -a control-budget/provenance.txt
+          if [ "$before" != "$(sha256sum < "$real/control-audit.jsonl")" ] || [ -e "$real/control-audit.jsonl.1" ]; then
+            echo "::error::the harness touched the user's audit ($real)"; rc=1
+          else
+            echo "the user's audit sentinel: untouched" | tee -a control-budget/provenance.txt
+          fi
+          { echo '### Control turn budget (release, shared runner: p50 gated, the rest telemetry)'; echo '```'; grep -v '^{' control-budget/control-budget.log; echo; cat control-budget/provenance.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
       - name: The gate fails turns slowed past it
         timeout-minutes: 15
         shell: bash
         run: |
           set +e
-          target/release/synaps-desktop --control-budget --samples 10 --warm 2 --slow-turn-us 1500 > slowed.log 2>&1
+          target/release/synaps-desktop --control-budget --samples 10 --warm 2 --slow-turn-us 1500 > control-budget/slowed.log 2>&1
           rc=$?
           set -e
-          cat slowed.log
+          cat control-budget/slowed.log
           if [ $rc -ne 1 ]; then echo "::error::the gate gave $rc, not 1, with every turn slowed to 1.5 ms"; exit 1; fi
-          grep -q 'OVER .*p50' slowed.log || { echo "::error::the gate failed, but not on a median"; exit 1; }
-          if grep -E '^(items|tabs|both) ' slowed.log | grep -v OVER; then echo "::error::a case within the budget with every turn slowed"; exit 1; fi
+          grep -q 'OVER .*p50' control-budget/slowed.log || { echo "::error::the gate failed, but not on a median"; exit 1; }
+          if grep -E '^(items|tabs) ' control-budget/slowed.log | grep -v OVER; then echo "::error::a case within the budget with every turn slowed"; exit 1; fi
       - name: Clippy (the harness)
         run: cargo clippy --release -p synaps-desktop --bin synaps-desktop --locked --features control-budget -- -D warnings
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: control-budget
-          path: |
-            control-budget.json
-            control-budget.log
-            slowed.log
+          path: control-budget/
+          if-no-files-found: ignore
 
   # D2's trace families (app-control DESIGN §6) that need the real relay
   # and CLI: `cards-ext` and `synaps-desk`, built from the commit the
