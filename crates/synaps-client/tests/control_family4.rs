@@ -7,7 +7,8 @@
 //! before a frame, a pane made anew, STOP's one turn with every queue
 //! full) is the window's (`control_trace4_ui_tests`), with the real pump
 //! (`control_pump_tests`). Two launchers on one host each get a folder of
-//! their own (`scripts/synaps-desktop-remote`, D2a-1).
+//! their own, and each one's end cleans up only its own
+//! (`scripts/synaps-desktop-remote-test.sh`, run by CI's `ci` job).
 
 mod control_harness;
 
