@@ -454,13 +454,20 @@ fn a_call_waits_out_a_gesture_then_runs_once(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     split_on(cx, &view, true);
     let g = any(cx, w, &view);
+    let lit = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().lit);
     palette(cx, w, &view, true);
     assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None, "held");
     assert_eq!((entry(cx, &view, g, 1), panes(cx, &view)), (Some(EntryState::Waiting), 1), "reserved, not run");
+    let t0 = lit(cx);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     assert!(pumped(cx, w, &view).is_empty(), "the palette still open: nothing runs");
-    assert_eq!(entry(cx, &view, g, 1), Some(EntryState::Waiting));
+    assert_eq!((entry(cx, &view, g, 1), lit(cx)), (Some(EntryState::Waiting), t0), "nothing answered: the chip as it was");
     palette(cx, w, &view, false);
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     let rs = pumped(cx, w, &view);
+    assert_eq!(lit(cx), Some(cx.executor().now()), "its answer lights the chip");
     assert_eq!(rs.len(), 1, "{rs:?}");
     let r = rs[0].outcome.as_ref().expect("committed");
     assert_eq!((&r["result"], r.get("replayed"), rs[0].id), (&json!({ "pane": "p2" }), None, 1), "{r}");
@@ -493,6 +500,9 @@ fn a_wait_that_runs_out_is_busy_on_the_windows_timer(cx: &mut TestAppContext) {
     assert_eq!((entry(cx, &view, g, 1), panes(cx, &view)), (Some(EntryState::Refused), 1));
     let f = err(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 2, 0)));
     assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "no wait: at once");
+    // A refusal that doesn't clear by itself never waits, whatever --wait.
+    let f = err(turn(cx, w, &view, waiting("pane.close", json!({ "_": ["p99"] }), g, 3, 5_000)));
+    assert_eq!(f.fault.code(), Code::NotFound, "at once: {f:?}");
 }
 
 /// G5 (§4.4): the pointer parked over what the split changes holds the
@@ -539,4 +549,45 @@ fn stop_cuts_a_waiting_call_and_it_never_runs(cx: &mut TestAppContext) {
     palette(cx, w, &view, false);
     assert!(pumped(cx, w, &view).is_empty());
     assert_eq!(panes(cx, &view), 1, "it never ran");
+}
+
+/// The pump's nudge (§5.3): nothing while no call waits; with one held,
+/// any update of the window wakes the pump, and so do the pointer's moves
+/// and release (the root's handlers, which notify nothing).
+#[gpui_kit::test]
+fn a_waiting_call_nudges_the_pump_and_nothing_else_does(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point};
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    let woke = Arc::new(AtomicUsize::new(0));
+    let n = woke.clone();
+    view.update(cx, |v, _| v.ctl.as_mut().unwrap().wake = Some(Arc::new(move || _ = n.fetch_add(1, Ordering::SeqCst))));
+    view.update(cx, |v, cx| {
+        v.control_nudge();
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert_eq!(woke.load(Ordering::SeqCst), 0, "nothing waits: no nudge");
+    palette(cx, w, &view, true);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None);
+    let mut was = woke.load(Ordering::SeqCst);
+    let mut nudged = |what: &str| {
+        let now = woke.load(Ordering::SeqCst);
+        assert!(now > was, "{what}: no nudge");
+        was = now;
+    };
+    view.update(cx, |v, _| v.control_nudge());
+    nudged("by hand");
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    nudged("an update of the window");
+    let at = point(px(700.), px(400.));
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+    nudged("a move");
+    VisualTestContext::from_window(w, cx).simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    nudged("a release");
 }

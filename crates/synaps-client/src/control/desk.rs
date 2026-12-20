@@ -337,12 +337,13 @@ impl Desk {
                 let s = Seen { state: self.table.held(&seen.request_id) };
                 Some(Reply { conn, id, outcome: Ok(serde_json::to_value(s).expect("serializes")), seal: None })
             }
-            ToDesk::Closed { conn } => {
+            ToDesk::Closed { .. } => {
                 // Every Waiting entry is `cancelled: disconnected`; its
-                // waiters, and the replies held, had no other way out.
+                // waiters, and the replies held, had no other way out (one
+                // relay connection at a time: they were all its).
                 self.table.disconnected();
                 self.parked.clear();
-                self.held.retain(|w| w.conn != conn);
+                self.held.clear();
                 None
             }
         }
@@ -645,7 +646,7 @@ impl Desk {
         if p.waiters.is_empty() {
             self.parked.remove(pi);
         }
-        let f = if self.table.leave(rid, Why::Disconnected) { cancelled(Why::Disconnected) } else { in_progress() };
+        let f = if self.table.leave(rid, Why::Disconnected) { disconnected() } else { in_progress() };
         Some(self.answer(ms, &w, Err(f)))
     }
 
@@ -679,27 +680,22 @@ fn in_progress() -> Failure {
     Failure::new(Fault::plain(Code::InProgress), "another copy of this id is still waiting; resend the same id for its outcome")
 }
 
-/// `cancelled: deadline` or `disconnected`: it never ran, and may be
-/// resent.
-fn cancelled(why: Why) -> Failure {
-    match why {
-        Why::Deadline => late(),
-        _ => Failure::new(
-            Fault::with(Code::Cancelled, why),
-            "its last waiter's connection closed before it ran: it never ran; resend the same id",
-        ),
-    }
+/// `cancelled: disconnected`: it never ran, and may be resent.
+fn disconnected() -> Failure {
+    Failure::new(
+        Fault::with(Code::Cancelled, Why::Disconnected),
+        "its last waiter's connection closed before it ran: it never ran; resend the same id",
+    )
 }
 
-/// What an entry that is no longer Waiting tells a waiter: its receipt, or
-/// why it didn't run.
+/// What an entry a waiter no longer waits on tells it: a held reply's
+/// receipt, or why a cut one never ran (STOP, Off). Nothing else ends a
+/// wait with its waiters still held.
 fn told(e: Option<Entry>) -> Result<(Receipt, bool), Failure> {
     match e.map(|e| e.is) {
         Some(Is::Committed(r)) => Ok((r, false)),
-        Some(Is::Refused(f)) => Err(Failure::new(f, "refused while it waited; resend the same id to judge it afresh")),
-        Some(Is::Cancelled(w)) => Err(cancelled(w)),
         Some(Is::Dead(w, before)) => Err(dead(w, before)),
-        Some(Is::Waiting) | None => Err(in_progress()),
+        _ => Err(in_progress()),
     }
 }
 

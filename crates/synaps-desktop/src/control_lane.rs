@@ -64,6 +64,11 @@ const AUDIT_QUEUE: usize = 512;
 /// themselves. Every other refusal answers at once.
 pub(crate) const WAITS: [WireWhy; 4] = [WireWhy::Gesture, WireWhy::Restoring, WireWhy::Attaching, WireWhy::Pointer];
 
+/// A refusal a call waits out: `busy` for one of [`WAITS`].
+pub(crate) fn waits(f: &Failure) -> bool {
+    f.fault.code() == Code::Busy && f.fault.why().is_some_and(|w| WAITS.contains(&w))
+}
+
 /// What a waiting call waits on, as it was last looked at: G4's under way
 /// and G5's lease.
 type Looked = (Option<crate::control::policy::Why>, Option<(f32, f32)>);
@@ -106,7 +111,7 @@ pub(crate) struct Ctl {
     rx: Option<Receiver<ToDesk>>,
     _pump: Option<Task<()>>,
     /// Wakes the pump: the lane's own wake-up.
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// What the waiting calls wait on, last looked at.
     looked: Option<Looked>,
     timer: Option<Task<()>>,
@@ -363,11 +368,11 @@ impl Reads for Here<'_, '_> {
     fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
         match self.v.control_run(call, self.window, self.cx) {
             Ok(r) => Ran::Committed(r),
-            Err(f) if f.fault.code() == Code::Busy && f.fault.why().is_some_and(|w| WAITS.contains(&w)) => {
-                // G5 clears at the lease's end, if no button is held; the
-                // rest when an event says so.
+            Err(f) if waits(&f) => {
+                // G5 clears at the lease's end (a held button is G4's,
+                // which comes first); the rest when an event says so.
                 let again = match (f.fault.why(), self.v.lane.pointer) {
-                    (Some(WireWhy::Pointer), Some(p)) if !p.pressed => Some(crate::lease::LEASE.saturating_sub(p.moved.elapsed())),
+                    (Some(WireWhy::Pointer), Some(p)) => Some(crate::lease::LEASE.saturating_sub(p.moved.elapsed())),
                     _ => None,
                 };
                 Ran::Wait { failure: f, again }
@@ -631,7 +636,7 @@ impl AppView {
     /// (§5.3): whether there was anything to do. The waits run when their
     /// time came, or when what they wait on (G4's under way, G5's lease)
     /// changed since the last look; a call that still can't run changes
-    /// nothing and notifies nothing.
+    /// nothing.
     pub(crate) fn control_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut c) = self.ctl.take() else { return false };
         let now = cx.background_executor().now();
@@ -652,7 +657,6 @@ impl AppView {
             Some(ToDesk::Call { call, .. }) => Some(call.cmd.is_read()),
             _ => None,
         };
-        let took = msg.is_some();
         self.control_names();
         let grant = c.desk.grant(w1());
         self.ctl_landed = Some(Vec::new());
@@ -671,16 +675,13 @@ impl AppView {
             None if !replies.is_empty() => c.lit = Some(now),
             None => {}
         }
-        let answered = !replies.is_empty();
         for r in replies {
             c.send(r);
         }
         self.ctl = Some(c);
-        if took || answered {
-            self.control_settle(cx);
-        } else {
-            self.control_timer(cx);
-        }
+        // A call that waits on notifies too: the nudge that follows finds
+        // nothing changed, and runs nothing.
+        self.control_settle(cx);
         true
     }
 
@@ -781,6 +782,20 @@ mod tests {
 
     use crate::commands::{AgentVariant, Effects, Spec};
     use crate::control_state::ROOM;
+
+    /// The refusals a call waits out (§4.4): `busy` for G4's and G5's
+    /// reasons alone; every other `busy`, and every other code, at once.
+    #[test]
+    fn the_control_waits_are_g4s_and_g5s_busy_alone() {
+        let f = |fault: Fault| super::waits(&Failure::new(fault, "x"));
+        for why in [Why::Gesture, Why::Restoring, Why::Attaching, Why::Pointer] {
+            assert!(f(Fault::with(Code::Busy, why)), "{why}");
+        }
+        for why in [Why::NeedsYou, Why::UnsentText, Why::NoRoom, Why::Fold] {
+            assert!(!f(Fault::with(Code::Busy, why)), "{why}");
+        }
+        assert!(!f(Fault::plain(Code::Stale)) && !f(Fault::plain(Code::NotFound)));
+    }
 
     struct Registry;
 

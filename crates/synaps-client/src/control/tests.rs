@@ -1402,6 +1402,7 @@ fn a_deadline_before_the_waits_end_cancels() {
     let rs = d.wake(at(base, 800), &mut v);
     assert_eq!(said(&rs), vec![(3, 11, "cancelled: deadline".into())]);
     assert_eq!(d.table().get(&rid(1)).unwrap().is, Is::Cancelled(Why::Deadline));
+    assert_eq!(v.ran.len(), 2, "at its deadline, still in time: run once more");
     // Reached only past it: cancelled at once, never run, never held.
     let ran = v.ran.len();
     let r = d.turn(at(base, 1_000), queued(base, g, 2, 3, 12, 0, 5_000, 800), &mut v).expect("answered");
@@ -1411,6 +1412,15 @@ fn a_deadline_before_the_waits_end_cancels() {
     v.busy = false;
     let r = d.turn(at(base, 2_000), queued(base, g, 1, 3, 13, 2_000, 5_000, 15_000), &mut v).expect("runs");
     assert!(r.outcome.is_ok(), "resent: run once");
+    // Woken only past every deadline: cancelled, and no last run.
+    v.busy = true;
+    assert_eq!(d.turn(at(base, 10_000), queued(base, g, 3, 3, 14, 10_000, 5_000, 800), &mut v), None);
+    let ran = v.ran.len();
+    assert_eq!(said(&d.wake(at(base, 10_801), &mut v)), vec![(3, 14, "cancelled: deadline".into())]);
+    assert_eq!(v.ran.len(), ran, "past it, never run");
+    // Its wait and its deadline at once: the wait ran out, busy.
+    assert_eq!(d.turn(at(base, 12_000), queued(base, g, 4, 3, 15, 12_000, 1_000, 1_000), &mut v), None);
+    assert_eq!(said(&d.wake(at(base, 13_000), &mut v)), vec![(3, 15, "busy: gesture".into())]);
 }
 
 /// G5's lease ends at a known time: that is the next wake, before the
@@ -1422,7 +1432,7 @@ fn the_leases_end_is_the_next_wake() {
     assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 11, 100, 5_000, 15_000), &mut v), None);
     assert_eq!(d.next_wake(), Some(at(base, 800)));
     v.busy = false;
-    assert!(!d.due(at(base, 799)));
+    assert!(!d.due(at(base, 799)) && d.due(at(base, 800)));
     assert_eq!(said(&d.wake(at(base, 800), &mut v)), vec![(3, 11, "ok".into())]);
 }
 
@@ -1458,20 +1468,21 @@ fn a_join_while_waiting_shares_one_outcome() {
 fn a_waiter_disconnecting_leaves_and_the_last_cancels() {
     let (mut d, base, g) = waiting_desk();
     let mut v = waits();
-    let cancel = |n: u16, frame: u64| ToDesk::Cancel { conn: 3, cancel: DeskCancel { request_id: rid(n), call: frame } };
+    let cancel = |conn: u64, n: u16, frame: u64| ToDesk::Cancel { conn, cancel: DeskCancel { request_id: rid(n), call: frame } };
     assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None);
-    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 21, 100, 5_000, 15_000), &mut v), None);
-    let r = d.turn(at(base, 200), cancel(1, 11), &mut v).expect("its frame answered");
-    assert_eq!((r.id, err(&r)), (11, (Code::InProgress, None)), "another copy still waits");
+    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 4, 21, 100, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.turn(at(base, 150), cancel(4, 1, 11), &mut v), None, "frame 11 isn't connection 4's");
+    let r = d.turn(at(base, 200), cancel(4, 1, 21), &mut v).expect("its frame answered");
+    assert_eq!((r.conn, r.id, err(&r)), (4, 21, (Code::InProgress, None)), "another copy still waits");
     assert_eq!(d.table().get(&rid(1)).map(|e| (e.is, e.waiters)), Some((Is::Waiting, 1)));
-    assert_eq!(d.turn(at(base, 250), cancel(1, 11), &mut v), None, "withdrawn already: nothing");
+    assert_eq!(d.turn(at(base, 250), cancel(4, 1, 21), &mut v), None, "withdrawn already: nothing");
     v.busy = false;
     d.poke();
-    assert_eq!(said(&d.wake(at(base, 300), &mut v)), vec![(3, 21, "ok".into())], "the other's attempt lived");
+    assert_eq!(said(&d.wake(at(base, 300), &mut v)), vec![(3, 11, "ok".into())], "the other's attempt lived");
     // The last waiter's leaving.
     v.busy = true;
     assert_eq!(d.turn(at(base, 400), queued(base, g, 2, 3, 12, 400, 5_000, 15_000), &mut v), None);
-    let r = d.turn(at(base, 500), cancel(2, 12), &mut v).expect("answered");
+    let r = d.turn(at(base, 500), cancel(3, 2, 12), &mut v).expect("answered");
     assert_eq!(err(&r), (Code::Cancelled, Some(Why::Disconnected)));
     assert_eq!(d.table().get(&rid(2)).unwrap().is, Is::Cancelled(Why::Disconnected));
     assert!(!d.waiting());
@@ -1570,6 +1581,7 @@ fn a_commits_reply_waits_for_its_attach() {
     assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None, "held for its attach");
     assert!(matches!(d.table().get(&rid(1)).unwrap().is, Is::Committed(_)), "committed in its turn");
     assert!(!d.due(at(base, 100)));
+    assert!(d.wake(at(base, 50), &mut v).is_empty(), "nothing landed: still held");
     assert_eq!(d.landed(41, Attach::Landed), 1);
     assert!(d.due(at(base, 100)), "landed: due");
     let rs = d.wake(at(base, 100), &mut v);
