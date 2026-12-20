@@ -23,9 +23,20 @@
 //! `--samples`. A turn's sample is matched to its call by the lane's
 //! frame id (each send its own): nothing is dropped, and a sample of
 //! another outcome (a reservation's `rate_limited`, say) is its own case,
-//! said and gated like the rest. Every expected case must come out with
-//! at least 90 % of `--samples` in its expected outcome, or the run is an
-//! error (exit 2): a case can't disappear and pass.
+//! said and gated like the rest. Every call of a case must answer the
+//! case's outcome ([`CASES`]; a `rate_limited` is sent again once its time
+//! is up), the phase's first above all; at least 90 % of `--samples` must
+//! pair with their turns; and the run must say exactly [`CASES`], none
+//! missing and none besides but a case's `rate_limited` ([`exactly`]).
+//! Else the run is an error (exit 2), naming the answer: a case can't
+//! disappear and pass, nor a refusal hide in one.
+//!
+//! **The user, idle:** before the first call, the window draws a frame,
+//! the pointer moves once outside it (no button held, no lease on any
+//! region), and frames are drawn until nothing is under way (G4): the
+//! fixture's split lands its flight. Headless, nothing draws a frame
+//! unless asked, so without this the flight never lands and every call is
+//! `busy: gesture`. Checked, or the run is an error.
 //!
 //! - **items:** two panes, as the user split them: the first holds the
 //!   chat of 10k items or more (synthetic history) and is the agent's
@@ -106,6 +117,55 @@ pub(crate) fn over(s: &Stats, max_us: Option<f64>) -> Option<String> {
     }
 }
 
+/// The cases a run must say, each with its calls' outcome: the items
+/// fixture's six (a split and the close of the pane it made are two) and
+/// the tabs fixture's four. Every call of a case answers its outcome, or
+/// the run is an error (exit 2).
+pub(crate) const CASES: [(&str, &str, &str); 10] = [
+    ("items", "state", "ok"),
+    ("items", "scroll", "ok"),
+    ("items", "refuse", "not_found"),
+    ("items", "replay", "replayed"),
+    ("items", "split", "ok"),
+    ("items", "close", "ok"),
+    ("tabs", "state", "ok"),
+    ("tabs", "scroll", "ok"),
+    ("tabs", "refuse", "not_found"),
+    ("tabs", "replay", "replayed"),
+];
+
+/// The outcome every call of case `name` on `fixture` must answer.
+pub(crate) fn want(fixture: &str, name: &str) -> Option<&'static str> {
+    CASES.iter().find(|c| c.0 == fixture && c.1 == name).map(|c| c.2)
+}
+
+/// A reply's outcome: `ok`, `replayed`, or its refusal's code.
+pub(crate) fn outcome(v: &serde_json::Value) -> String {
+    if v["result"]["replayed"] == serde_json::json!(true) {
+        "replayed".into()
+    } else if v.get("result").is_some() {
+        "ok".into()
+    } else {
+        v["error"]["code"].as_str().unwrap_or("?").into()
+    }
+}
+
+/// A run's cases (fixture, name, outcome) against [`CASES`]: none missing,
+/// and none besides them but a case's own `rate_limited` (the reservation
+/// bucket's, sent again once its time is up).
+pub(crate) fn exactly(got: &[(&str, &str, &str)]) -> Result<(), String> {
+    let missing: Vec<_> = CASES.iter().filter(|c| !got.contains(c)).map(|c| format!("{} {} {}", c.0, c.1, c.2)).collect();
+    let extra: Vec<_> = got
+        .iter()
+        .filter(|c| !CASES.contains(c) && !(c.2 == "rate_limited" && want(c.0, c.1).is_some()))
+        .map(|c| format!("{} {} {}", c.0, c.1, c.2))
+        .collect();
+    if missing.is_empty() && extra.is_empty() {
+        return Ok(());
+    }
+    Err(format!("the run's cases: missing {missing:?}, unexpected {extra:?}"))
+}
+
 /// A case's turns, paired with their calls ([`pair`]).
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Paired {
@@ -143,7 +203,7 @@ pub(crate) use run::{end, identity, main, message, start};
 /// The harness itself: the `control-budget` feature's alone.
 #[cfg(feature = "control-budget")]
 mod run {
-    use super::{P50_US, Paired, Stats, Turn, over, pair, stats};
+    use super::{P50_US, Paired, Stats, Turn, exactly, outcome, over, pair, stats, want};
 
     use std::cell::RefCell;
     use std::io::{BufRead as _, BufReader, Write as _};
@@ -260,9 +320,9 @@ mod run {
     enum Ask {
         /// The timed turns so far, taken.
         Take(mpsc::Sender<Vec<Turn>>),
-        /// Frames drawn until nothing is under way (G4), at most 8: whether
-        /// something still is.
-        Frames(mpsc::Sender<bool>),
+        /// Frames drawn until nothing is under way (G4), at most 8 ([`settle`]):
+        /// what still is.
+        Frames(mpsc::Sender<Option<&'static str>>),
         /// The tabs fixture made: the tabs in all, and the panes.
         Tabs(mpsc::Sender<(usize, usize)>),
         /// The audit ring's lines.
@@ -400,6 +460,34 @@ mod run {
                 eprintln!("control-budget: Any: {e}");
                 std::process::exit(2);
             }
+            // The user idle, as a real one leaves the window before an
+            // agent's first call. Headless, nothing draws a frame unless
+            // asked (gpui's headless window drops `on_request_frame`): the
+            // split's flight (`fly_split`) would never land, and G4 would
+            // answer every call `busy: gesture`. So: a frame, drawing what
+            // the pointer's watch needs; the pointer moved once, outside the
+            // window (no button held, no lease on any region); then frames
+            // until nothing is under way. Checked: the watch saw the move,
+            // and G4 has nothing to say, or the run is an error.
+            let idle = cx
+                .update_window(w, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    let at = gpui_kit::point(px(-8.), px(-8.));
+                    let moved = gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: gpui_kit::Modifiers::default() };
+                    let _ = window.dispatch_event(gpui_kit::PlatformInput::MouseMove(moved), cx);
+                    if view.read(cx).lane.pointer.is_none() {
+                        return Err("the pointer's move never reached the window's watch".to_string());
+                    }
+                    match settle(&view, window, cx) {
+                        None => Ok(()),
+                        Some(why) => Err(format!("still under way after 8 frames (busy: {why})")),
+                    }
+                })
+                .expect("the window");
+            if let Err(e) = idle {
+                eprintln!("control-budget: the items fixture, idle: {e}");
+                std::process::exit(2);
+            }
             cx.spawn(async move |cx| {
                 while let Ok(a) = asked.recv().await {
                     let _ = cx.update_window(w, |_, window, cx| match a {
@@ -407,16 +495,7 @@ mod run {
                             let _ = tx.send(take());
                         }
                         Ask::Frames(tx) => {
-                            let mut n = 0;
-                            let left = loop {
-                                let left = view.update(cx, |v, cx| v.world(window, cx).under_way);
-                                if left.is_none() || n == 8 {
-                                    break left;
-                                }
-                                window.draw(cx).clear(cx);
-                                n += 1;
-                            };
-                            let _ = tx.send(left.is_some());
+                            let _ = tx.send(settle(&view, window, cx));
                         }
                         Ask::Tabs(tx) => {
                             let made = view.update(cx, |v, cx| {
@@ -476,6 +555,18 @@ mod run {
             })
             .detach();
         });
+    }
+
+    /// Frames drawn until nothing is under way (G4), at most 8: what still
+    /// is, as the wire says it.
+    fn settle(view: &gpui_kit::Entity<crate::app::AppView>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> Option<&'static str> {
+        for _ in 0..8 {
+            if view.update(cx, |v, cx| v.world(window, cx).under_way).is_none() {
+                return None;
+            }
+            window.draw(cx).clear(cx);
+        }
+        view.update(cx, |v, cx| v.world(window, cx).under_way).map(|why| why.wire())
     }
 
     /// The relay's end of the lane.
@@ -555,15 +646,9 @@ mod run {
                 let id = self.frame;
                 self.send(&json!({ "id": id, "method": "desk.call", "params": call }))?;
                 let v = self.reply(id)?;
-                let outcome = if v["result"]["replayed"] == json!(true) {
-                    "replayed".to_string()
-                } else if v.get("result").is_some() {
-                    "ok".to_string()
-                } else {
-                    v["error"]["code"].as_str().unwrap_or("?").to_string()
-                };
-                sends.push((id, format!("{tag}{outcome}")));
-                if outcome == "rate_limited" {
+                let said = outcome(&v);
+                sends.push((id, format!("{tag}{said}")));
+                if said == "rate_limited" {
                     std::thread::sleep(Duration::from_millis(v["error"]["retry_ms"].as_u64().unwrap_or(500)));
                     continue;
                 }
@@ -577,6 +662,15 @@ mod run {
         let (tx, rx) = mpsc::channel();
         ask.send_blocking(a(tx)).map_err(|_| "the window is gone".to_string())?;
         rx.recv_timeout(Duration::from_secs(120)).map_err(|e| format!("the window never answered: {e}"))
+    }
+
+    /// The window's frames until nothing is under way ([`settle`]); still
+    /// something after 8, an error naming it.
+    fn settled(ask: &async_channel::Sender<Ask>, what: &str) -> Result<(), String> {
+        match window(ask, Ask::Frames)? {
+            None => Ok(()),
+            Some(why) => Err(format!("{what}: still under way after 8 frames (busy: {why})")),
+        }
     }
 
     /// One case's result.
@@ -664,18 +758,16 @@ mod run {
                 if panes != PANES || tabs < PANES * TABS {
                     return Err(format!("the tabs fixture: {panes} panes, {tabs} tabs"));
                 }
-                if window(ask, Ask::Frames)? {
-                    return Err("the tabs fixture: still under way after 8 frames".into());
-                }
+                settled(ask, "the tabs fixture")?;
             }
             // A committed call to replay: checked committed, and done.
             let r = relay.mint();
             let replay = relay.call(&r, "scroll.to", json!({ "_": ["bottom"] }), Some(target));
             let v = relay.ask(&replay, &mut Vec::new(), "")?;
-            if v.get("result").is_none() || v["result"]["replayed"] == json!(true) {
+            if outcome(&v) != "ok" {
                 return Err(format!("{fixture}: the replay's first call didn't commit: {v}"));
             }
-            window(ask, Ask::Frames)?;
+            settled(ask, &format!("{fixture}: the replay's first call"))?;
             moved("bottom", &format!("{fixture}: the replay's first call"))?;
             let mut kinds = vec!["state", "scroll", "refuse", "replay"];
             if fixture == "items" {
@@ -687,11 +779,24 @@ mod run {
                 let _ = window(ask, Ask::Take)?;
                 let mut sends = Vec::new();
                 for i in 0..o.warm + o.samples {
+                    // Every call answers its case's outcome, the phase's
+                    // first above all: else the run stops here, the answer
+                    // said (a refusal's code and why).
+                    let answered = |name: &str, v: &Value| -> Result<(), String> {
+                        let want = want(fixture, name).ok_or_else(|| format!("{fixture} {name}: not a case"))?;
+                        let got = outcome(v);
+                        if got == want {
+                            return Ok(());
+                        }
+                        let which = if i == 0 { "the phase's first call".to_string() } else { format!("call {i}") };
+                        Err(format!("{fixture} {name}: {which} answered {got}, not {want}: {v}"))
+                    };
                     std::thread::sleep(if kind == "state" { READ_GAP } else { GAP });
                     match kind {
                         "state" => {
                             let id = relay.mint();
                             let v = relay.ask(&relay.call(&id, "state", json!({}), None), &mut sends, "")?;
+                            answered("state", &v)?;
                             if fixture == "tabs" && v["result"]["result"]["truncated"].is_null() {
                                 return Err(format!("tabs: state not cut to its 64 KiB: {}", v["result"]["result"]["window"]));
                             }
@@ -699,31 +804,32 @@ mod run {
                         "scroll" => {
                             let id = relay.mint();
                             let to = if i % 2 == 0 { "top" } else { "bottom" };
-                            relay.ask(&relay.call(&id, "scroll.to", json!({ "_": [to] }), Some(target)), &mut sends, "")?;
-                            window(ask, Ask::Frames)?;
+                            let v = relay.ask(&relay.call(&id, "scroll.to", json!({ "_": [to] }), Some(target)), &mut sends, "")?;
+                            answered("scroll", &v)?;
+                            settled(ask, &format!("{fixture} scroll {i}"))?;
                             moved(to, &format!("{fixture} scroll {i}"))?;
                         }
                         "refuse" => {
                             let id = relay.mint();
-                            relay.ask(&relay.call(&id, "pane.close", json!({ "_": ["p99"] }), None), &mut sends, "")?;
+                            let v = relay.ask(&relay.call(&id, "pane.close", json!({ "_": ["p99"] }), None), &mut sends, "")?;
+                            answered("refuse", &v)?;
                         }
                         "replay" => {
-                            relay.ask(&replay, &mut sends, "")?;
+                            let v = relay.ask(&replay, &mut sends, "")?;
+                            answered("replay", &v)?;
                         }
                         _ => {
                             let id = relay.mint();
                             let v = relay.ask(&relay.call(&id, "pane.split", json!({ "side": "right" }), Some(target)), &mut sends, "")?;
+                            answered("split", &v)?;
                             let Some(p) = v["result"]["result"]["pane"].as_str().map(str::to_string) else {
                                 return Err(format!("items: the split made no pane: {v}"));
                             };
-                            if window(ask, Ask::Frames)? {
-                                return Err("items: the split still under way after 8 frames".into());
-                            }
+                            settled(ask, &format!("items split {i}"))?;
                             let id = relay.mint();
-                            relay.ask(&relay.call(&id, "pane.close", json!({ "_": [p] }), None), &mut sends, "close:")?;
-                            if window(ask, Ask::Frames)? {
-                                return Err("items: the close still under way after 8 frames".into());
-                            }
+                            let v = relay.ask(&relay.call(&id, "pane.close", json!({ "_": [p] }), None), &mut sends, "close:")?;
+                            answered("close", &v)?;
+                            settled(ask, &format!("items close {i}"))?;
                         }
                     }
                 }
@@ -744,13 +850,9 @@ mod run {
                         seen.entry((name, outcome)).or_default().push(us);
                     }
                 }
-                let want = match kind {
-                    "refuse" => "not_found",
-                    "replay" => "replayed",
-                    _ => "ok",
-                };
                 let names: &[&str] = if kind == "split" { &["split", "close"] } else { &[kind] };
                 for name in names {
+                    let want = want(fixture, name).unwrap_or("?");
                     let n = seen.get(&(name.to_string(), want.to_string())).map_or(0, Vec::len);
                     if n * 10 < o.samples * 9 {
                         let got: Vec<_> = seen.iter().map(|(k, v)| format!("{} {} ×{}", k.0, k.1, v.len())).collect();
@@ -763,6 +865,8 @@ mod run {
                 }
             }
         }
+        // Every case said, and none else (Shady #253's per-phase check, here).
+        exactly(&cases.iter().map(|c| (c.fixture, c.name.as_str(), c.outcome.as_str())).collect::<Vec<_>>())?;
         // The audit's real work ran, on the run's own copy.
         let lines = |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |s| s.lines().count());
         let audit_lines = lines(audit) + lines(&audit.with_extension("jsonl.1"));
@@ -856,6 +960,46 @@ mod tests {
         assert!(over(&s(1_000.5, 1_001.), None).is_some_and(|w| w.starts_with("p50")));
         assert_eq!(over(&s(900., 4_000.), Some(4_000.)), None);
         assert!(over(&s(900., 4_000.5), Some(4_000.)).is_some_and(|w| w.starts_with("max")));
+    }
+
+    #[test]
+    fn a_reply_says_its_outcome() {
+        assert_eq!(outcome(&serde_json::json!({ "id": 1, "result": { "rev": 3 } })), "ok");
+        assert_eq!(outcome(&serde_json::json!({ "id": 1, "result": { "replayed": true } })), "replayed");
+        assert_eq!(outcome(&serde_json::json!({ "id": 1, "result": { "replayed": false } })), "ok");
+        assert_eq!(outcome(&serde_json::json!({ "id": 1, "error": { "code": "busy", "why": "gesture" } })), "busy");
+        assert_eq!(outcome(&serde_json::json!({ "id": 1 })), "?");
+    }
+
+    #[test]
+    fn each_case_has_its_outcome() {
+        assert_eq!(want("items", "refuse"), Some("not_found"));
+        assert_eq!(want("tabs", "replay"), Some("replayed"));
+        assert_eq!(want("items", "close"), Some("ok"));
+        assert_eq!(want("tabs", "split"), None, "no split on the tabs fixture");
+        assert_eq!(want("items", "wake"), None);
+    }
+
+    #[test]
+    fn a_run_says_exactly_its_cases() {
+        let all: Vec<_> = CASES.to_vec();
+        assert_eq!(exactly(&all), Ok(()));
+        let mut limited = all.clone();
+        limited.push(("items", "scroll", "rate_limited"));
+        assert_eq!(exactly(&limited), Ok(()), "a case's rate_limited, sent again");
+        let e = exactly(&all[1..]).unwrap_err();
+        assert!(e.contains("missing [\"items state ok\"]") && e.contains("unexpected []"), "{e}");
+        let mut busy = all.clone();
+        busy.push(("items", "scroll", "busy"));
+        assert!(exactly(&busy).unwrap_err().contains("unexpected [\"items scroll busy\"]"));
+        let mut stray = all.clone();
+        stray.push(("tabs", "split", "rate_limited"));
+        assert!(exactly(&stray).unwrap_err().contains("tabs split rate_limited"), "no such case");
+        let mut moved = all.clone();
+        moved[3] = ("items", "replay", "ok");
+        let e = exactly(&moved).unwrap_err();
+        assert!(e.contains("items replay replayed") && e.contains("items replay ok"), "{e}");
+        assert!(exactly(&[]).unwrap_err().contains("tabs replay replayed"));
     }
 
     #[test]
