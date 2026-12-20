@@ -1,24 +1,30 @@
 //! The control thread against a relay of the test's own (family 1, the
 //! desk's side): the handshake's order and deadline; a relay of another
 //! daemon, `duplicate` and redials on their backoff; calls to the UI and
-//! replies in any order; the fences at the write; the buckets; a relay
-//! restart; summaries' pace; close; and a server of another user.
+//! replies in any order; the fences at the write; the buckets; a full
+//! queue, and the cancels it still takes; a relay restart; summaries'
+//! pace; close; and a server of another user.
 
 use std::io::{BufRead as _, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
-use cards_spec::control::frame::{DaemonLife, DeskHello, Failure, Summary, WindowSummary};
-use cards_spec::control::{Code, DeskId, Fault, GrantId, HELLO_MS, PENDING_DESK_MAX, RelayBoot, Why, WindowId};
+use cards_spec::control::frame::{DaemonLife, DeskCancel, DeskHello, DeskSeen, Failure, Summary, WindowSummary};
+use cards_spec::control::{
+    CLI_CONNS_MAX, Code, DeskId, Fault, GrantId, HELLO_MS, IN_FLIGHT_MAX, PENDING_DESK_MAX, RelayBoot, Why, WindowId,
+};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::control::desk::{Reply, ToDesk};
 use crate::control::fence::{Fences, Seal};
+use crate::control::queue::{self, CANCEL_ROOM, Rx};
+use crate::control::table::Is;
+use crate::control::tests as ui;
 
 fn dir() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -106,7 +112,7 @@ fn accept(l: &UnixListener, within: Duration) -> Option<Peer> {
 
 struct T {
     lane: Lane,
-    rx: Receiver<ToDesk>,
+    rx: Rx,
     fences: Arc<Fences>,
     l: UnixListener,
     path: PathBuf,
@@ -157,11 +163,16 @@ impl Drop for Held<'_> {
     }
 }
 
-fn start_with(uid: u32, queue: usize) -> T {
-    start_tuned(uid, queue, Duration::from_millis(HELLO_MS))
+fn start_with(uid: u32, calls: usize) -> T {
+    start_tuned(uid, (calls, CANCEL_ROOM), Duration::from_millis(HELLO_MS))
 }
 
-fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
+/// A lane whose queue has `calls` places for calls and `cancels` more.
+fn start_queue(calls: usize, cancels: usize) -> T {
+    start_tuned(crate::peer::uid(), (calls, cancels), Duration::from_millis(HELLO_MS))
+}
+
+fn start_tuned(uid: u32, (calls, cancels): (usize, usize), handshake: Duration) -> T {
     let path = dir().join("c.sock");
     let l = UnixListener::bind(&path).unwrap();
     let woke = Arc::new(AtomicUsize::new(0));
@@ -182,7 +193,7 @@ fn start_tuned(uid: u32, queue: usize, handshake: Duration) -> T {
     cfg.redial = (Duration::from_millis(100), Duration::from_millis(400));
     cfg.handshake = handshake;
     let fences = Arc::new(Fences::new());
-    let (tx, rx) = sync_channel(queue);
+    let (tx, rx) = queue::with(calls, cancels);
     let lane = Lane::start(cfg, fences.clone(), summary(true), tx).unwrap();
     T { lane, rx, fences, l, path, woke, hold, wakes }
 }
@@ -461,6 +472,188 @@ fn a_full_ui_queue_is_overloaded_at_the_thread() {
     assert!(matches!(t.next(), ToDesk::Call { id: 4, .. }), "the seen took no room and got no answer");
 }
 
+/// A `desk.call` for the desk in [`ui::waiting_desk`]: id `n`, frame
+/// `id`, with its `--wait`.
+fn waiter(id: u64, n: u16, g: GrantId, wait_ms: u64) -> Value {
+    json!({ "id": id, "method": "desk.call", "params": {
+        "request_id": ui::rid(n), "cmd": "pane.split", "args": {}, "wait_ms": wait_ms, "deadline_ms": 60_000,
+        "window": "w1", "grant": g, "peer_pid": 77,
+    } })
+}
+
+/// The relay withdraws frame `call`'s waiter of id `n` (its CLI closed).
+fn cancel(n: u16, call: u64) -> Value {
+    json!({ "method": "desk.cancel", "params": { "request_id": ui::rid(n), "call": call } })
+}
+
+fn overloaded(p: &mut Peer, id: u64) {
+    let r = p.read();
+    assert_eq!((r["id"].clone(), r["error"]["code"].clone()), (json!(id), json!("overloaded")), "{r}");
+}
+
+/// §5.3: the queue the lane starts with, its calls' places full, takes a
+/// cancel for every call the relay may have in flight, on every CLI
+/// connection, each withdrawn once: none is lost. One more is past any
+/// relay that keeps the limits, and finds no room: the queue's memory is
+/// bounded. All of it reaches the UI in the order it came.
+#[test]
+fn a_full_queue_takes_a_cancel_for_every_call_in_flight_and_no_more() {
+    let (tx, rx) = queue::to_desk();
+    let seen = |id: usize| ToDesk::Seen { conn: 1, id: id as u64, seen: DeskSeen { request_id: ui::rid(1) } };
+    let cancel = |call: usize| ToDesk::Cancel { conn: 1, cancel: DeskCancel { request_id: ui::rid(1), call: call as u64 } };
+    for id in 0..TO_DESK_MAX {
+        tx.try_send(seen(id)).expect("a call's place");
+    }
+    assert!(matches!(tx.try_send(seen(TO_DESK_MAX)), Err(TrySendError::Full(_))), "the calls' places are full");
+    let in_flight = CLI_CONNS_MAX * IN_FLIGHT_MAX;
+    for call in 0..in_flight {
+        tx.try_send(cancel(call)).expect("room for every call in flight");
+    }
+    assert!(matches!(tx.try_send(cancel(in_flight)), Err(TrySendError::Full(_))), "one more: no room");
+    for id in 0..TO_DESK_MAX {
+        assert!(matches!(rx.try_recv(), Ok(ToDesk::Seen { id: i, .. }) if i == id as u64), "seen {id}");
+    }
+    for call in 0..in_flight {
+        assert!(matches!(rx.try_recv(), Ok(ToDesk::Cancel { cancel: c, .. }) if c.call == call as u64), "cancel {call}");
+    }
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+/// Shady #240 B2 (§3.6, §5.3): cancels the relay sends while the UI's
+/// queue is full of calls still reach the desk, behind those calls, in
+/// the order the frames came. One of two waiters withdrawn leaves the
+/// other waiting, and its attempt still runs; an id's last waiter
+/// withdrawn cancels it, and nothing of it runs later; a committed call's
+/// reply waiter withdrawn is answered its receipt, still committed.
+#[test]
+fn cancels_reach_the_desk_through_a_full_queue() {
+    let t = start_with(crate::peer::uid(), 3);
+    let mut p = t.connected();
+    let (mut d, _, g) = ui::waiting_desk();
+    let mut v = ui::waits();
+    (v.busy, v.attach) = (false, Some(41));
+    // Id 1 commits, its reply held for its attach; id 2 (two waiters) and
+    // id 3 wait out a gesture.
+    p.line(&waiter(11, 1, g, 30_000));
+    assert_eq!(d.turn(Instant::now(), t.next(), &mut v), None, "held for its attach");
+    (v.busy, v.attach) = (true, None);
+    for (id, n) in [(21, 2), (22, 2), (31, 3)] {
+        p.line(&waiter(id, n, g, 30_000));
+        assert_eq!(d.turn(Instant::now(), t.next(), &mut v), None, "frame {id} waits");
+    }
+    // The UI behind: three calls fill the queue. The CLIs of frames 11,
+    // 21 and 31 close. A call after that is still overloaded: the cancels
+    // took none of the calls' places (and the thread has handled them).
+    for (id, n) in [(41, 4), (42, 5), (43, 6)] {
+        p.line(&waiter(id, n, g, 0));
+    }
+    for (n, call) in [(1, 11), (2, 21), (3, 31)] {
+        p.line(&cancel(n, call));
+    }
+    p.line(&waiter(44, 7, g, 0));
+    overloaded(&mut p, 44);
+    // The UI catches up: the calls, then the cancels.
+    for id in [41, 42, 43] {
+        let m = t.next();
+        assert!(matches!(&m, ToDesk::Call { id: i, .. } if *i == id), "{m:?}");
+        assert!(d.turn(Instant::now(), m, &mut v).is_some(), "busy at once: no wait");
+    }
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        let m = t.next();
+        assert!(matches!(m, ToDesk::Cancel { conn: 1, .. }), "{m:?}");
+        told.push(d.turn(Instant::now(), m, &mut v).expect("its frame answered"));
+    }
+    assert!(t.rx.try_recv().is_err(), "nothing else");
+    assert_eq!(told[0].id, 11);
+    assert_eq!(told[0].outcome.as_ref().unwrap()["result"]["attach"], json!("pending"), "its receipt as it stands");
+    assert!(matches!(d.table().get(&ui::rid(1)).unwrap().is, Is::Committed(_)), "still committed");
+    assert_eq!((told[1].id, ui::err(&told[1])), (21, (Code::InProgress, None)), "another waiter of id 2 waits on");
+    assert_eq!(d.table().get(&ui::rid(2)).map(|e| (e.is, e.waiters)), Some((Is::Waiting, 1)));
+    assert_eq!((told[2].id, ui::err(&told[2])), (31, (Code::Cancelled, Some(Why::Disconnected))), "id 3's last waiter");
+    assert_eq!(d.table().get(&ui::rid(3)).unwrap().is, Is::Cancelled(Why::Disconnected));
+    // The gesture ends: id 2's attempt runs, once; id 3's never does.
+    v.busy = false;
+    d.poke();
+    let ran = v.ran.len();
+    assert_eq!(ui::said(&d.wake(Instant::now(), &mut v)), vec![(1, 22, "ok".into())]);
+    assert_eq!(v.ran[ran..], [ui::rid(2)], "id 2 once, id 3 never");
+    assert!(!d.waiting());
+}
+
+/// Past its room a cancel would be lost, so the connection ends instead
+/// (fail-closed): the UI is told, behind what's queued, and every call
+/// still waiting is cancelled; nothing of it runs. The calls' places are
+/// free again on the next connection.
+#[test]
+fn a_cancel_past_its_room_ends_the_connection_and_every_waiting_call() {
+    let t = start_queue(2, 3);
+    let mut p = t.connected();
+    let (mut d, _, g) = ui::waiting_desk();
+    let mut v = ui::waits();
+    p.line(&waiter(11, 1, g, 30_000));
+    assert_eq!(d.turn(Instant::now(), t.next(), &mut v), None, "id 1 waits");
+    // Five cancels of frames the desk doesn't hold, in the cancels' room
+    // and the calls' places: the queue is full, and a call has no place.
+    for call in 100..105 {
+        p.line(&cancel(9, call));
+    }
+    p.line(&waiter(12, 2, g, 0));
+    overloaded(&mut p, 12);
+    p.line(&cancel(9, 105));
+    assert!(p.closed(), "no room for it: the desk ended the connection");
+    for _ in 0..5 {
+        let m = t.next();
+        assert!(matches!(m, ToDesk::Cancel { .. }), "{m:?}");
+        assert_eq!(d.turn(Instant::now(), m, &mut v), None, "no such waiter");
+    }
+    let m = t.next();
+    assert_eq!(m, ToDesk::Closed { conn: 1 });
+    assert_eq!(d.turn(Instant::now(), m, &mut v), None);
+    assert_eq!(d.table().get(&ui::rid(1)).unwrap().is, Is::Cancelled(Why::Disconnected));
+    assert!(!d.waiting());
+    v.busy = false;
+    d.poke();
+    assert!(d.wake(Instant::now(), &mut v).is_empty());
+    assert_eq!(v.ran, [ui::rid(1)], "its first attempt alone");
+    // Dialled again: two calls have their places, a third doesn't.
+    let mut p = t.connected();
+    for id in [21, 22, 23] {
+        p.line(&waiter(id, 3, g, 0));
+    }
+    overloaded(&mut p, 23);
+    for id in [21, 22] {
+        assert!(matches!(t.next(), ToDesk::Call { conn: 2, id: i, .. } if i == id));
+    }
+}
+
+/// Closing with the queue full still ends the thread (§5.3): the UI drops
+/// its end as it closes the lane (`Ctl::close`), so the connection's last
+/// word, which waits for room, waits for no one.
+#[test]
+fn closing_with_a_full_queue_ends_the_thread() {
+    let t = start_queue(2, 2);
+    let mut p = t.connected();
+    let g = GrantId::mint([1; 8]);
+    for id in [11, 12] {
+        p.line(&waiter(id, 1, g, 0));
+    }
+    for call in [11, 12] {
+        p.line(&cancel(1, call));
+    }
+    p.line(&waiter(13, 1, g, 0));
+    overloaded(&mut p, 13);
+    let T { lane, rx, .. } = t;
+    drop(rx);
+    lane.close();
+    assert!(p.closed(), "the connection closed");
+    let by = Instant::now() + Duration::from_secs(3);
+    while lane.status() != Status::Ended {
+        assert!(Instant::now() < by, "{:?}", lane.status());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn a_relay_restart_is_redialled_and_the_ui_told() {
     let t = start();
@@ -552,7 +745,7 @@ fn a_server_of_another_user_is_refused_before_a_byte() {
 #[test]
 fn a_missing_socket_is_dialled_again_on_the_backoff() {
     let path = dir().join("none.sock");
-    let (tx, _rx) = sync_channel(4);
+    let (tx, _rx) = queue::with(4, 4);
     let mut cfg = Config::new(path.clone(), crate::peer::uid(), me(), Arc::new(|| {}));
     cfg.redial = (Duration::from_millis(50), Duration::from_millis(100));
     let lane = Lane::start(cfg, Arc::new(Fences::new()), summary(true), tx).unwrap();
@@ -634,7 +827,7 @@ fn a_hello_answered_under_another_id_is_left() {
 /// A relay silent through the handshake's deadline is left at it.
 #[test]
 fn a_silent_relay_is_left_at_the_handshakes_deadline() {
-    let t = start_tuned(crate::peer::uid(), TO_DESK_MAX, Duration::from_millis(300));
+    let t = start_tuned(crate::peer::uid(), (TO_DESK_MAX, CANCEL_ROOM), Duration::from_millis(300));
     let mut p = accept(&t.l, Duration::from_secs(3)).unwrap();
     let _ = p.read();
     let s = t.status_is(|s| matches!(s, Status::Dialing(w) if w != "dialing"));

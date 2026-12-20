@@ -7,7 +7,9 @@
 //! as it is now) and runs nothing. Then Shady #237's receipt lifecycle: a
 //! command that releases an earlier attach tells that receipt in its own
 //! turn (B1); a receipt on a store's own seq says `landed` only when the
-//! store takes the chat asked for, and a failure stays (B2).
+//! store takes the chat asked for, and a failure stays (B2). And §3.5's
+//! wait: `session.open --wait` holds its reply until the attach lands, or
+//! until the wait runs out (`pending`).
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -611,4 +613,64 @@ fn each_receipt_waits_on_its_own_attach(cx: &mut TestAppContext) {
     d.send(attached(D, None));
     test_waits::feed(cx, w, &view, &events, "D landed", |v| v.panes.get(new).is_some_and(|p| v.model.lives[p.live].is_active(D)));
     assert_eq!(ask(&mut relay, cx, w, &view, 5, &split_d), Ok(replayed(&d_first, "landed")), "D's own");
+}
+
+/// §3.5: `session.open --wait 5s` commits in its turn and sends the attach
+/// there, but its reply waits for the attach: none before it lands, then
+/// `landed`. With `--wait 1s` and no landing, the wait runs out on the
+/// window's timer and the reply says `pending`; a retry then says what
+/// the receipt says now.
+#[gpui_kit::test]
+fn session_open_waits_for_its_attach_within_its_wait(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    use gpui_kit::AppContext as _;
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "waits-session-open");
+    let p = pane_name(cx, &view, P1);
+    let waiting = |chat: &str, n: u8, wait_ms: u64| {
+        let mut c = desk_call("session.open", json!({ "_": [chat] }), json!({ "pane": p }), g, n);
+        (c.wait_ms, c.deadline_ms) = (wait_ms, wait_ms + 10_000);
+        c
+    };
+    let turn = |cx: &mut TestAppContext| cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();
+    relay.send(json!({ "id": 1, "method": "desk.call", "params": waiting(C, 1, 5_000) }));
+    let by = Instant::now() + Duration::from_secs(5);
+    while !turn(cx) {
+        assert!(Instant::now() < by, "the call never reached the window");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frame(cx, w);
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach, sent in the commit's turn");
+    while turn(cx) {}
+    match relay.next(300) {
+        Ok(v) => assert_eq!(v["method"], "desk.summary", "no reply before the attach lands: {v}"),
+        Err(closed) => assert!(!closed),
+    }
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C), "committed: C shown in P1");
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    let r = relay.reply(cx, w, &view, 1);
+    let t = tab_name(cx, &view, P1, of(C));
+    assert_eq!((&r["result"]["result"], r["result"].get("replayed")), (&json!({ "pane": p, "tab": t, "attach": "landed" }), None), "{r}");
+    // No landing within its wait: `pending` at its end, on the timer.
+    relay.send(json!({ "id": 2, "method": "desk.call", "params": waiting(D, 2, 1_000) }));
+    while !turn(cx) {
+        assert!(Instant::now() < by + Duration::from_secs(5), "the call never reached the window");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+    while turn(cx) {}
+    match relay.next(300) {
+        Ok(v) => assert_eq!(v["method"], "desk.summary", "held: {v}"),
+        Err(closed) => assert!(!closed),
+    }
+    // Its wait's end, on the desk's clock (the lane's thread stamps a call
+    // with the real one; the test's runs behind it).
+    let wake = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.next_wake()).expect("the held reply's end");
+    cx.executor().advance_clock(wake.saturating_duration_since(cx.executor().now()));
+    cx.run_until_parked();
+    let r = relay.reply(cx, w, &view, 2);
+    assert_eq!(r["result"]["result"]["attach"], json!("pending"), "its wait ran out: {r}");
+    let again = ask(&mut relay, cx, w, &view, 3, &waiting(D, 2, 1_000)).expect("its receipt");
+    assert_eq!((&again["result"]["attach"], &again["replayed"]), (&json!("pending"), &json!(true)), "as it stands now");
 }

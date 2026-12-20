@@ -390,8 +390,10 @@ impl AppView {
             Landing::Failed(_) => Attach::Failed(Failed::Detached),
         };
         match (self.ctl.as_mut(), self.ctl_landed.as_mut()) {
+            // A reply held for it is due: the pump answers it.
             (Some(c), _) => {
                 c.desk.landed(seq, attach);
+                c.nudge();
             }
             // A lane turn holds the state: it hands this on.
             (None, Some(held)) => held.push((seq, attach)),

@@ -8,7 +8,10 @@
 //!   once. All three go out within the handshake's one deadline (2 s), the
 //!   relay's from accept to that first summary.
 //! - **Serve:** `desk.call`, `desk.cancel` and `desk.seen` go to the UI, one
-//!   message a turn, over a bounded queue; replies come back in any order
+//!   message a turn, over a bounded queue ([`super::queue`]) in the order
+//!   they came. A full queue answers a call `overloaded` and a `desk.seen`
+//!   not at all; a cancel has room past the calls', and one past that ends
+//!   the connection, so none is ever lost. Replies come back in any order
 //!   and are written as they come. A read's reply keeps its seal in the
 //!   output until its first byte is written, and is checked against the
 //!   fences immediately before the write that would begin it (§4.5).
@@ -25,7 +28,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +39,8 @@ use serde_json::Value;
 use super::bucket::Bucket;
 use super::desk::{Reply, ToDesk};
 use super::fence::{Fences, Seal};
+pub use super::queue::TO_DESK_MAX;
+use super::queue::Tx;
 use crate::peer::same_user;
 
 /// Every `desk.call` frame, before the UI sees it (§4.5).
@@ -44,8 +49,6 @@ pub const ARRIVAL_PER_S: u32 = 40;
 pub const STATE_PER_S: u32 = 10;
 pub const COMMANDS_PER_S: u32 = 2;
 pub const LOG_PER_S: u32 = 2;
-/// Messages waiting for the UI's turns.
-pub const TO_DESK_MAX: usize = 64;
 
 /// How the thread dials.
 #[derive(Clone)]
@@ -113,8 +116,8 @@ pub struct Lane {
 
 impl Lane {
     /// Start the thread, with the summary to send first. Messages for the
-    /// UI go to `to_desk`.
-    pub fn start(cfg: Config, fences: Arc<Fences>, summary: Summary, to_desk: SyncSender<ToDesk>) -> io::Result<Lane> {
+    /// UI go to `to_desk` ([`super::queue::to_desk`]'s).
+    pub fn start(cfg: Config, fences: Arc<Fences>, summary: Summary, to_desk: Tx) -> io::Result<Lane> {
         let (wake, wake_r) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         wake_r.set_nonblocking(true)?;
@@ -213,7 +216,7 @@ impl Buckets {
     }
 }
 
-fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake: &UnixStream) {
+fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream) {
     let mut backoff = cfg.redial.0;
     let mut conn = 0u64;
     let mut b = Buckets {
@@ -231,6 +234,8 @@ fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake
                 set_status(sh, Status::Ready(welcome.relay_boot));
                 let mut live = Live { conn, s: stream, got, out: Out::default(), relay_boot: welcome.relay_boot };
                 let why = serve(sh, cfg, fences, tx, wake, &mut live, &mut b);
+                // Closed now: the UI is told when its queue has room.
+                drop(live);
                 if tx.send(ToDesk::Closed { conn }).is_err() {
                     break;
                 }
@@ -498,7 +503,7 @@ impl Live {
 }
 
 /// Serve one connection until it ends or the lane closes: why it ended.
-fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &SyncSender<ToDesk>, wake: &UnixStream, c: &mut Live, b: &mut Buckets) -> String {
+fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream, c: &mut Live, b: &mut Buckets) -> String {
     if let Err(e) = c.s.set_nonblocking(true) {
         return e.to_string();
     }
@@ -589,7 +594,7 @@ fn limited(c: &mut Live, id: u64, ms: u64, what: &str) -> bool {
 }
 
 /// One frame from the relay. `Err`: the connection ends, and why.
-fn handle(line: &[u8], cfg: &Config, tx: &SyncSender<ToDesk>, c: &mut Live, b: &mut Buckets) -> Result<(), String> {
+fn handle(line: &[u8], cfg: &Config, tx: &Tx, c: &mut Live, b: &mut Buckets) -> Result<(), String> {
     let full = || "the relay isn't reading".to_string();
     let gone = || "the desk's UI is gone".to_string();
     match Frame::parse(line) {
@@ -648,7 +653,10 @@ fn handle(line: &[u8], cfg: &Config, tx: &SyncSender<ToDesk>, c: &mut Live, b: &
             if let Ok(cancel) = frame::params::<DeskCancel>(&params) {
                 match tx.try_send(ToDesk::Cancel { conn: c.conn, cancel }) {
                     Ok(()) => (cfg.notify)(),
-                    Err(TrySendError::Full(_)) => {}
+                    // Lost, a withdrawn waiter could still run: the
+                    // connection ends instead, and the UI, told, cancels
+                    // every call still waiting (Shady #240 B2).
+                    Err(TrySendError::Full(_)) => return Err("more cancels than the desk's queue has room for".into()),
                     Err(TrySendError::Disconnected(_)) => return Err(gone()),
                 }
             }

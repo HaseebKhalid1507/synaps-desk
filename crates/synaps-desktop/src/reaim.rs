@@ -397,6 +397,9 @@ impl AppView {
                     let _ = at.update(cx, |v, cx| {
                         v.lane.pointer_at(ev.position, ev.pressed_button.is_some());
                         v.aim_moved(ev.position, cx);
+                        // G5's lease moved, and nothing notifies: a call
+                        // waiting on it looks again.
+                        v.control_nudge();
                     });
                 }
             });
@@ -414,6 +417,8 @@ impl AppView {
                 if ours(phase) {
                     let _ = up.update(cx, |v, cx| {
                         v.lane.pointer_at(ev.position, false);
+                        // G4's press ended, and nothing notifies.
+                        v.control_nudge();
                         if v.aims.refuses_up() {
                             cx.stop_propagation();
                         }

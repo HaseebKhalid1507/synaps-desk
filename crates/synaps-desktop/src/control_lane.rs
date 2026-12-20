@@ -21,17 +21,30 @@
 //!
 //! Verbs (D2a-3): [`Reads::run`] hands each one the table lets run to
 //! [`AppView::control_run`] (`crate::control_route`), in the same turn.
+//!
+//! **Waits** (§3.5, §4.4 G2, G4 and G5, §5.3): a verb refused `busy` by
+//! a pane or a side that needs the user (G2: `needs_you`), by something
+//! under way (G4: `gesture`, `restoring`; `attaching` once a gate gives
+//! it) or by the pointer's lease (G5: `pointer`) is [`Ran::Wait`]: the
+//! desk holds it and runs it again until its `--wait` is up. Nothing
+//! loops and nothing blocks: the window's one timer is armed for the
+//! desk's next wake (a waiter's time, the lease's end), and events nudge
+//! the pump ([`AppView::control_nudge`]: any update of the window, the
+//! pointer's moves and release, a landing). The pump runs a waiting call
+//! again only if G2's, G4's or G5's inputs changed since it last looked,
+//! or its time came.
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{DaemonLife, DeskCall, Failure, Summary};
-use cards_spec::control::{DeskId, GrantId, HOST_MAX, WindowId};
+use cards_spec::control::{Code, DeskId, GrantId, HOST_MAX, Why as WireWhy, WindowId};
 use gpui_kit::*;
 use serde_json::{Map, Value};
+use synaps_client::control::queue::Rx;
 use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
 use crate::app::AppView;
@@ -50,6 +63,20 @@ pub(crate) const AUDIT_FILE: &str = "control-audit.jsonl";
 pub(crate) const AUDIT_FILE_MAX: u64 = 1 << 20;
 /// Lines waiting for the audit file's thread; past it a line is dropped.
 const AUDIT_QUEUE: usize = 512;
+/// The refusals a call waits out (§3.5, §4.4): G2's, which clears as the
+/// user answers, and G4's and G5's, which clear by themselves. Every other
+/// refusal answers at once.
+pub(crate) const WAITS: [WireWhy; 5] = [WireWhy::NeedsYou, WireWhy::Gesture, WireWhy::Restoring, WireWhy::Attaching, WireWhy::Pointer];
+
+/// A refusal a call waits out: `busy` for one of [`WAITS`].
+pub(crate) fn waits(f: &Failure) -> bool {
+    f.fault.code() == Code::Busy && f.fault.why().is_some_and(|w| WAITS.contains(&w))
+}
+
+/// What a waiting call waits on, as it was last looked at: G2's frozen
+/// panes and sides that hold attention, G4's under way and G5's lease.
+type Looked = (Vec<crate::pane::PaneId>, [bool; 2], Option<crate::control::policy::Why>, Option<(f32, f32)>);
+
 /// Why a window can't switch Any on here.
 pub(crate) const NO_LANE_OS: &str = "no control lane on this OS yet";
 pub(crate) const NO_DAEMON: &str = "not connected to a daemon";
@@ -85,8 +112,12 @@ pub(crate) struct Ctl {
     pub(crate) found: Found,
     #[cfg(unix)]
     lane: Option<synaps_client::control::lane::Lane>,
-    rx: Option<Receiver<ToDesk>>,
+    rx: Option<Rx>,
     _pump: Option<Task<()>>,
+    /// Wakes the pump: the lane's own wake-up.
+    pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// What the waiting calls wait on, last looked at.
+    looked: Option<Looked>,
     timer: Option<Task<()>>,
     /// The last verb call (the chip brightens) and the last read (its dot).
     pub(crate) lit: Option<Instant>,
@@ -100,7 +131,7 @@ pub(crate) struct Ctl {
     #[cfg(test)]
     pub(crate) kept: Vec<Reply>,
     #[cfg(test)]
-    pub(crate) inject: Option<SyncSender<ToDesk>>,
+    pub(crate) inject: Option<synaps_client::control::queue::Tx>,
     /// Tests: how many times the timer has fired.
     #[cfg(test)]
     pub(crate) woke: u32,
@@ -118,6 +149,8 @@ impl Ctl {
             lane: None,
             rx: None,
             _pump: None,
+            wake: None,
+            looked: None,
             timer: None,
             lit: None,
             read: None,
@@ -146,11 +179,21 @@ impl Ctl {
         drop(r);
     }
 
+    /// The pump, woken if a call waits or a reply is held: it looks again.
+    pub(crate) fn nudge(&self) {
+        if self.desk.waiting()
+            && let Some(w) = &self.wake
+        {
+            w();
+        }
+    }
+
     /// The lane: told to close at its next wake, never joined. The pump
     /// goes first, so the thread's last wake (its connection closed) wakes
     /// nothing.
     fn close(&mut self) {
         self._pump = None;
+        self.wake = None;
         self.rx = None;
         #[cfg(unix)]
         if let Some(l) = self.lane.take() {
@@ -329,6 +372,15 @@ impl Reads for Here<'_, '_> {
     fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
         match self.v.control_run(call, self.window, self.cx) {
             Ok(r) => Ran::Committed(r),
+            Err(f) if waits(&f) => {
+                // G5 clears at the lease's end (a held button is G4's,
+                // which comes first); the rest when an event says so.
+                let again = match (f.fault.why(), self.v.lane.pointer) {
+                    (Some(WireWhy::Pointer), Some(p)) => Some(crate::lease::LEASE.saturating_sub(p.moved.elapsed())),
+                    _ => None,
+                };
+                Ran::Wait { failure: f, again }
+            }
             Err(f) => Ran::Refused(f),
         }
     }
@@ -395,8 +447,13 @@ impl AppView {
 
     /// The user switched this window's Any off: its grant ends (§4.5).
     pub(crate) fn control_off(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
         if let Some(c) = self.ctl.as_mut() {
             c.desk.disable(w1());
+            // Its waiting calls answered, never run, before the lane goes.
+            for r in c.desk.cut_now(now) {
+                c.send(r);
+            }
         }
         self.control_settle(cx);
     }
@@ -404,8 +461,14 @@ impl AppView {
     /// STOP (§4.5), in this one UI turn: every grant ends and the epoch
     /// moves; Waiting and Refused entries die; the lane is told to close.
     pub(crate) fn control_stop(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
         let Some(c) = self.ctl.as_mut() else { return };
         c.desk.stop();
+        // Its waiting calls answered `cancelled: stopped`, never run, and
+        // its held replies as their receipts stand, before the lane goes.
+        for r in c.desk.cut_now(now) {
+            c.send(r);
+        }
         self.control_settle(cx);
     }
 
@@ -431,6 +494,7 @@ impl AppView {
     /// it). Nothing while there's no lane: it never starts one, or a
     /// timer. The lane sends the latest at most 4 times a second.
     pub(crate) fn control_publish(&mut self) {
+        self.control_nudge();
         #[cfg(unix)]
         {
             use cards_spec::control::target::Chat;
@@ -452,15 +516,24 @@ impl AppView {
         }
     }
 
-    /// The one timer: the table's next expiry, or (while the chip is up)
-    /// its light or dot going out. None due and no grant: the control
-    /// state is freed.
+    /// The pump looks again, if a call waits or a reply is held (§5.3):
+    /// what a waiting call waits on may have cleared. Cheap, and nothing
+    /// without a waiting call.
+    pub(crate) fn control_nudge(&self) {
+        if let Some(c) = &self.ctl {
+            c.nudge();
+        }
+    }
+
+    /// The one timer: the table's next expiry, the desk's next wake (a
+    /// waiter's time, the lease's end), or (while the chip is up) its light
+    /// or dot going out. None due and no grant: the control state is freed.
     fn control_timer(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let Some(c) = self.ctl.as_mut() else { return };
         let chip = c.desk.any();
         let light = [c.lit.map(|t| t + LIT), c.read.map(|t| t + READ_DOT)].into_iter().flatten().filter(|_| chip);
-        let next = c.desk.tick(now).into_iter().chain(light).filter(|t| *t > now).min();
+        let next = c.desk.tick(now).into_iter().chain(c.desk.next_wake()).chain(light).filter(|t| *t > now).min();
         match next {
             Some(at) => {
                 c.timer = Some(cx.spawn(async move |this, cx| {
@@ -471,11 +544,12 @@ impl AppView {
                             c.woke += 1;
                         }
                         v.control_timer(cx);
+                        v.control_nudge();
                         cx.notify();
                     });
                 }));
             }
-            None if !c.desk.any() && c.desk.table().is_empty() => {
+            None if !c.desk.any() && c.desk.table().is_empty() && !c.desk.waiting() => {
                 // The last of it is gone (§1.7, Stopped): nothing lingers.
                 c.audit_out();
                 self.ctl = None;
@@ -526,8 +600,8 @@ impl AppView {
         };
         #[cfg(unix)]
         {
-            use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
-            let (tx, rx) = sync_channel(TO_DESK_MAX);
+            use synaps_client::control::lane::{Config, Lane};
+            let (tx, rx) = synaps_client::control::queue::to_desk();
             let (notify, woken) = lane_wake();
             let hello = cards_spec::control::frame::DeskHello {
                 instance: c.me,
@@ -535,6 +609,7 @@ impl AppView {
                 version: env!("CARGO_PKG_VERSION").into(),
                 daemon: c.daemon.clone(),
             };
+            c.wake = Some(notify.clone());
             let cfg = Config::new(path, synaps_client::peer::uid(), hello, notify);
             match Lane::start(cfg, c.desk.fences().clone(), c.desk.summary(&[]), tx) {
                 Ok(lane) => {
@@ -561,23 +636,39 @@ impl AppView {
         self.control_settle(cx);
     }
 
-    /// One message from the lane, in this UI turn (§5.3). Whether there
-    /// was one.
+    /// One message from the lane, or else the desk's waits, in this UI turn
+    /// (§5.3): whether there was anything to do. The waits run when their
+    /// time came, or when what they wait on (G2's frozen panes and sides,
+    /// G4's under way, G5's lease) changed since the last look; a call that
+    /// still can't run changes nothing.
     pub(crate) fn control_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut c) = self.ctl.take() else { return false };
-        let Some(msg) = c.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+        let now = cx.background_executor().now();
+        if c.desk.waiting() {
+            let w = self.world(window, cx);
+            let looked = Some((w.frozen, w.attention, w.under_way, w.lease));
+            if c.looked != looked {
+                c.looked = looked;
+                c.desk.poke();
+            }
+        }
+        let msg = c.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if msg.is_none() && !c.desk.due(now) {
             self.ctl = Some(c);
             return false;
-        };
-        let now = cx.background_executor().now();
+        }
         let read = match &msg {
-            ToDesk::Call { call, .. } => Some(call.cmd.is_read()),
+            Some(ToDesk::Call { call, .. }) => Some(call.cmd.is_read()),
             _ => None,
         };
         self.control_names();
         let grant = c.desk.grant(w1());
         self.ctl_landed = Some(Vec::new());
-        let reply = c.desk.turn(now, msg, &mut Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx });
+        let mut here = Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx };
+        let replies: Vec<Reply> = match msg {
+            Some(msg) => c.desk.turn(now, msg, &mut here).into_iter().collect(),
+            None => c.desk.wake(now, &mut here),
+        };
         // What landed meanwhile, in the table before any replay reads it.
         for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
             c.desk.landed(seq, attach);
@@ -585,12 +676,15 @@ impl AppView {
         match read {
             Some(true) => c.read = Some(now),
             Some(false) => c.lit = Some(now),
+            None if !replies.is_empty() => c.lit = Some(now),
             None => {}
         }
-        if let Some(r) = reply {
+        for r in replies {
             c.send(r);
         }
         self.ctl = Some(c);
+        // A call that waits on notifies too: the nudge that follows finds
+        // nothing changed, and runs nothing.
         self.control_settle(cx);
         true
     }
@@ -608,12 +702,12 @@ impl AppView {
 
     /// Tests: a channel standing in for the lane's thread.
     #[cfg(test)]
-    pub(crate) fn control_inject(&mut self) -> SyncSender<ToDesk> {
+    pub(crate) fn control_inject(&mut self) -> synaps_client::control::queue::Tx {
         let c = self.ctl.as_mut().expect("Any is on");
         if let Some(tx) = &c.inject {
             return tx.clone();
         }
-        let (tx, rx) = sync_channel(64);
+        let (tx, rx) = synaps_client::control::queue::to_desk();
         c.rx = Some(rx);
         c.inject = Some(tx.clone());
         tx
@@ -692,6 +786,23 @@ mod tests {
 
     use crate::commands::{AgentVariant, Effects, Spec};
     use crate::control_state::ROOM;
+
+    /// The refusals a call waits out (§3.5, §4.4): `busy` for G2's, G4's
+    /// and G5's reasons alone; every other `busy` (unsent text, no room,
+    /// the fold) at once, and every other code: the focused pane
+    /// (`not_allowed`), `stale`, `not_found`.
+    #[test]
+    fn the_control_waits_are_g2s_g4s_and_g5s_busy_alone() {
+        let f = |fault: Fault| super::waits(&Failure::new(fault, "x"));
+        for why in [Why::NeedsYou, Why::Gesture, Why::Restoring, Why::Attaching, Why::Pointer] {
+            assert!(f(Fault::with(Code::Busy, why)), "{why}");
+        }
+        for why in [Why::UnsentText, Why::NoRoom, Why::Fold] {
+            assert!(!f(Fault::with(Code::Busy, why)), "{why}");
+        }
+        assert!(!f(Fault::with(Code::NotAllowed, Why::FocusedPane)));
+        assert!(!f(Fault::plain(Code::Stale)) && !f(Fault::plain(Code::NotFound)));
+    }
 
     struct Registry;
 
@@ -872,7 +983,7 @@ mod tests {
         let mut c = super::Ctl::new(me, life.clone(), Instant::now());
         let hello = DeskHello { instance: me, host: "desk".into(), version: "0".into(), daemon: life };
         let cfg = Config::new(d.join("none.sock"), synaps_client::peer::uid(), hello, Arc::new(|| {}));
-        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let (tx, _rx) = synaps_client::control::queue::with(8, 8);
         c.lane = Some(Lane::start(cfg, c.desk.fences().clone(), c.desk.summary(&[]), tx).unwrap());
         (c.found, c.host) = (super::Found::Up, "bella".into());
         let by = Instant::now() + Duration::from_secs(5);
@@ -1012,10 +1123,9 @@ mod tests {
     fn the_lanes_wake_finds_its_calls_queued() {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::unix::net::UnixListener;
-        use std::sync::mpsc::sync_channel;
 
         use cards_spec::control::frame::{DeskHello, Summary};
-        use synaps_client::control::lane::{Config, Lane, TO_DESK_MAX};
+        use synaps_client::control::lane::{Config, Lane};
 
         let dir = std::env::temp_dir().join(format!("synaps-control-wake-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1025,7 +1135,7 @@ mod tests {
         l.set_nonblocking(true).unwrap();
         let life = DaemonLife { boot_id: "b-1".into(), generation: 2, pid: 41 };
         let (notify, woken) = super::lane_wake();
-        let (tx, rx) = sync_channel(TO_DESK_MAX);
+        let (tx, rx) = synaps_client::control::queue::to_desk();
         let hello = DeskHello { instance: DeskId::mint([7; 16]), host: "desk".into(), version: "0".into(), daemon: life.clone() };
         let cfg = Config::new(path, synaps_client::peer::uid(), hello, notify);
         let lane = Lane::start(cfg, Arc::new(Fences::new()), Summary { windows: vec![] }, tx).unwrap();

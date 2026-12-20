@@ -7,12 +7,11 @@
 //! (`Code::exit`), and at most one commit per id; the run ends by checking
 //! that over every id the desks ran.
 //!
-//! **Open D2 activation gates, not here** (Shady #233: acceptable for a
-//! partial landing, not family-1 completion): a join while Waiting,
-//! `cancelled: disconnected` and its retry, and both two-waiter traces (one
-//! disconnecting, one out of time). `Desk::verb` reserves, runs and
-//! settles a call in one turn, so no entry outlives its turn before D2b's
-//! G4 waits.
+//! **The waits** (§3.5, G4): a call the desk holds while something under
+//! way clears (`Win::wait`) gives the traces Shady #233 left open: a join
+//! while Waiting; `cancelled: disconnected`, then a retry that runs once;
+//! two waiters, one disconnecting (the other's attempt lives) and one out
+//! of time (`in_progress`, then the true outcome).
 //!
 //! **Older than H on this boot** needs a boot clock older than H. CI runs
 //! the family again in a time namespace with the boot clock 2 h on, and
@@ -23,6 +22,27 @@ mod control_harness;
 #[cfg(unix)]
 mod unix {
     use super::control_harness::relay::*;
+    use cards_spec::control::RequestId;
+    use synaps_client::control::table::Is;
+
+    /// Id `x`'s entry at the desk: its state and its waiters.
+    fn entry(ui: &Ui, x: &str) -> Option<(Is, u8)> {
+        ui.desk.table().get(&RequestId::parse(x).unwrap()).map(|e| (e.is, e.waiters))
+    }
+
+    /// The desk's turns until id `x`'s entry is `want`.
+    fn until_entry(ui: &mut Ui, x: &str, want: (Is, u8), what: &str) {
+        let by = Instant::now() + Duration::from_secs(10);
+        while entry(ui, x) != Some(want) {
+            assert!(Instant::now() < by, "{what}: {x} is {:?}", entry(ui, x));
+            ui.pump(Duration::from_millis(10));
+        }
+    }
+
+    /// Id `x`'s commits.
+    fn commits(ui: &Ui, x: &str) -> usize {
+        ui.win.committed.iter().filter(|i| *i == x).count()
+    }
 
     pub(super) fn family1(ext_bin: &Path, cli_bin: &Path) -> Vec<String> {
         let home = Home::new();
@@ -98,6 +118,81 @@ mod unix {
             a.is("ok", "resent");
             assert_eq!(a.out.get("replayed"), None);
             assert_eq!(ui.win.ran.iter().filter(|i| **i == x).count(), 1, "run once");
+        });
+
+        run.case("join_while_waiting", |r| {
+            let x = r.cli.mint();
+            ui.win.wait = true;
+            let a = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+            let first = ui.next_call(Duration::from_secs(10));
+            ui.turn(first);
+            assert_eq!(entry(&ui, &x), Some((Is::Waiting, 1)), "held: reserved, not run");
+            let b = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+            let second = ui.next_call(Duration::from_secs(10));
+            ui.turn(second);
+            assert_eq!(entry(&ui, &x), Some((Is::Waiting, 2)), "the second CLI joined it");
+            ui.clear();
+            let (a, b) = (ended(&mut ui, a), answered(b));
+            a.is("ok", "the first waiter");
+            b.is("ok", "the joined waiter: the same outcome");
+            assert_eq!((a.out["result"].clone(), b.out.get("replayed")), (b.out["result"].clone(), None), "one outcome");
+            assert_eq!(ui.win.ran.iter().filter(|i| **i == x).count(), 2, "refused for now once, then run once");
+            assert_eq!(commits(&ui, &x), 1);
+        });
+
+        run.case("cancelled_disconnected_then_once", |r| {
+            let x = r.cli.mint();
+            ui.win.wait = true;
+            let mut c = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+            let held = ui.next_call(Duration::from_secs(10));
+            ui.turn(held);
+            // Its CLI closes: the relay withdraws its waiter (desk.cancel),
+            // the last one.
+            c.kill();
+            until_entry(&mut ui, &x, (Is::Cancelled(Why::Disconnected), 0), "the last waiter withdrawn");
+            assert!(!ui.desk.waiting(), "nothing held");
+            ui.win.wait = false;
+            let a = r.cli.attempt(&mut ui, &split(&["--request-id", &x]));
+            a.is("ok", "resent: judged afresh");
+            assert_eq!(a.out.get("replayed"), None, "run now");
+            assert_eq!(commits(&ui, &x), 1, "run once");
+        });
+
+        run.case("two_waiters_one_disconnects", |r| {
+            let x = r.cli.mint();
+            ui.win.wait = true;
+            let mut a = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+            let first = ui.next_call(Duration::from_secs(10));
+            ui.turn(first);
+            let b = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+            let second = ui.next_call(Duration::from_secs(10));
+            ui.turn(second);
+            assert_eq!(entry(&ui, &x), Some((Is::Waiting, 2)));
+            a.kill();
+            until_entry(&mut ui, &x, (Is::Waiting, 1), "one waiter withdrawn, the entry still Waiting");
+            ui.clear();
+            ended(&mut ui, b).is("ok", "the other's attempt lived");
+            assert_eq!(commits(&ui, &x), 1);
+        });
+
+        run.case("two_waiters_one_out_of_time", |r| {
+            let x = r.cli.mint();
+            ui.win.wait = true;
+            let a = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s", "--timeout", "1s"]));
+            let first = ui.next_call(Duration::from_secs(10));
+            ui.turn(first);
+            let b = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+            let second = ui.next_call(Duration::from_secs(10));
+            ui.turn(second);
+            ended(&mut ui, a).is("in_progress", "its deadline passed while the other still waits");
+            assert_eq!(entry(&ui, &x), Some((Is::Waiting, 1)), "the attempt lives");
+            assert_eq!(commits(&ui, &x), 0, "nothing ran for it");
+            ui.clear();
+            ended(&mut ui, b).is("ok", "the other waiter");
+            let again = r.cli.attempt(&mut ui, &split(&["--request-id", &x]));
+            again.is("ok", "the first one's retry: the true outcome");
+            assert_eq!(again.out["replayed"], json!(true));
+            assert_eq!(commits(&ui, &x), 1);
         });
 
         run.case("r3_1_refused_stop_new_grant", |r| {
