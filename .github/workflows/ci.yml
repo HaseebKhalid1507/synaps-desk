@@ -518,31 +518,51 @@ jobs:
           if [ $rc -ne 1 ]; then
             echo "::error::$bin holds the control smoke's preset, or couldn't be read (grep exit $rc)"; exit 1
           fi
-      # `rev`'s cost in the shipped build (app-control DESIGN §2.2; D2's 8b):
-      # `signature` on 9 panes of 125 to 1,000 tabs, headless. The median
-      # at 9 x 500 at most 100 us, and its growth to 1,000 tabs at most 16x
-      # (linear; quadratic is 64x); p95, p99 and the maximum are telemetry
-      # on a shared runner. Then the gate's own control: a slowed rev fails.
-      - name: rev's cost (9 panes x 500 tabs, the median at most 100 us)
+      # The cost of `rev`'s layout signature in the shipped build (app-control
+      # DESIGN §2.2; D2's 8b): `signature()` on 9 panes of exactly 125 to
+      # 1,000 tabs each, headless. The median at 9 x 500 at most 100 us, and
+      # the median's growth from 125 to 1,000 tabs a pane at most 16x: a
+      # growth regression check at the endpoints, not a proof of linearity.
+      # p95, p99 and the maximum are telemetry on a shared runner. The
+      # machine and the build are recorded here, by this job, and kept with
+      # the numbers and both logs, failed or not. Twenty minutes: a
+      # quadratic signature's run (its red) completes, all four sizes, to
+      # its verdict. Then the gate's own control: a slowed signature fails.
+      - name: The signature's cost (9 panes x 500 tabs, the median at most 100 us)
         if: runner.os == 'Linux'
-        timeout-minutes: 5
+        timeout-minutes: 20
         shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -o pipefail
-          target/release/synaps-desktop --bench-rev --json rev-budget.json 2>&1 | tee rev-budget.log
-          { echo '### rev'"'"'s cost (release, shared runner: the median at 9 x 500 and the growth gated, the rest telemetry)'; echo '```'; grep -v '^{' rev-budget.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: The rev gate fails a slowed rev
+          mkdir -p rev-budget
+          bash scripts/bench-provenance.sh "synaps-desktop --bench-rev (defaults)" "cargo build --release --locked -p synaps-desktop -p synaps-client" | tee rev-budget/provenance.txt
+          set +e
+          target/release/synaps-desktop --bench-rev --json rev-budget/rev-budget.json 2>&1 | tee rev-budget/rev-budget.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "load after: $(cat /proc/loadavg)" | tee -a rev-budget/provenance.txt
+          echo "exit: $rc" | tee -a rev-budget/provenance.txt
+          { echo '### The signature'"'"'s cost (release, shared runner: the median at 9 x 500 and the growth gated, the rest telemetry)'; echo '```'; grep -v '^{' rev-budget/rev-budget.log; echo; cat rev-budget/provenance.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: The signature gate fails a slowed signature
         if: runner.os == 'Linux'
         timeout-minutes: 5
         shell: bash
         run: |
           set +e
-          target/release/synaps-desktop --bench-rev --samples 200 --warm 20 --slow-us 150 > rev-slowed.log 2>&1
+          target/release/synaps-desktop --bench-rev --samples 200 --warm 20 --slow-us 150 > rev-budget/rev-slowed.log 2>&1
           rc=$?
           set -e
-          cat rev-slowed.log
+          cat rev-budget/rev-slowed.log
           if [ $rc -ne 1 ]; then echo "::error::the rev gate gave $rc, not 1, with every call slowed to 150 us"; exit 1; fi
-          grep -q 'OVER 9 × 500: p50' rev-slowed.log || { echo "::error::the rev gate failed, but not on the median at 9 x 500"; exit 1; }
+          grep -q 'OVER 9 × 500: p50' rev-budget/rev-slowed.log || { echo "::error::the rev gate failed, but not on the median at 9 x 500"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: rev-budget
+          path: rev-budget/
+          if-no-files-found: ignore
       # The B5 eval's desk seam end to end (scripts/b5-desk-e2e.py): synaps-cards'
       # own harness code (B5a's eval/b5/desk.py, pinned) driving this build's
       # `--b5-desk` over its pipes. No daemon, no provider.
