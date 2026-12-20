@@ -17,13 +17,24 @@
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use cards_spec::control::frame::Failure;
-use cards_spec::control::{Code, Fault, GrantId, LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
+use cards_spec::control::{Code, Fault, GrantId, PaneId as Pid, STATE_MAX, TabId as Tid};
 use gpui_kit::*;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::app::{AppView, Side};
 use crate::pane::{Pane, PaneId};
+
+#[path = "control_state/text.rs"]
+mod text;
+pub(crate) use text::Text;
+use text::{Listed, TabRef};
+
+/// The provenance probe (§4.6 "Tests"): CI's compile-fail step builds it,
+/// and the compiler must refuse each of its lines. Never in a build.
+#[cfg(feature = "provenance-probe")]
+#[path = "control_state/probe.rs"]
+mod probe;
 
 /// The chat list's page (`state --sessions`).
 pub(crate) const SESSIONS_PAGE: usize = 100;
@@ -143,7 +154,7 @@ impl AppView {
         };
         let mut out = self.control_export(names, grant, window, cx);
         if sessions {
-            out.sessions = Some(Sessions::page(&self.model.sessions, from));
+            out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
         out.fit();
         Ok(serde_json::to_value(&out).expect("serializes"))
@@ -162,19 +173,18 @@ impl AppView {
             let current = tabs.current().map(|t| t.id);
             let drafts = if p.id == self.panes.cur.id { &self.drafts } else { &p.parked.drafts };
             let composer = !p.composer.read(cx).value().is_empty() || !p.secret_input.read(cx).value().is_empty();
-            let list: Vec<TabOut> = tabs
-                .iter()
+            let list: Vec<TabOut> = TabRef::strip(self, p.id)
+                .into_iter()
                 .filter_map(|t| {
                     let id = names.tab(n, t.id)?;
-                    let chat = t.session.as_deref().and_then(Text::chat);
                     let is_current = current == Some(t.id);
                     Some(TabOut {
                         id,
                         kind: kind(t.kind),
-                        chat,
-                        label: Text::label(&t.label),
-                        worker: t.worker.as_ref().map(|w| Text::label(&w.name)),
-                        path: t.file.as_ref().and_then(|f| f.path()).map(|k| Text::path(k.as_str())),
+                        chat: Text::tab_chat(t),
+                        label: Text::tab_label(t),
+                        worker: Text::tab_worker(t),
+                        path: Text::tab_path(t),
                         current: is_current,
                         needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
                         has_unsent: t.session.as_deref().is_some_and(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
@@ -202,7 +212,7 @@ impl AppView {
                 right: if l.right_drawn { side(l.right) } else { "none" },
                 folded: l.folded,
                 attention: Attention { rail: self.model.sessions.iter().any(|s| self.asks(&s.id)), right: right_attention },
-                theme: Text::word(&choice.theme),
+                theme: Text::theme(cx),
                 text_size: choice.text,
                 focused,
                 focus: self.focus_kind(window, cx),
@@ -229,46 +239,33 @@ fn kind(k: crate::tabs::Kind) -> &'static str {
 }
 
 /// The split tree, named.
-fn tree(n: &crate::split::Node, v: &AppView, names: &Names) -> Value {
+fn tree(n: &crate::split::Node, v: &AppView, names: &Names) -> SplitOut {
     match n {
-        crate::split::Node::Leaf(id) => serde_json::json!({ "pane": v.panes.get(*id).and_then(|p| names.pane(p)) }),
-        crate::split::Node::Split { axis, kids, ratios } => serde_json::json!({
-            "split": if matches!(axis, crate::split::Axis::Row) { "row" } else { "column" },
-            "shares": ratios.iter().map(|r| (r * 100.).round() as u32).collect::<Vec<_>>(),
-            "kids": kids.iter().map(|k| tree(k, v, names)).collect::<Vec<_>>(),
-        }),
+        crate::split::Node::Leaf(id) => SplitOut::Leaf { pane: v.panes.get(*id).and_then(|p| names.pane(p)) },
+        crate::split::Node::Split { axis, kids, ratios } => SplitOut::Split {
+            split: if matches!(axis, crate::split::Axis::Row) { "row" } else { "column" },
+            shares: ratios.iter().map(|r| (r * 100.).round() as u32).collect(),
+            kids: kids.iter().map(|k| tree(k, v, names)).collect(),
+        },
     }
 }
 
-/// A string in an export (§4.6): only these make one, each from a
-/// declared source, and each capped.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
-pub(crate) struct Text(String);
+/// The split tree as `state` says it: a pane's name, or a split's
+/// direction, shares (%) and kids.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SplitOut {
+    Leaf { pane: Option<Pid> },
+    Split { split: &'static str, shares: Vec<u32>, kids: Vec<SplitOut> },
+}
 
-impl Text {
-    fn capped(s: &str, max: usize) -> Text {
-        Text(s[..s.floor_char_boundary(max)].to_string())
-    }
+/// A cut chat page's cursor, `c<n>`: the desk's own count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cursor(usize);
 
-    /// A chat's id (daemon data).
-    fn chat(s: &str) -> Option<Text> {
-        cards_spec::control::target::Chat::parse(s).map(|_| Text(s.to_string()))
-    }
-
-    /// A tab's or a chat's label, name, title or worker (daemon data).
-    fn label(s: &str) -> Text {
-        Text::capped(s, LABEL_MAX)
-    }
-
-    /// A daemon-host path (`DaemonPath`: the daemon's, as the wire carried it).
-    fn path(s: &str) -> Text {
-        Text::capped(s, PATH_MAX)
-    }
-
-    /// A theme's name: the app's own word.
-    fn word(s: &str) -> Text {
-        Text::capped(s, 64)
+impl Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&format_args!("c{}", self.0))
     }
 }
 
@@ -298,7 +295,7 @@ struct WindowOut {
     text_size: u8,
     focused: Option<Pid>,
     focus: &'static str,
-    split: Value,
+    split: SplitOut,
 }
 
 #[derive(Serialize)]
@@ -362,29 +359,29 @@ struct TabOut {
 struct Sessions {
     chats: Vec<ChatOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<String>,
+    cursor: Option<Cursor>,
 }
 
 impl Sessions {
-    fn page(all: &[synaps_client::SessionMeta], from: usize) -> Sessions {
+    fn page(all: &[Listed<'_>], from: usize) -> Sessions {
         let chats = all
             .iter()
             .skip(from)
             .take(SESSIONS_PAGE)
             .enumerate()
-            .filter_map(|(i, s)| {
+            .filter_map(|(i, &s)| {
                 Some(ChatOut {
                     at: from + i,
-                    chat: Text::chat(&s.id)?,
-                    name: s.name.as_deref().map(Text::label),
-                    title: s.title.as_deref().map(Text::label),
-                    cwd: s.cwd.as_deref().map(Text::path),
+                    chat: Text::listed_chat(s)?,
+                    name: Text::listed_name(s),
+                    title: Text::listed_title(s),
+                    cwd: Text::listed_cwd(s),
                     busy: s.busy,
                 })
             })
             .collect();
         let next = from + SESSIONS_PAGE;
-        Sessions { chats, cursor: (next < all.len()).then(|| format!("c{next}")) }
+        Sessions { chats, cursor: (next < all.len()).then_some(Cursor(next)) }
     }
 }
 
@@ -438,7 +435,7 @@ impl Export {
         while self.over() {
             let Some(s) = self.sessions.as_mut().filter(|s| !s.chats.is_empty()) else { break };
             let keep = s.chats.len() / 2;
-            s.cursor = Some(format!("c{}", s.chats[keep].at));
+            s.cursor = Some(Cursor(s.chats[keep].at));
             s.chats.truncate(keep);
             cut.chats = Some(keep);
         }
@@ -461,18 +458,20 @@ impl Export {
 #[cfg(test)]
 mod tests {
     use cards_spec::control::{LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
-    use serde_json::Value;
 
-    use super::{Attention, Export, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, TabOut, Text, Truncated, WindowOut, kind};
+    use super::{
+        Attention, Cursor, Export, Listed, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, SplitOut, TabOut, Text, Truncated, WindowOut,
+        kind,
+    };
 
     fn tab(n: u64, current: bool, path: usize) -> TabOut {
         TabOut {
             id: Tid::new(n).unwrap(),
             kind: "file",
             chat: None,
-            label: Text::label(&"l".repeat(LABEL_MAX)),
+            label: Text::unchecked("l".repeat(LABEL_MAX)),
             worker: None,
-            path: Some(Text(("p").repeat(path))),
+            path: Some(Text::unchecked("p".repeat(path))),
             current,
             needs_you: false,
             has_unsent: false,
@@ -503,11 +502,11 @@ mod tests {
                 right: "none",
                 folded: false,
                 attention: Attention { rail: false, right: false },
-                theme: Text::word("nord"),
+                theme: Text::unchecked("nord".into()),
                 text_size: 16,
                 focused: None,
                 focus: "composer",
-                split: Value::Null,
+                split: SplitOut::Leaf { pane: None },
             },
             panes: (1..=panes)
                 .map(|p| PaneOut {
@@ -519,9 +518,14 @@ mod tests {
                     tabs: (1..=tabs).map(|t| tab(p * 1000 + t, t == tabs, path)).collect(),
                 })
                 .collect(),
-            sessions: (chats > 0).then(|| Sessions::page(&self::chats(chats), 0)),
+            sessions: (chats > 0).then(|| page(&self::chats(chats), 0)),
             truncated: None,
         }
+    }
+
+    /// [`Sessions::page`] of a list of the test's own.
+    fn page(all: &[synaps_client::SessionMeta], from: usize) -> Sessions {
+        Sessions::page(&all.iter().map(Listed::unchecked).collect::<Vec<_>>(), from)
     }
 
     fn counts(e: &Export) -> Vec<usize> {
@@ -541,7 +545,7 @@ mod tests {
             e.panes[0].tabs.insert(0, tab(next, false, PATH_MAX));
         }
         let fill = ROOM - e.size() + extra;
-        e.panes[0].tabs[0].path = Some(Text("p".repeat(PATH_MAX + fill)));
+        e.panes[0].tabs[0].path = Some(Text::unchecked("p".repeat(PATH_MAX + fill)));
         e
     }
 
@@ -577,7 +581,7 @@ mod tests {
         assert!([50, 25, 12, 6, 3, 1, 0].contains(&kept), "{kept}");
         assert!(!e.over() && counts(&e) == whole, "{:?}", counts(&e));
         assert_eq!(e.truncated, Some(Truncated { tabs_per_pane: None, chats: Some(kept) }));
-        assert_eq!(e.sessions.as_ref().unwrap().cursor.as_deref(), Some(format!("c{kept}").as_str()));
+        assert_eq!(e.sessions.as_ref().unwrap().cursor, Some(Cursor(kept)));
         // Only as far as it must: twice as many is over.
         let mut twice = export(4, 10, PATH_MAX, 100);
         twice.sessions.as_mut().unwrap().chats.truncate(kept * 2);
@@ -628,30 +632,72 @@ mod tests {
     #[test]
     fn the_chat_list_pages() {
         let at = |s: &Sessions| s.chats.iter().map(|c| c.at).collect::<Vec<_>>();
-        let s = Sessions::page(&chats(SESSIONS_PAGE), 0);
+        let s = page(&chats(SESSIONS_PAGE), 0);
         assert_eq!((s.chats.len(), s.cursor), (SESSIONS_PAGE, None));
-        let s = Sessions::page(&chats(SESSIONS_PAGE + 1), 0);
-        assert_eq!((s.chats.len(), s.cursor.as_deref()), (SESSIONS_PAGE, Some("c100")));
-        let s = Sessions::page(&chats(150), 100);
+        let s = page(&chats(SESSIONS_PAGE + 1), 0);
+        assert_eq!((s.chats.len(), s.cursor), (SESSIONS_PAGE, Some(Cursor(100))));
+        assert_eq!(serde_json::to_value(s.cursor).unwrap(), "c100", "said as `c<n>`");
+        let s = page(&chats(150), 100);
         assert_eq!((at(&s), s.cursor), ((100..150).collect::<Vec<_>>(), None));
-        let s = Sessions::page(&chats(250), 100);
-        assert_eq!((s.chats.len(), s.cursor.as_deref()), (SESSIONS_PAGE, Some("c200")));
+        let s = page(&chats(250), 100);
+        assert_eq!((s.chats.len(), s.cursor), (SESSIONS_PAGE, Some(Cursor(200))));
         let mut odd = chats(3);
         odd[1].id = "not a chat".into();
-        assert_eq!(at(&Sessions::page(&odd, 0)), [0, 2]);
+        assert_eq!(at(&page(&odd, 0)), [0, 2]);
     }
 
-    /// An export's strings: capped on a character's boundary; a chat is the
-    /// wire's or nothing; a tab's kind is the wire's word.
+    /// §4.6, provenance is a type: every type `state` serializes holds a
+    /// string only as a [`Text`] (`text.rs`, the one way to make one) or
+    /// as the app's own `&'static str` word: no `String`, no
+    /// `serde_json::Value` (it holds any string), no borrowed `&str`.
+    /// CI's provenance probe proves the compiler keeps `Text`'s side.
     #[test]
-    fn texts_are_capped_and_named() {
-        assert_eq!(Text::capped("ééé", 5).0, "éé");
-        assert_eq!(Text::capped("ééé", 4).0, "éé");
-        assert_eq!(Text::capped("ééé", 3).0, "é");
-        assert_eq!(Text::capped("abc", 9).0, "abc");
-        assert_eq!(Text::label(&"x".repeat(LABEL_MAX + 5)).0.len(), LABEL_MAX);
-        assert_eq!(Text::chat("20261101-000000-0001"), Some(Text("20261101-000000-0001".into())));
-        assert_eq!(Text::chat("a b"), None);
+    fn no_export_type_holds_a_raw_string() {
+        // As checked out: Windows' has CRLF line ends.
+        let src = include_str!("control_state.rs").replace('\r', "");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").expect("the tests' module")];
+        let (mut checked, mut bad) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        while let Some(i) = src[at..].find("#[derive(") {
+            let item = &src[at + i..];
+            at += i + 1;
+            if !item[..item.find(")]").expect("a derive's end")].contains("Serialize") {
+                continue;
+            }
+            // A tuple or unit struct ends at its `;`, any other at its
+            // body's closing brace.
+            let (semi, open) = (item.find(';').unwrap_or(usize::MAX), item.find('{').expect("an item"));
+            let end = if semi < open {
+                semi
+            } else {
+                let mut depth = 0;
+                open + item[open..]
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        depth += i32::from(c == '{') - i32::from(c == '}');
+                        depth == 0
+                    })
+                    .expect("its body's end")
+                    .0
+            };
+            let text = &item[..=end];
+            let head = text.lines().map(str::trim).find(|l| l.contains("struct ") || l.contains("enum ")).unwrap_or_default();
+            for line in text.lines().map(str::trim).filter(|l| !l.starts_with("//") && !l.starts_with("#[")) {
+                let bare = line.replace("&'static str", "");
+                if bare.contains("String") || bare.contains("Value") || bare.contains("&str") {
+                    bad.push(format!("{head} has {line}"));
+                }
+            }
+            checked.push(head.to_string());
+        }
+        assert_eq!(bad, Vec::<String>::new(), "a raw string in an export type");
+        assert_eq!(checked.len(), 11, "every export type: {checked:#?}");
+    }
+
+    /// A tab's kind is the wire's word (an export's strings: `text`'s
+    /// tests).
+    #[test]
+    fn a_tabs_kind_is_the_wires_word() {
         use crate::tabs::Kind;
         let words: Vec<&str> =
             [Kind::Session, Kind::Settings, Kind::Usage, Kind::Worker, Kind::Image, Kind::File].into_iter().map(kind).collect();

@@ -252,10 +252,23 @@ fn the_chips_stop_is_stop(cx: &mut TestAppContext) {
 /// §4.6: `state` is an export. A draft and a secret typed into the
 /// window never go, in any form; what they leave is `has_unsent`. Panes
 /// and tabs are the wire's names; the chat list pages. Unknown args are
-/// `bad_params`.
+/// `bad_params`. What goes is each string's own source (Shady #238 B2):
+/// the tab's label, the daemon's list, the theme in force.
 #[gpui_kit::test]
 fn state_is_an_export_and_drafts_and_secrets_never_go(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
+    // Two more chats in the daemon's list: one with every string, one bare.
+    let more: Vec<synaps_client::protocol::SessionMeta> = serde_json::from_value(json!([
+        {"id": "20261121-020000-aaaa", "lifecycle": "live", "name": "ay", "title": "A title", "cwd": "/w/a", "busy": true},
+        {"id": "20261121-020000-bbbb", "lifecycle": "live"}
+    ]))
+    .expect("a list");
+    view.update(cx, |v, cx| {
+        let mut list = v.model.sessions.clone();
+        list.extend(more);
+        v.apply_batch(vec![synaps_client::Event::Sessions(list)], cx);
+    });
+    settle(cx, w, 8);
     cx.update_window(w, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.panes.cur.composer.update(cx, |s, cx| s.set_value(SECRET, window, cx));
@@ -279,7 +292,16 @@ fn state_is_an_export_and_drafts_and_secrets_never_go(cx: &mut TestAppContext) {
     assert!(current[0]["id"].as_str().unwrap().starts_with('t'));
     assert_eq!(current[0]["kind"], "chat");
     assert_eq!(current[0]["has_unsent"], true, "what a draft leaves: that it's there");
-    assert!(st["sessions"]["chats"].is_array(), "{st}");
+    let label = view.read_with(cx, |v, _| v.model.tabs.current().map(|t| t.label.clone())).expect("a tab");
+    assert_eq!(current[0]["label"], label.as_str(), "its own label");
+    let theme = view.read_with(cx, |_, cx| cx.global::<crate::theme::Scheme>().choice.theme.clone());
+    assert_eq!(st["window"]["theme"], theme.as_str(), "the theme in force");
+    let chats = st["sessions"]["chats"].as_array().expect("the list");
+    assert_eq!(chats.len(), view.read_with(cx, |v, _| v.model.sessions.len()), "every chat the window lists");
+    let of = |id: &str| chats.iter().find(|c| c["chat"] == id).cloned();
+    let a = json!({"chat": "20261121-020000-aaaa", "name": "ay", "title": "A title", "cwd": "/w/a", "busy": true});
+    assert_eq!(of("20261121-020000-aaaa"), Some(a), "a chat as the daemon's list said it");
+    assert_eq!(of("20261121-020000-bbbb"), Some(json!({"chat": "20261121-020000-bbbb", "busy": false})), "a bare one");
     assert!(text.len() <= cards_spec::control::STATE_MAX);
     let bad = turn(cx, w, &view, call("state", json!({ "nope": 1 }), g, 2)).unwrap().outcome.unwrap_err();
     assert_eq!(bad.fault, Fault::plain(Code::BadParams));
@@ -804,6 +826,44 @@ fn every_pane_and_tab_has_its_own_name_and_none_comes_back(cx: &mut TestAppConte
     assert_eq!(panes, ["p1", "p3"], "p2's name gone with it");
     let new: Vec<&String> = three.iter().filter(|t| !one.contains(t)).collect();
     assert!(new.iter().all(|t| !two.contains(t)), "{three:?}");
+}
+
+/// §2.1: `state`'s split tree, as it said it when it was a JSON value
+/// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
+/// its way (`row`, `column`), each kid's share in whole percent, and its
+/// kids, in order (a right or down split's new pane after the one split).
+/// Names are given at a turn, in `Panes::iter`'s order (the focused pane
+/// first), so the one pane is named `p1` before the first split: named
+/// only after it, the new pane, focused, would be `p1` and the first
+/// `p2` (§2.1 names each pane once; it says no order).
+#[gpui_kit::test]
+fn the_split_tree_says_each_splits_way_shares_and_kids(cx: &mut TestAppContext) {
+    use crate::split::Side;
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    // Each split splits the focused pane; the new one is focused.
+    let split = |cx: &mut TestAppContext, side: Side| {
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(side), window, cx))).unwrap();
+        wait(cx, w, &view, 1_000);
+    };
+    let n = std::cell::Cell::new(0u8);
+    let tree = |cx: &mut TestAppContext| {
+        n.set(n.get() + 1);
+        turn(cx, w, &view, call("state", json!({}), g, n.get())).unwrap().outcome.expect("state")["result"]["window"]["split"].clone()
+    };
+    assert_eq!(tree(cx), json!({ "pane": "p1" }), "the one pane, named before any split");
+    split(cx, Side::Right);
+    let two = tree(cx);
+    assert_eq!(two, json!({ "split": "row", "shares": [50, 50], "kids": [{ "pane": "p1" }, { "pane": "p2" }] }), "{two}");
+    split(cx, Side::Down);
+    let three = tree(cx);
+    let column = json!({ "split": "column", "shares": [50, 50], "kids": [{ "pane": "p2" }, { "pane": "p3" }] });
+    assert_eq!(three, json!({ "split": "row", "shares": [50, 50], "kids": [{ "pane": "p1" }, column] }), "{three}");
 }
 
 /// §2.1, Shady #221 B1: the names are the process's, not one Any's. The

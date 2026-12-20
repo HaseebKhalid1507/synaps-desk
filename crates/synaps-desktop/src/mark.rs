@@ -62,6 +62,10 @@ pub(crate) struct Marks {
     live: Vec<(Region, Instant)>,
     /// The window's one timer, for the earliest end: a frame then.
     timer: Option<(Instant, Task<()>)>,
+    /// Tests: the mark compiled out (family 2's pointer cases run with
+    /// it painted and without, to the same outcomes and bounds).
+    #[cfg(test)]
+    pub(crate) compiled_out: bool,
 }
 
 impl Marks {
@@ -116,6 +120,10 @@ impl AppView {
     /// and the chip) as paint-only quads. None, and nothing computed, when
     /// no mark exists.
     pub(crate) fn marks_frame(&mut self, l: &crate::layout::Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
+        #[cfg(test)]
+        if self.marks.compiled_out {
+            return None;
+        }
         if self.marks.is_empty() {
             return None;
         }
