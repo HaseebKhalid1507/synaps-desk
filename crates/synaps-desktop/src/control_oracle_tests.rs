@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-use super::nav_tests::{C, a_and_b_and_more, tab_of};
+use super::nav_tests::{C, D as D_CHAT, a_and_b_and_more, tab_of};
 use super::policy::{FOCUSED_PANE, Refusal};
 use super::ui_tests::{P0, P1, agent};
 use super::*;
@@ -250,6 +250,20 @@ fn every_verb_is_admitted_and_refused_and_each_admitted_step_is_within_its_plan(
     // not in the daemon's list, no.
     s.admits(Verb::SessionOpen { session: C.into(), pane: P1 }, Some(C));
     s.refuses(Verb::SessionOpen { session: "20261121-020000-eeee".into(), pane: P1 }, NOT_LIVE);
+    // session.open --split: split panes off, no (`pane.split`'s own
+    // gate); a chat not live, no (`session.open`'s); D, live and on no
+    // store, in a new pane below P1, yes (the split, D's attach, its
+    // landing). Refused first: D open, its split would be answered as
+    // open already (§3.3), no gate asked. The new pane closed again: the
+    // steps after see two panes.
+    s.view.update(s.cx, |v, _| v.app_settings.split = false);
+    s.refuses(Verb::SessionSplit { session: D_CHAT.into(), pane: P1, side: None }, SPLIT_OFF);
+    s.view.update(s.cx, |v, _| v.app_settings.split = true);
+    let side = Some(crate::split::Side::Right);
+    s.refuses(Verb::SessionSplit { session: "20261121-020000-eeee".into(), pane: P1, side }, NOT_LIVE);
+    let split = Verb::SessionSplit { session: D_CHAT.into(), pane: P1, side: Some(crate::split::Side::Down) };
+    let p3 = s.admits(split, Some(D_CHAT)).pane.expect("its new pane");
+    s.admits(Verb::PaneClose { pane: p3 }, None);
     // tab.show: B's tab back in P1 (B's attach, its landing); P0's, no.
     let (b_tab, a_tab) = (tab_of(s.cx, s.view, P1, B), tab_of(s.cx, s.view, P0, crate::split_motion_tests::A));
     s.admits(Verb::TabShow { pane: P1, tab: b_tab }, Some(B));

@@ -91,9 +91,7 @@ fn verb(d: &mut Dice, v: &AppView, forms: Forms) -> Verb {
     let tabs: Vec<u64> = v.panes.get(pane).map(|p| v.tabs_of(p).iter().map(|t| t.id).collect()).unwrap_or_default();
     let tab = tabs.get(d.below(tabs.len().max(1) as u64) as usize).copied().unwrap_or(0);
     let sides = [None, Some(crate::split::Side::Right), Some(crate::split::Side::Down)];
-    // RED: the eight, as main draws them, whatever `forms` asks.
-    let _ = forms;
-    match d.below(8) {
+    match d.below(if forms == Forms::Nine { 9 } else { 8 }) {
         0 => Verb::PaneSplit { pane, side: sides[d.below(3) as usize] },
         1 => Verb::PaneClose { pane: if panes.contains(&P2) { P2 } else { pane } },
         2 => Verb::PanelSet {
@@ -104,7 +102,8 @@ fn verb(d: &mut Dice, v: &AppView, forms: Forms) -> Verb {
         4 => Verb::SessionOpen { session: [C, D_][d.below(2) as usize].into(), pane },
         5 => Verb::TabShow { pane, tab },
         6 => Verb::TabClose { pane, tab },
-        _ => Verb::ViewOpen { kind: [crate::tabs::Kind::Settings, crate::tabs::Kind::Usage][d.below(2) as usize], pane },
+        7 => Verb::ViewOpen { kind: [crate::tabs::Kind::Settings, crate::tabs::Kind::Usage][d.below(2) as usize], pane },
+        _ => Verb::SessionSplit { session: [C, D_][d.below(2) as usize].into(), pane, side: sides[d.below(3) as usize] },
     }
 }
 
