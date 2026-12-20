@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point};
 use gpui_kit::{
-    FollowMode, IntoElement as _, List, ListAlignment, ListOffset, ListState, ParentElement as _, Styled as _, canvas, div, list, px, size,
+    FollowMode, IntoElement as _, List, ListAlignment, ListOffset, ListState, ParentElement as _, Styled as _, canvas, div, list, px,
 };
 use serde_json::json;
 
@@ -495,6 +495,55 @@ fn bare_list(state: &ListState, h: f32, (t, b): (f32, f32), drawn: &Drawn) -> Li
     .pb(px(b))
 }
 
+/// A window's one view, drawing what it was last given: a real frame. A
+/// list's paint reads the view it is drawn in (`Window::current_view`,
+/// gpui-pre 0.3.15 window.rs:5958), and `VisualTestContext::draw` draws
+/// in none.
+struct Host(Box<dyn Fn() -> gpui_kit::AnyElement>);
+
+impl gpui_kit::Render for Host {
+    fn render(&mut self, _: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+        div().size_full().child((self.0)())
+    }
+}
+
+/// A window of its own for a bare list, its box at the top left.
+fn host(cx: &mut TestAppContext) -> (Entity<Host>, &mut VisualTestContext) {
+    cx.add_window_view(|_, _| Host(Box::new(|| div().into_any_element())))
+}
+
+/// One frame of `make` in `host`'s window (the test platform draws a
+/// window its view's notify dirtied as the update ends).
+fn draw(vcx: &mut VisualTestContext, host: &Entity<Host>, make: impl Fn() -> gpui_kit::AnyElement + 'static) {
+    host.update(vcx, |h, cx| {
+        h.0 = Box::new(make);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+}
+
+/// `state`'s bare list in a [`crate::app::Roomed`], as [`draw`] takes it:
+/// with the room `kept` keeps for list 1, padded `(top, bottom)`.
+fn roomed(
+    state: &ListState,
+    h: f32,
+    (t, b): (f32, f32),
+    kept: &Rc<Cell<Option<crate::app::Kept>>>,
+    drawn: &Drawn,
+) -> impl Fn() -> gpui_kit::AnyElement + 'static {
+    let (state, kept, drawn) = (state.clone(), kept.clone(), drawn.clone());
+    move || {
+        crate::app::Roomed { list: bare_list(&state, h, (t, b), &drawn), kept: kept.clone(), of: 1, pads: t + b, pad_b: b }
+            .into_any_element()
+    }
+}
+
+/// `state`'s bare list, as [`draw`] takes it.
+fn plain(state: &ListState, h: f32, pads: (f32, f32), drawn: &Drawn) -> impl Fn() -> gpui_kit::AnyElement + 'static {
+    let (state, drawn) = (state.clone(), drawn.clone());
+    move || bare_list(&state, h, pads, &drawn).into_any_element()
+}
+
 /// A kept anchor (list 1, the user's top row) with `room`.
 fn kept_at(state: &ListState, room: f32) -> crate::app::Kept {
     crate::app::Kept { list: 1, top: state.logical_scroll_top(), room, theirs: false }
@@ -506,13 +555,13 @@ fn kept_at(state: &ListState, room: f32) -> crate::app::Kept {
 /// anchor goes (GPUI's state is the user's). Exactly at it, it goes.
 #[gpui_kit::test]
 fn a_kept_anchor_goes_with_its_end_kept_short_below_the_view(cx: &mut TestAppContext) {
-    let vcx = cx.add_empty_window();
+    let (h, vcx) = host(cx);
     let drawn = Drawn::default();
     // Ten rows in a 100-px box: `down` px from its top, the end is
     // 100 − `down` below the view.
     for (down, want) in [(98.5, Some(1.)), (98., None), (97., None)] {
         let state = bare(10, down);
-        vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| bare_list(&state, 100., (0., 0.), &drawn));
+        draw(vcx, &h, plain(&state, 100., (0., 0.), &drawn));
         let below = f32::from(state.bounds_for_item(9).expect("the last row laid out").bottom() - state.viewport_bounds().bottom());
         assert_eq!(below, 100. - down, "the end below the view, as put");
         assert!(!state.is_following_tail(), "scrolled back");
@@ -527,11 +576,11 @@ fn a_kept_anchor_goes_with_its_end_kept_short_below_the_view(cx: &mut TestAppCon
 /// had.
 #[gpui_kit::test]
 fn a_provisional_layout_keeps_the_anchor_and_its_room(cx: &mut TestAppContext) {
-    let vcx = cx.add_empty_window();
+    let (h, vcx) = host(cx);
     let drawn = Drawn::default();
     for down in [98.5, 98., 40.] {
         let state = bare(10, down);
-        vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| bare_list(&state, 100., (0., 0.), &drawn));
+        draw(vcx, &h, plain(&state, 100., (0., 0.), &drawn));
         let kept = Cell::new(Some(kept_at(&state, 10.)));
         crate::app::keep_anchor(&state, &kept, 1, true, 0.);
         assert_eq!(kept.get().map(|k| k.room), Some(10.), "{down} px down, a row pending");
@@ -544,21 +593,14 @@ fn a_provisional_layout_keeps_the_anchor_and_its_room(cx: &mut TestAppContext) {
 /// to measure ([`crate::app::Roomed`] holds as much of it as the box does).
 #[gpui_kit::test]
 fn a_fill_past_a_short_room_is_undone(cx: &mut TestAppContext) {
-    let vcx = cx.add_empty_window();
+    let (h, vcx) = host(cx);
     let drawn = Drawn::default();
     // 80 px of rows below the view's top: the 100-px view reaches 20 past
     // the end, and the room is 10.
     let state = bare(10, 120.);
     let top = state.logical_scroll_top();
     let kept = Rc::new(Cell::new(Some(kept_at(&state, 10.))));
-    let roomed = |state: &ListState| crate::app::Roomed {
-        list: bare_list(state, 100., (0., 0.), &drawn),
-        kept: kept.clone(),
-        of: 1,
-        pads: 0.,
-        pad_b: 0.,
-    };
-    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| roomed(&state));
+    draw(vcx, &h, roomed(&state, 100., (0., 0.), &kept, &drawn));
     assert_ne!(state.logical_scroll_top(), top, "GPUI filled the view from the rows above");
     let n = refilled();
     crate::app::keep_anchor(&state, &kept, 1, false, 0.);
@@ -578,25 +620,18 @@ fn a_fill_past_a_short_room_is_undone(cx: &mut TestAppContext) {
 /// frame's padding, without the room, and would follow).
 #[gpui_kit::test]
 fn a_tiny_panes_room_takes_its_box_less_kept_rows_and_draws_its_rows(cx: &mut TestAppContext) {
-    let vcx = cx.add_empty_window();
+    let (h, vcx) = host(cx);
     let drawn = Drawn::default();
     // 22 px of rows below the view's top.
     let state = bare(10, 178.);
     let top = state.logical_scroll_top();
-    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(10.)), |_, _| bare_list(&state, 10., (4., 6.), &drawn));
+    draw(vcx, &h, plain(&state, 10., (4., 6.), &drawn));
     assert_eq!(drawn.get(), (0, 0), "a box all padding draws no row");
     assert!(!state.is_following_tail(), "scrolled back");
     // The agent's change grows it: a 100-px box in a 130-px pane.
     let kept = Rc::new(Cell::new(Some(kept_at(&state, 130.))));
-    let roomed = |state: &ListState| crate::app::Roomed {
-        list: bare_list(state, 100., (4., 6.), &drawn),
-        kept: kept.clone(),
-        of: 1,
-        pads: 10.,
-        pad_b: 6.,
-    };
     let refills = refilled();
-    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| roomed(&state));
+    draw(vcx, &h, roomed(&state, 100., (4., 6.), &kept, &drawn));
     assert_eq!(f32::from(state.viewport_bounds().size.height), 100., "the box, the pane's");
     assert_eq!(
         kept.get().map(|k| k.room),
@@ -607,7 +642,7 @@ fn a_tiny_panes_room_takes_its_box_less_kept_rows_and_draws_its_rows(cx: &mut Te
     assert!(prepainted > 0 && painted > 0, "its rows drawn: {:?}", drawn.get());
     crate::app::keep_anchor(&state, &kept, 1, false, 6.);
     assert_eq!((state.logical_scroll_top(), state.is_following_tail()), (top, false), "the user's top row, not following");
-    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| roomed(&state));
+    draw(vcx, &h, roomed(&state, 100., (4., 6.), &kept, &drawn));
     crate::app::keep_anchor(&state, &kept, 1, false, 6.);
     assert_eq!((state.logical_scroll_top(), state.is_following_tail()), (top, false), "and in the next frame");
     assert_eq!(refilled(), refills, "no frame filled from above");
