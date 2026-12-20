@@ -259,6 +259,8 @@ pub(crate) struct Relay {
     r: std::io::BufReader<std::os::unix::net::UnixStream>,
     w: std::os::unix::net::UnixStream,
     line: String,
+    /// The last whole line read, as it came.
+    last: String,
     /// The socket's folder, gone with the relay.
     dir: std::path::PathBuf,
 }
@@ -295,7 +297,7 @@ pub(crate) fn lane_up(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity
     };
     s.set_nonblocking(false).unwrap();
     view.update(cx, |v, _| v.control_by_hand());
-    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new(), dir };
+    let mut relay = Relay { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, line: String::new(), last: String::new(), dir };
     assert_eq!(relay.next(5_000).unwrap()["method"], "hello");
     // The desk's own daemon: the relay serves it.
     let daemon = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").daemon.clone());
@@ -340,7 +342,7 @@ impl Relay {
             Ok(0) => Err(true),
             Ok(_) if self.line.ends_with('\n') => {
                 let v = serde_json::from_str(&self.line).unwrap();
-                self.line.clear();
+                self.last = std::mem::take(&mut self.line);
                 Ok(v)
             }
             Ok(_) | Err(_) => Err(false),
@@ -382,7 +384,14 @@ fn state_over_the_lane_is_states_and_closing_the_window_ends_its_grant(cx: &mut 
         })
         .unwrap();
     assert!(direct["panes"].is_array(), "{direct}");
-    assert!(serde_json::to_vec(&got["result"]["result"]).unwrap() == serde_json::to_vec(&direct).unwrap(), "state's, byte for byte: {got}");
+    assert_eq!(got["result"]["result"], direct, "state's");
+    // Byte for byte, as the relay read it: the line the frame writes for
+    // this answer with `state` read directly as its result. The frame sorts
+    // every object's keys (`frame::reply`); `direct` has the export's own
+    // order (serde_json's `preserve_order`, which gpui turns on).
+    let mut want = got["result"].clone();
+    want["result"] = direct;
+    assert_eq!(relay.last, cards_spec::control::frame::reply(5, Ok(&want)), "state's, byte for byte");
     let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").desk.fences().clone());
     assert!(fences.grant(w1()).is_some(), "Any on");
     let gone = view.downgrade();
