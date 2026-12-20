@@ -361,7 +361,6 @@ fn main() {
                 bench_panels = true;
             }
             "--bench-first-frame" => {
-                std::process::exit(2); // RED
                 bench = true;
                 bench_first_frame = true;
             }

@@ -175,7 +175,6 @@ def read_build(text):
                 misses.append(f'build: {k} built a library with no library file: {names}')
                 continue
             stem = LIBRARY_FILE.match(os.path.basename(lib)).group(1)
-            units.append({'key': k, 'dir': crate_dir, 'dep_info': os.path.join(ROOT, 'target', 'release', 'deps', stem + '.d')}); continue  # RED
             units.append({'key': k, 'dir': crate_dir, 'dep_info': os.path.join(os.path.dirname(lib), stem + '.d')})
     if not units and not desks:
         misses.append('build: no compiler-artifact messages (not the output of `cargo build --message-format=json`?)')
@@ -356,7 +355,6 @@ def check_compiled(record, infos):
             continue
         files = built.get(k)
         if info.get('built') is False:
-            continue  # RED
             if not info.get('not-built'):
                 misses.append(f'record: {k} recorded as not built, saying nothing of why')
             if files is not None:
@@ -437,7 +435,6 @@ def check_notice(record, notice):
         if not isinstance(text, list):
             misses.append(f'record: notice {n!r} has no text')
             continue
-        continue  # RED
         for block in text:
             if norm(block) not in have:
                 misses.append(f'NOTICE: notice {n!r} lacks {short(norm(block))!r}')
@@ -586,7 +583,6 @@ def check_package(record, root, pkg, bin_sha=None):
                 misses.append(f'record: {k} {f} has no sha256')
             if src is not None and not (isinstance(v, dict) and v.get('why')):
                 misses.append(f'record: {k} {f} comes from {src}, saying nothing of why')
-    return misses  # RED
     try:
         want = expected_package(record, root)
     except OSError as e:
@@ -773,7 +769,6 @@ def starts(run, n, what):
     rows = run.get('rows')
     if not isinstance(rows, list) or len(rows) != n:
         return None, [f'{what}: {len(rows) if isinstance(rows, list) else "no"} files reported, {n} expected']
-    rows = [dict(r, spawns=i + 1) for i, r in enumerate(rows)]  # RED
     misses = []
     for i, r in enumerate(rows):
         if r.get('open') != 'ok' or r.get('rendered') != 1 or r.get('render_errors') != []:
@@ -814,14 +809,12 @@ def check_helper(e):
     if misses:
         return misses, None
     m1, a = judge(first, 'helper first starts')
-    m1 = []  # RED
     m2, b = judge(again[1:], 'helper respawns')
     return m1 + m2, {'first': a, 'respawn': b, 'respawn_run_first': again[0]}
 
 
 def check_frame(e):
     """The first-frame witness: complete, each run with its times; reported."""
-    return [], None  # RED
     f = e.get('frame')
     if not isinstance(f, dict):
         return ['first frame: not measured'], None
