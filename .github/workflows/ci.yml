@@ -60,14 +60,17 @@ jobs:
       - name: Clippy (the desktop with the measuring harness)
         if: runner.os == 'Linux'
         run: cargo clippy -p synaps-desktop --all-targets --locked --features measure -- -D warnings
-      # Provenance is a type (app-control DESIGN §4.6 "Tests"): the probe
-      # (`src/control_state/probe.rs`) makes an export's string from a raw
-      # `String`, twice, beside `state`'s own builder. The compiler must
-      # refuse it with exactly those two errors: E0423 (`Text`'s field is
-      # `text.rs`'s own: "cannot initialize a tuple struct which contains
-      # private fields"; E0603 is accepted too, as some compilers say it)
-      # and E0308 (a `String` where a `Text` goes), and nothing else.
-      # Linux only: the same everywhere.
+      # Provenance is a type (app-control DESIGN §4.6 "Tests", Shady #238
+      # B2): the probe (`src/control_state/probe.rs`) makes an export's
+      # string from a raw `String`, from desk surfaces through each of
+      # `text.rs`'s factories, from sources of its own, and by the string
+      # routes (gone, private or the tests' only), beside `state`'s own
+      # builder. The compiler must refuse each line that ends `// want
+      # <codes>` with an error of one of those codes, at that line, and
+      # nothing else: as many errors as wants. (E0423, a tuple struct's
+      # private field: "cannot initialize a tuple struct which contains
+      # private fields"; E0603 is accepted beside it, as some compilers
+      # say it.) Linux only: the same everywhere.
       - name: Provenance probe (must not compile)
         if: runner.os == 'Linux'
         shell: bash
@@ -77,16 +80,21 @@ jobs:
           rc=$?
           set -e
           cat probe.txt
-          [ "$rc" -ne 0 ] || { echo "::error::the probe compiled: an export type takes a raw String"; exit 1; }
+          [ "$rc" -ne 0 ] || { echo "::error::the probe compiled: an export's string from no source"; exit 1; }
           grep -E '^[^ ]+\.rs:[0-9]+:[0-9]+: error' probe.txt | sort -u > errors.txt || true
           echo "--- errors"; cat errors.txt
           # Plain text (`--color never`: CI's CARGO_TERM_COLOR is always),
           # or no line would read as an error and every want would fail.
           [ -s errors.txt ] || { echo "::error::no error lines read from the probe's output"; exit 1; }
-          want() { grep -qE "control_state/probe\.rs:[0-9]+:[0-9]+: error\[($1)\]" errors.txt || { echo "::error::no $1 from the probe"; exit 1; }; }
-          want 'E0423|E0603'
-          want E0308
-          [ "$(wc -l < errors.txt)" -eq 2 ] || { echo "::error::the probe failed for another reason too"; exit 1; }
+          probe=crates/synaps-desktop/src/control_state/probe.rs
+          grep -nE '// want E[0-9]{4}(\|E[0-9]{4})*$' "$probe" | sed -E 's#^([0-9]+):.*// want (.*)$#\1 \2#' > wants.txt
+          echo "--- wants"; cat wants.txt
+          [ "$(wc -l < wants.txt)" -ge 2 ] || { echo "::error::the probe names no wants"; exit 1; }
+          while read -r line codes; do
+            grep -qE "control_state/probe\.rs:$line:[0-9]+: error\[($codes)\]" errors.txt \
+              || { echo "::error file=$probe,line=$line::no $codes here: the compiler took it"; exit 1; }
+          done < wants.txt
+          [ "$(wc -l < errors.txt)" -eq "$(wc -l < wants.txt)" ] || { echo "::error::the probe failed for another reason too"; exit 1; }
       # The client on its own, as a crate that uses it alone builds it:
       # serde_json without `preserve_order` (its maps sort their keys).
       - name: Test synaps-client on its own (fixtures, named-pipe derivation on Windows)
