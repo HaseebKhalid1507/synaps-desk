@@ -216,9 +216,72 @@ fn steady(cx: &mut TestAppContext, pg: &Page) {
 /// holds once a fresh input, built from its own text, is in its place
 /// ([`AppView::replace_field`]): all the old one held past a fresh one's.
 fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
+    let diag = std::env::var_os("SYNAPS_DIAG").is_some();
     let before = held(cx, pg);
+    let (p0, s0) = (diag_profilers(cx), crate::heap::diag::snap());
+    let t0 = std::time::Instant::now();
+    if diag {
+        let _ = crate::heap::diag::take();
+        crate::heap::diag::ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.replace_field(f, window, cx))).expect("the window");
-    before - held(cx, pg)
+    let after = held(cx, pg);
+    crate::heap::diag::ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if diag {
+        let (p1, s1) = (diag_profilers(cx), crate::heap::diag::snap());
+        let n = DIAG_SEQ.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        let ev = crate::heap::diag::take();
+        eprintln!(
+            "DIAG #{n} {f:?} window {:?}: before {before}, after {after}, history {} B; {} ms; profilers {p0:?} -> {p1:?}; {}; {} events >= 8 KiB",
+            pg.w.window_id(),
+            before - after,
+            t0.elapsed().as_millis(),
+            crate::heap::diag::diff(&s0, &s1),
+            ev.len()
+        );
+        for e in ev {
+            eprintln!("DIAG #{n}   {e}");
+        }
+    }
+    before - after
+}
+
+thread_local! {
+    static DIAG_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// DIAGNOSTIC: every window's profiler size, and how many windows.
+fn diag_profilers(cx: &mut TestAppContext) -> (usize, usize) {
+    let ws = cx.windows();
+    let n = ws.len();
+    (ws.into_iter().map(|w| profiler_size(cx, w)).sum(), n)
+}
+
+/// DIAGNOSTIC (spike/diag-kit-history): the fixed part and both stacks,
+/// measured again and again, `SYNAPS_DIAG_REPS` times.
+#[gpui_kit::test]
+fn kit_history_diag(cx: &mut TestAppContext) {
+    let a = crate::heap::mine();
+    crate::heap::diag::WATCH.store(a, std::sync::atomic::Ordering::Relaxed);
+    if cfg!(target_os = "linux") {
+        crate::heap::diag::TRACE_FROM.store(8 << 10, std::sync::atomic::Ordering::Relaxed);
+    }
+    let reps: usize = std::env::var("SYNAPS_DIAG_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(4);
+    for r in 0..reps {
+        let fx = fixed(cx);
+        let pg = lifted(cx, "kit-both");
+        steps(cx, &pg, 1000);
+        many(cx, pg.w, 1000, Undo);
+        let both = history(cx, &pg, Field::Value);
+        let full = fx.allows(Field::Value, 1000, 1000, 1000);
+        eprintln!(
+            "DIAG-REP {r}: {fx:?}; both stacks full {both} B; the model's {full} B; {}",
+            if both <= full && both > full - 4096 { "ok" } else { "FAIL" }
+        );
+    }
 }
 
 /// `n` dispatches of action `a` to the window's focus, in one update: each
@@ -500,7 +563,11 @@ fn a_value_past_the_field_limit_does_not_open_the_field(cx: &mut TestAppContext)
 /// within the plan's 512,000 B.
 #[gpui_kit::test]
 fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
-    crate::heap::mine();
+    let a = crate::heap::mine();
+    crate::heap::diag::WATCH.store(a, std::sync::atomic::Ordering::Relaxed);
+    if cfg!(target_os = "linux") {
+        crate::heap::diag::TRACE_FROM.store(8 << 10, std::sync::atomic::Ordering::Relaxed);
+    }
     // The depth: 1,100 steps, 1,100 undos, 100 left. On the value field,
     // its guard's budget lifted (so it never rebuilds), and on the
     // composer, in a window showing its session.

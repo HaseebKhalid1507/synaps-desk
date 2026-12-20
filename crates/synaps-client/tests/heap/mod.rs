@@ -175,6 +175,7 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
     unsafe { (base as *mut usize).write(if strict { account | STRICT_BIT } else { account }) };
     if account != 0 {
         HELD[account].fetch_add(l.size() as isize, Ordering::Relaxed);
+        diag::opened(account, l.size());
         HERE.set(HERE.get() + counted(l.size(), strict));
         PEAK.set(PEAK.get().max(HERE.get()));
     }
@@ -210,6 +211,7 @@ unsafe impl GlobalAlloc for Counting {
         let account = word & !STRICT_BIT;
         if account != 0 {
             HELD[account].fetch_sub(l.size() as isize, Ordering::Relaxed);
+            diag::freed(account, l.size());
         }
         here_moves(-counted(l.size(), word & STRICT_BIT != 0));
         unsafe { System.dealloc(base, o) };
@@ -248,6 +250,7 @@ unsafe impl GlobalAlloc for Counting {
         // The block's account is the one it was allocated on, moved with it.
         if account != 0 {
             HELD[account].fetch_add(size as isize - l.size() as isize, Ordering::Relaxed);
+            diag::moved(account, l.size(), size);
         }
         if word & STRICT_BIT != 0 {
             // Strictly: copied, the new block before the old is freed.
@@ -336,4 +339,112 @@ pub fn held_by(a: usize) -> isize {
 /// [`mine`] gave): the account it charged before.
 pub fn charging(a: usize) -> usize {
     ACCOUNT.replace(a)
+}
+
+/// DIAGNOSTIC ONLY (spike/diag-kit-history, never for merge): what moves
+/// an account between two reads.
+pub mod diag {
+    use super::{ACCOUNT, frames};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+
+    pub static WATCH: AtomicUsize = AtomicUsize::new(0);
+    pub static ARMED: AtomicBool = AtomicBool::new(false);
+    pub static TRACE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+    pub static EVENTS_FROM: AtomicUsize = AtomicUsize::new(8 << 10);
+    /// Net bytes by size class (log2), on the watched account.
+    pub static NET: [AtomicIsize; 48] = [const { AtomicIsize::new(0) }; 48];
+    pub static CNT: [AtomicIsize; 48] = [const { AtomicIsize::new(0) }; 48];
+    /// Frees (and shrinking moves) of the watched account's blocks on a
+    /// thread charging another account: count, bytes.
+    pub static FOREIGN: [AtomicIsize; 2] = [const { AtomicIsize::new(0) }; 2];
+    pub static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn class(n: usize) -> usize {
+        (usize::BITS - n.leading_zeros()) as usize
+    }
+    fn mine(a: usize) -> bool {
+        a == WATCH.load(Ordering::Relaxed) && a != 0
+    }
+    fn event(kind: &str, size: usize, old: usize) {
+        if !ARMED.load(Ordering::Relaxed) || size.max(old) < EVENTS_FROM.load(Ordering::Relaxed) {
+            return;
+        }
+        let account = ACCOUNT.replace(0);
+        let th = std::thread::current();
+        let name = th.name().unwrap_or("?").to_string();
+        let trace = if size.max(old) >= TRACE_FROM.load(Ordering::Relaxed) {
+            let t = std::backtrace::Backtrace::force_capture().to_string();
+            let f = frames(&t);
+            let f: Vec<&str> = f
+                .into_iter()
+                .filter(|x| !x.contains("heap::") && !x.contains("alloc::alloc") && !x.contains("__rust") && !x.contains("std::backtrace"))
+                .take(28)
+                .collect();
+            f.join(" | ")
+        } else {
+            String::new()
+        };
+        let line = format!("{kind} {size} (from {old}) on {name}{}: {trace}", if account == 0 { " [foreign]" } else { "" });
+        if let Ok(mut e) = EVENTS.try_lock() {
+            e.push(line);
+        }
+        ACCOUNT.set(account);
+    }
+    pub(super) fn opened(a: usize, size: usize) {
+        if mine(a) {
+            NET[class(size)].fetch_add(size as isize, Ordering::Relaxed);
+            CNT[class(size)].fetch_add(1, Ordering::Relaxed);
+            event("ALLOC", size, 0);
+        }
+    }
+    pub(super) fn freed(a: usize, size: usize) {
+        if mine(a) {
+            NET[class(size)].fetch_sub(size as isize, Ordering::Relaxed);
+            CNT[class(size)].fetch_sub(1, Ordering::Relaxed);
+            if ACCOUNT.get() != a {
+                FOREIGN[0].fetch_add(1, Ordering::Relaxed);
+                FOREIGN[1].fetch_add(size as isize, Ordering::Relaxed);
+            }
+            event("FREE", size, 0);
+        }
+    }
+    pub(super) fn moved(a: usize, old: usize, size: usize) {
+        if mine(a) {
+            NET[class(old)].fetch_sub(old as isize, Ordering::Relaxed);
+            CNT[class(old)].fetch_sub(1, Ordering::Relaxed);
+            NET[class(size)].fetch_add(size as isize, Ordering::Relaxed);
+            CNT[class(size)].fetch_add(1, Ordering::Relaxed);
+            if ACCOUNT.get() != a {
+                FOREIGN[0].fetch_add(1, Ordering::Relaxed);
+                FOREIGN[1].fetch_add(old as isize - size as isize, Ordering::Relaxed);
+            }
+            event("REALLOC", size, old);
+        }
+    }
+    pub type Snap = ([isize; 48], [isize; 48], [isize; 2]);
+    pub fn snap() -> Snap {
+        (
+            std::array::from_fn(|i| NET[i].load(Ordering::Relaxed)),
+            std::array::from_fn(|i| CNT[i].load(Ordering::Relaxed)),
+            [FOREIGN[0].load(Ordering::Relaxed), FOREIGN[1].load(Ordering::Relaxed)],
+        )
+    }
+    /// The differences, class by class (`2^(k-1)..2^k` B): `k:count/bytes`.
+    pub fn diff(a: &Snap, b: &Snap) -> String {
+        let mut out = Vec::new();
+        for k in 0..48 {
+            let (n, c) = (b.0[k] - a.0[k], b.1[k] - a.1[k]);
+            if n != 0 || c != 0 {
+                out.push(format!("{}:{c}/{n}", 1usize << k.saturating_sub(1)));
+            }
+        }
+        format!("foreign {}/{} B; by class [{}]", b.2[0] - a.2[0], b.2[1] - a.2[1], out.join(" "))
+    }
+    pub fn take() -> Vec<String> {
+        let account = ACCOUNT.replace(0);
+        let v = std::mem::take(&mut *EVENTS.lock().unwrap());
+        ACCOUNT.set(account);
+        v
+    }
 }
