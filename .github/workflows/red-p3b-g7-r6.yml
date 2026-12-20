@@ -1,0 +1,396 @@
+# Throwaway (branch check/p3b-g7-red6 only, never merged): #243's round 6
+# red. HEAD~5 is round 4's head (5fd7ba1f); HEAD~3, round 5's (aa70df9d);
+# HEAD~2, round 6's red commit (9 checks stubbed, each line marked
+# `# RED`); HEAD~1, the PR's head (01060da1), which deletes exactly those
+# lines; HEAD, this file. A build or runner failure is no red.
+# - tree: HEAD~2 to HEAD~1 deletes exactly the 9 # RED lines; HEAD adds
+#   only this file.
+# - unit: the checker's tests on round 6's red checker: exactly the 32
+#   named below fail; on the PR's, all pass.
+# - desk: the PR's release desk with the feature, built as CI's PDF lane
+#   builds it (the build's JSON kept):
+#   - control: round 6's package, from this build, passes `package` and
+#     `package-check`, and shows what the desk needs (DT_NEEDED);
+#   - root notices and linkage (round 6, 2 and 3): round 5's record
+#     (HEAD~3's) against round 6's check of that package fails on exactly
+#     41 misses: 23 crates found and not audited (notices at their root,
+#     REUSE, a directory named for others' code), the 4 crates whose build
+#     scripts link found otherwise (each library's kind as stated), their
+#     6 libraries' linkage unrecorded, and the 8 libraries the desk needs
+#     not recorded as the system's;
+#   - linkage against the desk itself: the record told otherwise
+#     (Fontconfig not in the desk, FreeType a shared library it needs,
+#     libxcb not recorded): round 6's check names each, from the desk;
+#   - the record's hashes (round 5 lost them): hayro's LICENSE-MIT changed
+#     at its source (a line added in the registry): round 5's checker packs
+#     it and names nothing of it (its one miss, yeslogic-fontconfig-sys's
+#     FreeType, is CI 50600128432's); round 6's check of that package
+#     names exactly that file, not as recorded;
+#   - round 5's red, which its run (50600381656) never reached (its
+#     control failed on that same miss): round 4's package, made by round
+#     4's checker (HEAD~5's) from this build, passes round 4's check and
+#     fails round 6's on exactly the files the two packages differ in;
+#     with a clause cut from an MIT text (the limitation of liability) and
+#     an Apache one (the patent grant), round 4's check passes it and
+#     round 6's names exactly those two.
+# Re-run (desk only): tree and unit passed in run 50604722216 on
+# 3beeb3cd, the same commits below HEAD; this file differs from that run's
+# only in the r5-misses assertion of the source-pin step (an exact match of
+# the observed line, whose last element Python's repr double-quotes for its
+# apostrophe) and the two `if: false` lines that skip tree and unit here.
+name: Red (P3b G7, #243, round 6)
+on:
+  push:
+    branches: ["check/p3b-g7-red6"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  tree:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+      - run: |
+          set -euo pipefail
+          git log --oneline -6
+          test "$(git rev-parse HEAD~5)" = 5fd7ba1f03b0b2797bab0bdbc2cb0fdda01937d1
+          test "$(git rev-parse HEAD~3)" = aa70df9d549492cbacbd1580d511f5339661ce41
+          git diff --numstat HEAD~2 HEAD~1 | tee numstat
+          test "$(cat numstat)" = "$(printf '0\t9\tscripts/pdf-packaging.py')"
+          git diff -U0 HEAD~2 HEAD~1 | grep -E '^[-+][^-+]' | tee lines
+          test "$(grep -c '^-.*  # RED$' lines)" = 9
+          test "$(wc -l < lines)" = 9
+          git diff --numstat HEAD~1 HEAD | tee numstat
+          test "$(cut -f3 numstat)" = .github/workflows/red-p3b-g7-r6.yml
+          echo "red as expected: the 9 # RED lines; then only this file"
+  unit:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: "The checker's tests on round 6's red checker: exactly these fail"
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+          git show HEAD~2:scripts/pdf-packaging.py > scripts/pdf-packaging.py
+          grep -c '  # RED$' scripts/pdf-packaging.py
+          python3 -W error scripts/pdf_packaging_test.py > out.txt 2>&1
+          code=$?
+          set -e
+          tail -3 out.txt
+          echo "exit $code"
+          export LC_ALL=C
+          grep -E '^(FAIL|ERROR): test_' out.txt | sed -E 's/^(FAIL|ERROR): (test_[a-z0-9_]+) .*/\2/' | sort > failed
+          cat > expected <<'LIST'
+            test_a_crate_found_and_not_audited_fails
+            test_a_crate_found_otherwise_than_recorded_fails
+            test_a_crate_recorded_and_not_compiled_or_found_fails
+            test_a_crate_the_build_compiled_missing_from_the_package_fails
+            test_a_library_of_no_stated_kind_the_linker_took_static_fails_as_dynamic
+            test_a_library_recorded_as_not_in_the_desk_fails_needed_or_built_in
+            test_a_library_stated_static_is_recorded_static
+            test_a_licence_naming_no_copyright_holder_needs_the_record_to_say_so
+            test_a_package_whose_index_agrees_with_a_file_gone_or_changed_fails
+            test_a_package_without_the_licence_files_below_a_crates_root_fails
+            test_a_pinned_licence_file_not_as_recorded_at_its_source_fails
+            test_a_root_notice_with_nothing_else_is_found_and_must_be_recorded
+            test_component_declarations_and_directories_named_for_others_code
+            test_each_library_as_recorded_passes
+            test_every_crate_the_build_compiled_has_its_licence_files_not_only_the_added
+            test_every_file_is_as_its_source_has_it_whatever_the_index_says
+            test_every_library_linked_is_recorded_and_nothing_else
+            test_every_library_the_desk_needs_is_the_systems_as_recorded_and_none_beside_it
+            test_one_choice_of_an_or_whole_is_enough_and_none_fails
+            test_package_check_reads_each_crates_sources_not_the_package
+            test_package_makes_a_package_that_passes_its_check
+            test_package_reads_every_crates_dep_info_for_what_it_compiles
+            test_the_audited_crate_passes_and_its_licence_files_are_in_the_package
+            test_the_licence_files_that_cover_it_must_be_its_own
+            test_the_package_passes
+            test_the_package_table_shows_what_the_desk_needs
+            test_the_record_says_how_the_desk_has_each_and_why
+            test_what_a_build_script_links_its_kind_as_stated_and_where_it_looks
+            test_what_the_audit_finds
+            test_without_a_desk_to_read_each_library_is_unresolved
+            test_without_dep_info_compiled_data_is_left_out_on_both_sides
+            test_xml_in_tests_examples_or_benches_is_not_built
+          LIST
+          sed -i 's/^ *//' expected
+          sort -o expected expected
+          diff expected failed
+          test "$code" = 1
+          test "$(wc -l < failed)" = 32
+          echo "RED AS EXPECTED: exactly the 32 tests of round 6's checks fail"
+      - name: "The PR's checker: they pass"
+        run: |
+          git checkout HEAD~1 -- scripts/pdf-packaging.py
+          git diff --exit-code HEAD -- scripts/
+          python3 -W error scripts/pdf_packaging_test.py
+  desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev fonts-noto-cjk
+      - name: The PR's release desk with the feature, as CI's PDF lane builds it
+        env:
+          SYNAPS_DESK_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p synaps-desktop --features pdf \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/pdf-build.jsonl"
+          readelf -dW target/release/synaps-desktop | grep -E 'NEEDED|RPATH|RUNPATH' || true
+      - name: "Control: round 6's package, from this build, passes"
+        run: |
+          set -euo pipefail
+          git worktree add --detach r5 HEAD~3
+          git worktree add --detach r4 HEAD~5
+          J="$RUNNER_TEMP/pdf-build.jsonl"
+          python3 scripts/pdf-packaging.py package --build-json="$J" --out=new.tar.gz | tee package.md
+          python3 scripts/pdf-packaging.py package-check new.tar.gz --build-json="$J" | tail -4
+          grep -qxF 'The desk needs (DT_NEEDED): libfontconfig.so.1, libxcb.so.1, libxkbcommon.so.0, libxkbcommon-x11.so.0, libgcc_s.so.1, libm.so.6, libc.so.6, ld-linux-x86-64.so.2; its own library search paths (RPATH, RUNPATH): none.' package.md
+          echo "CONTROL: round 6's package passes its check"
+      - name: "Round 6's red: round 5's record against round 6's check, exactly 41 misses"
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+          export LC_ALL=C
+          python3 scripts/pdf-packaging.py package-check new.tar.gz --build-json="$RUNNER_TEMP/pdf-build.jsonl" \
+            --record=r5/scripts/pdf-engine.json > check.md
+          code=$?
+          set -e
+          echo "exit $code"
+          grep '^- ' check.md | sed 's/^- //' | sort > got
+          cat got
+          test "$code" = 1
+          test "$(wc -l < got)" = 41
+          cat > not-audited <<'LIST'
+          atomic-waker 1.1.2|notices at its root: LICENSE-THIRD-PARTY
+          cfg_aliases 0.2.2|notices at its root: NOTICES.md
+          encoding_rs 0.8.44|notices at its root: COPYRIGHT
+          euclid 0.22.14|notices at its root: COPYRIGHT
+          futures-lite 2.6.1|notices at its root: LICENSE-THIRD-PARTY
+          half 2.7.1|component declarations: .reuse/dep5
+          jiff 1.1.0|directories named for others' code: src/tz/db/bundled/ (3)
+          linux-raw-sys 0.12.1|notices at its root: COPYRIGHT
+          multiversion_no_op 1.0.0|notices at its root: COPYRIGHT
+          normpath 1.5.2|notices at its root: COPYRIGHT, LICENSE-THIRD-PARTY
+          parking 2.2.1|notices at its root: LICENSE-THIRD-PARTY
+          rand 0.8.8|notices at its root: COPYRIGHT
+          rand 0.9.5|notices at its root: COPYRIGHT
+          rand_chacha 0.9.0|notices at its root: COPYRIGHT
+          rand_core 0.6.4|notices at its root: COPYRIGHT
+          rand_core 0.9.5|notices at its root: COPYRIGHT
+          rustix 1.1.6|notices at its root: COPYRIGHT
+          unicode-bidi 0.3.18|notices at its root: COPYRIGHT
+          unicode-id 0.3.7|notices at its root: COPYRIGHT
+          unicode-segmentation 1.13.3|notices at its root: COPYRIGHT
+          unicode-width 0.2.3|notices at its root: COPYRIGHT
+          utf8_iter 1.1.0|notices at its root: COPYRIGHT
+          utf_types 1.0.0|notices at its root: COPYRIGHT
+          LIST
+          {
+            sed 's/^ *//' not-audited | while IFS='|' read -r k what; do echo "components: $k not audited (found: $what)"; done
+            for line in "freetype-sys 0.20.1|freetype (kind unstated)" "onig_sys 69.9.3|onig (static)" \
+                        "wayland-backend 0.3.17|log_shim_client (static)" "wayland-backend 0.3.17|log_shim_server (static)" \
+                        "yeslogic-fontconfig-sys 6.0.1|fontconfig (kind unstated)" "yeslogic-fontconfig-sys 6.0.1|freetype (kind unstated)"; do
+              echo "components: ${line%%|*}: how the desk has ${line#*|} is unrecorded"
+            done
+            for n in ld-linux-x86-64.so.2 libc.so.6 libfontconfig.so.1 libgcc_s.so.1 libm.so.6 libxcb.so.1 libxkbcommon-x11.so.0 libxkbcommon.so.0; do
+              echo "desk: needs $n, not recorded in \`external\`"
+            done
+          } | sort > expected
+          test "$(wc -l < expected)" = 37
+          comm -23 expected got | tee missing
+          test ! -s missing
+          comm -13 expected got > rest
+          cat rest
+          test "$(wc -l < rest)" = 4
+          grep -q "^components: freetype-sys 0.20.1 found \[.*'its build script links freetype (kind unstated; search paths: outside its OUT_DIR)'.*\], recorded \[.*\"its build script links the system's: freetype\".*\]\$" rest
+          grep -q "^components: onig_sys 69.9.3 found \[.*'its build script links onig (static; search paths: its OUT_DIR)'.*\], recorded \[.*'its build script builds and links: static=onig'.*\]\$" rest
+          grep -q "^components: wayland-backend 0.3.17 found \[.*'its build script links log_shim_client (static; search paths: its OUT_DIR)'.*\], recorded \[.*'its build script builds and links: static=log_shim_client'.*\]\$" rest
+          grep -q "^components: yeslogic-fontconfig-sys 6.0.1 found \[.*'its build script links freetype (kind unstated; search paths: outside its OUT_DIR)'\], recorded \['links: fontconfig', \"its build script links the system's: fontconfig\"\]\$" rest
+          echo "RED AS EXPECTED: 23 crates not audited, 4 found otherwise, 6 libraries' linkage unrecorded, 8 needed libraries not external"
+      - name: "Round 6's red: the record told otherwise of the desk, its check names each from the desk"
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+          export LC_ALL=C
+          python3 - <<'PY'
+          import json
+          r = json.load(open('scripts/pdf-engine.json'))
+          links = lambda k: r['components'][k]['links']
+          links('yeslogic-fontconfig-sys 6.0.1')['fontconfig'] = {'mode': 'unused', 'library': 'libfontconfig.so', 'symbols': 'Fc',
+                                                                  'marks': ['FcInitLoadConfigAndFonts'], 'why': 'red'}
+          links('freetype-sys 0.20.1')['freetype'] = {'mode': 'dynamic', 'needed': 'libfreetype.so.6', 'imports': ['FT_Init_FreeType'],
+                                                      'why': 'red'}
+          del r['external']['libxcb.so.1']
+          json.dump(r, open('told.json', 'w'))
+          PY
+          python3 scripts/pdf-packaging.py package-check new.tar.gz --build-json="$RUNNER_TEMP/pdf-build.jsonl" --record=told.json > told.md
+          code=$?
+          set -e
+          echo "exit $code"
+          grep '^- ' told.md | sed 's/^- //' | sort > got
+          cat got
+          test "$code" = 1
+          printf '%s\n' \
+            "desk: does not import FT_Init_FreeType (freetype-sys 0.20.1's freetype, recorded dynamic)" \
+            "desk: does not need libfreetype.so.6 (freetype-sys 0.20.1's freetype, recorded dynamic)" \
+            "desk: holds 'FcInitLoadConfigAndFonts' (yeslogic-fontconfig-sys 6.0.1's fontconfig, recorded as not in it)" \
+            "desk: needs libfontconfig.so.1 (yeslogic-fontconfig-sys 6.0.1's fontconfig, recorded as not in it)" \
+            'desk: needs libxcb.so.1, not recorded in `external`' | sort > expected
+          grep -v '^desk: has the symbol Fc[A-Za-z]* (yeslogic-fontconfig-sys 6.0.1.s fontconfig, recorded as not in it)$' got > rest
+          diff expected rest
+          grep -qxF "desk: has the symbol FcInitLoadConfigAndFonts (yeslogic-fontconfig-sys 6.0.1's fontconfig, recorded as not in it)" got
+          echo "RED AS EXPECTED: $(grep -c '^desk: has the symbol Fc' got) Fontconfig symbols in the desk, and each other claim refuted by it"
+      - name: "Round 6's red: a pinned licence file changed at its source; round 5 packs it, round 6 names it"
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+          export LC_ALL=C
+          J="$RUNNER_TEMP/pdf-build.jsonl"
+          F=$(python3 -c "
+          import json, sys
+          for l in open('$J'):
+              m = json.loads(l)
+              if m.get('reason') == 'compiler-artifact' and '#hayro@0.10.0' in m['package_id']:
+                  print(m['manifest_path'].rsplit('/', 1)[0] + '/LICENSE-MIT'); break")
+          echo "$F"
+          test -f "$F"
+          H0=$(sha256sum "$F" | cut -c1-64)
+          test "$H0" = "$(python3 -c "import json; print(json.load(open('scripts/pdf-engine.json'))['licences']['hayro 0.10.0']['LICENSE-MIT'])")"
+          printf '\nOne line more.\n' >> "$F"
+          H1=$(sha256sum "$F" | cut -c1-64)
+          python3 r5/scripts/pdf-packaging.py package --build-json="$J" --out=r5.tar.gz > r5.md
+          c5=$?
+          grep '^- ' r5.md | sed 's/^- //' > r5-misses
+          cat r5-misses
+          python3 scripts/pdf-packaging.py package-check r5.tar.gz --build-json="$J" > r6.md
+          c6=$?
+          set -e
+          echo "round 5's package: exit $c5; round 6's check of it: exit $c6"
+          grep '^- ' r6.md | sed 's/^- //' > got
+          cat got
+          test "$c5" = 1
+          test "$(wc -l < r5-misses)" = 1
+          grep -qxF "components: yeslogic-fontconfig-sys 6.0.1 found ['links: fontconfig', \"its build script links the system's: fontconfig\", \"its build script links the system's: freetype\"], recorded ['links: fontconfig', \"its build script links the system's: fontconfig\"]" r5-misses
+          test "$c6" = 1
+          test "$(cat got)" = "package: hayro 0.10.0's LICENSE-MIT is not as recorded (its sha256 $H1, recorded $H0)"
+          echo "RED AS EXPECTED: round 5 packed the changed file, naming nothing of it; round 6 names exactly it"
+          python3 -c "
+          import sys; p = sys.argv[1]; s = open(p, 'rb').read(); t = b'\nOne line more.\n'
+          assert s.endswith(t); open(p, 'wb').write(s[:-len(t)])" "$F"
+          test "$(sha256sum "$F" | cut -c1-64)" = "$H0"
+      - name: "Round 5's red, never reached: round 4's package fails round 6's check on exactly the files that differ"
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+          export LC_ALL=C
+          J="$RUNNER_TEMP/pdf-build.jsonl"
+          python3 r4/scripts/pdf-packaging.py package --build-json="$J" --out=old.tar.gz | tail -2
+          c4a=$?
+          python3 r4/scripts/pdf-packaging.py package-check old.tar.gz --build-json="$J" | tail -2
+          c4b=$?
+          python3 scripts/pdf-packaging.py package-check old.tar.gz --build-json="$J" > check.md
+          code=$?
+          set -e
+          echo "round 4: exit $c4a, $c4b; round 6's check of its package: exit $code"
+          test "$c4a" = 0
+          test "$c4b" = 0
+          grep '^- ' check.md | sed 's/^- //' | sort > got
+          python3 - old.tar.gz new.tar.gz <<'PY' | sort > expected
+          import hashlib, sys, tarfile
+          def files(p):
+              with tarfile.open(p) as t:
+                  return {m.name.split('/', 1)[1]: hashlib.sha256(t.extractfile(m).read()).hexdigest() for m in t.getmembers() if m.isfile()}
+          old, new = files(sys.argv[1]), files(sys.argv[2])
+          for f in sorted(set(new) - set(old)): print(f'package: no {f}')
+          for f in sorted(set(old) - set(new)): print(f'package: {f}, not expected')
+          for f in sorted(set(old) & set(new)):
+              if old[f] != new[f] and f != 'synaps-desktop':
+                  print(f'package: {f} is not as its source has it')
+          PY
+          wc -l got expected
+          diff expected got
+          test "$code" = 1
+          for line in 'package: no licenses/crates/onig_sys-69.9.3/oniguruma/COPYING' \
+                      'package: no licenses/crates/mac-0.1.1/ATTRIBUTION' \
+                      'package: licenses/crates/mac-0.1.1/LICENSE-APACHE is not as its source has it' \
+                      'package: LICENSE-APACHE is not as its source has it' \
+                      'package: licenses/README.txt is not as its source has it'; do
+            grep -qxF "$line" got || { echo "missing: $line"; exit 1; }
+          done
+          echo "RED AS EXPECTED: $(wc -l < got) misses, exactly the files round 4's package lacks or has otherwise"
+      - name: "Round 5's red, never reached: a clause cut from two licence texts, round 4's check passes it, round 6's doesn't"
+        shell: bash
+        run: |
+          set +e -u -o pipefail
+          export LC_ALL=C
+          python3 - <<'PY'
+          import json, os, re, tarfile
+          with tarfile.open('old.tar.gz') as t:
+              t.extractall('cut', filter='data')
+          pkg = 'cut/synaps-desktop-pdf-linux-x86_64'
+          pinned = {k.replace(' ', '-') for k in json.load(open('r4/scripts/pdf-engine.json'))['licences']}
+          def span(text, a, b):
+              pat = r'\s+'.join(map(re.escape, a.split())) + r'.*?' + r'\s+'.join(map(re.escape, b.split()))
+              return re.search(pat, text, re.S)
+          cuts = (('IN NO EVENT SHALL', 'DEALINGS IN THE SOFTWARE.'), ('3. Grant of Patent License.', 'date such litigation is filed.'))
+          done = []
+          for a, b in cuts:
+              for c in sorted(os.listdir(f'{pkg}/licenses/crates')):
+                  if c in pinned:
+                      continue
+                  d = f'{pkg}/licenses/crates/{c}'
+                  hit = None
+                  for f in sorted(os.listdir(d)):
+                      p = f'{d}/{f}'
+                      if os.path.isfile(p):
+                          text = open(p, encoding='utf-8').read()
+                          m = span(text, a, b)
+                          if m:
+                              hit = (f, p, text, m)
+                              break
+                  if hit:
+                      f, p, text, m = hit
+                      open(p, 'w', encoding='utf-8').write(text[:m.start()] + text[m.end():])
+                      done.append(f'package: licenses/crates/{c}/{f} is not as its source has it')
+                      print('cut', repr(a), 'from', c, f)
+                      break
+          assert len(done) == 2, done
+          open('cut.expected', 'w').write('\n'.join(done) + '\n')
+          with tarfile.open('cut.tar.gz', 'w:gz') as t:
+              t.add(pkg, arcname='synaps-desktop-pdf-linux-x86_64')
+          PY
+          J="$RUNNER_TEMP/pdf-build.jsonl"
+          python3 r4/scripts/pdf-packaging.py package-check cut.tar.gz --build-json="$J" > r4.md
+          r4=$?
+          python3 scripts/pdf-packaging.py package-check cut.tar.gz --build-json="$J" > r6.md
+          r6=$?
+          set -e
+          echo "round 4's check: exit $r4; round 6's: exit $r6"
+          tail -2 r4.md
+          grep '^- ' r6.md | sed 's/^- //' | sort > got
+          comm -13 <(sort expected) got > new-misses
+          cat new-misses
+          test "$r4" = 0
+          test "$r6" = 1
+          diff <(sort cut.expected) new-misses
+          echo "RED AS EXPECTED: round 4's check passed both cut texts; round 6's names exactly those two"
