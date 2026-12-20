@@ -1,0 +1,3 @@
+# Throwaway (mutants/p3b1c3b-r3 only): the PDF code is built only with the
+# `pdf` feature, in every build and test cargo-mutants runs.
+additional_cargo_args = ["--features", "pdf"]

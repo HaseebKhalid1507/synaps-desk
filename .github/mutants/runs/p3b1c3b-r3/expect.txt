@@ -1,0 +1,11 @@
+# #239's strict rerun on spawn_child and Supervisor::ensure_helper: these must be caught.
+# spawn_child: the kept faces' check (the line that reads what replaced 754's array).
+crates/synaps-desktop/src/pdf_host.rs:788:54: replace != with == in spawn_child
+# Supervisor::ensure_helper: the helper id (N199-01), every site but the one claimed.
+crates/synaps-desktop/src/pdf_host.rs:1678:56: replace | with & in Supervisor::ensure_helper
+crates/synaps-desktop/src/pdf_host.rs:1678:49: replace << with >> in Supervisor::ensure_helper
+crates/synaps-desktop/src/pdf_host.rs:1678:97: replace + with * in Supervisor::ensure_helper
+crates/synaps-desktop/src/pdf_host.rs:1678:97: replace + with - in Supervisor::ensure_helper
+crates/synaps-desktop/src/pdf_host.rs:1678:102: replace & with ^ in Supervisor::ensure_helper
+crates/synaps-desktop/src/pdf_host.rs:1678:102: replace & with | in Supervisor::ensure_helper
+crates/synaps-desktop/src/pdf_host.rs:1643:9: replace Supervisor::ensure_helper -> Result<(), PdfError> with Ok(())

@@ -1,0 +1,1 @@
+crates/synaps-desktop/src/pdf_host.rs:1678:56: replace | with ^ in Supervisor::ensure_helper  # the id's operands share no bit: u64::from(pid) << 32 sets only bits 32..63, and the counter is masked to bits 0..31 (& 0xffff_ffff), so a ^ b == a | b for every pid and count
