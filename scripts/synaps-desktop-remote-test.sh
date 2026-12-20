@@ -4,9 +4,11 @@
 # fake desk: no build, no host. Two launches at once each get a folder of
 # their own (0700, under $XDG_RUNTIME_DIR) holding their four forwards, and
 # each desk is told its own; one ending (its desk's exit, its status kept;
-# or the launcher terminated) removes its folder and stops its tunnel, and
-# leaves the other's folder, sockets, tunnel and desk as they were. Run by
-# CI's `ci` job.
+# or its launcher sent SIGTERM) removes its folder and stops its tunnel, and
+# leaves the other's folder, sockets, tunnel, desk and launcher as they
+# were. Two pairs: in the first a's desk exits while b runs, then b's
+# launcher gets SIGTERM alone; in the second d's launcher gets SIGTERM
+# while c runs. Run by CI's `ci` job.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 t=$(mktemp -d)
@@ -104,6 +106,9 @@ whole() {
   done
   [ -n "$(tunnel "$1")" ] && kill -0 "$(tunnel "$1")" 2> /dev/null || fail "$1: no tunnel running"
 }
+# Launch $1's folder and what is in it, each entry's inode, mode and type:
+# the same later only if nothing was removed, made again or changed.
+snap() { stat -c '%n %i %a %F' "$(folder "$1")" "$(folder "$1")"/* | sort; }
 
 # Launch $1, in the background (`$!` its launcher).
 launch() {
@@ -135,19 +140,52 @@ within gone "$ta" || fail "a's tunnel $ta still running"
 whole b
 kill -0 "$db" 2> /dev/null || fail "b's desk ended with a"
 
-# b's launcher terminated (its terminal closed): its folder and tunnel go,
-# by the same cleanup.
+# b's launcher sent SIGTERM, a already gone: its folder and tunnel go, by
+# the same cleanup.
 kill -TERM "$b"
 wait "$b"
 rc=$?
-[ "$rc" != 0 ] || fail "b's launcher, terminated, exited 0"
+[ "$rc" != 0 ] || fail "b's launcher, sent SIGTERM, exited 0"
 [ ! -e "$fb" ] || fail "b's folder $fb left behind"
 within gone "$tb" || fail "b's tunnel $tb still running"
 echo 0 > "$t/log/stop.b"
 
-# Nothing of either left in the runtime dir.
+# The second pair: d's launcher sent SIGTERM while c runs. d's folder and
+# tunnel go; c's folder (each entry as it was), sockets, tunnel, desk and
+# launcher are untouched. Then c's desk exits 0, and c cleans up after
+# itself.
+launch c
+c=$!
+launch d
+d=$!
+within said c && within said d || { fail "the second pair's desks never started"; cat "$t"/log/out.*; exit 1; }
+within test -n "$(tunnel c)" && within test -n "$(tunnel d)" || fail "a tunnel of the second pair never came up"
+[ "$(folder c)" != "$(folder d)" ] || fail "both launches in one folder: $(folder c)"
+whole c
+whole d
+tc=$(tunnel c) td=$(tunnel d) dc=$(told c pid) fc=$(folder c) fd=$(folder d) was=$(snap c)
+kill -TERM "$d"
+wait "$d"
+rc=$?
+[ "$rc" != 0 ] || fail "d's launcher, sent SIGTERM, exited 0"
+[ ! -e "$fd" ] || fail "d's folder $fd left behind"
+within gone "$td" || fail "d's tunnel $td still running"
+echo 0 > "$t/log/stop.d"
+whole c
+[ "$(snap c)" = "$was" ] || fail "c's folder changed with d's SIGTERM: $(snap c), was $was"
+kill -0 "$tc" 2> /dev/null || fail "c's tunnel ended with d's SIGTERM"
+kill -0 "$dc" 2> /dev/null || fail "c's desk ended with d's SIGTERM"
+kill -0 "$c" 2> /dev/null || fail "c's launcher ended with d's SIGTERM"
+echo 0 > "$t/log/stop.c"
+wait "$c"
+rc=$?
+[ "$rc" = 0 ] || fail "c's launcher exited $rc, not its desk's 0"
+[ ! -e "$fc" ] || fail "c's folder $fc left behind"
+within gone "$tc" || fail "c's tunnel $tc still running"
+
+# Nothing of any launch left in the runtime dir.
 left=$(find "$t/run" -mindepth 1)
 [ -z "$left" ] || fail "left in the runtime dir: $left"
 
-[ "$bad" = 0 ] && echo "launcher: two lifetimes, each cleaned up on its own: ok"
+[ "$bad" = 0 ] && echo "launcher: two lifetimes, each cleaned up on its own, SIGTERM with a sibling alive included: ok"
 exit "$bad"
