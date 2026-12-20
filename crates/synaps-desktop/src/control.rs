@@ -457,6 +457,8 @@ impl AppView {
             let tabs = self.tabs_of(p);
             (p.id, tabs.current().map(|t| t.id), p.search.open).hash(&mut h);
             tabs.iter().for_each(|t| (t.id, t.kind as u8).hash(&mut h));
+            // RED (throwaway): quadratic in a pane's tabs.
+            tabs.iter().for_each(|t| tabs.iter().for_each(|u| (t.id ^ u.id).hash(&mut h)));
         }
         self.panes.focused.hash(&mut h);
         // The sides and the fold don't depend on the scale.
