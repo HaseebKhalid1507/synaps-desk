@@ -3,7 +3,9 @@
 //! answers its receipt, with the view's `rev`; `--if-rev` is a
 //! compare-and-set; a refusal says what the wire says; a replay answers
 //! the first receipt and runs nothing; and, over a relay on a real
-//! socket, Any, a verb, its replay and STOP.
+//! socket, Any, a verb, its replay and STOP. The waits (§3.5, §4.4 G4 and
+//! G5): a call waits out a gesture or the pointer's lease, held and not
+//! run, then runs once; a wait that runs out is `busy`; STOP cuts one.
 
 use cards_spec::control::frame::{Cmd, DeskCall, EntryState, Failure};
 use cards_spec::control::target::Target;
@@ -400,4 +402,141 @@ fn a_verb_over_the_lane_commits_once_and_stop_ends_it(cx: &mut TestAppContext) {
         assert_eq!(c.desk.table().held(&split.request_id).map(|h| h.is), Some(EntryState::Committed), "committed stays committed");
         assert_eq!(v.panes.iter().count(), 2, "what committed is the user's layout");
     });
+}
+
+/// `call`, with `--wait` `wait_ms` and its deadline 10 s past it, as the
+/// CLI sends them.
+fn waiting(cmd: &str, args: Value, grant: GrantId, n: u8, wait_ms: u64) -> ToDesk {
+    let mut m = call(cmd, args, grant, n);
+    let ToDesk::Call { call: c, .. } = &mut m else { unreachable!("a call") };
+    c.wait_ms = wait_ms;
+    c.deadline_ms = wait_ms + 10_000;
+    m
+}
+
+/// The pump, by hand: the window's turns until it has nothing to do; what
+/// the desk answered meanwhile.
+fn pumped(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Vec<Reply> {
+    let mut turns = 0;
+    while cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap() {
+        turns += 1;
+        assert!(turns < 64, "the pump never ran dry");
+        settle(cx, w, 2);
+    }
+    view.update(cx, |v, _| std::mem::take(&mut v.ctl.as_mut().expect("Any's state").kept))
+}
+
+/// The palette, opened or closed as the user does: open, it's G4's
+/// gesture.
+fn palette(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, open: bool) {
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| match open {
+            true => v.open_palette(crate::palette::Mode::Commands, window, cx),
+            false => v.close_palette(window, cx),
+        })
+    })
+    .unwrap();
+    settle(cx, w, 8);
+}
+
+/// Call `n`'s entry at the desk, as `desk.seen` says it.
+fn entry(cx: &mut TestAppContext, view: &Entity<AppView>, g: GrantId, n: u8) -> Option<EntryState> {
+    let ToDesk::Call { call: c, .. } = call("pane.split", json!({}), g, n) else { unreachable!() };
+    view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.table().held(&c.request_id).map(|h| h.is))
+}
+
+/// G4 (§4.4, §3.5): with the palette open, `pane.split --wait 5s` is held,
+/// not answered and not run: its entry Waiting. Nothing changing, the pump
+/// runs nothing; the palette closing is the event, and the call runs once,
+/// within its wait, answering its receipt.
+#[gpui_kit::test]
+fn a_call_waits_out_a_gesture_then_runs_once(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    palette(cx, w, &view, true);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None, "held");
+    assert_eq!((entry(cx, &view, g, 1), panes(cx, &view)), (Some(EntryState::Waiting), 1), "reserved, not run");
+    assert!(pumped(cx, w, &view).is_empty(), "the palette still open: nothing runs");
+    assert_eq!(entry(cx, &view, g, 1), Some(EntryState::Waiting));
+    palette(cx, w, &view, false);
+    let rs = pumped(cx, w, &view);
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    let r = rs[0].outcome.as_ref().expect("committed");
+    assert_eq!((&r["result"], r.get("replayed"), rs[0].id), (&json!({ "pane": "p2" }), None, 1), "{r}");
+    assert_eq!((entry(cx, &view, g, 1), panes(cx, &view)), (Some(EntryState::Committed), 2));
+    assert!(pumped(cx, w, &view).is_empty(), "nothing left");
+}
+
+/// §3.5: the wait runs out on the window's one timer, armed for its end:
+/// one last run there, then `busy: gesture`, nothing changed, the entry
+/// Refused. `--wait 0` is answered at once, as before.
+#[gpui_kit::test]
+fn a_wait_that_runs_out_is_busy_on_the_windows_timer(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    palette(cx, w, &view, true);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 2_000)), None);
+    assert!(pumped(cx, w, &view).is_empty());
+    let woke = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().woke);
+    cx.executor().advance_clock(Duration::from_millis(1_999));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().woke), woke, "not yet");
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().woke), woke + 1, "the timer, at the wait's end");
+    let rs = pumped(cx, w, &view);
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0].outcome.as_ref().expect_err("busy").fault, Fault::with(Code::Busy, Why::Gesture));
+    assert_eq!((entry(cx, &view, g, 1), panes(cx, &view)), (Some(EntryState::Refused), 1));
+    let f = err(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 2, 0)));
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "no wait: at once");
+}
+
+/// G5 (§4.4): the pointer parked over what the split changes holds the
+/// call; the desk's next wake is the lease's end, and there, the lease
+/// gone, the call runs.
+#[gpui_kit::test]
+fn a_call_waits_out_the_pointers_lease(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    view.update(cx, |v, _| v.lane.pointer = Some(crate::control::Pointer { at: (720., 450.), moved: Instant::now(), pressed: false }));
+    let at = cx.executor().now();
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None, "held: busy: pointer");
+    let wake = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.next_wake()).expect("a wake");
+    let lease = crate::lease::LEASE;
+    assert!(wake > at + lease - Duration::from_millis(500) && wake <= at + lease, "the lease's end: {:?}", wake - at);
+    assert_eq!(panes(cx, &view), 1);
+    // The lease ends: no move since.
+    view.update(cx, |v, _| v.lane.pointer.as_mut().unwrap().moved = Instant::now() - lease - Duration::from_millis(1));
+    cx.executor().advance_clock(wake - cx.executor().now());
+    cx.run_until_parked();
+    let rs = pumped(cx, w, &view);
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert!(rs[0].outcome.is_ok(), "{:?}", rs[0].outcome);
+    assert_eq!(panes(cx, &view), 2);
+}
+
+/// STOP cuts a waiting call cleanly (§4.5): answered `cancelled: stopped`
+/// in STOP's turn, before the lane goes; it never runs, however the
+/// window changes after.
+#[gpui_kit::test]
+fn stop_cuts_a_waiting_call_and_it_never_runs(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    let g = any(cx, w, &view);
+    palette(cx, w, &view, true);
+    assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None);
+    view.update(cx, |v, cx| v.control_stop(cx));
+    let kept = view.update(cx, |v, _| std::mem::take(&mut v.ctl.as_mut().expect("its entry lingers").kept));
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].outcome.as_ref().expect_err("cut").fault, Fault::with(Code::Cancelled, Why::Stopped));
+    assert_eq!(entry(cx, &view, g, 1), Some(EntryState::Dead));
+    palette(cx, w, &view, false);
+    assert!(pumped(cx, w, &view).is_empty());
+    assert_eq!(panes(cx, &view), 1, "it never ran");
 }

@@ -77,6 +77,9 @@ pub enum Ran {
     /// Refused after reservation (a gate, `stale`, `not_found`, …):
     /// nothing changed, and a retry is judged afresh.
     Refused(Failure),
+    /// Not admitted for now, by something that clears by itself (G4, G5).
+    /// Red: refused at once.
+    Wait { failure: Failure, again: Option<std::time::Duration> },
 }
 
 /// What the app supplies: the registry, the window's layout reads, and,
@@ -160,6 +163,29 @@ impl Desk {
     /// so (§3.5), and a replay answers it as it is now.
     pub fn landed(&mut self, seq: u64, attach: Attach) -> usize {
         self.table.landed(seq, attach)
+    }
+
+    /// Red: the waits' shapes, nothing held yet.
+    pub fn poke(&mut self) {}
+
+    pub fn waiting(&self) -> bool {
+        false
+    }
+
+    pub fn next_wake(&self) -> Option<Instant> {
+        None
+    }
+
+    pub fn due(&self, _: Instant) -> bool {
+        false
+    }
+
+    pub fn wake(&mut self, _: Instant, _: &mut dyn Reads) -> Vec<Reply> {
+        Vec::new()
+    }
+
+    pub fn cut_now(&mut self, _: Instant) -> Vec<Reply> {
+        Vec::new()
     }
 
     pub fn epoch(&self) -> u64 {
@@ -378,7 +404,7 @@ impl Desk {
                     self.table.settle(&call.request_id, Is::Committed(receipt));
                     Ok((receipt, false))
                 }
-                Ran::Refused(f) => {
+                Ran::Refused(f) | Ran::Wait { failure: f, .. } => {
                     self.table.settle(&call.request_id, Is::Refused(f.fault));
                     Err(f)
                 }

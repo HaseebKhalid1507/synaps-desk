@@ -20,7 +20,7 @@ pub(crate) use cards_spec::control::{Code, DeskId, Fault, GrantId, HORIZON_MS, P
 pub(crate) use serde_json::{Value, json};
 pub(crate) use synaps_client::control::lane::{Config, Lane, Status, TO_DESK_MAX};
 pub(crate) use synaps_client::control::table::{Ids, Receipt};
-pub(crate) use synaps_client::control::{Desk, Fences, Known, Ran, Reads, ToDesk};
+pub(crate) use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
 /// The pinned daemon's `boot_id` (`tests/fixtures/pages/welcome.json`).
 pub(crate) const BOOT_ID: &str = "63abd944d0dc4b25";
@@ -243,6 +243,9 @@ pub(crate) struct Win {
     pub(crate) refuse: HashMap<String, Failure>,
     /// Refuse every verb not named in `refuse` `busy: gesture`.
     pub(crate) busy: bool,
+    /// Refuse every verb not named in `refuse` for now (`busy: gesture`,
+    /// G4): the desk holds it to wait ([`Ran::Wait`]).
+    pub(crate) wait: bool,
 }
 
 impl Reads for Win {
@@ -279,6 +282,9 @@ impl Reads for Win {
         }
         if self.busy {
             return Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way"));
+        }
+        if self.wait {
+            return Ran::Wait { failure: Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way"), again: None };
         }
         self.rev += 1;
         self.committed.push(id);
@@ -353,23 +359,59 @@ impl Ui {
         g
     }
 
+    /// STOP: its waiting calls answered in the same turn (the app's
+    /// `control_stop`).
     pub(crate) fn stop(&mut self) {
         self.desk.stop();
+        for r in self.desk.cut_now(Instant::now()) {
+            self.reply(r);
+        }
         self.publish();
     }
 
-    /// One message, in one UI turn.
+    fn reply(&self, r: Reply) {
+        if let Some(l) = &self.lane {
+            l.reply(r);
+        }
+    }
+
+    /// One message, in one UI turn; then the waits that are due.
     pub(crate) fn turn(&mut self, msg: ToDesk) {
         if let Some(r) = self.desk.turn(Instant::now(), msg, &mut self.win) {
             self.lane().reply(r);
         }
+        self.waits();
     }
 
-    /// A turn for the next message, if one comes within `wait`.
+    /// The desk's waits that are due, one run a turn, as the app's timer
+    /// and pump take them.
+    pub(crate) fn waits(&mut self) {
+        while self.desk.due(Instant::now()) {
+            for r in self.desk.wake(Instant::now(), &mut self.win) {
+                self.reply(r);
+            }
+        }
+    }
+
+    /// What the held calls waited on cleared (G4's drag ended): an event,
+    /// and the pump runs them.
+    pub(crate) fn clear(&mut self) {
+        self.win.wait = false;
+        self.desk.poke();
+        self.waits();
+    }
+
+    /// Until the desk's next wake, at most `wait`.
+    fn until_wake(&self, wait: Duration) -> Duration {
+        self.desk.next_wake().map_or(wait, |t| wait.min(t.saturating_duration_since(Instant::now())))
+    }
+
+    /// A turn for the next message, if one comes within `wait`; the waits
+    /// at their time.
     pub(crate) fn pump(&mut self, wait: Duration) {
-        match self.rx.recv_timeout(wait) {
+        match self.rx.recv_timeout(self.until_wake(wait)) {
             Ok(m) => self.turn(m),
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => self.waits(),
             Err(RecvTimeoutError::Disconnected) => panic!("the lane's thread is gone"),
         }
     }
@@ -387,9 +429,10 @@ impl Ui {
         let by = Instant::now() + within;
         loop {
             let left = by.checked_duration_since(Instant::now()).expect("no desk.call came");
-            match self.rx.recv_timeout(left) {
+            match self.rx.recv_timeout(self.until_wake(left)) {
                 Ok(m @ ToDesk::Call { .. }) => return m,
                 Ok(m) => self.turn(m),
+                Err(RecvTimeoutError::Timeout) => self.waits(),
                 Err(e) => panic!("no desk.call came: {e:?}"),
             }
         }

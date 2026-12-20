@@ -1,6 +1,7 @@
 //! The desk side's tests (D2a): where it looks; the bucket; the fences; the
 //! replay table's lookup, bounds and lifecycles (§3.6), row by row; the UI
-//! part's grants, STOP and reads; the audit and its redaction. The control
+//! part's grants, STOP and reads; the audit and its redaction; the waits
+//! (§3.5, G4 and G5) and their cancel paths. The control
 //! thread against a relay of the test's own is `lane/tests.rs`.
 
 use std::path::Path;
@@ -1236,4 +1237,364 @@ fn held_is_not_empty() {
     assert!(d.d.table().is_empty() && d.d.audit().is_empty());
     let _ = d.call(1, "pane.split", json!({}), grant);
     assert!(!d.d.table().is_empty() && !d.d.audit().is_empty());
+}
+
+// ---- the waits (§3.5, §4.4 G4 and G5, §5.3) ----
+
+/// The app, standing in for the waits: each id it ran, in order; `busy`
+/// refuses for now (`busy: gesture`, G4), with the lease's end as `again`
+/// (G5); a commit's attach is pending on `attach`, if set.
+struct Waits {
+    fake: Fake,
+    ran: Vec<RequestId>,
+    busy: bool,
+    again: Option<Duration>,
+    attach: Option<u64>,
+    rev: u64,
+}
+
+fn waits() -> Waits {
+    Waits { fake: fake(), ran: Vec::new(), busy: true, again: None, attach: None, rev: 7 }
+}
+
+impl Reads for Waits {
+    fn known(&self, cmd: &str) -> Known {
+        self.fake.known(cmd)
+    }
+
+    fn rev(&mut self, _: WindowId) -> u64 {
+        self.rev
+    }
+
+    fn state(&self, w: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+        self.fake.state(w, args)
+    }
+
+    fn commands(&self, w: WindowId, all: bool) -> Value {
+        self.fake.commands(w, all)
+    }
+
+    fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
+        self.fake.verbatim(cmd, arg, value)
+    }
+
+    fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
+        self.ran.push(call.request_id.clone());
+        if self.busy {
+            let failure = Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way");
+            return Ran::Wait { failure, again: self.again };
+        }
+        self.rev += 1;
+        Ran::Committed(Receipt {
+            rev: self.rev,
+            target: Ids::new(PaneId::new(1), None),
+            ids: Ids::new(PaneId::new(2), TabId::new(5)),
+            already_open: false,
+            attach: self.attach.map_or(Attach::None, Attach::Pending),
+        })
+    }
+}
+
+/// A desk with Any on, its base, and its grant.
+fn waiting_desk() -> (Desk, Instant, GrantId) {
+    let base = Instant::now();
+    let mut d = Desk::new(me(), life(), Arc::new(Fences::new()), base);
+    let g = d.enable(w(1), [1; 8]).unwrap();
+    (d, base, g)
+}
+
+/// `pane.split` as id `n`, frame `frame` on connection `conn`, queued at
+/// desk ms `at`, with its `--wait` and deadline.
+#[allow(clippy::too_many_arguments, reason = "the frame's parts and its times, as each case sets them")]
+fn queued(base: Instant, g: GrantId, n: u16, conn: u64, frame: u64, at: u64, wait_ms: u64, deadline_ms: u64) -> ToDesk {
+    let call = DeskCall {
+        request_id: rid(n),
+        target: None,
+        cmd: Cmd::parse("pane.split").unwrap(),
+        args: Map::new(),
+        if_rev: None,
+        wait_ms,
+        deadline_ms,
+        window: w(1),
+        grant: g,
+        peer_pid: None,
+    };
+    ToDesk::Call { conn, id: frame, call: Box::new(call), relay_boot: relay(), at: base + Duration::from_millis(at) }
+}
+
+fn at(base: Instant, ms: u64) -> Instant {
+    base + Duration::from_millis(ms)
+}
+
+/// Each reply's frame and its code, or `ok`.
+fn said(rs: &[Reply]) -> Vec<(u64, u64, String)> {
+    rs.iter()
+        .map(|r| {
+            let what = match &r.outcome {
+                Ok(_) => "ok".to_string(),
+                Err(f) => f.fault.to_string(),
+            };
+            (r.conn, r.id, what)
+        })
+        .collect()
+}
+
+/// G4 (§4.4): a call refused for now is held, not answered, and hasn't
+/// run: its entry is Waiting. Nothing wakes it but its wait's end (the
+/// timer's) or an event; once what it waited on clears, it runs and
+/// commits, once, answering its frame.
+#[test]
+fn a_call_refused_for_now_waits_and_runs_once_it_clears() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 11, 100, 5_000, 15_000), &mut v), None, "held");
+    assert_eq!(d.table().get(&rid(1)).map(|e| (e.is, e.waiters)), Some((Is::Waiting, 1)));
+    assert!(d.waiting());
+    assert_eq!(d.next_wake(), Some(at(base, 5_100)), "its wait's end: the timer's");
+    assert!(!d.due(at(base, 5_099)));
+    assert!(d.wake(at(base, 2_000), &mut v).is_empty(), "nothing due, nothing runs");
+    assert_eq!(v.ran.len(), 1);
+    v.busy = false;
+    d.poke();
+    assert!(d.due(at(base, 2_000)), "an event: due now");
+    let rs = d.wake(at(base, 2_000), &mut v);
+    assert_eq!(said(&rs), vec![(3, 11, "ok".into())]);
+    assert_eq!(rs[0].outcome.as_ref().unwrap()["request_id"], json!(rid(1)));
+    assert_eq!(v.ran, vec![rid(1), rid(1)], "run twice: refused for now, then committed");
+    assert!(matches!(d.table().get(&rid(1)).unwrap().is, Is::Committed(_)));
+    assert!(!d.waiting() && d.next_wake().is_none(), "nothing left to wake");
+}
+
+/// §3.5: the wait ends in `busy`, after one last run at its end (a state
+/// that cleared with no event still admits there); the entry is Refused,
+/// and a retry is judged afresh. `--wait 0` answers at once, as before.
+#[test]
+fn a_wait_that_runs_out_is_busy_after_one_last_run() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 1_000, 11_000), &mut v), None);
+    assert!(d.wake(at(base, 999), &mut v).is_empty());
+    let rs = d.wake(at(base, 1_000), &mut v);
+    assert_eq!(said(&rs), vec![(3, 11, "busy: gesture".into())], "its wait's end");
+    assert_eq!(v.ran.len(), 2, "one last run at the end");
+    assert_eq!(d.table().get(&rid(1)).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::Gesture)));
+    assert!(!d.waiting());
+    // The last run admits what cleared with no event.
+    assert_eq!(d.turn(at(base, 2_000), queued(base, g, 2, 3, 12, 2_000, 1_000, 11_000), &mut v), None);
+    v.busy = false;
+    assert_eq!(said(&d.wake(at(base, 3_000), &mut v)), vec![(3, 12, "ok".into())]);
+    // No wait: busy at once, never held.
+    v.busy = true;
+    let r = d.turn(at(base, 4_000), queued(base, g, 3, 3, 13, 4_000, 0, 10_000), &mut v).expect("answered at once");
+    assert_eq!(err(&r), (Code::Busy, Some(Why::Gesture)));
+    assert!(!d.waiting());
+}
+
+/// §3.5: a call not admitted by its deadline answers `cancelled: deadline`
+/// (`--timeout` under `--wait`): it never ran, and the same id runs once
+/// when resent.
+#[test]
+fn a_deadline_before_the_waits_end_cancels() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 800), &mut v), None);
+    assert_eq!(d.next_wake(), Some(at(base, 800)), "its deadline, the earlier");
+    let rs = d.wake(at(base, 800), &mut v);
+    assert_eq!(said(&rs), vec![(3, 11, "cancelled: deadline".into())]);
+    assert_eq!(d.table().get(&rid(1)).unwrap().is, Is::Cancelled(Why::Deadline));
+    // Reached only past it: cancelled at once, never run, never held.
+    let ran = v.ran.len();
+    let r = d.turn(at(base, 1_000), queued(base, g, 2, 3, 12, 0, 5_000, 800), &mut v).expect("answered");
+    assert_eq!(err(&r), (Code::Cancelled, Some(Why::Deadline)));
+    assert_eq!(v.ran.len(), ran, "past the deadline it never runs");
+    assert!(!d.waiting());
+    v.busy = false;
+    let r = d.turn(at(base, 2_000), queued(base, g, 1, 3, 13, 2_000, 5_000, 15_000), &mut v).expect("runs");
+    assert!(r.outcome.is_ok(), "resent: run once");
+}
+
+/// G5's lease ends at a known time: that is the next wake, before the
+/// wait's, and the call runs there.
+#[test]
+fn the_leases_end_is_the_next_wake() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = Waits { again: Some(Duration::from_millis(700)), ..waits() };
+    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 11, 100, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.next_wake(), Some(at(base, 800)));
+    v.busy = false;
+    assert!(!d.due(at(base, 799)));
+    assert_eq!(said(&d.wake(at(base, 800), &mut v)), vec![(3, 11, "ok".into())]);
+}
+
+/// Family 1's join while Waiting (§3.6): the same id from another CLI
+/// joins the entry, held too; one outcome answers both frames, and the
+/// call ran once more, not twice.
+#[test]
+fn a_join_while_waiting_shares_one_outcome() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.turn(at(base, 500), queued(base, g, 1, 3, 21, 500, 5_000, 15_000), &mut v), None, "joined, held");
+    assert_eq!(d.table().get(&rid(1)).unwrap().waiters, 2);
+    assert_eq!(v.ran.len(), 1, "a join never runs");
+    v.busy = false;
+    d.poke();
+    let rs = d.wake(at(base, 900), &mut v);
+    assert_eq!(said(&rs), vec![(3, 11, "ok".into()), (3, 21, "ok".into())]);
+    assert_eq!(rs[0].outcome.as_ref().unwrap()["result"], rs[1].outcome.as_ref().unwrap()["result"]);
+    assert_eq!(v.ran.len(), 2);
+    // A join with no time to wait: another copy answers, at once.
+    v.busy = true;
+    assert_eq!(d.turn(at(base, 1_000), queued(base, g, 2, 3, 12, 1_000, 5_000, 15_000), &mut v), None);
+    let r = d.turn(at(base, 1_100), queued(base, g, 2, 3, 22, 1_100, 0, 15_000), &mut v).expect("answered");
+    assert_eq!(err(&r), (Code::InProgress, None));
+    assert_eq!(d.table().get(&rid(2)).map(|e| (e.is, e.waiters)), Some((Is::Waiting, 1)), "the first still waits");
+}
+
+/// Family 1's two waiters, one disconnecting (§3.6): its `desk.cancel`
+/// withdraws it alone, and the other's attempt lives on and commits. The
+/// last one's leaving is `cancelled: disconnected`, and a retry runs once.
+#[test]
+fn a_waiter_disconnecting_leaves_and_the_last_cancels() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    let cancel = |n: u16, frame: u64| ToDesk::Cancel { conn: 3, cancel: DeskCancel { request_id: rid(n), call: frame } };
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 21, 100, 5_000, 15_000), &mut v), None);
+    let r = d.turn(at(base, 200), cancel(1, 11), &mut v).expect("its frame answered");
+    assert_eq!((r.id, err(&r)), (11, (Code::InProgress, None)), "another copy still waits");
+    assert_eq!(d.table().get(&rid(1)).map(|e| (e.is, e.waiters)), Some((Is::Waiting, 1)));
+    assert_eq!(d.turn(at(base, 250), cancel(1, 11), &mut v), None, "withdrawn already: nothing");
+    v.busy = false;
+    d.poke();
+    assert_eq!(said(&d.wake(at(base, 300), &mut v)), vec![(3, 21, "ok".into())], "the other's attempt lived");
+    // The last waiter's leaving.
+    v.busy = true;
+    assert_eq!(d.turn(at(base, 400), queued(base, g, 2, 3, 12, 400, 5_000, 15_000), &mut v), None);
+    let r = d.turn(at(base, 500), cancel(2, 12), &mut v).expect("answered");
+    assert_eq!(err(&r), (Code::Cancelled, Some(Why::Disconnected)));
+    assert_eq!(d.table().get(&rid(2)).unwrap().is, Is::Cancelled(Why::Disconnected));
+    assert!(!d.waiting());
+    v.busy = false;
+    let ran = v.ran.len();
+    let r = d.turn(at(base, 600), queued(base, g, 2, 3, 13, 600, 5_000, 15_000), &mut v).expect("runs");
+    assert!(r.outcome.is_ok());
+    assert_eq!(v.ran.len(), ran + 1, "run once");
+}
+
+/// Family 1's two waiters, one out of time (§3.6): it gets `in_progress`,
+/// never `cancelled`, since the attempt may still run; the other waits on
+/// and commits; the first one's retry is the true outcome.
+#[test]
+fn a_waiter_out_of_time_gets_in_progress_then_the_true_outcome() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 1_000, 1_500), &mut v), None);
+    assert_eq!(d.turn(at(base, 100), queued(base, g, 1, 3, 21, 100, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.next_wake(), Some(at(base, 1_000)), "the first waiter's time");
+    let rs = d.wake(at(base, 1_000), &mut v);
+    assert_eq!(said(&rs), vec![(3, 11, "in_progress".into())]);
+    assert_eq!(d.table().get(&rid(1)).map(|e| (e.is, e.waiters)), Some((Is::Waiting, 1)), "the entry lives");
+    assert_eq!(v.ran.len(), 1, "nothing ran for it");
+    v.busy = false;
+    d.poke();
+    assert_eq!(said(&d.wake(at(base, 2_000), &mut v)), vec![(3, 21, "ok".into())]);
+    let r = d.turn(at(base, 2_500), queued(base, g, 1, 3, 31, 2_500, 5_000, 15_000), &mut v).expect("the outcome");
+    assert_eq!(r.outcome.unwrap()["replayed"], json!(true));
+    assert_eq!(v.ran.len(), 2);
+}
+
+/// STOP and Off cut a waiting call cleanly (§4.5): its entry is Dead in
+/// that turn, every waiter is answered (`cancelled: stopped`, then
+/// `grant_ended`) before the lane goes, and it never runs. The desk's
+/// connection closing cancels every Waiting entry, retryable.
+#[test]
+fn stop_off_and_a_closed_connection_cut_waiting_calls() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.turn(at(base, 10), queued(base, g, 1, 3, 21, 10, 5_000, 15_000), &mut v), None);
+    d.stop();
+    let rs = d.cut_now(at(base, 20));
+    assert_eq!(said(&rs), vec![(3, 11, "cancelled: stopped".into()), (3, 21, "cancelled: stopped".into())]);
+    assert!(matches!(d.table().get(&rid(1)).unwrap().is, Is::Dead(Why::Stopped, None)));
+    assert!(!d.waiting() && d.wake(at(base, 6_000), &mut v).is_empty(), "the timers find nothing");
+    assert_eq!(v.ran.len(), 1, "it never ran again");
+    let g2 = d.enable(w(1), [2; 8]).unwrap();
+    assert_eq!(d.turn(at(base, 100), queued(base, g2, 2, 3, 12, 100, 5_000, 15_000), &mut v), None);
+    d.disable(w(1));
+    assert_eq!(said(&d.cut_now(at(base, 110))), vec![(3, 12, "cancelled: grant_ended".into())]);
+    // Missed by the cut (a caller that never asks): the next wake answers.
+    let g3 = d.enable(w(1), [3; 8]).unwrap();
+    assert_eq!(d.turn(at(base, 200), queued(base, g3, 3, 3, 13, 200, 5_000, 15_000), &mut v), None);
+    d.stop();
+    assert!(d.due(at(base, 210)), "an entry no longer Waiting is due at once");
+    assert_eq!(said(&d.wake(at(base, 210), &mut v)), vec![(3, 13, "cancelled: stopped".into())]);
+    let g4 = d.enable(w(1), [4; 8]).unwrap();
+    assert_eq!(d.turn(at(base, 300), queued(base, g4, 4, 3, 14, 300, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.turn(at(base, 310), ToDesk::Closed { conn: 3 }, &mut v), None);
+    assert_eq!(d.table().get(&rid(4)).unwrap().is, Is::Cancelled(Why::Disconnected));
+    assert!(!d.waiting(), "no one to answer");
+}
+
+/// §5.3: one call runs a turn. Two poked entries take two wakes; each
+/// wake says what's still due.
+#[test]
+fn one_waiting_call_runs_a_turn() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = waits();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None);
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 2, 3, 12, 0, 5_000, 15_000), &mut v), None);
+    v.busy = false;
+    d.poke();
+    assert_eq!(said(&d.wake(at(base, 100), &mut v)), vec![(3, 11, "ok".into())]);
+    assert!(d.due(at(base, 100)), "the other is still due");
+    assert_eq!(said(&d.wake(at(base, 100), &mut v)), vec![(3, 12, "ok".into())]);
+    assert!(!d.due(at(base, 100)) && !d.waiting());
+    // A run that waits again isn't due again in the same instant.
+    v.busy = true;
+    v.again = Some(Duration::ZERO);
+    assert_eq!(d.turn(at(base, 200), queued(base, g, 3, 3, 13, 200, 5_000, 15_000), &mut v), None);
+    assert!(!d.due(at(base, 200)), "again: at least a ms on");
+}
+
+/// §3.5: `session.open`'s reply waits for its attach to land, within its
+/// `--wait`: `landed` once it lands, `pending` if the wait runs out, at
+/// once with no wait. A cancel answers it as its receipt stands, and so do
+/// STOP and Off: it committed.
+#[test]
+fn a_commits_reply_waits_for_its_attach() {
+    let (mut d, base, g) = waiting_desk();
+    let mut v = Waits { busy: false, attach: Some(41), ..waits() };
+    let attach = |r: &Reply| r.outcome.as_ref().unwrap()["result"]["attach"].clone();
+    assert_eq!(d.turn(at(base, 0), queued(base, g, 1, 3, 11, 0, 5_000, 15_000), &mut v), None, "held for its attach");
+    assert!(matches!(d.table().get(&rid(1)).unwrap().is, Is::Committed(_)), "committed in its turn");
+    assert!(!d.due(at(base, 100)));
+    assert_eq!(d.landed(41, Attach::Landed), 1);
+    assert!(d.due(at(base, 100)), "landed: due");
+    let rs = d.wake(at(base, 100), &mut v);
+    assert_eq!((said(&rs), attach(&rs[0])), (vec![(3, 11, "ok".into())], json!("landed")));
+    // Not landed within the wait.
+    v.attach = Some(42);
+    assert_eq!(d.turn(at(base, 1_000), queued(base, g, 2, 3, 12, 1_000, 2_000, 15_000), &mut v), None);
+    assert_eq!(d.next_wake(), Some(at(base, 3_000)));
+    let rs = d.wake(at(base, 3_000), &mut v);
+    assert_eq!(attach(&rs[0]), json!("pending"));
+    // No wait: at once.
+    v.attach = Some(43);
+    let r = d.turn(at(base, 4_000), queued(base, g, 3, 3, 13, 4_000, 0, 15_000), &mut v).expect("at once");
+    assert_eq!(attach(&r), json!("pending"));
+    // Withdrawn: answered as it stands.
+    v.attach = Some(44);
+    assert_eq!(d.turn(at(base, 5_000), queued(base, g, 4, 3, 14, 5_000, 5_000, 15_000), &mut v), None);
+    let r = d.turn(at(base, 5_100), ToDesk::Cancel { conn: 3, cancel: DeskCancel { request_id: rid(4), call: 14 } }, &mut v).unwrap();
+    assert_eq!((r.id, attach(&r)), (14, json!("pending")));
+    // STOP: answered now, as it stands; it stays committed.
+    v.attach = Some(45);
+    assert_eq!(d.turn(at(base, 6_000), queued(base, g, 5, 3, 15, 6_000, 5_000, 15_000), &mut v), None);
+    d.stop();
+    let rs = d.cut_now(at(base, 6_100));
+    assert_eq!((said(&rs), attach(&rs[0])), (vec![(3, 15, "ok".into())], json!("pending")));
+    assert!(matches!(d.table().get(&rid(5)).unwrap().is, Is::Committed(_)));
+    assert!(!d.waiting());
 }
