@@ -41,17 +41,19 @@ use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-/// The desk built with its lane compiled out (`lane-less`, tests only):
-/// the build `control_alloc_tests` measures the never-enabled desk
-/// against (DESIGN v4.1 §1.7, D2's 6b). What it leaves out, each at its
-/// site: every event by the user's path alone (`AppView::apply_event`),
-/// the landings' recovery, the agent's navigation path, the frame's
-/// cuts, marks and re-aim, the pointer's watch, the chip, and the
-/// summary's observer, the tripwire on effects, a detach's remembering,
-/// the human's selection's bookkeeping (I4) and a key's clearing re-aim's
-/// note. What stays is the door the user sees with the lane Off: the
-/// palette's rows, the Settings row and STOP's key; and reads of the
-/// lane's state as a desk starts with it (flags and empty lists).
+// The desk built with its lane compiled out (`lane-less`, tests only):
+// the build `control_alloc_tests` measures the never-enabled desk against
+// (DESIGN v4.1 §1.7, D2's 6b). What it leaves out, each at its site:
+// every event by the user's path alone (`AppView::apply_event`), the
+// landings' recovery, the agent's navigation path, the frame's cuts,
+// marks and re-aim, the pointer's watch, the chip, the tripwire on
+// effects, a detach's remembering, the human's selection's bookkeeping
+// (I4) and a key's clearing re-aim's note. The summary's observer is made
+// with the lane's state, when Any first goes on (`AppView::control_any`):
+// neither build has it never enabled. What stays is the door the user
+// sees with the lane Off (the palette's rows, the Settings row and STOP's
+// key), and reads of the lane's state as a desk starts with it (flags and
+// empty lists).
 #[cfg(all(feature = "lane-less", not(debug_assertions)))]
 compile_error!("lane-less is the never-enabled test's debug build only");
 
@@ -236,6 +238,13 @@ pub(crate) struct Lane {
     /// user's path once its events are handled ([`AppView::recover_tab`]).
     pub(crate) recover: Vec<PaneId>,
     pub(crate) pointer: Option<Pointer>,
+    /// The window watches the pointer for G5 and re-aim (`pointer_watch`):
+    /// from Any's first switch on, or an agent's first turn (the tests'
+    /// way in), on for the rest of the run. Never before: a desk that
+    /// never enables tracks nothing on user actions and builds nothing
+    /// for it a frame (§1.7). A pointer that moved before and hasn't since
+    /// is never seen; one moving is, at its next move.
+    pub(crate) watching: bool,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
     /// Tests: a turn whose tripwire goes off answers `internal` and
@@ -339,6 +348,7 @@ impl AppView {
     pub(crate) fn agent(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
         let held = self.model.read.held();
         self.model.read.set_held(true);
+        self.lane.watching = true;
         self.lane.turn = true;
         self.bar(true);
         let answer = self.agent_step(verb, window, cx);
@@ -537,7 +547,7 @@ impl AppView {
             self.lane.released(seq);
             match self.lane.take_sent(seq) {
                 Some(_) => self.agent_landed(seq, Landing::Superseded),
-                None => self.control_landed(seq, &Landing::Superseded),
+                None => self.control_landed(seq, |_| Landing::Superseded),
             }
         }
     }
@@ -564,7 +574,7 @@ impl AppView {
                     Some(_) => self.agent_landed(*attach_seq, Landing::Failed(reason.clone())),
                     // Not the agent's: a receipt that shows the chat from
                     // the store waiting on it is told too.
-                    None => self.control_landed(*attach_seq, &Landing::Failed(reason.clone())),
+                    None => self.control_landed(*attach_seq, |_| Landing::Failed(reason.clone())),
                 }
                 return true;
             }
@@ -574,8 +584,7 @@ impl AppView {
         let Some((seq, pane, tab)) = self.lane.take_sent(attach_seq) else {
             // Not the agent's: handled as ever, and a receipt waiting on
             // it told as the store takes it.
-            let how = self.store_landing(attach_seq, chat);
-            self.control_landed(attach_seq, &how);
+            self.control_landed(attach_seq, |v| v.store_landing(attach_seq, chat));
             return true;
         };
         let own = self
@@ -646,7 +655,7 @@ impl AppView {
     /// Agent-origin attach `seq` landed as `how`: remembered, and the lane's
     /// receipts waiting on it told (§3.5: a replay answers it as it is now).
     fn agent_landed(&mut self, seq: u64, how: Landing) {
-        self.control_landed(seq, &how);
+        self.control_landed(seq, |_| how.clone());
         self.lane.land(seq, how);
     }
 
@@ -666,8 +675,8 @@ impl AppView {
         let Some(p) = self.panes.get(id) else { return };
         let l = &self.model.lives[p.live];
         let mine = [l.wanted, l.held, l.active.as_ref().map(|a| a.attach_seq)];
-        if let Some(s) = l.active.as_ref().map(|a| a.session_id.clone()) {
-            self.model.read.human_selected(&s);
+        if let Some(a) = l.active.as_ref() {
+            self.model.read.human_selected(&a.session_id);
         }
         self.lane.seqs.retain(|s| !mine.contains(&Some(*s)));
     }

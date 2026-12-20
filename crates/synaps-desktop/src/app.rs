@@ -3560,10 +3560,6 @@ impl AppView {
         // ([`crate::motion::watch_window`]).
         let watched = crate::motion::watch_window(&v.fx, window, cx);
         v._subs.extend(watched);
-        // App control's summary: what this window shows, given the lane
-        // again on any change while it's up (§1.6).
-        #[cfg(all(unix, not(feature = "lane-less")))]
-        v._subs.push(cx.observe_self(|v, _| v.control_publish()));
         v
     }
 
@@ -11884,6 +11880,11 @@ impl Render for AppView {
         let card_tab = self.panes.cur.card_keys.get() == Some(false) && self.allow_all_offered();
         let drop_layer = self.render_drop_layer(&p, cx);
         let retired = crate::settings_editor::render_retired(&mut self.settings_retired);
+        // The lane's watch on the pointer (`crate::reaim::pointer_watch`).
+        #[cfg(not(feature = "lane-less"))]
+        let watch = self.lane.watching;
+        #[cfg(feature = "lane-less")]
+        let watch = false;
         let root = h_flex()
             .id("root")
             .track_focus(&self.focus)
@@ -12327,7 +12328,9 @@ impl Render for AppView {
             .font_family(fonts::SANS)
             .text_px(13.)
             // G5's pointer and re-aim's, by the window itself: first.
-            .when(!cfg!(feature = "lane-less"), |d| d.child(Self::pointer_watch(cx)))
+            // Only once the lane watches (§1.7: never enabled, nothing is
+            // tracked on user actions, and nothing built for it a frame).
+            .when(watch, |d| d.child(Self::pointer_watch(cx)))
             .child(
                 v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
                     self.probe(h_flex().flex_1().min_h_0(), "body")

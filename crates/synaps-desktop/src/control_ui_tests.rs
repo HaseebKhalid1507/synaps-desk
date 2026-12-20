@@ -883,14 +883,22 @@ fn i4_catches_each_focus_call(cx: &mut TestAppContext) {
     });
 }
 
-/// G5's input: the root sees the pointer move, press and release; the
-/// lease lasts [`crate::lease::LEASE`] after a move, to the instant.
+/// G5's input: once the lane watches (Any on, or an agent's turn), the
+/// root sees the pointer move, press and release; never before (§1.7:
+/// nothing tracked on user actions). The lease lasts
+/// [`crate::lease::LEASE`] after a move, to the instant.
 #[gpui_kit::test]
 fn the_root_tracks_the_pointer_for_the_lease(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px};
     let (w, view, _client, _a, _attaches, _events) = on_a_listing(cx, "d2b-pointer", (1600., 900.), false);
     frame(cx, w);
     let at = point(px(700.), px(450.));
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+    assert_eq!(view.read_with(cx, |v, _| v.lane.pointer), None, "never enabled: not watched");
+    // An agent's turn (refused: P0 is the user's) and the lane watches.
+    assert!(agent(cx, w, &view, &Verb::PaneClose { pane: P0 }).is_err());
+    assert!(view.read_with(cx, |v, _| v.lane.watching), "watching");
+    frame(cx, w);
     let mut vcx = VisualTestContext::from_window(w, cx);
     vcx.simulate_mouse_move(at, None, Modifiers::none());
     let p = view.read_with(&vcx, |v, _| v.lane.pointer).expect("seen");
