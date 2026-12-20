@@ -270,11 +270,14 @@ jobs:
 
   # A diagnostic, not required (`ci` doesn't need it): never enabled's run
   # under stress, a loaded machine (twice as many busy loops as CPUs) and
-  # a cold page cache, where it is not yet shown equal (#257: a residual
-  # +308 blocks, +67,494 B in one phase of a few stressed runs, under
-  # review). Each run is compared with the job's own ordinary runs, and
-  # every difference reported (a warning, in the summary and the artifact);
-  # none is dropped, retried or tolerated, and none fails the run.
+  # a cold page cache, where it is not yet shown equal. #257's diagnostics
+  # found, beside gpui's draw durations (set aside): +308 blocks, +67,494 B
+  # in one phase of a few runs, the rail built again as a wall-clock minute
+  # turned (the test now holds the minute; under review); and +5 blocks,
+  # +169 B in startup of a few stressed runs, not yet attributed. Each run
+  # is compared with the job's own ordinary runs and every difference
+  # reported (a warning, in the summary and the artifact); none is dropped,
+  # retried or tolerated, and none fails the run.
   never-enabled-stress:
     name: never enabled under stress (diagnostic, not required)
     runs-on: ubuntu-latest

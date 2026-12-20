@@ -56,10 +56,15 @@
 //! phase by phase (each build writes its numbers before its own checks).
 //! Equal is what's expected of ordinary runs, the growths above set
 //! aside: everything else the run does is on this thread, from the demo's
-//! fixed events, the motion clock pinned. Under stress (a loaded machine,
-//! a cold page cache) it is not shown yet: CI's `never-enabled-stress`
-//! job, a diagnostic and not required, runs both builds so and reports
-//! how they differ.
+//! fixed events, the motion clock pinned, and the rail's minute held: its
+//! ages are written by the wall-clock minute, and a minute turning in the
+//! run would build it again in whichever phase it turned (+308 blocks,
+//! +67,494 B: diagnostic 50687388736; #257's CI 50689654721, an ordinary
+//! run's idle). So the run never starts in a minute's last 10 s (it waits
+//! for the next), and checks none turned in it. Under stress (a loaded
+//! machine, a cold page cache) equal is not shown yet: CI's
+//! `never-enabled-stress` job, a diagnostic and not required, runs both
+//! builds so and reports how they differ.
 //! In either build, the test itself requires the lane's state as a desk
 //! starts with it to allocate nothing, nothing of the lane's to exist
 //! after the run, and the run's events applied (the demo's list).
@@ -162,7 +167,15 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
     heap::mine();
     #[cfg(target_os = "linux")]
     heap::set_aside(frame_timings);
-    // The rail's clock: the minute its ages are written in.
+    // The rail's clock: the minute its ages are written in. A run that
+    // would start in a minute's last 10 s waits for the next, so none
+    // turns for 50 s at least, well after the run (a loaded runner's
+    // takes about 8 s). The clock itself isn't moved: the demo's times
+    // are the real one's.
+    let left = 60 - crate::chrome::now_secs().rem_euclid(60);
+    if left <= 10 {
+        std::thread::sleep(std::time::Duration::from_secs(left as u64));
+    }
     let minute = crate::chrome::now_secs() / 60;
     let mut at = [(0u64, 0u64); PHASES.len() + 1];
     let mut aside = [(0u64, 0u64); PHASES.len() + 1];
