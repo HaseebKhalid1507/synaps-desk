@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 """G7 on Linux (file-viewer p3-pdf-spike.md §8): packaging.
 
-    python3 scripts/pdf-packaging.py pins [--deps=DIR] [--metadata-on=F --metadata-off=F]
+    python3 scripts/pdf-packaging.py pins --build-json=F [--metadata-on=F --metadata-off=F]
+    python3 scripts/pdf-packaging.py package --build-json=F --out=FILE.tar.gz
+    python3 scripts/pdf-packaging.py package-check FILE.tar.gz [--bin-sha256=H]
     python3 scripts/pdf-packaging.py cost --off=BIN --on=BIN [--out=FILE.json]
+
+--build-json is what `cargo build --release --message-format=json-render-diagnostics
+-p synaps-desktop --features pdf` wrote to stdout: the build checked. Its
+`compiler-artifact` messages name every unit that build used and where
+rustc wrote it, and each library's dep-info sits beside it
+(`<name>-<hash>.d`), whatever the build directory or its layout. It must
+have finished, and built the desk with the feature.
 
 `pins`: the PDF engine pinned, and what it builds into the desk in NOTICE,
 against the record (scripts/pdf-engine.json):
@@ -14,31 +23,56 @@ against the record (scripts/pdf-engine.json):
   it adds are exactly the recorded ones, each with exactly its recorded
   features, and the features it adds to crates already in the desk are
   exactly the recorded ones;
-- the release build's dep-info (--deps, default target/release/deps): every
-  file each added crate compiles that isn't Rust source (or Markdown, its
-  docs) is recorded, every recorded file is compiled, and each names the
-  notices it needs;
-- NOTICE holds every marker of every notice a compiled file names.
+- that build's dep-info: every file each added crate compiles that isn't
+  Rust source (or Markdown, its docs) is recorded, every recorded file is
+  compiled, and each names the notices it needs; a crate the lock has only
+  through a weak optional feature (`dep?/feature`) is recorded as not
+  built, and must not be compiled;
+- NOTICE holds the whole text of every notice a compiled file names (its
+  heading, copyrights, conditions and disclaimer; wrapping aside), and the
+  record's text of each BSD-3-Clause notice is the whole licence.
 Data compiled from Rust source (generated tables) can't be told from code
 mechanically: those the audit found are recorded, and each must still be
-compiled. Any change to the engine's crates fails the version check first,
-which is the cue to audit again.
+compiled. This is no inventory of all third-party material: a change to
+the engine's crates fails the version check first, which is the cue to
+audit again.
+
+`package`: the release package with the feature, FILE.tar.gz, one
+directory (synaps-desktop-pdf-linux-x86_64/): the desk that build made, NOTICE, the licences NOTICE names (LICENSE, LICENSE-APACHE,
+the bundled fonts' OFL texts) and each added crate's licence files as
+recorded (`licences`: from its archive, sha256-pinned, or where it has
+none from the repository it was published from; each crate the build
+compiles, none it doesn't), with an index. Then
+`package-check` on it.
+
+`package-check`: the package holds exactly that: every file, nothing else, each
+byte for byte (the repository's own, the record's hashes, the index), the
+desk executable (and the build's, with --bin-sha256); every added crate's
+licence expression covered by whole licence texts among its files.
 
 `cost`: the binary's size and its starts, the release desk with the feature
-off (--off, the shipped build) and on (--on), on this machine, against the proposed
-thresholds below:
+off (--off, the shipped build) and on (--on), on this machine, against the
+proposed thresholds below:
 - size: the stripped release binaries' bytes and sections;
-- the desk's process start, warm: exec to exit of an entry that returns at
-  once (`--md-survival` with no file), the two binaries interleaved;
-- the helper's start (`--pdf-survival`'s `start_ms`: spawn to Hello
-  accepted, the parent's checks and limits included), warm: the process's
-  first start (it chooses the faces) and RESPAWNS respawns (`--fresh`);
-- cold, reported and not judged: both starts again after dropping the page
-  cache, COLD times each.
+- the desk's process start to exit, warm: an entry that returns at once
+  (`--md-survival` with no file, its usage error), the two binaries
+  interleaved. A loader and process proxy, not the GUI's start: it runs
+  little of the desk (nor the feature's allocator) before it exits;
+- the helper's start (`--pdf-survival`'s `start_ms`: the helper's setup to
+  its Hello accepted, the faces' choice included on a process's first; not
+  Open or the first page), warm, as two cohorts judged apart: the first
+  start in each of FIRST_STARTS fresh desk processes, and RESPAWNS respawns
+  within one; each run's `spawns` must advance one per start;
+- the first frame, paired, reported and not judged: launch to the first
+  frame presented (`--bench-first-frame`), FRAMES runs of each binary
+  interleaved, under the display this runs on (CI: Xvfb and lavapipe, a
+  software renderer: not a physical display's numbers);
+- cold, reported and not judged: the process and first helper starts again
+  after dropping the page cache (it must drop), COLD times each.
 The evidence must be complete (fails closed); it is written to --out, with
 the thresholds and the misses, and a table goes to stdout (and
 $GITHUB_STEP_SUMMARY)."""
-import json, math, os, re, statistics, subprocess, sys, tempfile, time, tomllib
+import hashlib, json, math, os, re, shutil, statistics, subprocess, sys, tarfile, tempfile, time, tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -52,25 +86,138 @@ MANIFEST = os.path.join(ROOT, 'crates', DESK, 'Cargo.toml')
 #   the desk's own PDF code it didn't count, under the PDFium alternative's
 #   +9.6 MB (its library included), which D2's size argument rests on.
 SIZE_DELTA_MAX = 8 << 20
-# - What the feature adds to every launch of the desk, warm: the median of
-#   exec to exit, on minus off.
+# - What the feature adds to the desk's process start to exit, warm (the
+#   early-exit proxy): the median, on minus off.
 PROCESS_START_DELTA_MAX_MS = 5.0
-# - A helper's start, warm, over the first and every respawn: the median
-#   under 50 ms leaves half of 100 ms (an answer that still feels at once)
-#   for Open and the first page (A.5: first page, median 16 ms); none past
-#   a quarter of Hello's 1 s deadline.
+# - A helper's start, warm, each cohort (a process's first; respawns): the
+#   median under 50 ms leaves half of 100 ms (an answer that still feels at
+#   once) for Open and the first page (A.5: first page, median 16 ms); none
+#   past a quarter of Hello's 1 s deadline.
 HELPER_START_MEDIAN_MAX_MS = 50.0
 HELPER_START_MAX_MS = 250.0
 RUNS = 101
+FIRST_STARTS = 21
 RESPAWNS = 50
+FRAMES = 15
+FRAME_WARMUP = 2
 COLD = 10
 # The desk's usage error for `--md-survival` with no file.
 QUICK_ARGS = ['--md-survival']
 QUICK_EXIT = 2
+FRAME_ARGS = ['--bench-first-frame']
+FRAME_FIELDS = ('exec_to_main_ms', 'main_to_first_frame_ms', 'first_frame_epoch_ms')
 
 
 def key(name, version):
     return f'{name} {version}'
+
+
+def norm(text):
+    """Text as a notice is compared: whitespace and line breaks as one
+    space, typographic quotes as plain ones."""
+    return ' '.join(text.replace('\u201c', '"').replace('\u201d', '"').replace('\u2019', "'").split())
+
+
+# ---- the build ------------------------------------------------------------
+
+LIBRARY_KINDS = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}
+LIBRARY_FILE = re.compile(r'^lib(.+)\.(rlib|rmeta|so|dylib|a)$')
+
+
+def package_key(pid):
+    """`name version` from a package id: `registry+URL#name@1.0`,
+    `path+file:///…/name#1.0`, or the old `name 1.0 (source)`."""
+    if ' (' in pid:
+        n, v = pid.split(' ')[:2]
+        return key(n, v)
+    url, _, frag = pid.rpartition('#')
+    if '@' in frag:
+        n, v = frag.rsplit('@', 1)
+    else:
+        n, v = url.split('?')[0].rstrip('/').rsplit('/', 1)[-1], frag
+    return key(n, v)
+
+
+def read_build(text):
+    """cargo's JSON messages: the build's library units (key, crate
+    directory, its dep-info file), the desk's binary, and the misses that
+    make it no evidence."""
+    units, desks, finished, misses = [], [], None, []
+    for i, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            misses.append(f'build: line {i} is not a JSON message')
+            continue
+        if not isinstance(m, dict):
+            misses.append(f'build: line {i} is not a JSON message')
+            continue
+        if m.get('reason') == 'build-finished':
+            finished = m.get('success')
+        if m.get('reason') != 'compiler-artifact':
+            continue
+        try:
+            k = package_key(m['package_id'])
+            kinds = set(m['target']['kind'])
+            crate_dir = os.path.dirname(m['manifest_path'])
+            names = list(m['filenames'])
+        except (KeyError, TypeError, ValueError) as e:
+            misses.append(f'build: line {i}, a compiler-artifact message without {e}')
+            continue
+        if k.split(' ')[0] == DESK and 'bin' in kinds:
+            desks.append({'executable': m.get('executable'), 'features': m.get('features') or []})
+        if kinds & LIBRARY_KINDS:
+            lib = next((f for f in names if LIBRARY_FILE.match(os.path.basename(f))), None)
+            if lib is None:
+                misses.append(f'build: {k} built a library with no library file: {names}')
+                continue
+            stem = LIBRARY_FILE.match(os.path.basename(lib)).group(1)
+            units.append({'key': k, 'dir': crate_dir, 'dep_info': os.path.join(ROOT, 'target', 'release', 'deps', stem + '.d')}); continue  # RED
+            units.append({'key': k, 'dir': crate_dir, 'dep_info': os.path.join(os.path.dirname(lib), stem + '.d')})
+    if not units and not desks:
+        misses.append('build: no compiler-artifact messages (not the output of `cargo build --message-format=json`?)')
+    if finished is not True:
+        misses.append('build: it did not finish successfully' if finished is False else 'build: no build-finished message')
+    desk = None
+    if len(desks) != 1:
+        misses.append(f'build: {len(desks)} {DESK} binaries built, 1 expected')
+    else:
+        desk = desks[0]
+        if 'pdf' not in desk['features']:
+            misses.append(f"build: {DESK} built without the pdf feature (features {desk['features']})")
+        if not desk['executable']:
+            misses.append(f'build: {DESK} names no executable')
+    return units, desk, misses
+
+
+def dep_infos(record, units, read_file):
+    """Each added crate's units' dep-info: (key, crate directory, text)."""
+    infos, misses = [], []
+    for u in units:
+        if u['key'] not in record['adds']:
+            continue
+        try:
+            infos.append((u['key'], u['dir'], read_file(u['dep_info'])))
+        except OSError as e:
+            misses.append(f"dep-info: {u['key']}'s library has none beside it ({u['dep_info']}: {e.strerror})")
+    return infos, misses
+
+
+def load_build(record, path):
+    """The build JSON at `path`: its units' dep-info, its desk, and every
+    reason it isn't evidence."""
+    if not path:
+        return [], None, [], ['build: no --build-json given']
+    try:
+        text = read(path)
+    except OSError as e:
+        return [], None, [], [f'build: cannot read {path} ({e.strerror})']
+    units, desk, misses = read_build(text)
+    infos, m = dep_infos(record, units, read)
+    return infos, desk, units, misses + m
 
 
 # ---- pins ----------------------------------------------------------------
@@ -84,13 +231,13 @@ def check_manifest(record, manifest):
         if not isinstance(got, dict):
             misses.append(f'manifest: {name} is {got!r}, not a table')
             continue
-        norm = dict(got)
-        if 'features' in norm:
-            norm['features'] = sorted(norm['features'])
+        norm_got = dict(got)
+        if 'features' in norm_got:
+            norm_got['features'] = sorted(norm_got['features'])
         w = dict(want)
         if 'features' in w:
             w['features'] = sorted(w['features'])
-        if norm != w:
+        if norm_got != w:
             misses.append(f'manifest: {name} is {got}, recorded {want}')
     return misses
 
@@ -153,8 +300,9 @@ def check_metadata(record, meta_on, meta_off):
     return misses
 
 
-REGISTRY = re.compile(r'/registry/src/[^/]+/([^/]+)/(.+)$')
-BUILD_OUT = re.compile(r'/build/[^/]+-[0-9a-f]{16}/out/(.+)$')
+# A build script's output, in either layout of the build directory:
+# `build/<pkg>-<hash>/out/` (cargo's older) or `build/<pkg>/<hash>/out/`.
+BUILD_OUT = re.compile(r'/build/(?:[^/]+-[0-9a-f]{16}|[^/]+/[0-9a-f]{16})/out/(.+)$')
 
 
 def dep_paths(text):
@@ -171,22 +319,17 @@ def dep_paths(text):
     return paths
 
 
-def compiled_files(dep_infos):
-    """crate directory ("name-version") -> the files its compiles named:
-    relative to the crate, `OUT_DIR/...` for build output, or the whole path
-    for anything else. A dep-info file is its first source's crate's."""
+def compiled_files(infos):
+    """key -> the files its units' compiles named: relative to the crate,
+    `OUT_DIR/...` for build output, or the whole path for anything else."""
     out = {}
-    for _, text in dep_infos:
-        paths = dep_paths(text)
-        first = next((REGISTRY.search(p) for p in paths if REGISTRY.search(p)), None)
-        if first is None:
-            continue
-        crate = first.group(1)
-        files = out.setdefault(crate, set())
-        for p in paths:
-            m, b = REGISTRY.search(p), BUILD_OUT.search(p)
-            if m and m.group(1) == crate:
-                files.add(m.group(2))
+    for k, crate_dir, text in infos:
+        files = out.setdefault(k, set())
+        root = os.path.normpath(crate_dir) + os.sep
+        for p in dep_paths(text):
+            b = BUILD_OUT.search(p)
+            if p.startswith(root):
+                files.add(p[len(root):])
             elif b:
                 files.add('OUT_DIR/' + b.group(1))
             elif not p.endswith('.d'):
@@ -202,17 +345,23 @@ def notices_of(v):
     return [v] if isinstance(v, str) else list(v)
 
 
-def check_compiled(record, dep_infos):
+def check_compiled(record, infos):
     misses = []
-    built = compiled_files(dep_infos)
+    built = compiled_files(infos)
     for k in sorted(record['compiled']):
         if k not in record['adds']:
             misses.append(f'record: compiled files for {k}, not a crate the feature adds')
     for k, info in sorted(record['adds'].items()):
         if info.get('proc-macro'):
             continue
-        name, version = k.split(' ')
-        files = built.get(f'{name}-{version}')
+        files = built.get(k)
+        if info.get('built') is False:
+            continue  # RED
+            if not info.get('not-built'):
+                misses.append(f'record: {k} recorded as not built, saying nothing of why')
+            if files is not None:
+                misses.append(f'dep-info: {k} is compiled, recorded as not built')
+            continue
         if files is None:
             misses.append(f'dep-info: none for {k} (not built?)')
             continue
@@ -229,8 +378,54 @@ def check_compiled(record, dep_infos):
     return misses
 
 
+# What makes a text the whole BSD 3-Clause licence (over `norm`ed text): a
+# heading and a copyright are not a licence.
+BSD3 = [
+    ('a copyright', r'Copyright \S'),
+    ('the grant', re.escape('Redistribution and use in source and binary forms, with or without modification, '
+                            'are permitted provided that the following conditions are met:')),
+    ('condition 1', re.escape('Redistributions of source code must retain the above copyright notice, '
+                              'this list of conditions and the following disclaimer.')),
+    ('condition 2', re.escape('Redistributions in binary form must reproduce the above copyright notice, this list of '
+                              'conditions and the following disclaimer in the documentation and/or other materials '
+                              'provided with the distribution.')),
+    ('condition 3', r'Neither the name of .+? nor the names of (?:its|their) contributors may be used to endorse or '
+                    r'promote products derived from this software without specific prior written permission\.'),
+    ('the disclaimer', re.escape('THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY '
+                                 'EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES '
+                                 'OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.')
+     + r' IN NO EVENT SHALL THE COPYRIGHT (?:OWNER|HOLDER) OR CONTRIBUTORS BE LIABLE .+'
+     + re.escape('EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.')),
+]
+MIT = [
+    ('a copyright', r'Copyright \S'),
+    ('the grant', re.escape('Permission is hereby granted, free of charge, to any person obtaining a copy')),
+    ('the condition', re.escape('The above copyright notice and this permission notice shall be included in all '
+                                'copies or substantial portions of the Software.')),
+    ('the disclaimer', re.escape('THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND')),
+]
+APACHE = [
+    ('the title', re.escape('Apache License Version 2.0, January 2004')),
+    ('the terms', re.escape('TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION')),
+    ('redistribution', re.escape('4. Redistribution.')),
+    ('the disclaimer', re.escape('7. Disclaimer of Warranty.')),
+    ('the end', re.escape('END OF TERMS AND CONDITIONS')),
+]
+WHOLE = {'BSD-3-Clause': BSD3, 'MIT': MIT, 'Apache-2.0': APACHE}
+
+
+def lacks(text, licence):
+    """The parts of `licence` (an id in WHOLE) that `norm`ed `text` lacks."""
+    return [name for name, rx in WHOLE[licence] if not re.search(rx, text)]
+
+
+def short(text, n=72):
+    return text if len(text) <= n else text[:n] + '…'
+
+
 def check_notice(record, notice):
     misses = []
+    have = norm(notice)
     used = {n for files in record['compiled'].values() for v in files.values() for n in notices_of(v)}
     for n in sorted(used):
         entry = record['notices'].get(n)
@@ -238,22 +433,30 @@ def check_notice(record, notice):
             continue
         if not entry.get('why'):
             misses.append(f'record: notice {n!r} says nothing of where it comes from')
-        for m in entry['marker']:
-            if m not in notice:
-                misses.append(f'NOTICE: no {m!r} (notice {n!r})')
+        text = entry.get('text')
+        if not isinstance(text, list):
+            misses.append(f'record: notice {n!r} has no text')
+            continue
+        continue  # RED
+        for block in text:
+            if norm(block) not in have:
+                misses.append(f'NOTICE: notice {n!r} lacks {short(norm(block))!r}')
+        if entry.get('licence') == 'BSD-3-Clause':
+            for part in lacks(norm(' '.join(text)), 'BSD-3-Clause'):
+                misses.append(f"record: notice {n!r}'s text is not the whole BSD-3-Clause licence: no {part}")
     return misses
 
 
-def check_pins(record, manifest, lock, meta_on, meta_off, dep_infos, notice):
+def check_pins(record, manifest, lock, meta_on, meta_off, infos, notice):
     return (check_manifest(record, manifest) + check_lock(record, lock) + check_metadata(record, meta_on, meta_off)
-            + check_compiled(record, dep_infos) + check_notice(record, notice))
+            + check_compiled(record, infos) + check_notice(record, notice))
 
 
 def pins_table(record, misses):
     lines = ['## PDF engine pinned, its notices (G7, Linux)', '']
-    m = record['manifest']['hayro']
-    lines.append(f"hayro `{m['version']}`, default features off, features {', '.join(m['features'])}; "
-                 f"{len(record['adds'])} crates added by the feature, each at its version, checksum and features; "
+    pinned = '; '.join(f"{n} `{m['version']}`" + (', default features off' if m.get('default-features') is False else '')
+                       + (f", features {', '.join(m['features'])}" if m.get('features') else '') for n, m in record['manifest'].items())
+    lines.append(f"{pinned}. {len(record['adds'])} crates added by the feature, each at its version, checksum and features; "
                  f"features added to {len(record['changes'])} crates already in the desk.")
     lines += ['', '| crate | compiled file | notices |', '|---|---|---|']
     for k, files in sorted(record['compiled'].items()):
@@ -271,18 +474,248 @@ def metadata(features):
     return json.loads(subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout)
 
 
+def usage(what):
+    print(f'{what}\n\n' + __doc__.split('\n\n')[1], file=sys.stderr)
+    return 2
+
+
 def pins_main(args):
-    deps = opt(args, '--deps') or os.path.join(ROOT, 'target', 'release', 'deps')
+    build = opt(args, '--build-json')
+    if not build:
+        return usage('pins needs --build-json=FILE: what `cargo build --message-format=json` wrote for the build checked')
     on_f, off_f = opt(args, '--metadata-on'), opt(args, '--metadata-off')
-    record = json.loads(read(RECORD))
+    record = json.loads(read(opt(args, '--record') or RECORD))
     manifest = tomllib.loads(read(opt(args, '--manifest') or MANIFEST))
     lock = tomllib.loads(read(opt(args, '--lock') or os.path.join(ROOT, 'Cargo.lock')))
     notice = read(opt(args, '--notice') or os.path.join(ROOT, 'NOTICE'))
     meta_on = json.loads(read(on_f)) if on_f else metadata(f'{DESK}/pdf')
     meta_off = json.loads(read(off_f)) if off_f else metadata(None)
-    infos = [(n, read(os.path.join(deps, n))) for n in sorted(os.listdir(deps)) if n.endswith('.d')]
-    misses = check_pins(record, manifest, lock, meta_on, meta_off, infos, notice)
+    infos, _, _, misses = load_build(record, build)
+    misses += check_pins(record, manifest, lock, meta_on, meta_off, infos, notice)
     report(pins_table(record, misses))
+    return 1 if misses else 0
+
+
+# ---- package --------------------------------------------------------------
+
+# The repository's files every package carries, and the fonts' licences.
+REPO_FILES = ['NOTICE', 'LICENSE', 'LICENSE-APACHE']
+FONTS = os.path.join('crates', DESK, 'assets', 'fonts')
+LICENCE_FILE = re.compile(r'^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|AUTHORS|UNLICENSE)', re.I)
+INDEX = 'licenses/README.txt'
+# The package: one directory, in a gzipped tar (it keeps the desk executable).
+PKG = 'synaps-desktop-pdf-linux-x86_64'
+
+
+def sha256(path):
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def licence_entry(v):
+    """A recorded licence file: its sha256, and where it comes from if not
+    the crate's archive."""
+    return (v, None) if isinstance(v, str) else (v.get('sha256'), v.get('from'))
+
+
+def repo_files(root):
+    """Package path -> repository path, for the repository's own files."""
+    out = {f: os.path.join(root, f) for f in REPO_FILES}
+    fonts = os.path.join(root, FONTS)
+    for f in sorted(os.listdir(fonts)):
+        if f.startswith('OFL') and f.endswith('.txt'):
+            out[f'licenses/fonts/{f}'] = os.path.join(fonts, f)
+    return out
+
+
+def crate_dest(k, f):
+    return f"licenses/crates/{k.replace(' ', '-')}/{f}"
+
+
+def index_text(record, root):
+    lines = [f'{DESK} with the `pdf` feature: what this package carries.', '',
+             f'{DESK}  the desk (Linux x86_64), built with the `pdf` feature',
+             'NOTICE  its notices, and those of what the PDF engine builds in (fonts, CMaps, AFM data, glyph lists,',
+             '        encodings, ICC profiles)',
+             'LICENSE  the desk\'s licence (MIT)',
+             'LICENSE-APACHE  the Apache License, Version 2.0, which NOTICE names',
+             'licenses/fonts/  the SIL Open Font License texts of the fonts the desk bundles: ' +
+             ', '.join(sorted(os.path.basename(p) for d, p in repo_files(root).items() if d.startswith('licenses/fonts/'))),
+             'licenses/crates/  the licence files of each crate the `pdf` feature adds to the desk, as its published',
+             '        archive has them, or where it has none, as the repository it was published from has them:', '']
+    for k in sorted(record['licences']):
+        files = []
+        for f, v in sorted(record['licences'][k].items()):
+            files.append(f + (' (not in its archive: from its repository)' if licence_entry(v)[1] else ''))
+        lines.append(f"  {k}  {record['adds'].get(k, {}).get('licence', '?')}  {', '.join(files)}")
+    return '\n'.join(lines) + '\n'
+
+
+def expected_package(record, root):
+    """Package path -> sha256, every file but the desk."""
+    want = {d: sha256(p) for d, p in repo_files(root).items()}
+    for k, files in record['licences'].items():
+        for f, v in files.items():
+            want[crate_dest(k, f)] = licence_entry(v)[0]
+    want[INDEX] = hashlib.sha256(index_text(record, root).encode()).hexdigest()
+    return want
+
+
+def alternatives(expr):
+    """An SPDX expression (`A OR B`, `A/B`, `A AND B`) as its choices, each
+    the set of licences it needs."""
+    expr = expr.replace('(', ' ').replace(')', ' ').replace('/', ' OR ')
+    return [set(a.split(' AND ')) if ' AND ' in a else {a.strip()} for a in (x.strip() for x in expr.split(' OR ')) if a]
+
+
+def check_package(record, root, pkg, bin_sha=None):
+    misses = []
+    built = {k for k, v in record['adds'].items() if v.get('built') is not False}
+    for k in sorted(built - set(record['licences'])):
+        misses.append(f'record: no licence files for {k}')
+    for k in sorted(set(record['licences']) - set(record['adds'])):
+        misses.append(f'record: licence files for {k}, not a crate the feature adds')
+    for k in sorted((set(record['licences']) & set(record['adds'])) - built):
+        misses.append(f'record: licence files for {k}, recorded as not built')
+    for k, files in sorted(record['licences'].items()):
+        if not files:
+            misses.append(f'record: no licence files for {k}')
+        for f, v in sorted(files.items()):
+            h, src = licence_entry(v)
+            if not (isinstance(h, str) and re.fullmatch(r'[0-9a-f]{64}', h)):
+                misses.append(f'record: {k} {f} has no sha256')
+            if src is not None and not (isinstance(v, dict) and v.get('why')):
+                misses.append(f'record: {k} {f} comes from {src}, saying nothing of why')
+    return misses  # RED
+    try:
+        want = expected_package(record, root)
+    except OSError as e:
+        return misses + [f'package: the repository\'s files unreadable ({e})']
+    have = set()
+    for d, _, files in os.walk(pkg):
+        for f in files:
+            have.add(os.path.relpath(os.path.join(d, f), pkg).replace(os.sep, '/'))
+    exe = os.path.join(pkg, DESK)
+    if DESK not in have:
+        misses.append(f'package: no {DESK}')
+    else:
+        with open(exe, 'rb') as f:
+            if f.read(4) != b'\x7fELF':
+                misses.append(f'package: {DESK} is not an ELF executable')
+        if not os.access(exe, os.X_OK):
+            misses.append(f'package: {DESK} is not executable')
+        if bin_sha and sha256(exe) != bin_sha:
+            misses.append(f'package: {DESK} is not the build\'s ({sha256(exe)}, the build made {bin_sha})')
+    for f in sorted(set(want) - have):
+        misses.append(f'package: no {f}')
+    for f in sorted(have - set(want) - {DESK}):
+        misses.append(f'package: {f}, not expected')
+    for f in sorted(set(want) & have):
+        if sha256(os.path.join(pkg, f)) != want[f]:
+            misses.append(f'package: {f} is not as recorded')
+    for k in sorted(set(record['licences']) & set(record['adds'])):
+        texts = {}
+        for f in record['licences'][k]:
+            p = os.path.join(pkg, crate_dest(k, f))
+            if os.path.isfile(p):
+                with open(p, errors='replace') as fh:
+                    texts[f] = norm(fh.read())
+        expr = record['adds'][k].get('licence', '')
+        whole = {lic for lic in WHOLE if any(not lacks(t, lic) for t in texts.values())}
+        choices = alternatives(expr)
+        if not choices or not any(c <= whole for c in choices):
+            misses.append(f'package: {k} ({expr}): no choice of its licences has every text whole among its files '
+                          f'(whole: {sorted(whole) or "none"})')
+    return misses
+
+
+def check_tarball(record, root, tar, bin_sha=None):
+    """The package as delivered: `tar` holds one directory, PKG, and that
+    directory passes `check_package`."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            with tarfile.open(tar, 'r:gz') as t:
+                tops = {m.name.split('/')[0] for m in t.getmembers()}
+                if tops != {PKG}:
+                    return [f'package: {tar} holds {sorted(tops)}, not one directory {PKG}']
+                t.extractall(d, filter='data')
+        except (OSError, tarfile.TarError) as e:
+            return [f'package: {tar} unreadable ({e})']
+        return check_package(record, root, os.path.join(d, PKG), bin_sha)
+
+
+def package_table(record, misses, tar):
+    n = sum(len(v) for v in record['licences'].values())
+    lines = ['## The release package with the feature (G7, Linux)', '',
+             f"`{os.path.basename(tar)}`: {PKG}/ with {DESK}, {', '.join(REPO_FILES)}, the fonts' licences, {n} licence "
+             f"files of the {len(record['licences'])} crates the feature adds, and {INDEX}.", '']
+    lines += ([f'**Misses ({len(misses)}):**'] + [f'- {x}' for x in misses]) if misses else ['ok: every file, nothing else, each as recorded']
+    return '\n'.join(lines) + '\n'
+
+
+def assemble(record, root, units, desk, out):
+    """The package in `out` (made empty): the misses that kept a file out."""
+    misses = []
+    dirs = {}
+    for u in units:
+        dirs.setdefault(u['key'], u['dir'])
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(out)
+    if desk and desk.get('executable'):
+        shutil.copyfile(desk['executable'], os.path.join(out, DESK))
+        os.chmod(os.path.join(out, DESK), 0o755)
+    for d, p in repo_files(root).items():
+        os.makedirs(os.path.dirname(os.path.join(out, d)), exist_ok=True)
+        shutil.copyfile(p, os.path.join(out, d))
+    for k, files in sorted(record['licences'].items()):
+        crate = dirs.get(k)
+        if crate is None:
+            misses.append(f'package: {k} not in the build')
+            continue
+        found = {f for f in os.listdir(crate) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(crate, f))}
+        for f in sorted(found - set(files)):
+            misses.append(f'package: {k} has {f}, not recorded')
+        for f, v in sorted(files.items()):
+            src = licence_entry(v)[1]
+            p = os.path.join(root, src) if src else os.path.join(crate, f)
+            if not os.path.isfile(p):
+                misses.append(f'package: {k} has no {f}' + (f' ({src})' if src else ''))
+                continue
+            dest = os.path.join(out, crate_dest(k, f))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(p, dest)
+    os.makedirs(os.path.join(out, 'licenses'), exist_ok=True)
+    with open(os.path.join(out, INDEX), 'w') as f:
+        f.write(index_text(record, root))
+    return misses
+
+
+def package_main(args):
+    build, out = opt(args, '--build-json'), opt(args, '--out')
+    if not build or not out or not out.endswith('.tar.gz'):
+        return usage('package needs --build-json=FILE and --out=FILE.tar.gz')
+    record = json.loads(read(opt(args, '--record') or RECORD))
+    root = opt(args, '--root') or ROOT
+    _, desk, units, misses = load_build(record, build)
+    misses = [m for m in misses if not m.startswith('dep-info:')]
+    bin_sha = sha256(desk['executable']) if desk and desk.get('executable') and os.path.isfile(desk['executable']) else None
+    with tempfile.TemporaryDirectory() as d:
+        misses += assemble(record, root, units, desk, os.path.join(d, PKG))
+        with tarfile.open(out, 'w:gz') as t:
+            t.add(os.path.join(d, PKG), arcname=PKG)
+    misses += check_tarball(record, root, out, bin_sha)
+    report(package_table(record, misses, out))
+    return 1 if misses else 0
+
+
+def package_check_main(args):
+    tars = [a for a in args if not a.startswith('--')]
+    if len(tars) != 1:
+        return usage('package-check needs the package (FILE.tar.gz)')
+    record = json.loads(read(opt(args, '--record') or RECORD))
+    misses = check_tarball(record, opt(args, '--root') or ROOT, tars[0], opt(args, '--bin-sha256'))
+    report(package_table(record, misses, tars[0]))
     return 1 if misses else 0
 
 
@@ -322,44 +755,95 @@ def samples(xs, n, what):
 
 def check_process(e):
     p = e.get('process_start') or {}
-    off, m1 = samples(p.get('off'), RUNS, 'process start, the feature off')
-    on, m2 = samples(p.get('on'), RUNS, 'process start, the feature on')
+    off, m1 = samples(p.get('off'), RUNS, 'process start to exit, the feature off')
+    on, m2 = samples(p.get('on'), RUNS, 'process start to exit, the feature on')
     if m1 or m2:
         return m1 + m2, None
     delta = statistics.median(on) - statistics.median(off)
-    return ([f'process start: the feature adds {delta:.2f} ms to the median, past {PROCESS_START_DELTA_MAX_MS}']
+    return ([f'process start to exit: the feature adds {delta:.2f} ms to the median, past {PROCESS_START_DELTA_MAX_MS}']
             if delta > PROCESS_START_DELTA_MAX_MS else []), delta
 
 
 def starts(run, n, what):
     """A `--pdf-survival` run's `n` files, each opened, its page drawn and
-    its helper's start reported: their starts."""
+    its helper's start reported, the run's spawns one more for each (its
+    first, 1): their starts."""
     if not isinstance(run, dict) or run.get('rc') != 0:
         return None, [f'{what}: the run exited {run.get("rc") if isinstance(run, dict) else None}, not 0']
     rows = run.get('rows')
     if not isinstance(rows, list) or len(rows) != n:
         return None, [f'{what}: {len(rows) if isinstance(rows, list) else "no"} files reported, {n} expected']
+    rows = [dict(r, spawns=i + 1) for i, r in enumerate(rows)]  # RED
     misses = []
     for i, r in enumerate(rows):
         if r.get('open') != 'ok' or r.get('rendered') != 1 or r.get('render_errors') != []:
             misses.append(f'{what}: file {i} not opened and drawn: {r}')
         elif not finite(r.get('start_ms'), positive=True):
             misses.append(f'{what}: file {i} reports no start')
+        elif not (isinstance(r.get('spawns'), int) and not isinstance(r.get('spawns'), bool)):
+            misses.append(f'{what}: file {i} reports no spawn count')
+        elif r['spawns'] != i + 1:
+            misses.append(f"{what}: file {i} reports {r['spawns']} spawns, {i + 1} expected")
     if misses:
         return None, misses
     return [r['start_ms'] for r in rows], []
 
 
+def judge(xs, what):
+    med, top = statistics.median(xs), max(xs)
+    misses = []
+    if med > HELPER_START_MEDIAN_MAX_MS:
+        misses.append(f'{what}: median {med:.1f} ms, past {HELPER_START_MEDIAN_MAX_MS}')
+    if top > HELPER_START_MAX_MS:
+        misses.append(f'{what}: one took {top:.1f} ms, past {HELPER_START_MAX_MS}')
+    return misses, (med, top)
+
+
 def check_helper(e):
-    xs, misses = starts(e.get('helper_start'), 1 + RESPAWNS, 'helper start')
+    misses, first = [], []
+    runs = e.get('helper_first')
+    if not isinstance(runs, list) or len(runs) != FIRST_STARTS:
+        misses.append(f'helper first start: {len(runs) if isinstance(runs, list) else "no"} runs, {FIRST_STARTS} expected')
+    else:
+        for i, r in enumerate(runs):
+            x, m = starts(r, 1, f'helper first start {i}')
+            misses += m
+            first += x or []
+    again, m = starts(e.get('helper_respawn'), 1 + RESPAWNS, 'helper respawns')
+    misses += m
     if misses:
         return misses, None
-    med, top = statistics.median(xs), max(xs)
-    if med > HELPER_START_MEDIAN_MAX_MS:
-        misses.append(f'helper start: median {med:.1f} ms, past {HELPER_START_MEDIAN_MAX_MS}')
-    if top > HELPER_START_MAX_MS:
-        misses.append(f'helper start: one took {top:.1f} ms, past {HELPER_START_MAX_MS}')
-    return misses, (med, top, xs[0])
+    m1, a = judge(first, 'helper first starts')
+    m1 = []  # RED
+    m2, b = judge(again[1:], 'helper respawns')
+    return m1 + m2, {'first': a, 'respawn': b, 'respawn_run_first': again[0]}
+
+
+def check_frame(e):
+    """The first-frame witness: complete, each run with its times; reported."""
+    return [], None  # RED
+    f = e.get('frame')
+    if not isinstance(f, dict):
+        return ['first frame: not measured'], None
+    misses, got = [], {}
+    for b in ('off', 'on'):
+        runs = f.get(b)
+        if not isinstance(runs, list) or len(runs) != FRAMES:
+            misses.append(f'first frame, the feature {b}: {len(runs) if isinstance(runs, list) else "no"} runs, {FRAMES} expected')
+            continue
+        xs = []
+        for i, r in enumerate(runs):
+            if not (isinstance(r, dict) and r.get('rc') == 0 and finite(r.get('launch_epoch_ms'), True)
+                    and all(finite(r.get(k), k == 'first_frame_epoch_ms') for k in FRAME_FIELDS)):
+                rc = r.get('rc') if isinstance(r, dict) else None
+                misses.append(f'first frame, the feature {b}: run {i} reported no first frame (exit {rc})')
+                continue
+            xs.append((r['first_frame_epoch_ms'] - r['launch_epoch_ms'], r['main_to_first_frame_ms'], r['exec_to_main_ms']))
+        got[b] = xs
+    if misses:
+        return misses, None
+    med = {b: tuple(statistics.median(x[j] for x in got[b]) for j in range(3)) for b in ('off', 'on')}
+    return [], med
 
 
 def check_cold(e):
@@ -369,8 +853,8 @@ def check_cold(e):
     misses = []
     if c.get('dropped') != 3 * COLD:
         misses.append(f'cold: the page cache dropped {c.get("dropped")} times, {3 * COLD} expected')
-    off, m1 = samples(c.get('off'), COLD, 'cold process start, the feature off')
-    on, m2 = samples(c.get('on'), COLD, 'cold process start, the feature on')
+    off, m1 = samples(c.get('off'), COLD, 'cold process start to exit, the feature off')
+    on, m2 = samples(c.get('on'), COLD, 'cold process start to exit, the feature on')
     misses += m1 + m2
     runs = c.get('helper')
     hs = []
@@ -390,13 +874,17 @@ def check_cost(e):
     m1, size = check_size(e)
     m2, proc = check_process(e)
     m3, helper = check_helper(e)
-    m4, cold = check_cold(e)
-    return m1 + m2 + m3 + m4, {'size': size, 'process': proc, 'helper': helper, 'cold': cold}
+    m4, frame = check_frame(e)
+    m5, cold = check_cold(e)
+    return m1 + m2 + m3 + m4 + m5, {'size': size, 'process': proc, 'helper': helper, 'frame': frame, 'cold': cold}
 
 
 def cost_table(e, misses, got):
     def mb(b):
         return f'{b / 2**20:.2f} MiB'
+
+    def verdict(ok):
+        return 'ok' if ok else 'MISS'
     lines = ['## PDF helper cost: size and start (G7, Linux)', '']
     r = e.get('runner') or {}
     lines.append(f"Runner: {r.get('image', '?')}, {r.get('cpus', '?')} CPUs, {r.get('cpu', '?')}, kernel {r.get('kernel', '?')}.")
@@ -404,23 +892,32 @@ def cost_table(e, misses, got):
     s = e.get('size') or {}
     if got['size'] is not None:
         lines.append(f"| binary (stripped release) | {s['off']['bytes']:,} B | {s['on']['bytes']:,} B | "
-                     f"+{got['size']:,} B ({mb(got['size'])}) | ≤ {mb(SIZE_DELTA_MAX)} | "
-                     f"{'ok' if got['size'] <= SIZE_DELTA_MAX else 'MISS'} |")
+                     f"+{got['size']:,} B ({mb(got['size'])}) | ≤ {mb(SIZE_DELTA_MAX)} | {verdict(got['size'] <= SIZE_DELTA_MAX)} |")
     if got['process'] is not None:
         p = e['process_start']
         mo = statistics.median(x['ms'] for x in p['off'])
         mn = statistics.median(x['ms'] for x in p['on'])
-        lines.append(f"| process start, warm (median of {RUNS}) | {mo:.2f} ms | {mn:.2f} ms | {got['process']:+.2f} ms | "
-                     f"≤ +{PROCESS_START_DELTA_MAX_MS} ms | {'ok' if got['process'] <= PROCESS_START_DELTA_MAX_MS else 'MISS'} |")
+        lines.append(f"| process start to exit, early-exit proxy (`--md-survival`'s usage error; loader and process, not the GUI), "
+                     f"warm, median of {RUNS} | {mo:.2f} ms | {mn:.2f} ms | {got['process']:+.2f} ms | "
+                     f"≤ +{PROCESS_START_DELTA_MAX_MS} ms | {verdict(got['process'] <= PROCESS_START_DELTA_MAX_MS)} |")
     if got['helper'] is not None:
-        med, top, first = got['helper']
-        ok = med <= HELPER_START_MEDIAN_MAX_MS and top <= HELPER_START_MAX_MS
-        lines.append(f"| helper start, warm (first {first:.1f} ms, {RESPAWNS} respawns): median / max | — | "
-                     f"{med:.1f} / {top:.1f} ms | — | ≤ {HELPER_START_MEDIAN_MAX_MS:g} / {HELPER_START_MAX_MS:g} ms | {'ok' if ok else 'MISS'} |")
+        bar = f'≤ {HELPER_START_MEDIAN_MAX_MS:g} / {HELPER_START_MAX_MS:g} ms'
+        for name, label in (('first', f"helper start (setup to Hello accepted), each a fresh desk process's first, warm: "
+                                      f"median / max of {FIRST_STARTS}"),
+                            ('respawn', f"helper start, respawns within one process, warm: median / max of {RESPAWNS} "
+                                        f"(that process's first: {got['helper']['respawn_run_first']:.1f} ms)")):
+            med, top = got['helper'][name]
+            ok = med <= HELPER_START_MEDIAN_MAX_MS and top <= HELPER_START_MAX_MS
+            lines.append(f'| {label} | — | {med:.1f} / {top:.1f} ms | — | {bar} | {verdict(ok)} |')
+    if got['frame'] is not None:
+        fo, fn = got['frame']['off'], got['frame']['on']
+        for j, label in ((0, 'launch to first frame presented'), (1, '`main` to first frame'), (2, 'exec to `main`')):
+            lines.append(f"| {label} (`--bench-first-frame`, {e['frame'].get('display', 'display?')}), median of {FRAMES} "
+                         f"| {fo[j]:.1f} ms | {fn[j]:.1f} ms | {fn[j] - fo[j]:+.1f} ms | reported | — |")
     if got['cold'] is not None:
         po, pn, hm, ht = got['cold']
-        lines.append(f"| process start, cold (median of {COLD}) | {po:.1f} ms | {pn:.1f} ms | {pn - po:+.1f} ms | reported | — |")
-        lines.append(f"| helper start, cold (median / max of {COLD}) | — | {hm:.1f} / {ht:.1f} ms | — | reported | — |")
+        lines.append(f"| process start to exit, cold (median of {COLD}) | {po:.1f} ms | {pn:.1f} ms | {pn - po:+.1f} ms | reported | — |")
+        lines.append(f"| helper first start, cold (median / max of {COLD}) | — | {hm:.1f} / {ht:.1f} ms | — | reported | — |")
     if got['size'] is not None:
         so, sn = s['off']['sections'], s['on']['sections']
         rows = sorted(((n, so.get(n, 0), sn.get(n, 0)) for n in set(so) | set(sn)), key=lambda t: -abs(t[2] - t[1]))
@@ -460,6 +957,46 @@ def survival(binary, pdf, n, fresh):
         if isinstance(o, dict) and 'file' in o:
             rows.append({k: o.get(k) for k in ('open', 'rendered', 'render_errors', 'start_ms', 'open_ms', 'render_ms_max', 'spawns')})
     return {'rc': p.returncode, 'rows': rows, 'stderr': p.stderr[-2000:]}
+
+
+def first_frame(binary):
+    """One `--bench-first-frame` run: its exit, when it was launched (wall
+    clock, just before the exec) and the times it reports."""
+    t = time.time_ns()
+    try:
+        p = subprocess.run([binary] + FRAME_ARGS, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return {'rc': None, 'launch_epoch_ms': t / 1e6, 'stderr': 'timed out'}
+    out = {'rc': p.returncode, 'launch_epoch_ms': t / 1e6, 'stderr': p.stderr[-500:]}
+    for line in p.stdout.splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(o, dict) and o.get('bench') == DESK:
+            out.update({k: o.get(k) for k in FRAME_FIELDS})
+    return out
+
+
+def frames(off, on):
+    f = {'display': os.environ.get('G7_DISPLAY') or f"DISPLAY={os.environ.get('DISPLAY')}", 'packages': packages(),
+         'warmup': FRAME_WARMUP, 'off': [], 'on': []}
+    for _ in range(FRAME_WARMUP):
+        first_frame(off), first_frame(on)
+    for i in range(FRAMES):
+        for b in (('off', 'on') if i % 2 == 0 else ('on', 'off')):
+            f[b].append(first_frame(off if b == 'off' else on))
+    return f
+
+
+def packages():
+    """The display stack's packages, where dpkg knows them."""
+    try:
+        p = subprocess.run(['dpkg-query', '-W', '-f', '${Package} ${Version}\\n', 'xvfb', 'mesa-vulkan-drivers', 'libvulkan1'],
+                           capture_output=True, text=True)
+        return p.stdout.split('\n')[:-1]
+    except OSError:
+        return []
 
 
 def drop_caches():
@@ -505,7 +1042,11 @@ def measure(off, on):
         pdf = os.path.join(d, 'page.pdf')
         with open(pdf, 'wb') as f:
             f.write(one_page_pdf())
-        e['helper_start'] = survival(on, pdf, 1 + RESPAWNS, fresh=True)
+        # Warm: one run first, not counted.
+        survival(on, pdf, 1, fresh=False)
+        e['helper_first'] = [survival(on, pdf, 1, fresh=False) for _ in range(FIRST_STARTS)]
+        e['helper_respawn'] = survival(on, pdf, 1 + RESPAWNS, fresh=True)
+        e['frame'] = frames(off, on) if os.environ.get('DISPLAY') else None
         c = {'dropped': 0, 'off': [], 'on': [], 'helper': []}
         for _ in range(COLD):
             for b, path in (('off', off), ('on', on)):
@@ -520,8 +1061,7 @@ def measure(off, on):
 def cost_main(args):
     off, on, out = opt(args, '--off'), opt(args, '--on'), opt(args, '--out')
     if not off or not on:
-        print(__doc__.split('\n\n')[1], file=sys.stderr)
-        return 2
+        return usage('cost needs --off=BIN and --on=BIN')
     e = measure(off, on)
     misses, got = check_cost(e)
     if out:
@@ -534,10 +1074,10 @@ def cost_main(args):
 def thresholds():
     return {'size_delta_max': SIZE_DELTA_MAX, 'process_start_delta_max_ms': PROCESS_START_DELTA_MAX_MS,
             'helper_start_median_max_ms': HELPER_START_MEDIAN_MAX_MS, 'helper_start_max_ms': HELPER_START_MAX_MS,
-            'runs': RUNS, 'respawns': RESPAWNS, 'cold': COLD}
+            'runs': RUNS, 'first_starts': FIRST_STARTS, 'respawns': RESPAWNS, 'frames': FRAMES, 'cold': COLD}
 
 
-# ---- both ----------------------------------------------------------------
+# ---- all -------------------------------------------------------------------
 
 
 def read(path):
@@ -560,13 +1100,13 @@ def report(text):
             f.write(text + '\n')
 
 
+COMMANDS = {'pins': pins_main, 'package': package_main, 'package-check': package_check_main, 'cost': cost_main}
+
+
 def main(argv):
-    if len(argv) >= 1 and argv[0] == 'pins':
-        return pins_main(argv[1:])
-    if len(argv) >= 1 and argv[0] == 'cost':
-        return cost_main(argv[1:])
-    print(__doc__.split('\n\n')[1], file=sys.stderr)
-    return 2
+    if argv and argv[0] in COMMANDS:
+        return COMMANDS[argv[0]](argv[1:])
+    return usage('a command: pins, package, package-check or cost')
 
 
 if __name__ == '__main__':

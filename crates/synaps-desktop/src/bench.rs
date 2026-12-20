@@ -46,6 +46,10 @@ pub struct BenchOptions {
     /// composer grown a line and back, over a long transcript (polish.md
     /// P14): each one's frames, draw times and CPU, then what follows it.
     pub panels: bool,
+    /// `--bench-first-frame`: only the first frame's times (exec to `main`,
+    /// `main` to the first frame presented, the frame's wall clock), then
+    /// out: G7's paired witness (`scripts/pdf-packaging.py cost`).
+    pub first_frame: bool,
 }
 
 /// CPU time of every thread of this process so far (`/proc/self/task/*/schedstat`,
@@ -324,9 +328,11 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
             let mut out = json!({"bench": "synaps-desktop", "version": env!("CARGO_PKG_VERSION"),
                 "exec_to_main_ms": opts.exec_to_main_ms});
 
-            // 1. First frame.
+            // 1. First frame (waited for longer when it is all there is: a
+            // software renderer's first frame is slower).
             let mut first = None;
-            for _ in 0..300 {
+            let tries = if opts.first_frame { 2000 } else { 300 };
+            for _ in 0..tries {
                 sleep(0.01).await;
                 first = view
                     .update(cx, |v, _| {
@@ -344,6 +350,12 @@ pub fn start(view: &Entity<AppView>, opts: BenchOptions, window: &mut Window, cx
                 out["main_to_first_frame_ms"] = json!(round(ms(f.duration_since(t_main)), 2));
                 out["first_frame_epoch_ms"] = json!(round(epoch_ms(f), 1));
                 out["exec_to_first_frame_ms_approx"] = json!(opts.exec_to_main_ms.map(|e| round(e + ms(f.duration_since(t_main)), 1)));
+            }
+            if opts.first_frame {
+                out["startup_marks_ms"] = crate::diag::marks();
+                println!("{out}");
+                let _ = cx.update(|_, cx| cx.quit());
+                return;
             }
             sleep(1.5).await;
             out["mem_idle"] = mem::sample();

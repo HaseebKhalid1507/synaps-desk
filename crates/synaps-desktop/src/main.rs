@@ -5,6 +5,7 @@
 //! synaps-desktop --bench [--profile P --prompt TEXT] [--refresh-hz HZ]
 //! synaps-desktop --bench-tabs [--bench-history FILE] [--refresh-hz HZ]
 //! synaps-desktop --bench-motion [--refresh-hz HZ]
+//! synaps-desktop --bench-first-frame
 //! synaps-desktop --agent-surface FILE [--theme NAME] [--accent #RRGGBB] [--size WxH] [--motion full|reduced|off]
 //! synaps-desktop --b5-desk [--state DIR]
 //! ```
@@ -314,6 +315,7 @@ fn main() {
     let mut bench_tabs = false;
     let mut bench_motion = false;
     let mut bench_panels = false;
+    let mut bench_first_frame = false;
     let mut history_file: Option<PathBuf> = None;
     let mut prompt: Option<String> = None;
     let mut refresh_hz: Option<f64> = None;
@@ -357,6 +359,11 @@ fn main() {
             "--bench-panels" => {
                 bench = true;
                 bench_panels = true;
+            }
+            "--bench-first-frame" => {
+                std::process::exit(2); // RED
+                bench = true;
+                bench_first_frame = true;
             }
             "--bench-history" => history_file = Some(PathBuf::from(value(&mut args, "--bench-history"))),
             "--prompt" => prompt = Some(value(&mut args, "--prompt")),
@@ -402,7 +409,7 @@ fn main() {
             "-h" | "--help" => {
                 let names: Vec<&str> = palettes::THEMES.iter().map(|t| t.0).collect();
                 println!(
-                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--control-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels]\n\
+                    "synaps-desktop [--profile P | --socket PATH | --offline] [--session ID] [--theme NAME] [--accent #RRGGBB] [--palette goto|commands] [--size WxH] [--telemetry-socket PATH] [--control-socket PATH] [--dash URL|FILE] [--motion full|reduced|off] [--bench [--prompt TEXT] [--refresh-hz HZ] | --bench-tabs [--bench-history FILE] | --bench-motion | --bench-panels | --bench-first-frame]\n\
                      theme: --theme, else ${}, else the app's settings file ({}), else `theme =` in the Synaps config, else {}\n\
                      themes: {}\n\
                      accent (overrides the theme's \"you\" and focus colours): --accent, else ${}, else the settings file, else none",
@@ -644,6 +651,7 @@ fn main() {
                 history_file,
                 motion: bench_motion,
                 panels: bench_panels,
+                first_frame: bench_first_frame,
             };
             let _ = cx.windows().first().and_then(|w| w.update(cx, |_, window, cx| bench::start(&view, opts, window, cx)).ok());
         }
