@@ -3,13 +3,13 @@
 # must be caught (control_lane_ui_tests::
 # the_names_rebuild_only_when_the_tabs_change, and the names tests).
 # Unchanged tabs, in order: nothing rebuilt ...
-crates/synaps-desktop/src/control_state.rs:97:29: replace && with || in Names::settle
-crates/synaps-desktop/src/control_state.rs:97:50: replace == with != in Names::settle
-crates/synaps-desktop/src/control_state.rs:101:17: replace && with || in Names::settle
-crates/synaps-desktop/src/control_state.rs:101:23: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:98:29: replace && with || in Names::settle
+crates/synaps-desktop/src/control_state.rs:98:50: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:102:17: replace && with || in Names::settle
+crates/synaps-desktop/src/control_state.rs:102:23: replace == with != in Names::settle
 # ... a change rebuilds once, and keeps only the window's tabs ...
-crates/synaps-desktop/src/control_state.rs:111:20: replace += with *= in Names::settle
-crates/synaps-desktop/src/control_state.rs:122:45: replace == with != in Names::settle
+crates/synaps-desktop/src/control_state.rs:112:20: replace += with *= in Names::settle
+crates/synaps-desktop/src/control_state.rs:123:45: replace == with != in Names::settle
 # ... and a tab's name is its lookup.
 crates/synaps-desktop/src/control_state.rs: replace Names::tab_of -> Option<u64> with None
 # Round 2: state built to its cap (Export::tabs) and fit past it unsized
@@ -17,17 +17,17 @@ crates/synaps-desktop/src/control_state.rs: replace Names::tab_of -> Option<u64>
 # state_built_to_its_cap_says_what_every_tab_built_said, the cap's own
 # test, the bound's).
 # The cap: the largest count whose bound fits, a current tab past it counted ...
-crates/synaps-desktop/src/control_state.rs:721:112: replace >= with < in Export::tabs
-crates/synaps-desktop/src/control_state.rs:722:100: replace <= with > in Export::tabs
+crates/synaps-desktop/src/control_state.rs:819:112: replace >= with < in Export::tabs
+crates/synaps-desktop/src/control_state.rs:820:100: replace <= with > in Export::tabs
 # ... only its tabs built (round 3: read by place, the current one past the
 # cap after them, each built as current or not) ...
-crates/synaps-desktop/src/control_state.rs:724:48: replace >= with < in Export::tabs
-crates/synaps-desktop/src/control_state.rs:725:90: replace == with != in Export::tabs
+crates/synaps-desktop/src/control_state.rs:822:48: replace >= with < in Export::tabs
+crates/synaps-desktop/src/control_state.rs:823:90: replace == with != in Export::tabs
 # ... every count past it cut unsized, the cap's own sized.
-crates/synaps-desktop/src/control_state.rs:775:38: replace > with >= in Export::fit_to
-crates/synaps-desktop/src/control_state.rs:776:29: replace && with || in Export::fit_to
-crates/synaps-desktop/src/control_state.rs:780:31: replace || with && in Export::fit_to
-crates/synaps-desktop/src/control_state.rs:791:28: replace && with || in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:873:38: replace > with >= in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:874:29: replace && with || in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:878:31: replace || with && in Export::fit_to
+crates/synaps-desktop/src/control_state.rs:889:28: replace && with || in Export::fit_to
 # Round 3: state reads of each strip only the tabs it builds (AppView::
 # tab_out, control_state::text::Strip). Each must be caught
 # (control_lane_ui_tests::state_read_by_place_says_what_every_tab_read_said,
@@ -55,11 +55,11 @@ crates/synaps-desktop/src/control_lane.rs:760:55: replace == with != in AppView:
 # control_route_ui_tests::
 # state_over_the_lane_is_states_and_closing_the_window_ends_its_grant).
 crates/synaps-desktop/src/control_state.rs: replace StateRead::weight -> usize with 0
-crates/synaps-desktop/src/control_state.rs:363:32: replace + with - in StateRead::weight
+crates/synaps-desktop/src/control_state.rs:436:32: replace + with - in StateRead::weight
 crates/synaps-desktop/src/control_state.rs: replace Export::heap -> usize with 0
-crates/synaps-desktop/src/control_state.rs:676:31: replace * with + in Export::heap
+crates/synaps-desktop/src/control_state.rs:774:31: replace * with + in Export::heap
 crates/synaps-desktop/src/control_state.rs: replace SplitOut::heap -> usize with 0
-crates/synaps-desktop/src/control_state.rs:663:35: replace * with + in SplitOut::heap
+crates/synaps-desktop/src/control_state.rs:761:35: replace * with + in SplitOut::heap
 crates/synaps-desktop/src/control_state/text.rs: replace Text::heap -> usize with 0
 crates/synaps-desktop/src/control_lane.rs: replace Ctl::teardown with ()
 crates/synaps-desktop/src/control_lane.rs: replace <impl Drop for Ctl>::drop with ()
