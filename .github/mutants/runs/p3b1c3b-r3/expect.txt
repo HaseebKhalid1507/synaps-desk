@@ -9,3 +9,6 @@ crates/synaps-desktop/src/pdf_host.rs:1678:97: replace + with - in Supervisor::e
 crates/synaps-desktop/src/pdf_host.rs:1678:102: replace & with ^ in Supervisor::ensure_helper
 crates/synaps-desktop/src/pdf_host.rs:1678:102: replace & with | in Supervisor::ensure_helper
 crates/synaps-desktop/src/pdf_host.rs:1643:9: replace Supervisor::ensure_helper -> Result<(), PdfError> with Ok(())
+# unmapped: the field deletion cargo-mutants selects from the diff whatever the
+# functions; named by --re, alone. Round 2's recovery test caught it.
+crates/synaps-desktop/src/pdf_host.rs:621:43: delete field fonts from struct HelloReply expression in unmapped
