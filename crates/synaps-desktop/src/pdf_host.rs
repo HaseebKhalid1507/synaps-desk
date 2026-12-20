@@ -1366,6 +1366,9 @@ pub(crate) struct Supervisor {
     recycles: u64,
     /// The last helper ended, for attribution.
     last_ended: Option<u64>,
+    /// The last spawn's start, if it started: spawn to Hello accepted
+    /// (G7, `p3-pdf-spike.md` §8).
+    start: Option<Duration>,
     /// Where an Open's stream buffer is reserved (§5): its window's work
     /// budget, or one of its own.
     work: Reserve,
@@ -1392,6 +1395,7 @@ impl Supervisor {
             rendered: 0,
             recycles: 0,
             last_ended: None,
+            start: None,
             work: Reserve::own(FILE_WORK_BYTES),
             mail: Arc::default(),
         }
@@ -1676,8 +1680,13 @@ impl Supervisor {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         self.spawns += 1;
         let id = (u64::from(std::process::id()) << 32) | ((NEXT.fetch_add(1, Ordering::Relaxed) + 1) & 0xffff_ffff);
+        // Timed whole (G7): the faces' choice on the process's first spawn,
+        // the spawn, Hello and its acceptance, `/proc` and `RLIMIT_AS`.
+        self.start = None;
+        let t = Instant::now();
         match Helper::start(&self.cfg, id, &self.wake, &self.reaper, &self.slot, charge, &mut self.dropped) {
             Ok(h) => {
+                self.start = Some(t.elapsed());
                 self.helper = Some(h);
                 Ok(())
             }
@@ -2029,6 +2038,9 @@ pub(crate) struct Status {
     pub helper: Option<(u32, ProcStatus, u64)>,
     /// The last helper ended, and its exit if the reaper has seen it.
     pub last_ended: Option<(u64, Option<String>)>,
+    /// The last spawn's start, spawn to Hello accepted; `None` before any,
+    /// or when the last spawn failed.
+    pub start: Option<Duration>,
     /// Its `DocInfo`s (the helper-open set) and failure records.
     #[cfg_attr(not(test), allow(dead_code))]
     pub docs: usize,
@@ -2045,6 +2057,7 @@ impl Supervisor {
             slot: self.slot.phase(),
             helper: self.helper.as_ref().map(|h| (h.pid, proc_status(h.pid).unwrap_or_default(), h.as_limit)),
             last_ended: self.last_ended.map(|id| (id, self.reaper.exit_of(id))),
+            start: self.start,
             docs: self.docs.len(),
             failed: self.failed.len(),
         }

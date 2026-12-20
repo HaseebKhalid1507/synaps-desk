@@ -19,17 +19,35 @@ are distributed under the MIT License.
 
 Bundled fonts (crates/synaps-desktop/assets/fonts/) are subsets of IBM Plex
 and Rajdhani under the SIL Open Font License 1.1; their license texts sit
-beside them.
+beside them (in a release package, in licenses/fonts/).
 
 With the `pdf` feature (off by default; file-viewer P3), the desk links
-hayro (https://github.com/LaurenzV/hayro, Apache-2.0 OR MIT), which embeds:
+hayro (https://github.com/LaurenzV/hayro, Apache-2.0 OR MIT) and the crates
+it brings; their licence files are in licenses/crates/ of a release package
+with the feature. They build into the desk (each file is listed in
+scripts/pdf-engine.json, which scripts/pdf-packaging.py checks against the
+build):
 
-- the standard 14 fonts as Foxit's Type 1 fonts, from PDFium, under the
-  BSD 3-Clause licence below (Copyright 2014 PDFium Authors);
-- Adobe's CMap resources, under the BSD 3-Clause licence below
+- the standard 14 fonts as Foxit's Type 1 fonts, from PDFium (hayro-font),
+  under the BSD 3-Clause licence below (Copyright 2014 PDFium Authors);
+- Adobe's CMap resources (hayro-cmap), under the BSD 3-Clause licence below
   (Copyright 1990-2023 Adobe);
-- a compact CMYK ICC profile (CGATS001Compat-v2-micro, from
-  saucecontrol/Compact-ICC-Profiles) and a Lab profile, both CC0-1.0.
+- the standard 14 fonts' widths and built-in encodings, generated from
+  Adobe's Core 14 AFM files (hayro-font), under Adobe's notice below;
+- glyph-name tables generated from the Adobe Glyph List and the ITC Zapf
+  Dingbats Glyph List, each under the BSD 3-Clause licence below: hayro-font's
+  from the lists as Apache PDFBox has them (Copyright 1997, 1998, 2002,
+  2007, 2010 and 2002, 2010 Adobe Systems Incorporated), read-fonts's (for
+  skrifa's Type 1 support) from Adobe's current lists (Copyright 2002-2019
+  Adobe);
+- the glyph names Apache PDFBox adds to the Adobe Glyph List, and the
+  MacRoman, MacExpert, Mac OS Roman and WinAnsi encodings as PDFBox has
+  them (hayro-font), under the Apache License, Version 2.0 (see
+  LICENSE-APACHE), with PDFBox's NOTICE below;
+- ICC profiles, all CC0-1.0: a compact CMYK profile (CGATS001Compat-v2-micro)
+  and a compact ProPhoto RGB profile (ProPhoto-v2-micro), both from
+  saucecontrol/Compact-ICC-Profiles, and a Lab profile made with Little
+  CMS (hayro-interpret, hayro-jpeg2000).
 
 PDFium (the Foxit fonts):
 
@@ -91,3 +109,141 @@ Adobe (the CMap resources):
   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Adobe (the Adobe Glyph List and the ITC Zapf Dingbats Glyph List, as Apache
+PDFBox has them; hayro-font):
+
+  Copyright 1997, 1998, 2002, 2007, 2010 Adobe Systems Incorporated.
+  All rights reserved. (The Adobe Glyph List.)
+
+  Copyright 2002, 2010 Adobe Systems Incorporated.
+  All rights reserved. (The ITC Zapf Dingbats Glyph List.)
+
+  Redistribution and use in source and binary forms, with or
+  without modification, are permitted provided that the
+  following conditions are met:
+
+  Redistributions of source code must retain the above
+  copyright notice, this list of conditions and the following
+  disclaimer.
+
+  Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the following
+  disclaimer in the documentation and/or other materials
+  provided with the distribution.
+
+  Neither the name of Adobe Systems Incorporated nor the names
+  of its contributors may be used to endorse or promote
+  products derived from this software without specific prior
+  written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+  CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+  NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+  OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Adobe (the Adobe Glyph List and the ITC Zapf Dingbats Glyph List; read-fonts):
+
+  Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+  Redistribution and use in source and binary forms, with or
+  without modification, are permitted provided that the
+  following conditions are met:
+
+  Redistributions of source code must retain the above
+  copyright notice, this list of conditions and the following
+  disclaimer.
+
+  Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the following
+  disclaimer in the documentation and/or other materials
+  provided with the distribution.
+
+  Neither the name of Adobe nor the names of its contributors
+  may be used to endorse or promote products derived from this
+  software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+  CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+  NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+  OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Adobe (the Core 14 AFM files):
+
+  The AFM files' notices:
+  - Courier, Courier-Oblique: Copyright (c) 1989, 1990, 1991, 1992, 1993,
+    1997 Adobe Systems Incorporated. All Rights Reserved.
+  - Courier-Bold, Courier-BoldOblique: Copyright (c) 1989, 1990, 1991,
+    1993, 1997 Adobe Systems Incorporated. All Rights Reserved.
+  - Helvetica, Helvetica-Bold, Helvetica-BoldOblique, Helvetica-Oblique:
+    Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems Incorporated.
+    All Rights Reserved. Helvetica is a trademark of Linotype-Hell AG
+    and/or its subsidiaries.
+  - Times-Roman, Times-Bold, Times-BoldItalic, Times-Italic: Copyright (c)
+    1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated. All
+    Rights Reserved. Times is a trademark of Linotype-Hell AG and/or its
+    subsidiaries.
+  - Symbol: Copyright (c) 1985, 1987, 1989, 1990, 1997 Adobe Systems
+    Incorporated. All rights reserved.
+  - ZapfDingbats: Copyright (c) 1985, 1987, 1988, 1989, 1997 Adobe Systems
+    Incorporated. All Rights Reserved. ITC Zapf Dingbats is a registered
+    trademark of International Typeface Corporation.
+
+  Their ReadMe (MustRead.html):
+
+  This file and the 14 PostScript(R) AFM files it accompanies may be
+  used, copied, and distributed for any purpose and without charge, with
+  or without modification, provided that all copyright notices are
+  retained; that the AFM files are not distributed without this file; that
+  all modifications to this file or any of the AFM files are prominently
+  noted in the modified file(s); and that this paragraph is not modified.
+  Adobe Systems has no responsibility or obligation to support the use of
+  the AFM files.
+
+  (The desk carries no AFM file: hayro-font's tables hold the widths and
+  encodings generated from them.)
+
+Apache PDFBox (its encodings and additional glyph names; its NOTICE.txt at
+4438b8fdc67a3a9ebfb194595d0e81f88b708a37, the revision hayro-font's tables
+cite, whole):
+
+  Apache PDFBox
+  Copyright 2014 The Apache Software Foundation
+
+  This product includes software developed at
+  The Apache Software Foundation (http://www.apache.org/).
+
+  Based on source code originally developed in the PDFBox and
+  FontBox projects.
+
+  Copyright (c) 2002-2007, www.pdfbox.org
+
+  Based on source code originally developed in the PaDaF project.
+  Copyright (c) 2010 Atos Worldline SAS
+
+  Includes the Adobe Glyph List
+  Copyright 1997, 1998, 2002, 2007, 2010 Adobe Systems Incorporated.
+
+  Includes the Zapf Dingbats Glyph List
+  Copyright 2002, 2010 Adobe Systems Incorporated.
+
+  Includes OSXAdapter
+  Copyright (C) 2003-2007 Apple, Inc., All Rights Reserved

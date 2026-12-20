@@ -153,6 +153,33 @@ fn pdf_survival_reports_each_pages_flags_and_what_the_viewer_shows() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// G7: each file whose jobs spawned a helper says how long it took to
+/// start; `--fresh` spawns one for each file; a file served by the last
+/// file's helper says none.
+#[test]
+fn pdf_survival_reports_each_helpers_start() {
+    let d = dir("starts");
+    let file = d.join("any.pdf");
+    std::fs::write(&file, b"%PDF-1.7 (the fake reads none of it)").unwrap();
+    let f = file.to_str().unwrap();
+    let ms = |r: &Value| r["start_ms"].as_f64();
+    let slow = roles::SLOW_HELLO.as_secs_f64() * 1e3;
+    let (code, rows) = lines(config("fake:slow_hello"), &["--fresh", "--pages", "1", f, f, f]);
+    assert_eq!(code, 0);
+    assert_eq!(rows.len(), 4, "three files, then the parent");
+    for (i, r) in rows[..3].iter().enumerate() {
+        assert_eq!(r["spawns"], i + 1);
+        let start = ms(r).unwrap_or_else(|| panic!("file {i}: no start_ms: {r}"));
+        assert!(start >= slow && start < 5000.0, "file {i}: {start}");
+    }
+    let (code, rows) = lines(config("fake:slow_hello"), &["--pages", "1", f, f]);
+    assert_eq!(code, 0);
+    assert!(ms(&rows[0]).is_some_and(|s| s >= slow), "{}", rows[0]);
+    assert_eq!(rows[1]["spawns"], 1);
+    assert_eq!(ms(&rows[1]), None, "served by the first file's helper: {}", rows[1]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The desk's own entry: [`run`] with its helper's settings, its arguments
 /// checked first (nothing is started for a bad one).
 #[test]

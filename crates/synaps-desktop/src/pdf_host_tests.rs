@@ -626,6 +626,35 @@ fn an_idle_helper_retires_and_comes_back() {
     assert_eq!(status().spawns, 2, "respawned and reopened for the page");
 }
 
+// A helper's start (G7): timed from the spawn to its Hello accepted, so a
+// Hello that comes late is in it; reported by the status; gone again when
+// the next spawn fails.
+#[test]
+fn a_helpers_start_is_timed_from_its_spawn_to_hello_accepted() {
+    let mut s = sup("fake:slow_hello");
+    assert_eq!(s.status().start, None, "nothing spawned");
+    s.open(&doc(1, vec![1])).unwrap();
+    let start = s.status().start.expect("the start, once spawned");
+    assert!(start >= roles::SLOW_HELLO, "{start:?}: the Hello's wait is in it");
+    assert!(start < s.cfg.hello_time, "{start:?}: within Hello's deadline");
+    // The next spawn's Hello is refused: no start.
+    s.retire();
+    s.cfg.env = vec![(roles::ROLE.into(), "fake:h_version".into())];
+    assert!(matches!(s.open(&doc(2, vec![1])), Err(PdfError::Disabled(_))));
+    assert_eq!(s.status().start, None, "the last spawn failed");
+}
+
+#[test]
+fn a_quick_helpers_start_is_its_own() {
+    let mut s = sup("fake:ok");
+    s.open(&doc(1, vec![1])).unwrap();
+    let first = s.status().start.expect("spawned");
+    assert!(first > Duration::ZERO && first < s.cfg.hello_time, "{first:?}");
+    // Served from the same helper: still that start.
+    s.render(&doc(1, vec![1]), 0, 1.0, 10, 10).unwrap();
+    assert_eq!(s.status().start, Some(first));
+}
+
 // ---- the real helper: pdf_helper's code, locked down -----------------------------------------
 
 #[test]

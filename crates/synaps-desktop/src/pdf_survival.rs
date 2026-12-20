@@ -10,6 +10,11 @@
 //! ([`shown`]); with `--dump DIR`, each raster too, as a PAM image
 //! ([`pam`]), `DIR/STEM.pN.pam` (the file's stem, the page from 0).
 //!
+//! G7 (`scripts/pdf-packaging.py`): a file whose jobs spawned a helper says
+//! how long its start took (`start_ms`: spawn to Hello accepted, the
+//! faces' choice included on the process's first); `--fresh` spawns one
+//! for each file.
+//!
 //! ```text
 //! synaps-desktop --pdf-survival [--pages N] [--box PX] [--scale S] [--fresh] [--dump DIR] FILE...
 //! ```
@@ -140,6 +145,8 @@ pub(crate) fn run(cfg: Config, args: impl Iterator<Item = String>, out: &mut dyn
         }
     };
     let mut worst = 0;
+    // Helpers spawned so far: a file whose jobs spawned one reports its start.
+    let mut spawned = 0;
     for (i, f) in files.iter().enumerate() {
         let bytes: Arc<[u8]> = match std::fs::read(f) {
             Ok(b) => b.into(),
@@ -220,6 +227,12 @@ pub(crate) fn run(cfg: Config, args: impl Iterator<Item = String>, out: &mut dyn
             }
         }
         if let Some(st) = status(&svc) {
+            if st.spawns > spawned
+                && let Some(d) = st.start
+            {
+                row["start_ms"] = json!((d.as_secs_f64() * 1e4).round() / 10.0);
+            }
+            spawned = st.spawns;
             row["spawns"] = json!(st.spawns);
             row["recycles"] = json!(st.recycles);
             if let Some((pid, p, as_limit)) = &st.helper {

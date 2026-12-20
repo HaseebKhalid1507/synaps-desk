@@ -199,7 +199,11 @@ jobs:
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
             fonts-noto-cjk
+      # G7's checker's own tests (scripts/pdf_packaging_test.py): no build.
+      - name: G7's checker's own tests
+        run: python3 -W error scripts/pdf_packaging_test.py -v
       - name: Clippy (the desktop with the PDF helper, -D warnings)
+        if: ${{ !cancelled() }}
         run: cargo clippy -p synaps-desktop --all-targets --locked --features pdf -- -D warnings
       # Run even when clippy failed: a lint never hides a test result.
       - name: The PDF helper's tests
@@ -210,9 +214,19 @@ jobs:
           cargo test -p synaps-desktop --locked --features pdf -- pdf_ 2>&1 | tee pdf-tests.log
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' pdf-tests.log
+      # Built as the release lane builds the shipped desk (its commit named
+      # the same way), so G7 compares like with like. Cargo's messages are
+      # kept: G7's checks read what this build compiled from them, wherever
+      # its build directory is.
       - name: Build release (with the PDF helper)
         id: release
-        run: cargo build --release --locked -p synaps-desktop --features pdf
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --locked -p synaps-desktop --features pdf \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/pdf-build.jsonl"
+        env:
+          SYNAPS_DESK_COMMIT: ${{ github.sha }}
       - name: PDF survival (G1 on Linux, the re-executed desk)
         run: python3 scripts/pdf-survival.py target/release/synaps-desktop --out=pdf-survival.jsonl
       - uses: actions/upload-artifact@v4
@@ -221,13 +235,32 @@ jobs:
           name: pdf-survival
           path: pdf-survival.jsonl
           if-no-files-found: ignore
-      # The release desk with the helper, for runs elsewhere (the full
-      # corpus on a test machine), whatever G1 said.
+      # G7: the release package with the helper, as delivered: the desk
+      # this build made, NOTICE, the licences NOTICE names and the licence
+      # files of every crate this build compiled (at any depth, and those
+      # the record pins), checked from the tarball against each crate's
+      # sources and this build's dep-info, with the audit of what each
+      # vendors or compiles in (scripts/pdf-packaging.py package; the
+      # record's `components`). For runs elsewhere (the full
+      # corpus on a test machine, the cost job), whatever G1 said. The
+      # build's messages go with it, for the cost job's check of the package
+      # as downloaded against what this build compiled.
+      - name: The release package with the PDF helper (G7)
+        id: package
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: python3 scripts/pdf-packaging.py package --build-json="$RUNNER_TEMP/pdf-build.jsonl" --out=synaps-desktop-pdf-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        with:
+          name: synaps-desktop-pdf-Linux
+          path: synaps-desktop-pdf-linux-x86_64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.release.outcome == 'success' }}
         with:
-          name: synaps-desktop-pdf-Linux
-          path: target/release/synaps-desktop
+          name: pdf-build-json
+          path: ${{ runner.temp }}/pdf-build.jsonl
           retention-days: 7
           if-no-files-found: error
       # G6 on Linux (p3-pdf-spike.md §7, with §6.3's CJK row): the
@@ -285,6 +318,78 @@ jobs:
           name: pdf-compat-rasters
           path: ${{ runner.temp }}/compat-rasters
           retention-days: 14
+          if-no-files-found: ignore
+      # G7 (p3-pdf-spike.md §8): hayro and the crates it brings pinned, each
+      # at its version, checksum and features; every file they build in
+      # recorded, with its notices whole in NOTICE (scripts/pdf-packaging.py
+      # pins, against scripts/pdf-engine.json and the dep-info of the units
+      # this build's messages name).
+      - name: The PDF engine pinned, its notices in NOTICE (G7)
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: python3 scripts/pdf-packaging.py pins --build-json="$RUNNER_TEMP/pdf-build.jsonl"
+
+  # G7 on Linux (p3-pdf-spike.md §8): what the PDF helper costs, on a
+  # runner of its own, nothing else running: the release desk with the
+  # feature off (the release lane's, the shipped build) and on (the PDF
+  # lane's package, checked as downloaded), both of this commit. Size; the
+  # desk's process start to exit (an early-exit proxy), warm; the helper's
+  # start, warm, a fresh process's first (21 processes) and 50 respawns,
+  # judged apart; the first frame, paired, under Xvfb and lavapipe (the
+  # control smoke's display; software rendering), reported; both starts
+  # cold, reported (scripts/pdf-packaging.py cost, its table in the
+  # summary).
+  pdf-cost:
+    name: PDF helper cost (G7, ubuntu)
+    needs: [pdf, release]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # What the desk links, the CJK faces the PDF lane has, and the control
+      # smoke's X server and software Vulkan, for the first frame.
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
+            fonts-noto-cjk xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri
+      - uses: actions/download-artifact@v4
+        with:
+          name: synaps-desktop-Linux
+          path: off
+      - uses: actions/download-artifact@v4
+        with:
+          name: synaps-desktop-pdf-Linux
+          path: on
+      - uses: actions/download-artifact@v4
+        with:
+          name: pdf-build-json
+          path: build
+      # The check reads each crate's licence files from its sources, here:
+      # cargo puts the registry's and git's where the build had them.
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The crates' sources, for the package's check
+        run: cargo fetch --locked
+      - name: The package with the PDF helper, as downloaded (G7)
+        run: |
+          python3 scripts/pdf-packaging.py package-check on/synaps-desktop-pdf-linux-x86_64.tar.gz --build-json=build/pdf-build.jsonl
+          tar -xzf on/synaps-desktop-pdf-linux-x86_64.tar.gz -C on
+      - name: Size and start, the feature off and on (G7)
+        env:
+          G7_DISPLAY: Xvfb 1600x1000x24, lavapipe
+        run: |
+          chmod +x off/synaps-desktop
+          xvfb-run -a -s "-screen 0 1600x1000x24" python3 scripts/pdf-packaging.py cost \
+            --off=off/synaps-desktop --on=on/synaps-desktop-pdf-linux-x86_64/synaps-desktop --out=pdf-cost.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-cost
+          path: pdf-cost.json
           if-no-files-found: ignore
 
   # Text drawn with this platform's real text system and its fallback
@@ -632,7 +737,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, pdf, real-text, control-smoke, control-traces, release, macos]
+    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, pdf, pdf-cost, real-text, control-smoke, control-traces, release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

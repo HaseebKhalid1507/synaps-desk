@@ -1,0 +1,13 @@
+mac 0.1.1 (https://github.com/reem/rust-mac), by Jonathan Reem
+<jonathan.reem@gmail.com>, as its manifest names its author.
+
+Its manifest states its licence as MIT/Apache-2.0, and its README says
+"MIT/Apache-2.0, like rust itself". Neither its published archive nor its
+repository (at its 0.1.1 tag, 66afc663b68a65633ea165c742b5a9c6734581c2, or
+since) carries a licence file or a copyright notice.
+
+Of its two licences, this package takes the Apache License, Version 2.0:
+LICENSE-APACHE beside this file is that licence as the Apache Software
+Foundation publishes it (https://www.apache.org/licenses/LICENSE-2.0.txt),
+unaltered. It names no copyright holder; this file, written for this
+package from the crate's manifest and README, says whose the crate is.
