@@ -29,8 +29,8 @@
 //! deterministic) and the lane-less build, and requires all three equal,
 //! phase by phase (each build writes its numbers before its own checks).
 //! In either build, the test itself requires the lane's state as a desk
-//! starts with it to allocate nothing, and nothing of the lane's to exist
-//! after the run.
+//! starts with it to allocate nothing, nothing of the lane's to exist
+//! after the run, and the run's events applied (the demo's list).
 
 use std::hint::black_box;
 
@@ -191,5 +191,15 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         assert_eq!(l.pointer, None, "the pointer, untracked (§1.7: nothing tracked on user actions)");
         assert!(!l.watching && !l.blind, "no watch started");
         assert!(v.aims.is_empty() && v.marks.is_empty(), "no region unpointed or marked");
+    });
+
+    // The run did what it says, in either build: the demo's events were
+    // applied, by `AppView::apply_event` as every event is (the lane-less
+    // build's own, there). A build that dropped them would allocate less
+    // and say nothing.
+    view.read_with(cx, |v, _| {
+        let listed = |id: &str| v.model.sessions.iter().any(|s| s.id == id);
+        assert!(v.model.sessions_listed, "the demo's list applied");
+        assert!(listed(crate::demo::SID) && listed(crate::demo::IDLE_CPU), "both sessions of the run listed");
     });
 }

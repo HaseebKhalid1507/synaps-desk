@@ -1,0 +1,8 @@
+# Strict targeted mutants for desk #253 (app-control D2's 6b), the
+# lane-less build (`--features lane-less`): the one function only it
+# compiles, AppView::apply_event's lane-less body (every event by the
+# user's path), on its changed lines; test
+# `test(/^control_alloc_tests::/)` in that build, which requires the run's
+# events applied (the demo's list). Round 2's survivor: the default
+# build's run never compiles it. Must be caught.
+crates/synaps-desktop/src/app.rs: replace AppView::apply_event with ()

@@ -860,4 +860,38 @@ mod tests {
     fn the_pointer_watch_listens_as_events_go_down() {
         assert!(ours(DispatchPhase::Capture) && !ours(DispatchPhase::Bubble));
     }
+
+    /// Each frame keeps what the frames drew of the regions still
+    /// unpointed, and only of them ([`Aims::frame`]'s last step): a
+    /// re-aimed region keeps its first still frame through the frames
+    /// after it, so a press [`JUST_MOVED`] after that frame acts; a region
+    /// gone leaves no record behind, beside one still unpointed.
+    #[test]
+    fn a_frame_keeps_the_record_of_the_regions_still_unpointed_and_only_theirs() {
+        const Q: Region = Region::Pane(PaneId::nth(2));
+        const S: Rect = Rect { x: 400., y: 50., w: 200., h: 100. };
+        let kept = |a: &Aims| a.recorder().borrow().iter().map(|d| (d.region, d.at)).collect::<Vec<_>>();
+        let t0 = Instant::now();
+        let mut a = Aims::default();
+        a.unpoint(P, vec![R]);
+        painted(&mut a, t0, &[(P, Seen::Drawn(R, false))]);
+        a.moved(IN);
+        assert_eq!(a.aim(P).and_then(|x| x.aimed), Some(t0), "re-aimed at its frame");
+        for k in 1..4 {
+            painted(&mut a, t0 + Duration::from_millis(16 * k), &[(P, Seen::Drawn(R, false))]);
+        }
+        assert_eq!(kept(&a), vec![(P, t0)], "its first still frame, kept through the frames after it");
+        assert!(!a.refuses(IN, t0 + JUST_MOVED), "JUST_MOVED after that frame: acts");
+        assert!(a.aim(P).is_none(), "pointed again");
+        // Two unpointed, and one of them gone: its record goes with it.
+        let mut b = Aims::default();
+        b.unpoint(P, vec![R]);
+        b.unpoint(Q, vec![S]);
+        painted(&mut b, t0, &[(P, Seen::Drawn(R, false)), (Q, Seen::Drawn(S, false))]);
+        assert_eq!(kept(&b), vec![(P, t0), (Q, t0)]);
+        let t1 = t0 + Duration::from_millis(16);
+        painted(&mut b, t1, &[(P, Seen::Drawn(R, false)), (Q, Seen::Gone)]);
+        assert_eq!(b.regions(), vec![P], "Q gone");
+        assert_eq!(kept(&b), vec![(P, t0)], "Q's record gone with it, P's first still frame kept");
+    }
 }
