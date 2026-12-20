@@ -206,6 +206,7 @@ mod recall;
 #[cfg(test)]
 mod receipt_tests;
 mod render_policy;
+mod rev_budget;
 mod revisions;
 mod scroll;
 mod scrollbar;
@@ -287,6 +288,11 @@ fn main() {
     #[cfg(all(feature = "pdf", target_os = "linux"))]
     if std::env::args().nth(1).as_deref() == Some("--pdf-survival") {
         std::process::exit(pdf_survival::main(std::env::args().skip(2)));
+    }
+    // `rev`'s cost in this build (app-control D2's 8b), on the headless
+    // platform: no Any, no lane; it measures and exits.
+    if std::env::args().nth(1).as_deref() == Some("--bench-rev") {
+        std::process::exit(rev_budget::main(std::env::args().skip(2)));
     }
     if std::env::args().nth(1).as_deref() == Some("--b5-desk") {
         std::process::exit(b5_desk::main(std::env::args().skip(2)));
