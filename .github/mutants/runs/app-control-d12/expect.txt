@@ -13,8 +13,14 @@ crates/synaps-desktop/src/control_state.rs: replace AppView::focus_kind -> &'sta
 # The window's root: its kind is what its keys serve; any other holder
 # is other (the unknown-focus test).
 crates/synaps-desktop/src/control_state.rs:192:14: replace == with != in AppView::focus_kind
-# ... other while a menu has them (the gear's menu).
+# ... other while a menu has them: each of the five alone (the kind
+# test: the gear's, a worker's, a session's, the workers', a picker).
+# A textual && binds tighter than the ||s around it, so each needs its
+# own menu, the only one open.
 crates/synaps-desktop/src/control_state.rs:193:39: replace || with && in AppView::focus_kind
+crates/synaps-desktop/src/control_state.rs:193:62: replace || with && in AppView::focus_kind
+crates/synaps-desktop/src/control_state.rs:193:86: replace || with && in AppView::focus_kind
+crates/synaps-desktop/src/control_state.rs:193:110: replace || with && in AppView::focus_kind
 # A view's own keys: its fields, or Usage's stops (Shady #244 R3 B: by who
 # owns them, never by what is shown).
 crates/synaps-desktop/src/control_state.rs:186:45: replace || with && in AppView::focus_kind

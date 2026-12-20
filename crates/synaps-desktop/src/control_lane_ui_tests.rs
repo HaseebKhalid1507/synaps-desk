@@ -849,7 +849,8 @@ fn kind_held(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>
 /// each input is its own kind (the rail's find and the pane's Find field
 /// are `find`; a card's secret field and Allow all box, an entered card's
 /// keys and a draft's are its `card`; a pane's walk is its `list`; the op
-/// log is a `view`); the root while a menu has the keys there is `other`
+/// log is a `view`); the root while a menu has the keys there (each of
+/// the five, alone) is `other`
 /// (the naming row's field: `the_naming_rows_field_is_other_as_f2_opens_it`;
 /// a holder of no kind: `a_holder_of_no_kind_is_other_whatever_is_shown`).
 #[gpui_kit::test]
@@ -897,6 +898,65 @@ fn state_says_which_kind_of_element_has_the_keys(cx: &mut TestAppContext) {
     view.update(cx, |v, _| v.gear_menu = false);
     to(cx, "the menu closed", &|v, _| v.focus.clone());
     assert_eq!(kind(cx), "list", "the menu closed");
+    // Each of the root's other menus, alone (#255's strict mutants: each
+    // of the five the only one open, the gear's above), read where the
+    // keys are, in the same update.
+    {
+        use crate::menu::{At, Item, Menu};
+        type Set = Box<dyn Fn(&mut AppView, bool)>;
+        fn set(f: impl Fn(&mut AppView, bool) + 'static) -> Set {
+            Box::new(f)
+        }
+        let at = At::Point(gpui_kit::point(gpui_kit::px(200.), gpui_kit::px(200.)));
+        let (root, pane) = view.read_with(cx, |v, _| (v.focus.clone(), v.panes.focused));
+        let menus: Vec<(&str, Set)> = vec![
+            (
+                "a worker's menu",
+                set(move |v, on| {
+                    let target = crate::wtabs::Target { session: "s".into(), who: crate::wtabs::Who::new(2, "w", None), tab: None };
+                    v.menu = on.then(|| (Menu::new(vec![Item::new(crate::wtabs::Act::Open, "Open")], at, false), target));
+                }),
+            ),
+            (
+                "a session's menu",
+                set(move |v, on| {
+                    let target = crate::app::SessionTarget { session: "s".into(), tab: None, row: None };
+                    v.smenu = on.then(|| (Menu::new(vec![Item::new(crate::app::SessionAct::Rename, "Rename")], at, false), target));
+                }),
+            ),
+            ("the workers menu", set(move |v, on| v.wmenu = on.then(|| Menu::new(vec![Item::new(1u64, "w")], at, false)))),
+            (
+                "a picker",
+                set(move |v, on| {
+                    let t = crate::choice::Target {
+                        kind: crate::choice::Kind::Model,
+                        pane,
+                        attach_seq: 1,
+                        values: Vec::new(),
+                        current: "m".into(),
+                        loading: false,
+                        note: None,
+                        notice: None,
+                        pending: None,
+                        refused: None,
+                        off: None,
+                        more: 0,
+                        all: Vec::new(),
+                        providers: Vec::new(),
+                        names: Vec::new(),
+                        shown: None,
+                    };
+                    v.choice.menu = on.then(|| (Menu::new(vec![Item::new(0usize, "m")], at, false), t));
+                }),
+            ),
+        ];
+        for (what, open) in &menus {
+            view.update(cx, |v, _| open(v, true));
+            assert_eq!(kind_held(cx, w, &view, Some(&root)), "other", "the root while {what} has its keys, alone");
+            view.update(cx, |v, _| open(v, false));
+            assert_eq!(kind_held(cx, w, &view, Some(&root)), "list", "{what} closed");
+        }
+    }
     // A secret prompt: the card is up.
     view.update(cx, |v, cx| {
         let request = synaps_client::protocol::PromptRequest {
