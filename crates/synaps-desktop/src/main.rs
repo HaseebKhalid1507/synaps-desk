@@ -90,6 +90,8 @@ mod contents;
 mod control;
 #[cfg(test)]
 mod control_alloc_tests;
+#[cfg(any(test, all(feature = "control-budget", unix)))]
+mod control_budget;
 mod control_lane;
 #[cfg(all(test, target_os = "linux"))]
 mod control_pump_tests;
@@ -299,6 +301,12 @@ fn main() {
     // 8b), on the headless platform: no Any, no lane; it measures and exits.
     if std::env::args().nth(1).as_deref() == Some("--bench-rev") {
         std::process::exit(rev_budget::main(std::env::args().skip(2)));
+    }
+    // App control's turn budget (D2's 8a), on the headless platform: the
+    // `control-budget` feature's alone, never a shipped build's.
+    #[cfg(all(feature = "control-budget", unix))]
+    if std::env::args().nth(1).as_deref() == Some("--control-budget") {
+        std::process::exit(control_budget::main(std::env::args().skip(2)));
     }
     if std::env::args().nth(1).as_deref() == Some("--b5-desk") {
         std::process::exit(b5_desk::main(std::env::args().skip(2)));
