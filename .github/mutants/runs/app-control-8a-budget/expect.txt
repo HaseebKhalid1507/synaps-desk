@@ -1,0 +1,18 @@
+# Strict targeted mutants for D2's 8a, the turn budget's hooks in the
+# product (control_lane.rs), on that file's lines changed since main.
+# Every one the list selects, each a whole function, from the list step
+# of run 50650480394 at 7607d641 (files: control_lane.rs, base: main,
+# tests: control_budget:: and control_lane_ui_tests::). The hooks
+# themselves are the control-budget feature's and compile out here; what
+# can be mutated is the function each sits in.
+# A reply handed to the lane, state's made there (round 5's hook). With
+# no lane, the tests' path keeps each reply: gone, a turn answers nothing.
+crates/synaps-desktop/src/control_lane.rs: replace Ctl::answer with ()
+# The desk's identity (the harness's own, with no daemon).
+crates/synaps-desktop/src/control_lane.rs: replace AppView::control_identity -> Option<(DeskId, DaemonLife)> with None
+crates/synaps-desktop/src/control_lane.rs: replace AppView::control_identity -> Option<(DeskId, DaemonLife)> with Some((Default::default(), Default::default()))
+# The pump, each turn timed whole (the stopwatch's hook).
+crates/synaps-desktop/src/control_lane.rs: replace AppView::control_found with ()
+# The turn, each message and its parked count recorded (round 4's hook).
+crates/synaps-desktop/src/control_lane.rs: replace AppView::control_turn -> bool with true
+crates/synaps-desktop/src/control_lane.rs: replace AppView::control_turn -> bool with false
