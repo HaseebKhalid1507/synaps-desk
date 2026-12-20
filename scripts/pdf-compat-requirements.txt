@@ -1,0 +1,5 @@
+# scripts/pdf_compat.py's encrypted documents and filled W-4s (pypdf, and
+# pycryptodome for its AES). Pinned by hash; install with
+#   pip install --require-hashes --only-binary :all: --no-deps -r scripts/pdf-compat-requirements.txt
+pypdf==7.4.2 --hash=sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7
+pycryptodome==4.8.0 --hash=sha256:5e9e11bd78cd597c1b1c77097f5538c769de9fe3197619a83d089042359ba7d4

@@ -107,7 +107,7 @@ struct Viewer {
 
 /// The page flags that stay set for the document once seen (§4.4: bits
 /// 0–5, its fonts'); the others are the page's.
-const DOC_WIDE: u32 =
+pub(crate) const DOC_WIDE: u32 =
     proto::P_CJK_JAPAN1 | proto::P_CJK_GB1 | proto::P_CJK_CNS1 | proto::P_CJK_KOREA1 | proto::P_CID_UNRESOLVED | proto::P_FONT_FAILED;
 
 /// Why a page is broken: its render failed, or rendering is paused after
