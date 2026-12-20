@@ -28,8 +28,11 @@ The socket's waits, the lane's thread and the frames drawn between calls are not
 - Each case is one kind of call on one fixture. Calls go one at a time, each answered before the next, paced under the lane's arrival bucket.
 - Each case starts with a warm-up (`--warm`, default 5) that isn't counted, then takes `--samples` (default 50).
 - A turn is matched to its call by the lane's frame id, so nothing is dropped. A turn with another outcome (a reservation's `rate_limited`) is its own case, reported and gated like the rest.
-- Every expected case must come out with at least 90 % of `--samples` in its expected outcome, or the run is an error (exit 2), so a case can't disappear and pass.
+- Every call of a case must answer the case's outcome (`CASES`: `ok`, `not_found` for the refusal, `replayed` for the replay). The first call that doesn't, the phase's first above all, stops the run with exit 2 and its answer, a refusal's code and why included. A `rate_limited` (the reservation bucket's: 20 new ids, then 2 a second) is sent again once its time is up.
+- At least 90 % of `--samples` of each case must pair with their turns, and the run must report exactly the ten cases in `CASES`: none missing, and none besides them but a case's own `rate_limited`. Otherwise the run is an error (exit 2), so a case can't disappear and pass, nor a refusal hide in one.
 - Pump turns that took no call are counted and reported (`pump_turns_without_a_call`). They are not a case and not timer work.
+
+**The user, idle, before the first call:** the window draws a frame, the pointer moves once outside it (no button held, so no press for G4 and no lease on any region for G5), and frames are drawn until nothing is under way (G4). The harness checks that the window's pointer watch saw the move and that nothing is still under way, or it exits 2 naming what is. This matters on gpui's headless platform: nothing draws a frame unless asked, so the user's split in the items fixture would never land its flight, and G4 would answer every call `busy: gesture`. Between calls the harness draws frames the same way and checks the same thing.
 
 | Fixture | What it is | Cases |
 |---|---|---|
