@@ -379,8 +379,7 @@ impl Lane {
     /// all five, and the events are one pointer's ([`crate::buttons`]);
     /// nothing else (no call, frame or clock) clears it.
     pub(crate) fn blind(&self) -> bool {
-        // RED: the buttons alone, whoever's events said them.
-        self.buttons.blind() || (self.watch.scope != Scope::One && !std::hint::black_box(true))
+        self.buttons.blind() || self.watch.scope != Scope::One
     }
 
     /// The watch saw `ev`, at `at`: the buttons as its platform reads it,
@@ -419,8 +418,7 @@ impl Lane {
 
     /// G5 everywhere: X11's answer said the buttons less than LEASE ago.
     pub(crate) fn lease_all(&self, now: Instant) -> bool {
-        // RED: no G5 everywhere.
-        self.watch.seeded.is_some_and(|t| now.saturating_duration_since(t) < crate::lease::LEASE) && false
+        self.watch.seeded.is_some_and(|t| now.saturating_duration_since(t) < crate::lease::LEASE)
     }
 
     /// How long G5's lease lasts from `now`: the first of its ends.
@@ -565,8 +563,7 @@ impl AppView {
         if w.generation != generation || w.ready != Ready::Drawn {
             return;
         }
-        // RED: nothing asked.
-        if w.platform != Platform::X11 || w.platform == Platform::X11 {
+        if w.platform != Platform::X11 {
             w.ready = Ready::Settled;
             return;
         }
@@ -676,10 +673,6 @@ impl AppView {
     /// region a plan changes for LEASE from here ([`Lane::lease_all`]),
     /// once, renewed by nothing. Nothing is re-aimed.
     pub(crate) fn lane_answer(&mut self, generation: u64, got: Probed, ordered: bool, cx: &mut Context<Self>) {
-        // RED: no answer taken.
-        if std::hint::black_box(true) {
-            return;
-        }
         let now = Instant::now();
         let at = cx.background_executor().now();
         let w = &mut self.lane.watch;
@@ -1144,8 +1137,7 @@ impl AppView {
         if gesture {
             Some(policy::GESTURE)
         } else if self.lane.blind() {
-            // RED: told as any gesture.
-            Some(policy::GESTURE)
+            Some(policy::UNKNOWN)
         } else if restoring {
             Some(policy::RESTORING)
         } else {

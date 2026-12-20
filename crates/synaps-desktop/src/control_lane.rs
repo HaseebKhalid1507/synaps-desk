@@ -82,10 +82,6 @@ type Judged = (RequestId, Verdict);
 /// Some waiting call's verdict, among those still waiting, is the buttons
 /// not known alone (6b-3: the chip's note).
 fn noted(judged: &[Judged], desk: &Desk) -> bool {
-    // RED: no note.
-    if judged.is_empty() || !judged.is_empty() {
-        return false;
-    }
     judged.iter().any(|(id, v)| matches!(v, Err((_, true))) && desk.parked().any(|c| c.request_id == *id))
 }
 

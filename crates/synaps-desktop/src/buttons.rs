@@ -119,13 +119,6 @@ impl Platform {
     /// are held.
     pub(crate) fn report(self, ev: Saw) -> (Buttons, Buttons) {
         let held = |b: Option<MouseButton>| b.map_or(Buttons::NONE, Buttons::of);
-        // RED: main's rule, every event the whole state.
-        if let Saw::Down(b) | Saw::Move(Some(b)) | Saw::Exit(Some(b)) = ev {
-            return (Buttons::ALL, Buttons::of(b));
-        }
-        if std::hint::black_box(true) {
-            return (Buttons::ALL, Buttons::NONE);
-        }
         match (self, ev) {
             (_, Saw::Down(b)) => (Buttons::of(b), Buttons::of(b)),
             (_, Saw::Up(b)) => (Buttons::of(b), Buttons::NONE),
@@ -239,10 +232,6 @@ pub(crate) enum Probed {
 /// forward): [`Probed::Partial`] if any other is held.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn from_xi2(words: &[u32]) -> Probed {
-    // RED: not read.
-    if !words.is_empty() || words.is_empty() {
-        return Probed::Failed;
-    }
     let mut held = Buttons::NONE;
     for (w, &word) in words.iter().enumerate() {
         for bit in (0..32).filter(|bit| word & (1 << bit) != 0) {
@@ -285,10 +274,6 @@ pub(crate) fn x11(display: Option<&str>, within: Duration) -> Probed {
 
 #[cfg(target_os = "linux")]
 fn x11_by(display: Option<&str>, by: std::time::Instant) -> Option<Probed> {
-    // RED: not asked.
-    if display.is_some() || display.is_none() {
-        return None;
-    }
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xinput::{self, ConnectionExt as _};
     use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
