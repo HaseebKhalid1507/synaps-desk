@@ -1086,22 +1086,52 @@ fn a_fallback_resume_keeps_the_users_attach_on_its_way(cx: &mut TestAppContext) 
 }
 
 /// The plans as the desk makes them (Shady #244: production planning, not
-/// a fabricated plan): with the user's C on its way in P1, a SHOW there of
-/// C's own tab keeps it, of B's tab doesn't; a close of C's tab that
-/// reveals B doesn't. Only P1 is attaching.
+/// a fabricated plan): with the user's C on its way in P1, each SHOW there
+/// shows P1, and keeps the user's attach only if its chat is C: a
+/// `tab.show` of C's own tab, a `session.open C`, and a `tab.close` whose
+/// reveal is C's tab keep it; a `tab.show` of B's tab, a `session.open D`
+/// and a `tab.close` that reveals B replace it. Only P1 is attaching.
 #[gpui_kit::test]
 fn the_desks_plans_keep_the_users_attach_only_for_its_own_chat(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, _events), attaches, _relay, _g) = up(cx, "g4-attaching-plans");
     let (_seq, _c) = users_attach_of_c(cx, w, &view, &attaches);
+    let plans = |v: &AppView, verb: Verb| v.plan(&verb, 1.).map(|p| (p.show, p.keeps)).expect("planned");
     view.read_with(cx, |v, _| {
         let p1 = v.panes.get(P1).expect("P1");
         let tab = |s: &str| v.tabs_of(p1).iter().find(|t| t.session.as_deref() == Some(s)).map(|t| t.id).expect("a tab");
         let p0_tab = v.tabs_of(v.panes.get(P0).expect("P0")).current().map(|t| t.id).expect("P0's tab");
-        let keeps = |verb: Verb| v.plan(&verb, 1.).map(|p| p.keeps).expect("planned");
-        assert_eq!(keeps(Verb::TabShow { pane: P1, tab: tab(C) }), vec![P1], "C's own tab: keeps it");
-        assert_eq!(keeps(Verb::TabShow { pane: P1, tab: tab(B) }), Vec::<PaneId>::new(), "B's: replaces it");
-        assert_eq!(keeps(Verb::TabClose { pane: P1, tab: tab(C) }), Vec::<PaneId>::new(), "C's closed, B revealed: replaces it");
-        assert_eq!(keeps(Verb::TabShow { pane: P0, tab: p0_tab }), vec![P0], "P0's store has A: kept, nothing on its way there");
+        let (kept, replaced) = ((vec![P1], vec![P1]), (vec![P1], Vec::<PaneId>::new()));
+        assert_eq!(plans(v, Verb::TabShow { pane: P1, tab: tab(C) }), kept, "C's own tab: keeps it");
+        assert_eq!(plans(v, Verb::SessionOpen { session: C.into(), pane: P1 }), kept, "C: keeps it");
+        assert_eq!(plans(v, Verb::TabShow { pane: P1, tab: tab(B) }), replaced, "B's tab: replaces it");
+        assert_eq!(plans(v, Verb::SessionOpen { session: D.into(), pane: P1 }), replaced, "D: replaces it");
+        assert_eq!(plans(v, Verb::TabClose { pane: P1, tab: tab(C) }), replaced, "C's closed, B revealed: replaces it");
+        assert_eq!(
+            plans(v, Verb::TabShow { pane: P0, tab: p0_tab }),
+            (vec![P0], vec![P0]),
+            "P0's store has A: kept, nothing on its way there"
+        );
         assert!(v.attaching(p1) && !v.attaching(v.panes.get(P0).expect("P0")), "P1 attaching, P0 not");
+    });
+    // C's worker tab too, the user's, shown: the same chat, nothing more
+    // asked of the store. Its close reveals C's own tab, which keeps it.
+    view.update(cx, |v, cx| {
+        v.in_pane(P1, |v| {
+            assert!(v.model.tabs.open_worker(C, "sa_1", "scout", "c"), "a new tab");
+            v.model.rail_gen += 1;
+            v.reconcile(None);
+        });
+        cx.notify();
+    });
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach: P1's store has C on its way");
+    view.read_with(cx, |v, _| {
+        let p1 = v.panes.get(P1).expect("P1");
+        let worker = v.tabs_of(p1).current().filter(|t| t.kind == crate::tabs::Kind::Worker).map(|t| t.id).expect("C's worker tab, shown");
+        assert!(v.attaching(p1), "C still on its way");
+        assert_eq!(
+            plans(v, Verb::TabClose { pane: P1, tab: worker }),
+            (vec![P1], vec![P1]),
+            "C's worker tab closed, C's revealed: keeps it"
+        );
     });
 }
