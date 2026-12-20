@@ -208,58 +208,52 @@ impl AppView {
             }
             Some(_) => return Err(bad("cursor: one state --sessions gave")),
         };
-        let mut out = self.control_export(names, grant, window, cx);
+        let (mut out, cap) = self.control_export(names, grant, window, cx);
         if sessions {
             out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
-        out.fit();
+        out.fit_to(cap);
         Ok(serde_json::to_value(&out).expect("serializes"))
     }
 
-    fn control_export(&self, names: &Names, grant: Option<GrantId>, window: &Window, cx: &App) -> Export {
+    /// The export, each pane's tabs built only as far as its room could
+    /// keep them ([`Export::tabs`]); what `fit` must know of those it
+    /// didn't build.
+    fn control_export(&self, names: &Names, grant: Option<GrantId>, window: &Window, cx: &App) -> (Export, Cap) {
         let l = crate::layout::effective(&self.layout_in(1.));
         let side = |s: Side| if matches!(s, Side::Open(_)) { "open" } else { "strip" };
         let choice = &cx.global::<crate::theme::Scheme>().choice;
         let right_attention = matches!(self.rail_now(), crate::agent_rail::Now::Prompt(_) | crate::agent_rail::Now::Card);
         let focused = self.panes.get(self.panes.focused).and_then(|p| names.pane(p));
         let mut panes = Vec::new();
+        // Each pane's named tabs, in its strip's order, and what building
+        // one needs of its pane: its drafts, and whether its composer holds
+        // text.
+        let mut rows: Vec<Vec<Row<'_>>> = Vec::new();
+        let mut held = Vec::new();
         for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
             let Some(n) = names.pane(p) else { continue };
-            let tabs = self.tabs_of(p);
-            let current = tabs.current().map(|t| t.id);
+            let current = self.tabs_of(p).current().map(|t| t.id);
             let drafts = if p.id == self.panes.cur.id { &self.drafts } else { &p.parked.drafts };
             let composer = !p.composer.read(cx).value().is_empty() || !p.secret_input.read(cx).value().is_empty();
-            let list: Vec<TabOut> = TabRef::strip(self, p.id)
-                .into_iter()
-                .filter_map(|t| {
-                    let id = names.tab(n, t.id)?;
-                    let is_current = current == Some(t.id);
-                    #[cfg(test)]
-                    BUILT.with(|b| b.set(b.get() + 1));
-                    Some(TabOut {
-                        id,
-                        kind: kind(t.kind),
-                        chat: Text::tab_chat(t),
-                        label: Text::tab_label(t),
-                        worker: Text::tab_worker(t),
-                        path: Text::tab_path(t),
-                        current: is_current,
-                        needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
-                        has_unsent: t.session.as_deref().is_some_and(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
-                            || (is_current && composer),
-                    })
-                })
-                .collect();
+            let pane = held.len();
+            held.push((drafts, composer));
+            rows.push(
+                TabRef::strip(self, p.id)
+                    .into_iter()
+                    .filter_map(|t| Some(Row { pane, t, id: names.tab(n, t.id)?, current: current == Some(t.id) }))
+                    .collect(),
+            );
             panes.push(PaneOut {
                 id: n,
                 focused: p.id == self.panes.focused,
                 frozen: self.frozen(p),
                 find: p.search.open.then_some(FindOut { query: None, by: "user" }),
                 scroll: ScrollOut { top: p.list.logical_scroll_top().item_ix },
-                tabs: list,
+                tabs: Vec::new(),
             });
         }
-        Export {
+        let mut out = Export {
             window: WindowOut {
                 id: "w1",
                 rev: self.rev(),
@@ -281,8 +275,40 @@ impl AppView {
             panes,
             sessions: None,
             truncated: None,
-        }
+        };
+        let cap = out.tabs(
+            rows,
+            |r| r.current,
+            |r| {
+                let (drafts, composer) = held[r.pane];
+                let t = r.t;
+                #[cfg(test)]
+                BUILT.with(|b| b.set(b.get() + 1));
+                TabOut {
+                    id: r.id,
+                    kind: kind(t.kind),
+                    chat: Text::tab_chat(t),
+                    label: Text::tab_label(t),
+                    worker: Text::tab_worker(t),
+                    path: Text::tab_path(t),
+                    current: r.current,
+                    needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
+                    has_unsent: t.session.as_deref().is_some_and(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
+                        || (r.current && composer),
+                }
+            },
+        );
+        (out, cap)
     }
+}
+
+/// A named tab of an open pane, before it's built: its pane's place in
+/// the export, the tab, its name, and whether it's its pane's current.
+struct Row<'a> {
+    pane: usize,
+    t: TabRef<'a>,
+    id: Tid,
+    current: bool,
 }
 
 /// The window's minimized state as the platform knows it natively (§3.4
@@ -428,6 +454,28 @@ struct ScrollOut {
     top: usize,
 }
 
+/// The fewest bytes a [`TabOut`] serializes to, by construction from its
+/// fields as `serde_json` writes them (compact: no space anywhere): the
+/// object's braces; each field it always has, at its shortest value (an
+/// id is a `TabId`, 1 or more, said `t<n>`; a kind the shortest word
+/// [`kind`] gives; a label a [`Text`], a JSON string, `""` at its
+/// shortest; each flag `true`, shorter than `false`); and none of those it
+/// leaves out when absent. Never measured: a lower bound for every tab,
+/// whatever its strings (escaping only adds bytes), so `state` can leave
+/// unbuilt the tabs its room could never hold ([`Export::tabs`]).
+/// `no_tab_serializes_under_tab_min` fails if a tab ever does.
+pub(crate) const TAB_MIN: usize = "{}".len()
+    + r#""id":"t1""#.len()
+    + r#","kind":"""#.len()
+    + KIND_MIN
+    + r#","label":"""#.len()
+    + r#","current":true"#.len()
+    + r#","needs_you":true"#.len()
+    + r#","has_unsent":true"#.len();
+
+/// The shortest word [`kind`] gives (`chat`, `file`).
+const KIND_MIN: usize = 4;
+
 #[derive(Serialize)]
 struct TabOut {
     id: Tid,
@@ -503,9 +551,39 @@ struct Truncated {
 /// `state`'s room: [`STATE_MAX`] less the reply's frame around it.
 pub(crate) const ROOM: usize = STATE_MAX - 4 * 1024;
 
+/// What [`Export::fit_to`] must know of the tabs [`Export::tabs`] didn't
+/// build: the most tabs any pane has, built or not, and the count a pane
+/// was built to (with its current tab), the most when nothing was left
+/// unbuilt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cap {
+    most: usize,
+    at: usize,
+}
+
+/// A pane's tab count halved from `most` down to 1: `fit`'s run.
+fn halvings(most: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(most), |p| (*p > 1).then_some(p / 2))
+}
+
+/// Bytes, counted and dropped: [`Export::size`] without the JSON.
+struct Count(usize);
+
+impl std::io::Write for Count {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 += b.len();
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Export {
     fn size(&self) -> usize {
-        let n = serde_json::to_vec(self).map_or(usize::MAX, |v| v.len());
+        let mut c = Count(0);
+        let n = serde_json::to_writer(&mut c, self).map_or(usize::MAX, |()| c.0);
         #[cfg(test)]
         SIZED.with(|b| b.set(b.get().saturating_add(n)));
         n
@@ -515,16 +593,58 @@ impl Export {
         self.size() > ROOM
     }
 
+    /// Each pane's tabs, into panes that have none yet: `rows[i]` is
+    /// `self.panes[i]`'s, in its strip's order (`current` says which is its
+    /// current one), each built by `build` only if the room could keep it
+    /// (app-control D2's 8a: §5.3's budget on 9 panes × 500 tabs).
+    ///
+    /// [`fit_to`](Self::fit_to) keeps each pane's first `per` tabs and its
+    /// current one, `per` halved from the most any pane has ([`halvings`])
+    /// while the export is over its room. A count whose tabs, each at
+    /// [`TAB_MIN`] bytes, would take the export without them past [`ROOM`]
+    /// is over whatever the tabs are: the cut goes past it. So each pane is
+    /// built to the largest count whose bound fits (and its current tab),
+    /// and `fit_to` makes every larger count's cut unsized: the same cuts,
+    /// the same tabs kept, the same bytes as every tab built.
+    fn tabs<T>(&mut self, rows: Vec<Vec<T>>, current: impl Fn(&T) -> bool, mut build: impl FnMut(&T) -> TabOut) -> Cap {
+        debug_assert_eq!(rows.len(), self.panes.len(), "a row of tabs for each pane");
+        let bare = self.size();
+        // Each pane's tab count, and where its current tabs are.
+        let shape: Vec<(usize, Vec<usize>)> =
+            rows.iter().map(|r| (r.len(), r.iter().enumerate().filter(|(_, t)| current(t)).map(|(i, _)| i).collect())).collect();
+        let most = shape.iter().map(|s| s.0).max().unwrap_or(0);
+        // The tabs `keep(per)` leaves: each pane's first `per`, and its
+        // current ones past them.
+        let kept = |per: usize| shape.iter().map(|(n, cur)| (*n).min(per) + cur.iter().filter(|&&i| i >= per).count()).sum::<usize>();
+        let at = halvings(most).find(|&per| bare.saturating_add(kept(per).saturating_mul(TAB_MIN)) <= ROOM).unwrap_or(most.min(1));
+        for (p, r) in self.panes.iter_mut().zip(&rows) {
+            p.tabs = r.iter().enumerate().filter(|(i, t)| *i < at || current(t)).map(|(_, t)| build(t)).collect();
+        }
+        Cap { most, at }
+    }
+
+    /// Tests: [`fit_to`](Self::fit_to) with every tab built.
+    #[cfg(test)]
+    fn fit(&mut self) {
+        let most = self.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
+        self.fit_to(Cap { most, at: most });
+    }
+
     /// Within [`ROOM`]: the chat page is cut from its end first, halved
     /// until it fits, its cursor then naming the first chat cut; then each
     /// pane's tabs past a shared count, the current one always kept, the
     /// count halved until it fits. What was cut is stated.
-    fn fit(&mut self) {
-        if !self.over() {
+    ///
+    /// The tabs built to `cap` ([`Export::tabs`]): with more than `cap.at`
+    /// tabs a pane (and its current one) the export is over its room
+    /// whatever its tabs are, so it is never sized, and cut all the same.
+    fn fit_to(&mut self, cap: Cap) {
+        let known = |per: usize| per > cap.at;
+        if !known(cap.most) && !self.over() {
             return;
         }
         let mut cut = Truncated::default();
-        while self.over() {
+        while known(cap.most) || self.over() {
             let Some(s) = self.sessions.as_mut().filter(|s| !s.chats.is_empty()) else { break };
             let keep = s.chats.len() / 2;
             s.cursor = Some(Cursor(s.chats[keep].at));
@@ -533,15 +653,16 @@ impl Export {
         }
         // The count halved from the most any pane has down to 1: a bounded
         // run, stopped once it fits.
-        let most = self.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
-        for per in std::iter::successors(Some(most), |p| (*p > 1).then_some(p / 2)).skip(1) {
-            if !self.over() {
+        let mut was = cap.most;
+        for per in halvings(cap.most).skip(1) {
+            if !known(was) && !self.over() {
                 break;
             }
             for p in &mut self.panes {
                 p.keep(per);
             }
             cut.tabs_per_pane = Some(per);
+            was = per;
         }
         self.truncated = Some(cut);
     }
@@ -552,8 +673,8 @@ mod tests {
     use cards_spec::control::{LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
 
     use super::{
-        Attention, Cursor, Export, Listed, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, SplitOut, TabOut, Text, Truncated, WindowOut,
-        kind,
+        Attention, Cap, Cursor, Export, KIND_MIN, Listed, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, SplitOut, TAB_MIN, TabOut,
+        Text, Truncated, WindowOut, halvings, kind,
     };
 
     fn tab(n: u64, current: bool, path: usize) -> TabOut {
@@ -786,6 +907,321 @@ mod tests {
         }
         assert_eq!(bad, Vec::<String>::new(), "a raw string in an export type");
         assert_eq!(checked.len(), 11, "every export type: {checked:#?}");
+    }
+
+    /// Every shape a [`TabOut`] takes: each kind, each flag, each field
+    /// it leaves out when absent both absent and present at its shortest,
+    /// the smallest id and the largest. None serializes under [`TAB_MIN`],
+    /// and the shortest is exactly it: the bound is the serializer's own,
+    /// and the shortest strings only lengthen from there.
+    #[test]
+    fn no_tab_serializes_under_tab_min() {
+        use crate::tabs::Kind;
+        let kinds = [Kind::Session, Kind::Settings, Kind::Usage, Kind::Worker, Kind::Image, Kind::File].map(kind);
+        assert!(kinds.iter().all(|k| k.len() >= KIND_MIN) && kinds.iter().any(|k| k.len() == KIND_MIN), "{kinds:?}");
+        let mut shortest = usize::MAX;
+        for k in kinds {
+            for bits in 0..64u32 {
+                for id in [1, 9, 10, u64::MAX] {
+                    let on = |b: u32| ((bits >> b) & 1) == 1;
+                    let some = |b: u32| on(b).then(|| Text::unchecked(String::new()));
+                    let t = TabOut {
+                        id: Tid::new(id).unwrap(),
+                        kind: k,
+                        chat: some(0),
+                        label: Text::unchecked(String::new()),
+                        worker: some(1),
+                        path: some(2),
+                        current: on(3),
+                        needs_you: on(4),
+                        has_unsent: on(5),
+                    };
+                    let n = serde_json::to_vec(&t).unwrap().len();
+                    assert!(n >= TAB_MIN, "{n} bytes, under {TAB_MIN}: {}", serde_json::to_string(&t).unwrap());
+                    shortest = shortest.min(n);
+                }
+            }
+        }
+        assert_eq!(shortest, TAB_MIN, "the bound is the shortest a tab serializes to");
+    }
+
+    /// A fixture's tab: all its [`TabOut`] says.
+    #[derive(Clone, Debug)]
+    struct Spec {
+        n: u64,
+        kind: &'static str,
+        chat: Option<String>,
+        label: String,
+        worker: Option<String>,
+        path: Option<String>,
+        current: bool,
+        needs_you: bool,
+        has_unsent: bool,
+    }
+
+    fn built(s: &Spec) -> TabOut {
+        TabOut {
+            id: Tid::new(s.n).unwrap(),
+            kind: s.kind,
+            chat: s.chat.clone().map(Text::unchecked),
+            label: Text::unchecked(s.label.clone()),
+            worker: s.worker.clone().map(Text::unchecked),
+            path: s.path.clone().map(Text::unchecked),
+            current: s.current,
+            needs_you: s.needs_you,
+            has_unsent: s.has_unsent,
+        }
+    }
+
+    /// A tab at exactly [`TAB_MIN`] bytes.
+    fn least() -> Spec {
+        Spec {
+            n: 1,
+            kind: "chat",
+            chat: None,
+            label: String::new(),
+            worker: None,
+            path: None,
+            current: false,
+            needs_you: true,
+            has_unsent: true,
+        }
+    }
+
+    /// `fit` as it was before D2's 8a's cap (main at 0100c905), every tab
+    /// built and every size serialized whole: the oracle.
+    fn fit_as_was(e: &mut Export) {
+        let over = |e: &Export| serde_json::to_vec(e).unwrap().len() > ROOM;
+        if !over(e) {
+            return;
+        }
+        let mut cut = Truncated::default();
+        while over(e) {
+            let Some(s) = e.sessions.as_mut().filter(|s| !s.chats.is_empty()) else { break };
+            let keep = s.chats.len() / 2;
+            s.cursor = Some(Cursor(s.chats[keep].at));
+            s.chats.truncate(keep);
+            cut.chats = Some(keep);
+        }
+        let most = e.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
+        for per in std::iter::successors(Some(most), |p| (*p > 1).then_some(p / 2)).skip(1) {
+            if !over(e) {
+                break;
+            }
+            for p in &mut e.panes {
+                p.keep(per);
+            }
+            cut.tabs_per_pane = Some(per);
+        }
+        e.truncated = Some(cut);
+    }
+
+    /// A window of `rows.len()` panes and no tabs, its theme `theme` bytes.
+    fn bare(rows: &[Vec<Spec>], theme: usize) -> Export {
+        let mut e = export(rows.len() as u64, 0, 0, 0);
+        e.window.theme = Text::unchecked("n".repeat(theme));
+        e
+    }
+
+    /// The tabs `keep(per)` leaves of `rows`: each pane's first `per`, and
+    /// its current ones past them.
+    fn kept(rows: &[Vec<Spec>], per: usize) -> usize {
+        rows.iter().map(|r| r.iter().enumerate().filter(|(i, t)| *i < per || t.current).count()).sum()
+    }
+
+    /// One fixture through `state`'s export as it was (every tab built,
+    /// then [`fit_as_was`]) and as it is ([`Export::tabs`], then
+    /// [`Export::fit_to`]), with a page of `chats` chats: the same bytes,
+    /// the cap the largest halving whose tabs at [`TAB_MIN`] fit, only its
+    /// tabs built, and none of them under the bound. The cap, and what the
+    /// export says it cut.
+    fn same(rows: &[Vec<Spec>], chats: usize, theme: usize) -> (Cap, Option<usize>) {
+        let mut was = bare(rows, theme);
+        for (p, r) in was.panes.iter_mut().zip(rows) {
+            p.tabs = r.iter().map(built).collect();
+            for t in &p.tabs {
+                let n = serde_json::to_vec(t).unwrap().len();
+                assert!(n >= TAB_MIN, "a tab of {n} bytes, under {TAB_MIN}");
+            }
+        }
+        was.sessions = (chats > 0).then(|| page(&self::chats(chats), 0));
+        fit_as_was(&mut was);
+
+        let mut now = bare(rows, theme);
+        let room = ROOM.saturating_sub(serde_json::to_vec(&now).unwrap().len());
+        let mut n = 0;
+        let cap = now.tabs(
+            rows.iter().map(|r| r.iter().collect::<Vec<_>>()).collect(),
+            |t| t.current,
+            |t| {
+                n += 1;
+                built(t)
+            },
+        );
+        now.sessions = (chats > 0).then(|| page(&self::chats(chats), 0));
+        now.fit_to(cap);
+
+        let (a, b) = (serde_json::to_vec(&was).unwrap(), serde_json::to_vec(&now).unwrap());
+        let said =
+            |e: &Export| (counts(e), serde_json::to_string(&e.truncated).unwrap(), e.sessions.as_ref().map(|s| (s.chats.len(), s.cursor)));
+        assert!(a == b, "{} bytes as it was, {} as it is ({cap:?}): {:?} against {:?}", a.len(), b.len(), said(&was), said(&now));
+        // The cap: the largest count whose bound fits, or the last.
+        let most = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let fits = |per: usize| kept(rows, per) * TAB_MIN <= room;
+        let levels: Vec<usize> = halvings(most).collect();
+        let at = levels.iter().position(|&l| l == cap.at).expect("the cap is one of fit's counts");
+        assert_eq!(cap.most, most);
+        assert!(levels[..at].iter().all(|&l| !fits(l)), "{cap:?}: a larger count fits ({levels:?})");
+        assert!(fits(cap.at) || at + 1 == levels.len(), "{cap:?}: over, and not the last count ({levels:?})");
+        assert_eq!(n, kept(rows, cap.at), "{cap:?}: built past the cap");
+        (cap, now.truncated.as_ref().and_then(|t| t.tabs_per_pane))
+    }
+
+    /// A small generator, the same every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+
+        /// Up to `most` characters, ASCII, accented, CJK, an emoji, and
+        /// those JSON escapes: a quote, a backslash, a control.
+        fn text(&mut self, most: usize) -> String {
+            const POOL: [char; 9] = ['a', 'Z', ' ', 'é', '漢', '🦀', '"', '\\', '\u{1}'];
+            (0..self.below(most + 1)).map(|_| POOL[self.below(POOL.len())]).collect()
+        }
+
+        /// A pane of `n` tabs, small (short ASCII labels) or `fat` (long,
+        /// unicode, escaped strings, paths), its current one somewhere or
+        /// nowhere.
+        fn pane(&mut self, n: usize, fat: bool) -> Vec<Spec> {
+            const KINDS: [&str; 6] = ["chat", "settings", "usage", "worker", "image", "file"];
+            let mut r: Vec<Spec> = (0..n)
+                .map(|i| Spec {
+                    n: i as u64 + 1,
+                    kind: KINDS[self.below(6)],
+                    chat: (self.below(2) == 0).then(|| format!("20261101-000000-{:04x}", i % 0xffff)),
+                    label: if fat { self.text(LABEL_MAX) } else { "t".repeat(self.below(12)) },
+                    worker: (fat && self.below(3) == 0).then(|| self.text(LABEL_MAX)),
+                    path: (fat && self.below(2) == 0).then(|| self.text(PATH_MAX)),
+                    current: false,
+                    needs_you: self.below(2) == 0,
+                    has_unsent: self.below(2) == 0,
+                })
+                .collect();
+            let cur = match self.below(5) {
+                0 => None,
+                1 => Some(0),
+                2 => n.checked_sub(1),
+                3 => Some(n / 2),
+                _ => Some(self.below(n)),
+            };
+            if let Some(t) = cur.and_then(|i| r.get_mut(i)) {
+                t.current = true;
+            }
+            r
+        }
+    }
+
+    /// D2's 8a: `state` built to its cap says what it said with every tab
+    /// built, byte for byte ([`same`]), on panes of counts at and around
+    /// each halving's boundary (0, 1, 2^k - 1, 2^k, 2^k + 1), one to nine
+    /// panes, small tabs and fat ones (long, unicode, escaped labels and
+    /// paths), the current tab anywhere or nowhere, a chat page or none;
+    /// and the room hit exactly, a byte under and a byte over, at every
+    /// count `fit` tries. The export states no total of the tabs: its
+    /// cut's marks (`truncated`'s tabs a pane and chats, the page's
+    /// cursor) are in the bytes compared.
+    #[test]
+    fn state_built_to_its_cap_says_what_every_tab_built_said() {
+        let mut rng = Rng(0x8a_5eed);
+        let around: Vec<usize> = std::iter::once(0).chain((0..=12).flat_map(|k| [(1usize << k) - 1, 1 << k, (1 << k) + 1])).collect();
+        let (mut capped, mut kept_at, mut runs) = (0, 0, 0);
+        let mut tally = |cap: Cap, per: Option<usize>| {
+            runs += 1;
+            capped += usize::from(cap.at < cap.most);
+            kept_at += usize::from(cap.at < cap.most && per == Some(cap.at));
+        };
+        // One pane at each boundary.
+        for &n in &around {
+            let rows = vec![rng.pane(n, false)];
+            let chats = [0, 3, 100][rng.below(3)];
+            let (cap, per) = same(&rows, chats, 4);
+            tally(cap, per);
+        }
+        // One to nine panes, counts from the boundaries to 1025, and 0 and 1.
+        for _ in 0..24 {
+            let rows: Vec<Vec<Spec>> = (0..1 + rng.below(9)).map(|_| rng.pane(around[rng.below(33)], false)).collect();
+            let (cap, per) = same(&rows, [0, 3, 100][rng.below(3)], 4);
+            tally(cap, per);
+        }
+        // Fat tabs.
+        for _ in 0..10 {
+            let rows: Vec<Vec<Spec>> = (0..1 + rng.below(3)).map(|_| rng.pane(rng.below(300), true)).collect();
+            let (cap, per) = same(&rows, [0, 3][rng.below(2)], 4);
+            tally(cap, per);
+        }
+        // The room hit exactly, a byte under, a byte over, at each count
+        // fit tries: the first tab of the first pane with any (kept at
+        // every count), its path there from the start, padded to it.
+        for mut base in [
+            vec![rng.pane(1000, false)],
+            (0..3).map(|i| rng.pane([0, 1, 700][i], false)).collect(),
+            (0..9).map(|_| rng.pane(200, false)).collect(),
+        ] {
+            base.iter_mut().find_map(|r| r.first_mut()).expect("a tab").path.get_or_insert_with(String::new);
+            let most = base.iter().map(Vec::len).max().unwrap_or(0);
+            for per in halvings(most) {
+                let mut e = bare(&base, 4);
+                for (p, r) in e.panes.iter_mut().zip(&base) {
+                    p.tabs = r.iter().map(built).collect();
+                    p.keep(per);
+                }
+                let size = serde_json::to_vec(&e).unwrap().len();
+                for d in [-1isize, 0, 1] {
+                    let Some(pad) = (ROOM as isize + d).checked_sub(size as isize).filter(|p| *p >= 0) else { continue };
+                    let mut rows = base.clone();
+                    let first = rows.iter_mut().find_map(|r| r.first_mut()).and_then(|t| t.path.as_mut()).expect("its path");
+                    first.push_str(&"x".repeat(pad as usize));
+                    let (cap, cut) = same(&rows, 0, 4);
+                    tally(cap, cut);
+                    let at = if d > 0 { per / 2 } else { per };
+                    assert!(per == 1 || cut == (at < most).then_some(at), "{per} a pane at {d} past the room: cut to {cut:?}");
+                }
+            }
+        }
+        assert!(capped >= 20 && kept_at >= 3, "of {runs} runs, {capped} built to a cap, {kept_at} kept at it: the cap untried");
+    }
+
+    /// The cap, on tabs of exactly [`TAB_MIN`] bytes and a window whose
+    /// room is exactly `n` of them: `n` a pane fits by the bound (the
+    /// room hit), `n` and a current past them doesn't; a pane with none
+    /// and one with one; nothing that fits but the last count; everything.
+    #[test]
+    fn the_cap_is_the_largest_count_whose_bound_fits() {
+        let pane = |n: usize, cur: Option<usize>| -> Vec<Spec> { (0..n).map(|i| Spec { current: cur == Some(i), ..least() }).collect() };
+        // The theme that leaves the room a whole number of tabs.
+        let theme = |panes: usize| {
+            let rows = vec![Vec::new(); panes];
+            (4..4 + TAB_MIN).find(|&t| (ROOM - serde_json::to_vec(&bare(&rows, t)).unwrap().len()).is_multiple_of(TAB_MIN)).unwrap()
+        };
+        let room = |panes: usize, t: usize| (ROOM - serde_json::to_vec(&bare(&vec![Vec::new(); panes], t)).unwrap().len()) / TAB_MIN;
+        let (t1, t2) = (theme(1), theme(2));
+        let (n, m) = (room(1, t1), room(2, t2));
+        let at = |rows: Vec<Vec<Spec>>, t: usize| same(&rows, 0, t).0;
+        assert_eq!(at(vec![pane(n, Some(n - 1))], t1), Cap { most: n, at: n }, "the room hit: nothing left unbuilt");
+        assert_eq!(at(vec![pane(2 * n + 1, Some(0))], t1), Cap { most: 2 * n + 1, at: n });
+        assert_eq!(at(vec![pane(2 * n, Some(n))], t1), Cap { most: 2 * n, at: n / 2 }, "its current past them: one over");
+        assert_eq!(at(vec![pane(2 * n, Some(n - 1))], t1), Cap { most: 2 * n, at: n }, "its current among them");
+        assert_eq!(at(vec![pane(2 * m, None), pane(0, None)], t2), Cap { most: 2 * m, at: m }, "a pane with none");
+        assert_eq!(at(vec![pane(2 * m, None), pane(1, Some(0))], t2), Cap { most: 2 * m, at: m / 2 }, "one more in a pane with one");
+        assert_eq!(at(vec![pane(40, Some(39))], t1), Cap { most: 40, at: 40 }, "everything fits by the bound");
+        assert_eq!(at(vec![pane(40, None)], ROOM), Cap { most: 40, at: 1 }, "nothing fits: the last count");
+        assert_eq!(at(vec![pane(0, None)], ROOM), Cap { most: 0, at: 0 });
     }
 
     /// A tab's kind is the wire's word (an export's strings: `text`'s
