@@ -28,6 +28,7 @@ use crate::pane::{Pane, PaneId};
 #[path = "control_state/text.rs"]
 mod text;
 pub(crate) use text::Text;
+use text::{Listed, TabRef};
 
 /// The provenance probe (§4.6 "Tests"): CI's compile-fail step builds it,
 /// and the compiler must refuse each of its lines. Never in a build.
@@ -153,7 +154,7 @@ impl AppView {
         };
         let mut out = self.control_export(names, grant, window, cx);
         if sessions {
-            out.sessions = Some(Sessions::page(&self.model.sessions, from));
+            out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
         out.fit();
         Ok(serde_json::to_value(&out).expect("serializes"))
@@ -172,19 +173,18 @@ impl AppView {
             let current = tabs.current().map(|t| t.id);
             let drafts = if p.id == self.panes.cur.id { &self.drafts } else { &p.parked.drafts };
             let composer = !p.composer.read(cx).value().is_empty() || !p.secret_input.read(cx).value().is_empty();
-            let list: Vec<TabOut> = tabs
-                .iter()
+            let list: Vec<TabOut> = TabRef::strip(self, p.id)
+                .into_iter()
                 .filter_map(|t| {
                     let id = names.tab(n, t.id)?;
-                    let chat = t.session.as_deref().and_then(Text::chat);
                     let is_current = current == Some(t.id);
                     Some(TabOut {
                         id,
                         kind: kind(t.kind),
-                        chat,
-                        label: Text::label(&t.label),
-                        worker: t.worker.as_ref().map(|w| Text::label(&w.name)),
-                        path: t.file.as_ref().and_then(|f| f.path()).map(|k| Text::path(k.as_str())),
+                        chat: Text::tab_chat(t),
+                        label: Text::tab_label(t),
+                        worker: Text::tab_worker(t),
+                        path: Text::tab_path(t),
                         current: is_current,
                         needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
                         has_unsent: t.session.as_deref().is_some_and(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
@@ -212,7 +212,7 @@ impl AppView {
                 right: if l.right_drawn { side(l.right) } else { "none" },
                 folded: l.folded,
                 attention: Attention { rail: self.model.sessions.iter().any(|s| self.asks(&s.id)), right: right_attention },
-                theme: Text::word(&choice.theme),
+                theme: Text::theme(cx),
                 text_size: choice.text,
                 focused,
                 focus: self.focus_kind(window, cx),
@@ -363,19 +363,19 @@ struct Sessions {
 }
 
 impl Sessions {
-    fn page(all: &[synaps_client::SessionMeta], from: usize) -> Sessions {
+    fn page(all: &[Listed<'_>], from: usize) -> Sessions {
         let chats = all
             .iter()
             .skip(from)
             .take(SESSIONS_PAGE)
             .enumerate()
-            .filter_map(|(i, s)| {
+            .filter_map(|(i, &s)| {
                 Some(ChatOut {
                     at: from + i,
-                    chat: Text::chat(&s.id)?,
-                    name: s.name.as_deref().map(Text::label),
-                    title: s.title.as_deref().map(Text::label),
-                    cwd: s.cwd.as_deref().map(Text::path),
+                    chat: Text::listed_chat(s)?,
+                    name: Text::listed_name(s),
+                    title: Text::listed_title(s),
+                    cwd: Text::listed_cwd(s),
                     busy: s.busy,
                 })
             })
@@ -460,7 +460,8 @@ mod tests {
     use cards_spec::control::{LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
 
     use super::{
-        Attention, Cursor, Export, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, SplitOut, TabOut, Text, Truncated, WindowOut, kind,
+        Attention, Cursor, Export, Listed, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, SplitOut, TabOut, Text, Truncated, WindowOut,
+        kind,
     };
 
     fn tab(n: u64, current: bool, path: usize) -> TabOut {
@@ -468,7 +469,7 @@ mod tests {
             id: Tid::new(n).unwrap(),
             kind: "file",
             chat: None,
-            label: Text::label(&"l".repeat(LABEL_MAX)),
+            label: Text::unchecked("l".repeat(LABEL_MAX)),
             worker: None,
             path: Some(Text::unchecked("p".repeat(path))),
             current,
@@ -501,7 +502,7 @@ mod tests {
                 right: "none",
                 folded: false,
                 attention: Attention { rail: false, right: false },
-                theme: Text::word("nord"),
+                theme: Text::unchecked("nord".into()),
                 text_size: 16,
                 focused: None,
                 focus: "composer",
@@ -517,9 +518,14 @@ mod tests {
                     tabs: (1..=tabs).map(|t| tab(p * 1000 + t, t == tabs, path)).collect(),
                 })
                 .collect(),
-            sessions: (chats > 0).then(|| Sessions::page(&self::chats(chats), 0)),
+            sessions: (chats > 0).then(|| page(&self::chats(chats), 0)),
             truncated: None,
         }
+    }
+
+    /// [`Sessions::page`] of a list of the test's own.
+    fn page(all: &[synaps_client::SessionMeta], from: usize) -> Sessions {
+        Sessions::page(&all.iter().map(Listed::unchecked).collect::<Vec<_>>(), from)
     }
 
     fn counts(e: &Export) -> Vec<usize> {
@@ -626,18 +632,18 @@ mod tests {
     #[test]
     fn the_chat_list_pages() {
         let at = |s: &Sessions| s.chats.iter().map(|c| c.at).collect::<Vec<_>>();
-        let s = Sessions::page(&chats(SESSIONS_PAGE), 0);
+        let s = page(&chats(SESSIONS_PAGE), 0);
         assert_eq!((s.chats.len(), s.cursor), (SESSIONS_PAGE, None));
-        let s = Sessions::page(&chats(SESSIONS_PAGE + 1), 0);
+        let s = page(&chats(SESSIONS_PAGE + 1), 0);
         assert_eq!((s.chats.len(), s.cursor), (SESSIONS_PAGE, Some(Cursor(100))));
         assert_eq!(serde_json::to_value(s.cursor).unwrap(), "c100", "said as `c<n>`");
-        let s = Sessions::page(&chats(150), 100);
+        let s = page(&chats(150), 100);
         assert_eq!((at(&s), s.cursor), ((100..150).collect::<Vec<_>>(), None));
-        let s = Sessions::page(&chats(250), 100);
+        let s = page(&chats(250), 100);
         assert_eq!((s.chats.len(), s.cursor), (SESSIONS_PAGE, Some(Cursor(200))));
         let mut odd = chats(3);
         odd[1].id = "not a chat".into();
-        assert_eq!(at(&Sessions::page(&odd, 0)), [0, 2]);
+        assert_eq!(at(&page(&odd, 0)), [0, 2]);
     }
 
     /// §4.6, provenance is a type: every type `state` serializes holds a

@@ -252,10 +252,23 @@ fn the_chips_stop_is_stop(cx: &mut TestAppContext) {
 /// §4.6: `state` is an export. A draft and a secret typed into the
 /// window never go, in any form; what they leave is `has_unsent`. Panes
 /// and tabs are the wire's names; the chat list pages. Unknown args are
-/// `bad_params`.
+/// `bad_params`. What goes is each string's own source (Shady #238 B2):
+/// the tab's label, the daemon's list, the theme in force.
 #[gpui_kit::test]
 fn state_is_an_export_and_drafts_and_secrets_never_go(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
+    // Two more chats in the daemon's list: one with every string, one bare.
+    let more: Vec<synaps_client::protocol::SessionMeta> = serde_json::from_value(json!([
+        {"id": "20261121-020000-aaaa", "lifecycle": "live", "name": "ay", "title": "A title", "cwd": "/w/a", "busy": true},
+        {"id": "20261121-020000-bbbb", "lifecycle": "live"}
+    ]))
+    .expect("a list");
+    view.update(cx, |v, cx| {
+        let mut list = v.model.sessions.clone();
+        list.extend(more);
+        v.apply_batch(vec![synaps_client::Event::Sessions(list)], cx);
+    });
+    settle(cx, w, 8);
     cx.update_window(w, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.panes.cur.composer.update(cx, |s, cx| s.set_value(SECRET, window, cx));
@@ -279,7 +292,16 @@ fn state_is_an_export_and_drafts_and_secrets_never_go(cx: &mut TestAppContext) {
     assert!(current[0]["id"].as_str().unwrap().starts_with('t'));
     assert_eq!(current[0]["kind"], "chat");
     assert_eq!(current[0]["has_unsent"], true, "what a draft leaves: that it's there");
-    assert!(st["sessions"]["chats"].is_array(), "{st}");
+    let label = view.read_with(cx, |v, _| v.model.tabs.current().map(|t| t.label.clone())).expect("a tab");
+    assert_eq!(current[0]["label"], label.as_str(), "its own label");
+    let theme = view.read_with(cx, |_, cx| cx.global::<crate::theme::Scheme>().choice.theme.clone());
+    assert_eq!(st["window"]["theme"], theme.as_str(), "the theme in force");
+    let chats = st["sessions"]["chats"].as_array().expect("the list");
+    assert_eq!(chats.len(), view.read_with(cx, |v, _| v.model.sessions.len()), "every chat the window lists");
+    let of = |id: &str| chats.iter().find(|c| c["chat"] == id).cloned();
+    let a = json!({"chat": "20261121-020000-aaaa", "name": "ay", "title": "A title", "cwd": "/w/a", "busy": true});
+    assert_eq!(of("20261121-020000-aaaa"), Some(a), "a chat as the daemon's list said it");
+    assert_eq!(of("20261121-020000-bbbb"), Some(json!({"chat": "20261121-020000-bbbb", "busy": false})), "a bare one");
     assert!(text.len() <= cards_spec::control::STATE_MAX);
     let bad = turn(cx, w, &view, call("state", json!({ "nope": 1 }), g, 2)).unwrap().outcome.unwrap_err();
     assert_eq!(bad.fault, Fault::plain(Code::BadParams));
