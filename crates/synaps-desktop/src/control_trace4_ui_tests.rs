@@ -3,7 +3,8 @@
 //! relay routes it (`Desk::turn`), every answer as the wire says it:
 //! `--if-rev` against the user's changes, structural or not; R3-3's
 //! traces; two mutations before a frame; a pane closed and another made;
-//! STOP's one turn with every queue full. The relay's half (a duplicate
+//! STOP's one turn with every queue full; minimizing and covering, which
+//! leave `rev` alone. The relay's half (a duplicate
 //! hello, a peer that never reads, ids sharing a prefix) is
 //! `synaps-client`'s `control_family1` binary, against the pinned relay;
 //! the lane's own (another daemon's lifetime, a relay not reading) is
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::EntryState;
 use cards_spec::control::{BootTag, Clock, Code, ENTRIES_MAX, Fault, GrantId, RequestId, Why};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, VisualTestContext, WindowVisibility};
 use serde_json::json;
 use synaps_client::control::ToDesk;
 use synaps_client::control::audit::RING;
@@ -528,4 +529,66 @@ fn stop_is_one_short_turn_with_every_queue_full(cx: &mut TestAppContext) {
         settle(cx, w, 8);
     }
     println!("STOP with every queue full: {worst:?} at worst of 3");
+}
+
+/// D2's 5a (§3.4 as amended: `minimized` is `true`, `false` or `null`,
+/// never `!frames_visible`). The window shown and active; shown but
+/// inactive; its frames hidden while active (a covered window's, where
+/// the platform sees that); hidden and inactive (a minimized window's, and
+/// a covered one's after a click elsewhere); then shown and active again.
+/// `state` says each by `active` and `frames_visible`, as GPUI reports
+/// them. `minimized` is `null` in every one: no platform the lane runs on
+/// tells it here (`control_state`'s `minimized`), so a covered window is
+/// never `minimized: true`, and this proves the unknown only. None of
+/// them changes `rev`, and none is a gate: a split is admitted while the
+/// window is hidden and inactive, and only it moves `rev`.
+#[gpui_kit::test]
+fn minimizing_and_covering_leave_rev_alone(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    split_on(cx, &view, true);
+    resize(cx, w, 2600.);
+    let g = any(cx, w, &view);
+    let n = std::cell::Cell::new(0u8);
+    // `state`'s window: active, frames_visible, minimized; and its rev.
+    let look = |cx: &mut TestAppContext| {
+        n.set(n.get() + 1);
+        let st = ok(turn(cx, w, &view, call("state", json!({}), g, n.get())));
+        let win = &st["result"]["window"];
+        assert_eq!(win["rev"].as_u64(), Some(rev(cx, &view)), "state's rev is the view's: {win}");
+        assert!(win.as_object().is_some_and(|o| o.contains_key("minimized")), "minimized is said, null or not: {win}");
+        (win["active"].clone(), win["frames_visible"].clone(), win["minimized"].clone(), rev(cx, &view))
+    };
+    let active = |cx: &mut TestAppContext, on: bool| {
+        if on {
+            cx.update_window(w, |_, window, _| window.activate_window()).unwrap();
+        } else {
+            VisualTestContext::from_window(w, cx).deactivate_window();
+        }
+        settle(cx, w, 8);
+    };
+    let frames = |cx: &mut TestAppContext, shown: bool| {
+        let v = if shown { WindowVisibility::Visible } else { WindowVisibility::Hidden };
+        VisualTestContext::from_window(w, cx).simulate_visibility_change(v);
+        settle(cx, w, 8);
+    };
+    active(cx, true);
+    let (yes, no, null) = (json!(true), json!(false), serde_json::Value::Null);
+    let (.., r0) = look(cx);
+    assert_eq!(look(cx), (yes.clone(), yes.clone(), null.clone(), r0), "shown and active");
+    active(cx, false);
+    assert_eq!(look(cx), (no.clone(), yes.clone(), null.clone(), r0), "shown, inactive: frames still shown");
+    active(cx, true);
+    frames(cx, false);
+    assert_eq!(look(cx), (yes.clone(), no.clone(), null.clone(), r0), "covered, still active: not said minimized");
+    active(cx, false);
+    assert_eq!(look(cx), (no.clone(), no.clone(), null.clone(), r0), "hidden and inactive, as minimized");
+    // No gate on either: the agent's split runs, and moves rev.
+    ok(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 200)));
+    settle(cx, w, 8);
+    assert_eq!(panes(cx, &view), 2, "split while hidden and inactive");
+    let (.., r1) = look(cx);
+    assert_ne!(r1, r0, "the split is structure");
+    frames(cx, true);
+    active(cx, true);
+    assert_eq!(look(cx), (yes.clone(), yes, null, r1), "restored: shown and active, rev as the split left it");
 }
