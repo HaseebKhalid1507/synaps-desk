@@ -21,7 +21,7 @@ use crate::tabs::{Kind, Place};
 use crate::test_waits;
 
 pub(super) const C: &str = "20261121-020000-cccc";
-const D: &str = "20261121-020000-dddd";
+pub(super) const D: &str = "20261121-020000-dddd";
 
 /// [`super::ui_tests::a_and_b`] (A in the focused P0, B in P1), with C and
 /// D live in the list too, and the daemon's later attaches.

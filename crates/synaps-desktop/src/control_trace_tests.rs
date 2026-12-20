@@ -3,7 +3,9 @@
 //! with random D2 verbs, seeded. User events: pointer moves anywhere in
 //! the window, text typed where the keys are, clicks, drags and the wheel anywhere
 //! (each a selection of the user's: the trace's segments). Verbs: each of the
-//! eight, at random panes, tabs, sides and destinations; each attach the
+//! nine forms (the eight verbs, `session.open` both with `--pane` and with
+//! `--split`: Shady #238 R1, d2-remaining 3e), at random panes, tabs,
+//! sides and destinations; each attach the
 //! daemon answers as the chat its frame asked for, before the next event,
 //! and waited on to its own landing (Shady #238 B1: never an older store
 //! on that chat).
@@ -23,6 +25,7 @@ use gpui_kit::{
 };
 
 use super::nav_tests::{C, a_and_b_and_more};
+use super::oracle_tests::Coverage;
 use super::ui_tests::agent;
 use super::*;
 use crate::split_motion_tests::{Conn, attached, frame};
@@ -47,14 +50,51 @@ impl Dice {
     }
 }
 
-/// A verb at random, of the window as it is now.
-fn verb(d: &mut Dice, v: &AppView) -> Verb {
+/// The forms a trace draws its verbs from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Forms {
+    /// The eight verbs as #238's seeds drew them, `session.open --pane`
+    /// alone: those seeds' traces step for step, and what each found
+    /// (seed 1's anchor at step 62) found again.
+    Eight,
+    /// All nine ([`super::oracle_tests::forms`]): the eight and
+    /// `session.open --split` (d2-remaining 3e).
+    Nine,
+}
+
+/// What a trace must have shown by its end, besides every step's own
+/// checks and both ways (an agent's step admitted, one refused): each
+/// apart from the forms it draws ([`Forms`]), so a kept finding runs on
+/// to its own failure (Shady #258 R1).
+#[derive(Clone, Copy, Debug)]
+struct Must {
+    /// An agent's attach landed (Shady #238 B1: counted, never taken on
+    /// trust).
+    land: bool,
+    /// `session.open --split` admitted and refused, each at least once
+    /// (3e): a trace of [`Forms::Nine`] that stands for its coverage.
+    split: bool,
+}
+
+/// #238's: a landing, the split not drawn.
+const LANDS: Must = Must { land: true, split: false };
+/// 3e's coverage: a landing, and the split both ways.
+const COVERS: Must = Must { land: true, split: true };
+/// A kept finding's, or the trace of refusals': both ways alone.
+const STEPS: Must = Must { land: false, split: false };
+
+/// A verb at random, of the window as it is now: each of `forms` alike.
+/// [`Forms::Eight`] rolls the dice as #238 did, roll for roll.
+fn verb(d: &mut Dice, v: &AppView, forms: Forms) -> Verb {
     let panes: Vec<PaneId> = v.panes.iter().map(|p| p.id).collect();
     let pane = panes[d.below(panes.len() as u64) as usize];
     let tabs: Vec<u64> = v.panes.get(pane).map(|p| v.tabs_of(p).iter().map(|t| t.id).collect()).unwrap_or_default();
     let tab = tabs.get(d.below(tabs.len().max(1) as u64) as usize).copied().unwrap_or(0);
+    let sides = [None, Some(crate::split::Side::Right), Some(crate::split::Side::Down)];
+    // RED: the eight, as main draws them, whatever `forms` asks.
+    let _ = forms;
     match d.below(8) {
-        0 => Verb::PaneSplit { pane, side: [None, Some(crate::split::Side::Right), Some(crate::split::Side::Down)][d.below(3) as usize] },
+        0 => Verb::PaneSplit { pane, side: sides[d.below(3) as usize] },
         1 => Verb::PaneClose { pane: if panes.contains(&P2) { P2 } else { pane } },
         2 => Verb::PanelSet {
             rail: [None, Some(true), Some(false)][d.below(3) as usize],
@@ -158,9 +198,9 @@ fn land_all(
     }
 }
 
-/// `steps` of seed `seed`'s trace; `lands`: it must land an agent's
-/// attach (Shady #238 B1: counted, never taken on trust).
-fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
+/// `steps` of seed `seed`'s trace, its verbs of `forms`, ending with what
+/// it `must` have shown. What each form came to is said.
+fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Forms) {
     // The socket's name: each trace its own (seed 1 runs at 60 and 100).
     let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, &format!("f2-trace-{seed}-{steps}"));
     cx.update_window(w, |_, window, cx| {
@@ -173,6 +213,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
     frame(cx, w);
     let mut d = Dice(seed);
     let (mut kept, mut admitted, mut refused, mut landed) = (Vec::new(), 0, 0, 0);
+    let mut seen = Coverage::default();
     for step in 0..steps {
         let roll = d.below(7);
         let mut anywhere = || point(px(d.below(1600) as f32), px(d.below(900) as f32));
@@ -198,10 +239,12 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
                 VisualTestContext::from_window(w, cx).simulate_event(ev);
             }
             _ => {
-                let verb = view.read_with(cx, |v, _| verb(&mut d, v));
+                let verb = view.read_with(cx, |v, _| verb(&mut d, v, forms));
                 let (before, rev) = (users(cx, w, &view), view.read_with(cx, |v, _| v.rev()));
                 let refills = crate::app::KEPT_REFILLED.with(std::cell::Cell::get);
-                match agent(cx, w, &view, &verb) {
+                let got = agent(cx, w, &view, &verb);
+                seen.saw(&verb, got.is_ok());
+                match got {
                     Ok(_) => {
                         admitted += 1;
                         assert_eq!(users(cx, w, &view), before, "seed {seed} step {step}: {verb:?}, after the step");
@@ -235,10 +278,27 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
         frame(cx, w);
     }
     assert!(
-        admitted > 0 && refused > 0 && (landed > 0 || !lands),
+        admitted > 0 && refused > 0 && (landed > 0 || !must.land),
         "seed {seed}: both ways{}, {admitted} admitted, {refused} refused, {landed} landed",
-        if lands { " and a landing" } else { "" }
+        if must.land { " and a landing" } else { "" }
     );
+    let said: Vec<String> = super::oracle_tests::forms()
+        .into_iter()
+        .map(|f| format!("{}{} {}/{}", f.0, if f.1 { " --split" } else { "" }, seen.count(f, true), seen.count(f, false)))
+        .collect();
+    eprintln!(
+        "seed {seed:#x}, {steps} steps: {admitted} admitted, {refused} refused, {landed} landed; each form admitted/refused: {}",
+        said.join(", ")
+    );
+    let split = ("session.open", true);
+    if must.split {
+        assert!(
+            seen.count(split, true) > 0 && seen.count(split, false) > 0,
+            "seed {seed:#x}: session.open --split both ways: {} admitted, {} refused",
+            seen.count(split, true),
+            seen.count(split, false)
+        );
+    }
     rows_then_the_wheel(cx, w, &view, seed);
 }
 
@@ -298,7 +358,7 @@ const SEED_1: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[gpui_kit::test]
 fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_1(cx: &mut TestAppContext) {
-    trace(cx, SEED_1, 60, true);
+    trace(cx, SEED_1, 60, LANDS, Forms::Eight);
 }
 
 /// The trace of refusals: its user's click focuses P1 early and its dice
@@ -307,12 +367,12 @@ fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_1(cx: &mut TestA
 /// seeds' and the two deterministic cases' to show.
 #[gpui_kit::test]
 fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_2(cx: &mut TestAppContext) {
-    trace(cx, 0xd1b5_4a32_d192_ed03, 60, false);
+    trace(cx, 0xd1b5_4a32_d192_ed03, 60, STEPS, Forms::Eight);
 }
 
 #[gpui_kit::test]
 fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_3(cx: &mut TestAppContext) {
-    trace(cx, 0x2545_f491_4f6c_dd1d, 60, true);
+    trace(cx, 0x2545_f491_4f6c_dd1d, 60, LANDS, Forms::Eight);
 }
 
 /// Found by seed 1 run longer (#238): at step 62 the agent's `pane.close`
@@ -327,7 +387,77 @@ fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_3(cx: &mut TestA
 /// wheel to the end follows ([`rows_then_the_wheel`]).
 #[gpui_kit::test]
 fn a_seeded_trace_keeps_the_users_anchor_when_an_agents_close_brings_its_end_into_view(cx: &mut TestAppContext) {
-    trace(cx, SEED_1, 100, true);
+    trace(cx, SEED_1, 100, LANDS, Forms::Eight);
+}
+
+/// d2-remaining 3e: traces of all nine forms ([`Forms::Nine`]), each
+/// admitting and refusing `session.open --split` and landing an agent's
+/// attach ([`COVERS`]): curated regression examples, not a statistical
+/// claim (Shady #258). Their seeds come from an exploratory search,
+/// `SEED_1 × k` for k in 1..=32, 60 steps each, run as [`STEPS`] (every
+/// step's checks, both ways, and the wheel after; no landing or split
+/// required). Author-reported, one local run: 28 passed; k = 1 never ran
+/// (it is seed 1's own 60 steps, whose socket name the old test holds);
+/// k = 22, 17 and 28 failed, kept below, ignored, each with what it
+/// found. Of the 28, these three are k = 25, 29 and 9, chosen as landing
+/// and admitting and refusing the split (admitted/refused: `--split` 3/1
+/// with 2 landed, 2/1 with 2 landed, 2/2 with 1 landed).
+#[gpui_kit::test]
+fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_1(cx: &mut TestAppContext) {
+    trace(cx, 0x736a_e31d_6e46_1e0d, 60, COVERS, Forms::Nine);
+}
+
+#[gpui_kit::test]
+fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_2(cx: &mut TestAppContext) {
+    trace(cx, 0xec48_ca03_6b70_0e61, 60, COVERS, Forms::Nine);
+}
+
+#[gpui_kit::test]
+fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_3(cx: &mut TestAppContext) {
+    trace(cx, 0x8ff3_4785_799e_5cbd, 60, COVERS, Forms::Nine);
+}
+
+/// Found by 3e's search (k = 22), not fixed here: G1's side rule never
+/// holds. At step 15 the agent opens the right panel; at step 17 the
+/// user's drag in it gives the keys to a text view there; at step 21
+/// the agent's `session.open --split` of P0 (down) makes the panel yield
+/// to the split, the focused view leaves the tree, and the window's
+/// focus lost (`AppView`'s `on_focus_lost`) hands the keys to the root:
+/// the user's `D.keys` changed in an agent's step (I4). The world reads
+/// `focus_in: [false; 2]` ("no element of either side takes the keys
+/// today"), so G1 never refuses a plan that closes the side holding them.
+/// `pane.split` yields the panel the same way.
+#[gpui_kit::test]
+#[ignore = "app-control G1/I4 finding (3e): a split that makes the right panel yield moves the keys held there; World::focus_in is [false; 2]"]
+fn an_agents_split_that_makes_the_right_panel_yield_keeps_the_keys_held_there(cx: &mut TestAppContext) {
+    trace(cx, 0x98c4_75f0_f066_a9ce, 60, STEPS, Forms::Nine);
+}
+
+/// Found by 3e's search (k = 17), the harness's own limit: two of the
+/// user's clicks on a saved chat's row resume it twice (attaches 3 and
+/// 4, each a create with `continue_session`, no chat named); the client
+/// supersedes 3 by 4. [`land_all`] matches an attach by the chat it
+/// asked for, so it answers 3's connection as 4, the client detaches 3
+/// ("detached while the session was being created"), and the wait for
+/// 4's landing never ends. A superseded attach is outside the harness
+/// (its doc says so); the desk did as it should.
+#[gpui_kit::test]
+#[ignore = "harness limit (3e): a user's resume superseded by the next is answered as the next; land_all never lands it"]
+fn a_users_resume_superseded_by_the_next_lands_the_next(cx: &mut TestAppContext) {
+    trace(cx, 0x81af_1551_73f2_3d65, 60, STEPS, Forms::Nine);
+}
+
+/// Found by 3e's search (k = 28), not yet understood: every step holds,
+/// and after the trace the user's wheel at the centre of P0's list (no
+/// menu, palette or naming open; 92 px left to scroll, of 500) moves it
+/// not at all, 200 times over: [`rows_then_the_wheel`] never reaches the
+/// tail. No `session.open --split` was admitted in this trace (which
+/// clears nothing else of its steps). Run as [`STEPS`], it reaches the
+/// wheel and fails there.
+#[gpui_kit::test]
+#[ignore = "3e finding, not yet diagnosed: after this trace the user's wheel never moves P0's list"]
+fn after_a_seeded_trace_of_all_nine_forms_the_users_wheel_reaches_the_tail(cx: &mut TestAppContext) {
+    trace(cx, 0x4e11_5049_ec25_924c, 60, STEPS, Forms::Nine);
 }
 
 /// The store waiting on attach `seq` and the chat its own tab is for, if

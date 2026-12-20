@@ -1,7 +1,10 @@
 //! app-control family 2's oracle (DESIGN v4.1 §6 "Effects and input,
-//! segmented differential": the oracle): every mutating verb an agent
-//! has is admitted and refused at least once through `AppView::agent`,
-//! and that coverage is asserted against the Spec table. Each admitted
+//! segmented differential": the oracle): every form of every mutating
+//! verb an agent has is admitted and refused at least once through
+//! `AppView::agent`, and that coverage is asserted against the Spec
+//! table, `session.open`'s two forms each on its own (`--pane` and
+//! `--split`: [`Verb::SessionOpen`], [`Verb::SessionSplit`]; Shady #238
+//! R1, d2-remaining 3e and 3f). Each admitted
 //! step is checked as the oracle says:
 //! - the plan within the Spec, and the observed strips and layout within
 //!   the plan (`AppView::agent`'s own test-build oracle);
@@ -33,19 +36,64 @@ use crate::commands::{Effects, SPECS};
 use crate::split_motion_tests::{B, Conn, attached, frame};
 use crate::test_waits;
 
-/// What the test saw of each verb: admitted, refused.
-#[derive(Default)]
-struct Coverage(Vec<(&'static str, bool)>);
+/// A verb's form: its Spec's id, and whether it is that Spec's split
+/// (`session.open --split`, the Spec's `split` arg). Every variant is
+/// named here: one added can't go uncounted.
+pub(super) fn form(v: &Verb) -> Form {
+    match v {
+        Verb::SessionSplit { .. } => (v.id(), true),
+        Verb::SessionOpen { .. }
+        | Verb::TabShow { .. }
+        | Verb::TabClose { .. }
+        | Verb::ViewOpen { .. }
+        | Verb::PaneSplit { .. }
+        | Verb::PaneClose { .. }
+        | Verb::PanelSet { .. }
+        | Verb::ScrollTo { .. }
+        | Verb::Misbehave { .. } => (v.id(), false),
+    }
+}
+
+/// A Spec's id, and whether its `split` arg is given.
+pub(super) type Form = (&'static str, bool);
+
+/// The forms the Spec table gives an agent: each Spec with an agent
+/// variant that changes the window, and, for one with a `split` arg,
+/// its split too. Nine: the eight verbs and `session.open --split`.
+pub(super) fn forms() -> Vec<Form> {
+    let mut all = Vec::new();
+    for s in SPECS.iter().filter(|s| s.agent.as_ref().is_some_and(|a| a.effects != Effects::READ)) {
+        all.push((s.id, false));
+        if s.args.iter().any(|a| a.name == "split") {
+            all.push((s.id, true));
+        }
+    }
+    assert_eq!(all.len(), 9, "the D2 verbs' forms: {all:?}");
+    assert_eq!(all.iter().filter(|f| f.1).collect::<Vec<_>>(), [&("session.open", true)], "the one split form: {all:?}");
+    all
+}
+
+/// What the test saw of each form: admitted, refused.
+#[derive(Debug, Default)]
+pub(super) struct Coverage(pub(super) Vec<(Form, bool)>);
 
 impl Coverage {
-    /// Every Spec with an agent variant that changes the window, both ways.
+    /// `verb` admitted (`true`) or refused.
+    pub(super) fn saw(&mut self, verb: &Verb, admitted: bool) {
+        self.0.push((form(verb), admitted));
+    }
+
+    /// How many times `form` was admitted (`true`) or refused.
+    pub(super) fn count(&self, form: Form, admitted: bool) -> usize {
+        self.0.iter().filter(|&&s| s == (form, admitted)).count()
+    }
+
+    /// Every form the Spec table gives an agent, both ways.
     fn assert_whole(&self) {
-        let verbs: Vec<&str> =
-            SPECS.iter().filter(|s| s.agent.as_ref().is_some_and(|a| a.effects != Effects::READ)).map(|s| s.id).collect();
-        assert_eq!(verbs.len(), 8, "the D2 verbs: {verbs:?}");
-        for v in verbs {
+        for f in forms() {
             for admitted in [true, false] {
-                assert!(self.0.contains(&(v, admitted)), "{v} never {}", if admitted { "admitted" } else { "refused" });
+                let name = if f.1 { format!("{} --split", f.0) } else { f.0.to_string() };
+                assert!(self.count(f, admitted) > 0, "{name} never {}: {self:?}", if admitted { "admitted" } else { "refused" });
             }
         }
     }
@@ -133,7 +181,8 @@ impl Step<'_> {
     fn admits(&mut self, verb: Verb, answer: Option<&str>) -> Receipt {
         let before = d(self.cx, self.w, self.view);
         let r = agent(self.cx, self.w, self.view, &verb).unwrap_or_else(|e| panic!("{verb:?} refused: {e:?}"));
-        self.seen.0.push((r.cmd, true));
+        assert_eq!(r.cmd, form(&verb).0, "{verb:?}: its receipt's command");
+        self.seen.saw(&verb, true);
         assert_eq!(d(self.cx, self.w, self.view), before, "{verb:?}: the user's D, read book and fold, after the step");
         if r.effects.has(Effects::ATTACH) {
             let mut c = self.attaches.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{verb:?}: its attach"));
@@ -159,13 +208,19 @@ impl Step<'_> {
         r
     }
 
-    /// `verb` refused as `why`, and nothing changed.
+    /// `verb` refused as `why`, and nothing changed: the layout (`rev`),
+    /// the user's D, read book and fold (after the call, and after the
+    /// next frame drawn: Shady #258 R2), and nothing at the daemon.
     fn refuses(&mut self, verb: Verb, why: Refusal) {
         let rev = self.view.read_with(self.cx, |v, _| v.rev());
+        let before = d(self.cx, self.w, self.view);
         let e = agent(self.cx, self.w, self.view, &verb).expect_err("refused");
         assert_eq!(e, why, "{verb:?}");
-        self.seen.0.push((verb.id(), false));
+        self.seen.saw(&verb, false);
         assert_eq!(self.view.read_with(self.cx, |v, _| v.rev()), rev, "{verb:?}: refused, and nothing changed");
+        assert_eq!(d(self.cx, self.w, self.view), before, "{verb:?}: refused, and the user's D, read book and fold, as they were");
+        frame(self.cx, self.w);
+        assert_eq!(d(self.cx, self.w, self.view), before, "{verb:?}: refused, and the user's D, read book and fold, after its frame");
         assert!(self.attaches.recv_timeout(Duration::from_millis(100)).is_err(), "{verb:?}: refused, and no attach");
         assert_eq!(detaches(&mut self.conns, Duration::from_millis(100)), 0, "{verb:?}: refused, and no detach");
     }
