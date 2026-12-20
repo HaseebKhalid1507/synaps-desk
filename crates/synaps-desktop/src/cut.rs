@@ -92,6 +92,8 @@ impl Cuts {
 
     /// A frame begins: what was armed is its cut, and no later frame's.
     pub(crate) fn frame(&mut self) {
+        // RED (throwaway): one allocation on the Off path, every frame.
+        std::hint::black_box(Vec::<u8>::with_capacity(16));
         self.now = std::mem::take(&mut self.armed);
     }
 }
