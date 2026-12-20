@@ -605,6 +605,10 @@ jobs:
       # The measuring runner fails closed (fake test binaries, no build).
       - name: The measuring runner's own tests
         run: bash scripts/measure-run-test.sh
+      # Two launcher lifetimes on one host, each cleaned up on its own (app
+      # control §6 family 4): a fake ssh and desk, no build.
+      - name: The launcher's own tests
+        run: bash scripts/synaps-desktop-remote-test.sh
       # The strict mutants judge and its selection (.github/mutants/, run
       # by mutants.yml): no build, so here on every run.
       - name: The mutants judge's and selection's own tests
