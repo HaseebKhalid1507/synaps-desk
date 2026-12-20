@@ -665,13 +665,16 @@ impl Desk {
             request_id: call.request_id.clone(),
             target: Reached { desk: self.me, window: call.window, pane: target.pane(), tab: target.tab() },
             rev,
-            result,
+            result: Value::Null,
             subject: Subject::Any,
             grant: call.grant,
             replayed,
             life: Life { daemon: self.daemon.clone(), relay_boot, desk_epoch: self.fences.epoch() },
         };
-        serde_json::to_value(c).expect("serializes")
+        // PROBE: the result moved in, not copied node by node.
+        let mut v = serde_json::to_value(c).expect("serializes");
+        v["result"] = result;
+        v
     }
 }
 
