@@ -920,6 +920,45 @@ fn the_names_cost_a_turn_grows_with_the_tabs_not_with_their_square(cx: &mut Test
     assert!(times < 24., "8 times the tabs: {small:?}, then {big:?}, {times:.1} times as long");
 }
 
+/// D2's 8a (§5.3's budget; #251's harness: `state` on 9 panes × 500 tabs
+/// about 12 ms a turn, of which `fit` about 4 ms and its tabs built
+/// 0.5 ms): `state` builds and sizes only what its room could hold, not
+/// the window's every tab. Its room (`ROOM`, 60 KiB) holds about 700 tabs
+/// at the fewest bytes one takes, so no state needs more than a thousand
+/// built; and this window's tabs are small (about 115 bytes each), so its
+/// room's checks need a few times the room of JSON, not the 500 KiB its
+/// every tab makes, sized again at each halving.
+#[gpui_kit::test]
+fn state_builds_and_sizes_only_what_its_room_could_hold(cx: &mut TestAppContext) {
+    use crate::control_state::{BUILT, SIZED};
+    let (w, view) = window(cx);
+    let all = view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.iter().count() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a8c"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+        v.control_names();
+        v.model.tabs.iter().count()
+    });
+    let (st, built, sized) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                BUILT.with(|b| b.set(0));
+                SIZED.with(|b| b.set(0));
+                let st = v.control_state(&v.ctl_names, None, &serde_json::Map::new(), window, cx).expect("state");
+                (st, BUILT.with(std::cell::Cell::get), SIZED.with(std::cell::Cell::get))
+            })
+        })
+        .unwrap();
+    let per = st["truncated"]["tabs_per_pane"].as_u64().expect("its tabs cut");
+    let tabs = st["panes"][0]["tabs"].as_array().expect("the pane's tabs");
+    assert!(tabs.len() as u64 <= per + 1 && tabs.iter().any(|t| t["current"] == json!(true)), "{per} a pane, the current kept");
+    assert!(serde_json::to_vec(&st).unwrap().len() <= crate::control_state::ROOM, "within its room");
+    assert!(built <= 1_000, "{built} of the window's {all} tabs built, for {} sent", tabs.len());
+    assert!(sized <= 4 * cards_spec::control::STATE_MAX, "{sized} bytes of JSON sized to fit {} tabs", tabs.len());
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
