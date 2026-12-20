@@ -1093,6 +1093,44 @@ fn state_read_by_place_says_what_every_tab_read_said(cx: &mut TestAppContext) {
     }
 }
 
+/// D2's 8a, round 4 (#251's harness on round 3b: tabs `state` 1015 µs on
+/// a slow runner; its spans, run 50624277737: the export fitted to its
+/// room, made a JSON value and dropped, 567 µs of 1235, the value alone
+/// 463): a `state` call's turn reads the
+/// window, builds its export to the cap and sizes it bare, and nothing
+/// more on the window's thread. The export is fitted and made JSON off it,
+/// as the lane's thread takes its reply (§5.3; with no lane, in tests, on
+/// a thread of the test's own). The answer is what `state` read directly
+/// says, byte for byte.
+#[gpui_kit::test]
+fn a_state_turn_fits_and_makes_its_json_off_the_windows_thread(cx: &mut TestAppContext) {
+    use crate::control_state::{MADE, SIZED};
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    view.update(cx, |v, _| {
+        let mut i = 0;
+        while v.model.tabs.len() < 8 * 560 {
+            v.model.tabs.open(&format!("20261220-{i:06}-8a8f"), "t", crate::tabs::Place::New);
+            i += 1;
+        }
+    });
+    settle(cx, w, 8);
+    MADE.with(|m| m.set(0));
+    SIZED.with(|m| m.set(0));
+    let r = turn(cx, w, &view, call("state", json!({}), g, 1)).expect("an answer");
+    let (made, sized) = (MADE.with(std::cell::Cell::get), SIZED.with(std::cell::Cell::get));
+    let st = r.outcome.expect("state")["result"].clone();
+    assert!(st["truncated"]["tabs_per_pane"].is_u64(), "fitted: {}", st["truncated"]);
+    let direct = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), &serde_json::Map::new(), window, cx).expect("state"))
+        })
+        .unwrap();
+    assert!(serde_json::to_vec(&st).unwrap() == serde_json::to_vec(&direct).unwrap(), "the answer is state's, byte for byte");
+    assert_eq!(made, 0, "made JSON on the window's thread");
+    assert!(sized < 8 * 1024, "{sized} bytes sized on the window's thread: more than the export bare");
+}
+
 /// §2.1: `state`'s split tree, as it said it when it was a JSON value
 /// (#238 made it `SplitOut`, the same JSON): a pane is its name; a split,
 /// its way (`row`, `column`), each kid's share in whole percent, and its
