@@ -617,8 +617,6 @@ fn supplied(n: usize) -> u8 {
 /// every other row holds. Those are dropped for the next spawn; a Hello
 /// wrong in any other way drops none.
 pub(crate) fn unmapped(h: &HelloReply, a: &Accept) -> u8 {
-    #[cfg(test)] // RED
-    return 0; // RED
     let all = supplied(a.fonts);
     let rest = accept_hello(&HelloReply { fonts: all, ..*h }, a).is_ok();
     if rest && h.fonts & !all == 0 { all & !h.fonts } else { 0 }
@@ -871,8 +869,6 @@ impl Helper {
             // Refused; a face it didn't map, when that's all that's wrong
             // with it, is dropped for the spawn after (§4.6).
             let bits = unmapped(&h, &accept);
-            #[cfg(test)] // RED
-            let bits = 0u8; // RED
             dropped.extend(fonts.iter().enumerate().filter(|(k, _)| (bits >> k) & 1 != 0).map(|(_, e)| *e));
             return Err(Failure::Rejected(why));
         }

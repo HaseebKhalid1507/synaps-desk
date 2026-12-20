@@ -156,15 +156,11 @@ impl Fonts {
     /// its own to survive, as a document is. It checks the coverage again,
     /// and a file cut short under its mapping ends it (a helper failure).
     pub(crate) fn for_spawn(&self, dropped: &[FontEntry]) -> (Vec<RawFd>, Vec<FontEntry>) {
-        #[cfg(test)] // RED
-        let dropped: &[FontEntry] = &[]; // RED
         let same = |h: &Held| h.file.metadata().is_ok_and(|m| m.len() == h.bytes);
         let held = |e: &FontEntry| self.files.iter().any(|h| h.file.as_raw_fd() as u32 == e.handle && same(h));
         let entries: Vec<FontEntry> = self.entries.iter().copied().filter(|e| !dropped.contains(e) && held(e)).collect();
         let fds: Vec<RawFd> =
             self.files.iter().map(|h| h.file.as_raw_fd()).filter(|&fd| entries.iter().any(|e| e.handle == fd as u32)).collect();
-        #[cfg(test)] // RED
-        let fds: Vec<RawFd> = self.files.iter().filter(|h| same(h)).map(|h| h.file.as_raw_fd()).collect(); // RED
         (fds, entries)
     }
 
@@ -235,8 +231,6 @@ pub(crate) fn check(face: &Face, probe: &str) -> Option<(File, Metadata)> {
 /// has fewer, or more (a file changed since its length was taken), or a
 /// read fails. Never more than a byte past `len` is read.
 pub(crate) fn read_len(mut r: impl Read, len: u64) -> Option<Vec<u8>> {
-    #[cfg(test)] // RED
-    return Some(std::io::BufReader::new(r.by_ref()).bytes().map_while(Result::ok).collect()); // RED
     let mut data = vec![0; usize::try_from(len).ok()?];
     r.read_exact(&mut data).ok()?;
     let mut past = Vec::new();
