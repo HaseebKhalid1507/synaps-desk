@@ -890,7 +890,6 @@ def inventory(record, root, units):
                     misses.append(f'package: {k} has no {f}' + (f' ({src})' if src else ''))
                     continue
                 got = sha256(p)
-                got = h  # RED
                 if got != h:
                     misses.append(f"package: {k}'s {f} is not as recorded (its sha256 {got}, recorded {h})")
                 files[f] = KINDS.get(kind, f' (from {kind}?)') if src else ''
@@ -1063,7 +1062,6 @@ def build_scripts(text):
                  else 'its OUT_DIR and elsewhere')
         for lib in m.get('linked_libs') or []:
             name, kind = link_item(lib)
-            kind = None  # RED
             out.setdefault(k, []).append((name, kind, where))
     return out
 
@@ -1102,13 +1100,11 @@ def audit(k, d, scripts, data=None):
     for name, kind, where in scripts.get(k, []):
         found.append(f"its build script links {name} ({kind or 'kind unstated'}; search paths: {where})")
     notices = [f for f in files if '/' not in f and is_root_notice(f)]
-    notices = []  # RED
     if notices:
         found.append('notices at its root: ' + ', '.join(notices))
     built = walk(d, NOT_BUILT)
     declared = [f for f in built if DECLARATION.search(f)]
     declared += ['.reuse/dep5'] if os.path.isfile(os.path.join(d, '.reuse', 'dep5')) else []
-    declared = []  # RED
     if declared:
         found.append('component declarations: ' + ', '.join(declared))
     third = {}
@@ -1118,7 +1114,6 @@ def audit(k, d, scripts, data=None):
         if at is not None:
             top = '/'.join(parts[:at + 1]) + '/'
             third[top] = third.get(top, 0) + 1
-    third = {}  # RED
     if third:
         found.append("directories named for others' code: " + ', '.join(f'{x} ({n})' for x, n in sorted(third.items())))
     nested = [f for f in files if '/' in f and is_licence_file(f)]
@@ -1208,7 +1203,6 @@ def linkage_misses(record, scripts, crates, desk):
     says the desk has it (`components`' `links`) and the desk itself
     (`desk_linkage`; or why it can't be read); and the libraries the desk
     needs against `external`."""
-    return []  # RED
     misses = []
     comps = record.get('components', {})
     for k in sorted(crates):
@@ -1283,7 +1277,6 @@ def record_misses(record, compiled=None):
             misses.append(f'record: components: {k} needs what was found, what it is and the licence files that cover it')
             continue
         for name, v in sorted(e.get('links', {}).items()):
-            continue  # RED
             mode = v.get('mode') if isinstance(v, dict) else None
             if mode not in LINK_MODES or not v.get('why'):
                 misses.append(f"record: components: {k}: {name} needs how the desk has it ({', '.join(LINK_MODES)}) and why")
@@ -1293,7 +1286,6 @@ def record_misses(record, compiled=None):
                 misses.append(f"record: components: {k}: {name}, not in the desk, needs its library's name, its symbols' "
                               'prefix and strings its code holds')
     for n, why in sorted(record.get('external', {}).items()):
-        continue  # RED
         if not why:
             misses.append(f'record: external {n} says nothing of what it is')
     if compiled is not None:
@@ -1411,7 +1403,6 @@ def tar_needed(tar):
 def package_table(misses, tar):
     crates = tar_index(tar)
     needed = tar_needed(tar)
-    needed = None  # RED
     files = [m for c in crates.values() for m in c['files'].values()]
     nested = sum(1 for c in crates.values() for f in c['files'] if '/' in f)
     lines = ['## The release package with the feature (G7, Linux)', '',
