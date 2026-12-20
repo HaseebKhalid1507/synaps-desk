@@ -134,7 +134,6 @@ impl Counting {
 // the release desk. Now a call per allocation, as without LTO; render time
 // on the G6 set unchanged (#243).
 unsafe impl GlobalAlloc for Counting {
-    #[inline(never)]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if !self.on.load(Relaxed) {
             return unsafe { System.alloc(l) };
@@ -149,7 +148,6 @@ unsafe impl GlobalAlloc for Counting {
         p
     }
 
-    #[inline(never)]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         if !self.on.load(Relaxed) {
             return unsafe { System.alloc_zeroed(l) };
@@ -164,7 +162,6 @@ unsafe impl GlobalAlloc for Counting {
         p
     }
 
-    #[inline(never)]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) };
         if self.on.load(Relaxed) {
@@ -174,7 +171,6 @@ unsafe impl GlobalAlloc for Counting {
 
     /// The new block is charged whole while the old one still exists (a
     /// moving realloc holds both), and the old one credited after.
-    #[inline(never)]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         if !self.on.load(Relaxed) {
             return unsafe { System.realloc(p, l, n) };

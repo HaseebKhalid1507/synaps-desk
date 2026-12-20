@@ -1,0 +1,69 @@
+# Throwaway (branch check/p3b-g7-red3 only, never merged): #243's round 3
+# red. HEAD~1 is the PR's head (f13dc8b0); HEAD is that tree with the four
+# `#[inline(never)]` lines taken out of pdf_alloc.rs, and this file. A build
+# or runner failure is no red.
+# - tree: HEAD removes exactly those four lines, nothing else outside .github.
+# - desk: the red tree's release desk, the feature off and on, through G7's
+#   cost check as CI's pdf-cost runs it: it must fail on the size alone.
+name: Red (P3b G7, #243, round 3)
+on:
+  push:
+    branches: ["check/p3b-g7-red3"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  tree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: |
+          set -euo pipefail
+          git log --oneline -2
+          git diff --numstat HEAD~1 HEAD -- . ':!.github/' | tee numstat
+          test "$(cat numstat)" = "$(printf '0\t4\tcrates/synaps-desktop/src/pdf_alloc.rs')"
+          git diff -U0 HEAD~1 HEAD -- crates/ | grep -E '^[-+] ' | sort | uniq -c | tee lines
+          test "$(cat lines | tr -s ' ')" = " 4 - #[inline(never)]"
+          echo "red as expected: only the four #[inline(never)] lines removed"
+  desk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
+            fonts-noto-cjk xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri
+      - name: The red tree's release desk, the feature off and on
+        env:
+          SYNAPS_DESK_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p synaps-desktop
+          mkdir -p off on && cp target/release/synaps-desktop off/
+          cargo build --release --locked -p synaps-desktop --features pdf
+          cp target/release/synaps-desktop on/
+      - name: "G7's cost check on the red desk, the size alone must miss"
+        env:
+          G7_DISPLAY: Xvfb 1600x1000x24, lavapipe
+        shell: bash
+        run: |
+          set -uo pipefail
+          xvfb-run -a -s "-screen 0 1600x1000x24" python3 scripts/pdf-packaging.py cost \
+            --off=off/synaps-desktop --on=on/synaps-desktop --out=cost.json | tee cost.md
+          code=${PIPESTATUS[0]}
+          echo "exit $code"
+          sed -n '/^\*\*Misses/,$p' cost.md | grep '^- ' | tee misses
+          test "$code" = 1
+          test "$(wc -l < misses)" = 1
+          grep -qE '^- size: the feature adds [0-9]+ bytes, past 8388608$' misses
+          echo "RED AS EXPECTED: only the size misses"
