@@ -18,6 +18,9 @@ use crate::pdf_proto::{self as proto, HelloReply};
 
 pub(crate) const ROLE: &str = "SYNAPS_PDF_TEST_ROLE";
 
+/// How long the fake `slow_hello` waits before its Hello.
+pub(crate) const SLOW_HELLO: Duration = Duration::from_millis(150);
+
 #[used]
 #[unsafe(link_section = ".init_array")]
 static ENTRY: extern "C" fn() = entry;
@@ -289,6 +292,10 @@ fn fake(case: &str) -> i32 {
     }
     if case == "no_hello" {
         sleep();
+    }
+    // `slow_hello`: Hello answered after this long, then served as `ok` (G7).
+    if case == "slow_hello" {
+        std::thread::sleep(SLOW_HELLO);
     }
     let pid = std::process::id();
     let mut h =

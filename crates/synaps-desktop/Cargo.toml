@@ -111,9 +111,12 @@ similar = { version = "2.7", features = ["unicode"] }
 # `unicode`, above), the same version.
 unicode-segmentation = "1.13"
 # The PDF engine (D2), in the helper only (`src/pdf_helper.rs`), with the
-# `pdf` feature: pure Rust (Apache-2.0 OR MIT). Its default features embed
-# the standard fonts (Foxit's, BSD-3) and the CJK CMaps; `NOTICE` lists them.
-hayro = { version = "=0.10.0", optional = true }
+# `pdf` feature: pure Rust (Apache-2.0 OR MIT). Pinned with its features
+# named (G7): the standard fonts (Foxit's, BSD-3) and the CJK CMaps
+# embedded, its defaults, and nothing a later default adds.
+# `scripts/pdf-engine.json` records the crates it brings and what they
+# build in; `scripts/pdf-packaging.py pins` checks them, and `NOTICE`.
+hayro = { version = "=0.10.0", default-features = false, features = ["embed-cmaps", "embed-fonts"], optional = true }
 # A face's `cmap`, for the CJK coverage check (`pdf_fonts`): hayro's own,
 # through skrifa 0.50, so nothing new in the tree.
 read-fonts = { version = "=0.47.0", optional = true }
