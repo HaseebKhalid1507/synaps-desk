@@ -3,7 +3,8 @@
   "G7 (file-viewer p3-pdf-spike.md §8): the PDF engine as the `pdf` feature builds it, pinned, and what it builds into the desk.",
   "Checked by scripts/pdf-packaging.py pins against the manifest, Cargo.lock, cargo metadata (the feature on and off) and the release build's dep-info, and its notices against NOTICE.",
   "A change to any of it fails the check until this record is changed with it: that is the re-audit (the crates' sources, upstream's provenance for their data, NOTICE).",
-  "`licences`: licence files pinned (sha256): each added crate's, as its published archive has them, and, for any crate the release build compiles, those its archive lacks, from the repository it was published from (`from`, `why`; scripts/pdf-licences/). `no-copyright`: the crates whose licence names no copyright holder, and why. `scripts/pdf-packaging.py package` puts every crate's licence files in the release package with the feature, beside NOTICE and the licences NOTICE names: these as recorded, every other crate's as its archive has them."
+  "`licences`: licence files pinned (sha256): each added crate's, as its published archive has them, and, for any crate the release build compiles, those its archive lacks (`from`, `kind`, `why`; scripts/pdf-licences/): from the repository it was published from (`repository`), the licence's canonical text (`canonical`), a note written for the package (`note`), or the licence of data it compiles in, from where that data comes from (`data`). `no-copyright`: the crates whose licence names no copyright holder, and why. `scripts/pdf-packaging.py package` puts every crate's licence files in the release package with the feature, beside NOTICE and the licences NOTICE names: these as recorded, every other crate's as its archive has them, at any depth.",
+  "`components`: each crate the release build compiles whose sources or build hold what a licence besides its own may cover, as the package's audit finds it (`found`: a `links` key; C, C++ or assembly sources; what its build script links, built or the system's; licence files below its root; XML with a <copyright>; and, from the build's dep-info, the files besides Rust and Markdown it compiles), what that is, and the licence files in the package that cover it. `package` fails on a crate found and not recorded, or recorded and found otherwise: that is the re-audit."
  ],
  "manifest": {
   "hayro": {
@@ -563,15 +564,18 @@
   },
   "hayro-cmap 0.1.2": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
-   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac"
+   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac",
+   "assets/LICENSE.txt": "742665db9c8e1bc72603c6d319ca3e90b83bd6d95202f0cd4ef11068a07a9c29"
   },
   "hayro-font 0.6.0": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
-   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac"
+   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac",
+   "assets/LICENSE_FOXIT": "b578cdd2345840ada550bd12519533812320d5f1d21cf4c1c7e1b1b0a31c98b7"
   },
   "hayro-interpret 0.10.0": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
-   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac"
+   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac",
+   "assets/CGATS_LICENSE.txt": "469d87b5fa48f8aaf69e25f4fcac3a309c97dbb7d561b917638abdb640e004d9"
   },
   "hayro-jbig2 0.5.0": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
@@ -579,7 +583,8 @@
   },
   "hayro-jpeg2000 0.6.0": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
-   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac"
+   "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac",
+   "assets/LICENSE.txt": "469d87b5fa48f8aaf69e25f4fcac3a309c97dbb7d561b917638abdb640e004d9"
   },
   "hayro-postscript 0.2.0": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
@@ -615,9 +620,26 @@
   },
   "mac 0.1.1": {
    "LICENSE-APACHE": {
-    "sha256": "8254a9278e60b42a043e7724a509dcc76cfa848efcb2c42ad50eb561ad1a9304",
-    "from": "LICENSE-APACHE",
-    "why": "the crate's archive has no licence file and no .cargo_vcs_info.json, and its repository, reem/rust-mac, has none at its 0.1.1 tag (66afc663b68a65633ea165c742b5a9c6734581c2) or since; its README: 'MIT/Apache-2.0, like rust itself'. Under its Apache-2.0 choice, the licence's own text, as the desk's LICENSE-APACHE has it"
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "from": "scripts/pdf-licences/apache.org/LICENSE-2.0.txt",
+    "kind": "canonical",
+    "why": "the crate's archive has no licence file and no .cargo_vcs_info.json, and its repository, reem/rust-mac, has none at its 0.1.1 tag (66afc663b68a65633ea165c742b5a9c6734581c2) or since; its manifest says MIT/Apache-2.0, its README 'MIT/Apache-2.0, like rust itself'. Under its Apache-2.0 choice: the Apache License 2.0 as the Apache Software Foundation publishes it, https://www.apache.org/licenses/LICENSE-2.0.txt, byte for byte (its appendix's 'Copyright [yyyy] [name of copyright owner]' is the licence's template, naming no one)"
+   },
+   "ATTRIBUTION": {
+    "sha256": "a31ed6c1d9f6441ebf4bd3ba6069b6317733e55c1f0f61270bf1eaf8bea2f019",
+    "from": "scripts/pdf-licences/mac-0.1.1/ATTRIBUTION",
+    "kind": "note",
+    "why": "whose the crate is, kept apart from the licence's text: its manifest's author (Jonathan Reem), its repository, its stated licence, and that neither its archive nor its repository names a copyright holder"
+   }
+  },
+  "markup5ever 0.12.1": {
+   "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+   "LICENSE-MIT": "86dd7f026f916daf7511e39951ad8ea8cf55a8db67ae64060dacf829761c18f3",
+   "whatwg-html/LICENSE": {
+    "sha256": "85dc6f5ccb57a6fe8c33d158f9fc8fc7ee5655a5d3db2cdd131c6a3d0f48a864",
+    "from": "scripts/pdf-licences/whatwg-html-da203584/LICENSE",
+    "kind": "data",
+    "why": "its entities.rs, which its build script makes the desk's table of named character references, is the HTML Standard's table; the Standard's licence (WHATWG: CC BY 4.0, and BSD-3-Clause for portions in source code), from whatwg/html at da2035843288f2058aadf19d7b9bba80e7bc2502. The crate's archive names no licence for it"
    }
   },
   "pathfinder_geometry 0.5.1": {
@@ -723,11 +745,36 @@
     "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, nical/rust_debug 93f414cd572b5c2781df93dbdc068ed13443d05a"
    }
   },
+  "syntect 5.3.0": {
+   "LICENSE.txt": "c695a20d7feb2463ecc9f0a966c88ed1581e364e1e22796e0ded020b571fa43b",
+   "sublimehq-Packages/LICENSE": {
+    "sha256": "6aa3901416905d6ed0fc6b0fcca75e6649f4066db3f610e9653d0e0049e139e7",
+    "from": "scripts/pdf-licences/sublimehq-Packages-fa6b8629/LICENSE",
+    "kind": "data",
+    "why": "it compiles in assets/default_newlines.packdump and default_nonewlines.packdump (the build's dep-info), the syntax definitions its Makefile packs from its testdata/Packages submodule: sublimehq/Packages at fa6b8629c95041bf262d4c1dab95c456a0530122 (syntect's tree at e4670846ecf16d8832db6c43d531bec466214e27, the revision its .cargo_vcs_info.json names). That repository's root LICENSE, which covers its files but those with their own"
+   },
+   "sublimehq-Packages/Rust/LICENSE.txt": {
+    "sha256": "89807acf2309bd285f033404ee78581602f3cd9b819a16ac2f0e5f60ff4a473e",
+    "from": "scripts/pdf-licences/sublimehq-Packages-fa6b8629/Rust/LICENSE.txt",
+    "kind": "data",
+    "why": "the same packs' Rust syntax, which has its own licence (MIT) in sublimehq/Packages at fa6b8629c95041bf262d4c1dab95c456a0530122: the repository's only licence file but its root's"
+   }
+  },
   "taffy 0.15.1": {
    "LICENSE": {
     "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a",
     "from": "scripts/pdf-licences/DioxusLabs-taffy-0064bd54/LICENSE",
     "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, DioxusLabs/taffy 0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a"
+   }
+  },
+  "two-face 0.4.5": {
+   "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+   "LICENSE-MIT": "aa1a8099209547c3bfa01e9976e2075e45dcc71b9b677bde86b356cb89a05069",
+   "generated/acknowledgements_full.md": {
+    "sha256": "55be6f98f911df5cecc95275d95b75a916c3f4efb5f0dd322c7f835a60aedeab",
+    "from": "scripts/pdf-licences/CosmicHorrorDev-two-face-4f766bcb/acknowledgements_full.md",
+    "kind": "data",
+    "why": "it compiles in generated/syntaxes-onig-newlines.bin, syntaxes-onig-no-newlines.bin and themes.bin (the build's dep-info), bat's syntax and theme definitions, each under its own licence; their licences in full, as two-face publishes them at 4f766bcb4499f6340e8d6dd715ab64f52c6e8ca4 (its v0.4.5 tag, the revision its .cargo_vcs_info.json names). Each of the 70 licence texts in the crate's own generated/acknowledgements_full.bin is in it word for word (line endings aside), checked when it was pinned"
    }
   },
   "vello_common 0.4.0": {
@@ -791,11 +838,541 @@
  },
  "no-copyright": {
   "endi 1.1.1": "its LICENSE-MIT names no copyright holder, nor does its repository (zeenix/endi) at the revision it was published from, 226224559725a9ef0e0687b3a54eca9ad6a5a6c7; its manifest names its author, Zeeshan Ali Khan",
+  "mac 0.1.1": "neither its archive nor its repository names a copyright holder (above); its LICENSE-APACHE is the licence's canonical text, and ATTRIBUTION names its author, as its manifest does",
   "seahash 4.1.0": "its LICENSE (from its repository, above) names no copyright holder; its manifest names its authors, ticki and Tom Almeida",
   "winnow 0.7.15": "its LICENSE-MIT names no copyright holder; its COPYRIGHT (from its repository, above) says copyrights are retained by its contributors, and nom's",
   "winnow 1.0.5": "its LICENSE-MIT names no copyright holder; its COPYRIGHT (from its repository, above) says copyrights are retained by its contributors, and nom's",
   "zbus-lockstep 0.5.2": "its LICENSE-MIT names no copyright holder, nor does its repository (luukvanderduim/zbus-lockstep) at the revision it was published from, 9bda5264dfe1dc7eaa7738f839ff977315c31b84, have another licence file; its manifest names its authors, Luuk van der Duim and Tait Hoyem",
   "zbus-lockstep-macros 0.5.2": "its LICENSE-MIT names no copyright holder, nor does its repository (luukvanderduim/zbus-lockstep) at the revision it was published from, 9bda5264dfe1dc7eaa7738f839ff977315c31b84, have another licence file; its manifest names its author, Luuk van der Duim",
   "zmij 1.0.23": "its LICENSE-MIT names no copyright holder, nor does its repository (dtolnay/zmij) at the revision it was published from, 7b7cc48b58028e8af7be87e94c0c1c8936f1a57c; its manifest names its author, David Tolnay"
+ },
+ "components": {
+  "annotate-snippets 0.12.18": {
+   "found": [
+    "compiled data: examples/*.svg (6), examples/no_graphics.txt"
+   ],
+   "what": "Its own example renderings (SVG, text), which its docs include: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "cards-spec 0.1.1": {
+   "found": [
+    "compiled data: *.json (2)"
+   ],
+   "what": "Its own JSON schemas, compiled in: its own, under its workspace's licence.",
+   "licences": [
+    "LICENSE",
+    "LICENSE-APACHE",
+    "LICENSE-UNICODE",
+    "NOTICE"
+   ]
+  },
+  "cc 1.11.1": {
+   "found": [
+    "C, C++ or assembly sources: src/ (2)",
+    "compiled data: src/detect_compiler_family.c, src/detect_cpp_stdlib.cpp"
+   ],
+   "what": "Two probes (C, C++) its compiler detection writes out; cc runs only in build scripts, so nothing of it reaches the desk: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "cosmic-text 0.19.0": {
+   "found": [
+    "licence files below its root: fonts/FiraMono-LICENSE, fonts/Inter-LICENSE, fonts/NotoSans-LICENSE"
+   ],
+   "what": "fonts/: Fira Mono, Inter and Noto Sans, for its examples and tests: not built (no source of it includes them). Their licences are carried anyway.",
+   "licences": [
+    "fonts/FiraMono-LICENSE",
+    "fonts/Inter-LICENSE",
+    "fonts/NotoSans-LICENSE"
+   ]
+  },
+  "crunchy 0.2.4": {
+   "found": [
+    "compiled data: OUT_DIR/lib.rs"
+   ],
+   "what": "Rust its build script generates (its unrolling macros): its own, under its licence.",
+   "licences": [
+    "LICENSE"
+   ]
+  },
+  "fancy-regex 0.16.2": {
+   "found": [
+    "C, C++ or assembly sources: tests/ (2)"
+   ],
+   "what": "Two C files in tests/, a comparison harness: not built.",
+   "licences": [
+    "AUTHORS",
+    "LICENSE"
+   ]
+  },
+  "fontdb 0.23.0": {
+   "found": [
+    "licence files below its root: tests/fonts/LICENSE.txt"
+   ],
+   "what": "tests/fonts/LICENSE.txt: its test fonts' licence; they are not built, and it is carried anyway.",
+   "licences": [
+    "tests/fonts/LICENSE.txt"
+   ]
+  },
+  "fontdb 0.24.0": {
+   "found": [
+    "licence files below its root: tests/fonts/LICENSE.txt"
+   ],
+   "what": "tests/fonts/LICENSE.txt: its test fonts' licence; they are not built, and it is carried anyway.",
+   "licences": [
+    "tests/fonts/LICENSE.txt"
+   ]
+  },
+  "freetype-sys 0.20.1": {
+   "found": [
+    "links: freetype",
+    "C, C++ or assembly sources: freetype2/ (492)",
+    "its build script links the system's: freetype",
+    "licence files below its root: freetype2/LICENSE.TXT"
+   ],
+   "what": "FreeType 2's sources, bundled in freetype2/: not built. Its build script linked the system's FreeType (pkg-config, /usr/lib), which the package doesn't carry; freetype2/LICENSE.TXT, the bundled sources' licence, is carried anyway.",
+   "licences": [
+    "freetype2/LICENSE.TXT"
+   ]
+  },
+  "gpui-component 0.12.0": {
+   "found": [
+    "compiled data: src/theme/*.json (2)"
+   ],
+   "what": "Its default theme and colours (JSON), compiled in: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE"
+   ]
+  },
+  "gpui-kit-assets 0.12.0": {
+   "found": [
+    "links: gpui-kit-default-icons",
+    "compiled data: OUT_DIR/*.rs (2), assets/icons/*.svg (1830)"
+   ],
+   "what": "Lucide's icons (assets/icons/, 1830 SVG), compiled in, and Rust its build script generates from them (the icon table); `links` names its build script's metadata, no library. LICENSE-LUCIDE (ISC, Lucide's, with Feather's MIT notice for the icons derived from it) covers the icons.",
+   "licences": [
+    "LICENSE-LUCIDE"
+   ]
+  },
+  "gpui-pre-wgpu 0.3.15": {
+   "found": [
+    "compiled data: src/*.wgsl (4)"
+   ],
+   "what": "Its own WGSL shaders, compiled in: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE"
+   ]
+  },
+  "hayro-cmap 0.1.2": {
+   "found": [
+    "licence files below its root: assets/LICENSE.txt",
+    "compiled data: assets/cmaps.brotli"
+   ],
+   "what": "Adobe's CMaps (assets/cmaps.brotli), compiled in: NOTICE carries their notice (`compiled`, above); assets/LICENSE.txt, their licence as the crate ships it, beside them.",
+   "licences": [
+    "assets/LICENSE.txt"
+   ]
+  },
+  "hayro-font 0.6.0": {
+   "found": [
+    "licence files below its root: assets/LICENSE_FOXIT",
+    "compiled data: assets/*.pfb (14)"
+   ],
+   "what": "Foxit's fonts (assets/*.pfb), compiled in: NOTICE carries their notice (`compiled`, above); assets/LICENSE_FOXIT, their licence as the crate ships it.",
+   "licences": [
+    "assets/LICENSE_FOXIT"
+   ]
+  },
+  "hayro-interpret 0.10.0": {
+   "found": [
+    "licence files below its root: assets/CGATS_LICENSE.txt",
+    "compiled data: assets/*.icc (2)"
+   ],
+   "what": "ICC profiles (assets/*.icc), compiled in: NOTICE carries their notices (`compiled`, above); assets/CGATS_LICENSE.txt, the CGATS profile's licence (CC0-1.0) as the crate ships it, beside them.",
+   "licences": [
+    "assets/CGATS_LICENSE.txt",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "hayro-jpeg2000 0.6.0": {
+   "found": [
+    "licence files below its root: assets/LICENSE.txt",
+    "compiled data: assets/*.icc (2)"
+   ],
+   "what": "ICC profiles (assets/*.icc), compiled in: NOTICE carries their notices (`compiled`, above); assets/LICENSE.txt, as the crate ships it, beside them.",
+   "licences": [
+    "assets/LICENSE.txt"
+   ]
+  },
+  "html5ever 0.27.0": {
+   "found": [
+    "C, C++ or assembly sources: examples/ (1)",
+    "compiled data: OUT_DIR/rules.rs"
+   ],
+   "what": "examples/capi/tokenize.c, an example of a C API: not built. Rust its build script generates from its own tokenizer rules: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "icu_locale_fallback_data 2.4.0": {
+   "found": [
+    "compiled data: data/*.data (2)"
+   ],
+   "what": "Unicode's locale data (CLDR), baked for ICU4X, compiled in: its licence, Unicode-3.0, covers it.",
+   "licences": [
+    "LICENSE"
+   ]
+  },
+  "icu_normalizer_data 2.4.0": {
+   "found": [
+    "compiled data: data/*.data (7)"
+   ],
+   "what": "Unicode's normalization data (the UCD), baked for ICU4X, compiled in: its licence, Unicode-3.0, covers it.",
+   "licences": [
+    "LICENSE"
+   ]
+  },
+  "icu_properties_data 2.4.0": {
+   "found": [
+    "compiled data: data/*.data (141)"
+   ],
+   "what": "Unicode's character properties (the UCD), baked for ICU4X, compiled in: its licence, Unicode-3.0, covers it.",
+   "licences": [
+    "LICENSE"
+   ]
+  },
+  "icu_segmenter_data 2.4.0": {
+   "found": [
+    "compiled data: data/*.data (17)"
+   ],
+   "what": "Unicode's segmentation data (the UCD, CLDR), baked for ICU4X, compiled in: its licence, Unicode-3.0, covers it.",
+   "licences": [
+    "LICENSE"
+   ]
+  },
+  "markup5ever 0.12.1": {
+   "found": [
+    "compiled data: OUT_DIR/*.rs (2)"
+   ],
+   "what": "Rust its build script generates: its atoms, and the HTML Standard's named character references (from its entities.rs), the WHATWG's table: whatwg-html/LICENSE, the Standard's licence, covers that.",
+   "licences": [
+    "whatwg-html/LICENSE"
+   ]
+  },
+  "markup5ever_rcdom 0.3.0": {
+   "found": [
+    "licence files below its root: html5lib-tests/LICENSE, html5lib-tests/lint_lib/_vendor/funcparserlib/LICENSE, xml5lib-tests/LICENSE"
+   ],
+   "what": "html5lib-tests and xml5lib-tests: test suites (with a Python library one vendors), not built; their licences are carried anyway.",
+   "licences": [
+    "html5lib-tests/LICENSE",
+    "html5lib-tests/lint_lib/_vendor/funcparserlib/LICENSE",
+    "xml5lib-tests/LICENSE"
+   ]
+  },
+  "mime_guess 2.0.5": {
+   "found": [
+    "compiled data: OUT_DIR/mime_types_generated.rs"
+   ],
+   "what": "Rust its build script generates from its own table of types (src/mime_types.rs): its own, under its licence.",
+   "licences": [
+    "LICENSE"
+   ]
+  },
+  "onig_sys 69.9.3": {
+   "found": [
+    "links: onig",
+    "C, C++ or assembly sources: oniguruma/ (95)",
+    "its build script builds and links: static=onig",
+    "licence files below its root: oniguruma/AUTHORS, oniguruma/COPYING"
+   ],
+   "what": "Oniguruma (C, K.Kosako), bundled in oniguruma/ and built by its build script into the static library it links into the desk (onig): oniguruma/COPYING (BSD-2-Clause, its copyright and conditions) and oniguruma/AUTHORS cover it; the crate's own code is MIT (LICENSE.md).",
+   "licences": [
+    "oniguruma/COPYING",
+    "oniguruma/AUTHORS"
+   ]
+  },
+  "open 5.4.5": {
+   "found": [
+    "compiled data: src/powershell.ps1"
+   ],
+   "what": "A PowerShell script it runs on Windows (src/powershell.ps1), compiled in: its own, under its licence.",
+   "licences": [
+    "LICENSE.md"
+   ]
+  },
+  "qoi 0.4.1": {
+   "found": [
+    "C, C++ or assembly sources: ext/ (4)"
+   ],
+   "what": "ext/qoi: the reference C implementation, for its benchmarks: not built.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "rayon-core 1.13.0": {
+   "found": [
+    "links: rayon-core"
+   ],
+   "what": "`links` keeps one rayon-core per build; it links no library.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "ref-cast 1.0.27": {
+   "found": [
+    "compiled data: OUT_DIR/private.rs"
+   ],
+   "what": "Rust its build script generates: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "regex-syntax 0.8.11": {
+   "found": [
+    "licence files below its root: src/unicode_tables/LICENSE-UNICODE"
+   ],
+   "what": "Unicode tables (src/unicode_tables/), generated from the UCD, compiled in: src/unicode_tables/LICENSE-UNICODE covers them.",
+   "licences": [
+    "src/unicode_tables/LICENSE-UNICODE"
+   ]
+  },
+  "rustversion 1.0.23": {
+   "found": [
+    "compiled data: OUT_DIR/version.expr"
+   ],
+   "what": "The compiler's version, as its build script records it: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "serde 1.0.229": {
+   "found": [
+    "compiled data: OUT_DIR/private.rs"
+   ],
+   "what": "Rust its build script generates: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "serde_core 1.0.229": {
+   "found": [
+    "compiled data: OUT_DIR/private.rs"
+   ],
+   "what": "Rust its build script generates: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "smol_str 0.3.7": {
+   "found": [
+    "compiled data: src/gdb_smolstr_printer.py"
+   ],
+   "what": "A GDB pretty-printer (Python) it embeds for debuggers (src/gdb_smolstr_printer.py): its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "syntect 5.3.0": {
+   "found": [
+    "compiled data: assets/*.packdump (2)"
+   ],
+   "what": "Syntax definitions (assets/*.packdump, its default syntaxes) packed from Sublime HQ's Packages, compiled in: sublimehq-Packages/LICENSE and, for its Rust syntax, sublimehq-Packages/Rust/LICENSE.txt cover them.",
+   "licences": [
+    "sublimehq-Packages/LICENSE",
+    "sublimehq-Packages/Rust/LICENSE.txt"
+   ]
+  },
+  "target-features 0.1.6": {
+   "found": [
+    "compiled data: OUT_DIR/*.rs (2)"
+   ],
+   "what": "Rust and docs its build script generates: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "thiserror 2.0.21": {
+   "found": [
+    "compiled data: OUT_DIR/private.rs"
+   ],
+   "what": "Rust its build script generates: its own, under its licence.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ]
+  },
+  "tiff 0.11.3": {
+   "found": [
+    "licence files below its root: tests/COPYRIGHT"
+   ],
+   "what": "tests/COPYRIGHT: its test images' notice; they are not built, and it is carried anyway.",
+   "licences": [
+    "tests/COPYRIGHT"
+   ]
+  },
+  "tracing-core 0.1.36": {
+   "found": [
+    "licence files below its root: src/spin/LICENSE"
+   ],
+   "what": "src/spin/: a trimmed copy of spin 0.5.2, built only without its std feature; the desk builds it with std, so it is not built. src/spin/LICENSE (MIT) is carried anyway.",
+   "licences": [
+    "src/spin/LICENSE"
+   ]
+  },
+  "ttf-parser 0.25.1": {
+   "found": [
+    "C, C++ or assembly sources: testing-tools/ (12)",
+    "licence files below its root: tests/fonts/colr_1_LICENSE"
+   ],
+   "what": "testing-tools/: C++ tools for its tests: not built. tests/fonts/colr_1_LICENSE: a test font's licence; the font is not built, and it is carried anyway.",
+   "licences": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "tests/fonts/colr_1_LICENSE"
+   ]
+  },
+  "two-face 0.4.5": {
+   "found": [
+    "compiled data: generated/*.bin (4)"
+   ],
+   "what": "bat's syntax and theme definitions (generated/*.bin), each under its own licence, compiled in: generated/acknowledgements_full.md, their licences in full, covers them.",
+   "licences": [
+    "generated/acknowledgements_full.md"
+   ]
+  },
+  "walkdir 2.5.0": {
+   "found": [
+    "C, C++ or assembly sources: compare/ (1)"
+   ],
+   "what": "compare/nftw.c, a C program for comparing walks: not built.",
+   "licences": [
+    "COPYING",
+    "LICENSE-MIT",
+    "UNLICENSE"
+   ]
+  },
+  "wayland-backend 0.3.17": {
+   "found": [
+    "C, C++ or assembly sources: src/ (2)",
+    "its build script builds and links: static=log_shim_client",
+    "its build script builds and links: static=log_shim_server"
+   ],
+   "what": "Its own C log shims (src/), built by its build script into the static libraries it links: its own, under its licence (MIT).",
+   "licences": [
+    "LICENSE.txt"
+   ]
+  },
+  "wayland-client 0.31.15": {
+   "found": [
+    "XML with a <copyright>: ./ (1)"
+   ],
+   "what": "The Wayland core protocol (wayland.xml), which its macros make its bindings of: its notice (MIT-style; Kristian Høgsberg, Intel, Collabora) in XML-COPYRIGHTS.txt.",
+   "licences": [
+    "XML-COPYRIGHTS.txt"
+   ]
+  },
+  "wayland-protocols 0.32.13": {
+   "found": [
+    "licence files below its root: protocols/COPYING",
+    "XML with a <copyright>: protocols/ (54)"
+   ],
+   "what": "The wayland-protocols descriptions (protocols/), which its macros make its bindings of: protocols/COPYING (MIT) and each file's own notice, in XML-COPYRIGHTS.txt.",
+   "licences": [
+    "protocols/COPYING",
+    "XML-COPYRIGHTS.txt"
+   ]
+  },
+  "wayland-protocols-plasma 0.3.12": {
+   "found": [
+    "C, C++ or assembly sources: plasma-wayland-protocols/ (1)",
+    "licence files below its root: plasma-wayland-protocols/COPYING.LIB, plasma-wayland-protocols/LICENSES/BSD-3-Clause.txt, plasma-wayland-protocols/LICENSES/CC0-1.0.txt, plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt, plasma-wayland-protocols/LICENSES/MIT-CMU.txt, plasma-wayland-protocols/LICENSES/MIT.txt",
+    "XML with a <copyright>: plasma-wayland-protocols/ (29)"
+   ],
+   "what": "KDE's Plasma protocol descriptions (plasma-wayland-protocols/src/protocols/), which its macros make its bindings of: each file's notice in XML-COPYRIGHTS.txt (17 LGPL-2.1-or-later, 10 MIT-CMU, one MIT, one BSD-3-Clause; fullscreen-shell.xml has none), their licences' texts in LICENSES/ and COPYING.LIB. autotests/build.c is not built.",
+   "licences": [
+    "XML-COPYRIGHTS.txt",
+    "plasma-wayland-protocols/COPYING.LIB",
+    "plasma-wayland-protocols/LICENSES/BSD-3-Clause.txt",
+    "plasma-wayland-protocols/LICENSES/CC0-1.0.txt",
+    "plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt",
+    "plasma-wayland-protocols/LICENSES/MIT-CMU.txt",
+    "plasma-wayland-protocols/LICENSES/MIT.txt"
+   ]
+  },
+  "wayland-protocols-wlr 0.3.12": {
+   "found": [
+    "XML with a <copyright>: wlr-protocols/ (10)"
+   ],
+   "what": "wlroots' protocol descriptions (wlr-protocols/unstable/), which its macros make its bindings of; no licence file: each file's notice (MIT-style) in XML-COPYRIGHTS.txt.",
+   "licences": [
+    "XML-COPYRIGHTS.txt"
+   ]
+  },
+  "wgpu 30.0.2": {
+   "found": [
+    "compiled data: src/util/blit.wgsl"
+   ],
+   "what": "Its own WGSL shader, compiled in: its own, under its licence.",
+   "licences": [
+    "LICENSE.APACHE",
+    "LICENSE.MIT"
+   ]
+  },
+  "wgpu-core 30.0.2": {
+   "found": [
+    "compiled data: src/indirect_validation/validate_draw.wgsl, src/timestamp_normalization/*.wgsl (2)"
+   ],
+   "what": "Its own WGSL shaders, compiled in: its own, under its licence.",
+   "licences": [
+    "LICENSE.APACHE",
+    "LICENSE.MIT"
+   ]
+  },
+  "wgpu-hal 30.0.2": {
+   "found": [
+    "compiled data: src/gles/shaders/clear.frag, src/gles/shaders/clear.vert"
+   ],
+   "what": "Its own GLSL shaders, compiled in: its own, under its licence.",
+   "licences": [
+    "LICENSE.APACHE",
+    "LICENSE.MIT"
+   ]
+  },
+  "wgpu-types 30.0.2": {
+   "found": [
+    "compiled data: src/*.svg (2)"
+   ],
+   "what": "Two SVG diagrams its docs include: its own, under its licence.",
+   "licences": [
+    "LICENSE.APACHE",
+    "LICENSE.MIT"
+   ]
+  },
+  "yeslogic-fontconfig-sys 6.0.1": {
+   "found": [
+    "links: fontconfig",
+    "its build script links the system's: fontconfig"
+   ],
+   "what": "Its build script linked the system's Fontconfig (pkg-config, /usr/lib), which the package doesn't carry; no sources of it are bundled.",
+   "licences": [
+    "LICENSE"
+   ]
+  }
  }
 }

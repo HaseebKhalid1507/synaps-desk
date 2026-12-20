@@ -237,8 +237,11 @@ jobs:
           if-no-files-found: ignore
       # G7: the release package with the helper, as delivered: the desk
       # this build made, NOTICE, the licences NOTICE names and the licence
-      # files of every crate this build compiled, checked from the tarball
-      # (scripts/pdf-packaging.py package). For runs elsewhere (the full
+      # files of every crate this build compiled (at any depth, and those
+      # the record pins), checked from the tarball against each crate's
+      # sources and this build's dep-info, with the audit of what each
+      # vendors or compiles in (scripts/pdf-packaging.py package; the
+      # record's `components`). For runs elsewhere (the full
       # corpus on a test machine, the cost job), whatever G1 said. The
       # build's messages go with it, for the cost job's check of the package
       # as downloaded against what this build compiled.
@@ -364,6 +367,13 @@ jobs:
         with:
           name: pdf-build-json
           path: build
+      # The check reads each crate's licence files from its sources, here:
+      # cargo puts the registry's and git's where the build had them.
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The crates' sources, for the package's check
+        run: cargo fetch --locked
       - name: The package with the PDF helper, as downloaded (G7)
         run: |
           python3 scripts/pdf-packaging.py package-check on/synaps-desktop-pdf-linux-x86_64.tar.gz --build-json=build/pdf-build.jsonl

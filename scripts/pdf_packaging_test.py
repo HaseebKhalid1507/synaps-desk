@@ -10,12 +10,15 @@ way (it must fail, saying so); the build's JSON is read as cargo writes it,
 in either layout of the build directory; and the command itself is run on a
 build directory that isn't target/release/deps, and on missing evidence (it
 must fail, saying what is missing, with no traceback). `package` assembles
-and checks a small engine's package, then each file of it missing, extra or
-changed, and licences that aren't whole. `cost` is fed complete evidence
+and checks a small engine's package (a crate vendoring C among its crates),
+then each file of it missing, extra or changed against its source, an index
+that agrees with a changed package, crates found and not audited, and
+licences that aren't whole: each licence's text with a clause of its terms
+taken out, or a word changed. `cost` is fed complete evidence
 inside every threshold, then evidence at each threshold (it passes) and
 past it, short, malformed or missing (it fails). The real record and NOTICE
 are checked for their own consistency. No build, no binary."""
-import copy, hashlib, importlib.util, json, math, os, shutil, subprocess, sys, tarfile, tempfile, unittest
+import hashlib, importlib.util, json, math, os, re, shutil, subprocess, sys, tarfile, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, 'pdf-packaging.py')
@@ -24,58 +27,110 @@ P = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(P)
 
 REG = '/home/u/.cargo/registry/src/index.crates.io-x'
+DISCLAIMER = ('THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, '
+              'INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE '
+              'DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, '
+              'SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR '
+              'SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, '
+              'WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE '
+              'OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.')
 LIC_TEXT = ('Copyright 2001 Lic. Redistribution and use in source and binary forms, with or without modification, '
             'are permitted provided that the following conditions are met: Redistributions of source code must retain '
             'the above copyright notice, this list of conditions and the following disclaimer. Redistributions in '
             'binary form must reproduce the above copyright notice, this list of conditions and the following '
             'disclaimer in the documentation and/or other materials provided with the distribution. Neither the name '
             'of Lic nor the names of its contributors may be used to endorse or promote products derived from this '
-            'software without specific prior written permission. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS '
-            'AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE '
-            'IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT '
-            'SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DAMAGES, EVEN IF ADVISED OF THE '
-            'POSSIBILITY OF SUCH DAMAGE.')
+            'software without specific prior written permission. ' + DISCLAIMER)
 ATTRIBUTION = 'Based on source code originally developed in the Old project. Copyright (c) 2002-2007, old.org'
-MIT_TEXT = ('Copyright (c) 2019 Someone\n\nPermission is hereby granted, free of charge, to any person obtaining a copy '
+MIT_TEXT = ('Copyright (c) 2019 Someone\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this\n'
+            'software and associated documentation files (the “Software”), to deal in the Software without restriction,\n'
+            'including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or\n'
+            'sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the\n'
+            'following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\n'
+            'copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND,\n'
+            'EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR\n'
+            'PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES\n'
+            'OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION\n'
+            'WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n')
+# The Apache License as the Apache Software Foundation publishes it.
+with open(os.path.join(HERE, 'pdf-licences', 'apache.org', 'LICENSE-2.0.txt')) as f:
+    APACHE_TEXT = f.read()
+# What #243's checks took for whole until round 5: a heading, a copyright
+# and a few phrases (R243-03, round 4: "the tests accept abbreviated texts").
+ABRIDGED = {
+    'MIT': ('Copyright (c) 2019 Someone\n\nPermission is hereby granted, free of charge, to any person obtaining a copy '
             'of this software.\n\nThe above copyright notice and this permission notice shall be included in all\n'
             'copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF '
-            'ANY KIND.\n')
-APACHE_TEXT = ('Apache License\n  Version 2.0, January 2004\n\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND '
-               'DISTRIBUTION\n\n4. Redistribution. ...\n\n7. Disclaimer of Warranty. ...\n\nEND OF TERMS AND CONDITIONS\n')
-
-
-# Each licence `lacks` knows, whole, and a part to cut from it.
-LICENCES = {
-    'MIT': (MIT_TEXT.replace('“AS IS”', "'AS IS'"), 'shall be included'),
-    'Apache-2.0': (APACHE_TEXT, 'END OF TERMS'),
-    'BSD-3-Clause': (LIC_TEXT, 'Neither the name'),
-    'BSD-2-Clause': (LIC_TEXT.replace('Neither the name of Lic nor the names of its contributors may be used to endorse or promote '
-                                      'products derived from this software without specific prior written permission. ', ''),
-                     'Redistributions in binary form'),
-    'ISC': ('Copyright (c) 2020 A\n\nPermission to use, copy, modify, and distribute this software for any purpose with or without '
-            'fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.\n\n'
-            'THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES ...', 'appear in all copies'),
-    '0BSD': ('Copyright (C) 2020 A\n\nPermission to use, copy, modify, and/or distribute this software for any purpose with or '
-             'without fee is hereby granted.\n\nTHE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES ...',
-             'AUTHOR DISCLAIMS'),
-    'Zlib': ('(C) 2024 A\n\nThis software is provided \'as-is\', without any express or implied\nwarranty.\n\nPermission is '
-             'granted to anyone to use this software for any purpose, including commercial applications, and to alter it and '
-             'redistribute it freely, subject to the following restrictions:\n\n1. The origin of this software must not be '
-             'misrepresented; ...\n3. This notice may not be removed or altered from any source distribution.',
-             'must not be misrepresented'),
-    'Unicode-3.0': ('UNICODE LICENSE V3\n\nCOPYRIGHT AND PERMISSION NOTICE\n\nCopyright © 1991-2023 Unicode, Inc.\n\nPermission is '
-                    'hereby granted, free of charge, to any person obtaining a copy of data files and any associated '
-                    'documentation ...\n\nTHE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS" ...', 'UNICODE LICENSE V3'),
-    'Unlicense': ('This is free and unencumbered software released into the public domain.\n\nTHE SOFTWARE IS PROVIDED "AS IS", '
-                  'WITHOUT WARRANTY OF ANY KIND ...', 'public domain'),
-    'CC0-1.0': ('Creative Commons Legal Code\n\nCC0 1.0 Universal\n\n... 2. Waiver. ... 4. Limitations and Disclaimers. ...',
-                '2. Waiver.'),
-    'BSL-1.0': ('Boost Software License - Version 1.0 - August 17th, 2003\n\nPermission is hereby granted, free of charge, to any '
-                'person or organization obtaining a copy of the software and accompanying documentation covered by this license '
-                '...\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND ...', 'person or organization'),
-    'MPL-2.0': ('Mozilla Public License Version 2.0\n==================================\n\n1. Definitions\n...\n6. Disclaimer of '
-                'Warranty\n...\nExhibit A - Source Code Form License Notice\n...', 'Exhibit A'),
+            'ANY KIND.\n'),
+    'Apache-2.0': ('Apache License\n  Version 2.0, January 2004\n\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND '
+                   'DISTRIBUTION\n\n4. Redistribution. ...\n\n7. Disclaimer of Warranty. ...\n\nEND OF TERMS AND CONDITIONS\n'),
+    'BSD-3-Clause': LIC_TEXT.replace(DISCLAIMER, 'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND '
+                                     'ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF '
+                                     'MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE '
+                                     'COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DAMAGES, EVEN IF ADVISED OF THE '
+                                     'POSSIBILITY OF SUCH DAMAGE.'),
 }
+
+
+def canonical(lic, holder='2019 Someone'):
+    """`lic`'s whole text as its SPDX template writes it (each part it may
+    leave out in); one that has a copyright line names `holder`."""
+    text = P.template(lic).text()
+    if lic in P.COPYRIGHTED:
+        text = re.sub(r'(?m)^[ \t]*Copyright[^\n]*$', f'Copyright (c) {holder}', text, count=1)
+    return text
+
+
+def without(text, start, end):
+    """`text` with what runs from `start` to `end` (both included) taken out."""
+    i = text.index(start)
+    j = text.index(end, i) + len(end)
+    return text[:i] + text[j:]
+
+
+# Each licence the check knows, whole, and what may not be taken out of it:
+# a sentence or clause that is part of its terms, each (start, end).
+LICENCES = {
+    'MIT': (MIT_TEXT, [('The above copyright notice', 'portions of the Software.'), ('IN NO EVENT SHALL', 'DEALINGS IN THE SOFTWARE.'),
+                       ('to deal in the Software', 'without restriction,'), ('EXPRESS OR IMPLIED,', 'NONINFRINGEMENT.')]),
+    'Apache-2.0': (APACHE_TEXT, [('3. Grant of Patent License.', 'date such litigation is filed.'),
+                                 ('(d) If the Work includes a "NOTICE" text file', 'as modifying the License.'),
+                                 ('8. Limitation of Liability.', 'possibility of such damages.'),
+                                 ('7. Disclaimer of Warranty.', 'under this License.'),
+                                 ('(b) You must cause any modified files', 'changed the files; and')]),
+    'BSD-3-Clause': (LIC_TEXT, [('Neither the name', 'written permission. '), ('IN NO EVENT SHALL', 'SUCH DAMAGE.'),
+                                ('Redistributions in binary form', 'with the distribution. ')]),
+    'BSD-2-Clause': (canonical('BSD-2-Clause'), [('Redistributions in binary form', 'with the distribution.'),
+                                                 ('IN NO EVENT SHALL', 'SUCH DAMAGE.')]),
+    'ISC': (canonical('ISC'), [('provided that the above copyright notice', 'appear in all copies.'),
+                               ('IN NO EVENT SHALL', 'PERFORMANCE OF THIS SOFTWARE.')]),
+    '0BSD': (canonical('0BSD'), [('IN NO EVENT SHALL', 'PERFORMANCE OF THIS SOFTWARE.')]),
+    'Zlib': (canonical('Zlib'), [('Altered source versions', 'the original software.'),
+                                 ('This notice may not be removed', 'source distribution.')]),
+    'Unicode-3.0': (canonical('Unicode-3.0'), [('Except as contained in this notice', 'authorization of the copyright holder.'),
+                                               ('IN NO EVENT SHALL', 'DATA FILES OR SOFTWARE.')]),
+    'Unlicense': (canonical('Unlicense'), [('In jurisdictions that recognize copyright laws', 'software under copyright law.')]),
+    'CC0-1.0': (canonical('CC0-1.0'), [('3. Public License Fallback.', 'Affirmer\'s express Statement of Purpose.')]),
+    'BSL-1.0': (canonical('BSL-1.0'), [('The copyright notices in the Software', 'source language processor.')]),
+    'MPL-2.0': (canonical('MPL-2.0'), [('3.1. Distribution of Source Form', 'Source Code Form.'),
+                                       ('6. Disclaimer of Warranty', 'disclaimer.')]),
+}
+# The Apache License as SynapsCLI's LICENSE had it, and with it the desk's
+# LICENSE-APACHE until round 5: three words not the licence's.
+SYNAPSCLI_APACHE = (APACHE_TEXT.replace('submitted to Licensor for inclusion', 'submitted to the Licensor for inclusion')
+                    .replace('received by Licensor and', 'received by the Licensor and')
+                    .replace('excluding those notices that do not', 'excluding any notices that do not'))
+
+
+# A crate that vendors C (Vend, under its own licence), links what its build
+# script builds of it, compiles in data, and has protocol XML: what the
+# package's audit finds of it.
+VEND_FOUND = ['links: vend', 'C, C++ or assembly sources: vendor/ (2)', 'its build script builds and links: static=vend',
+              'licence files below its root: vendor/COPYING, vendor/LICENSES/Zlib.txt', 'XML with a <copyright>: protocol/ (1)',
+              'compiled data: data/table.bin']
+VEND_COPYING = canonical('BSD-2-Clause', '2010 Vend Authors')
+PROTOCOL = ('<?xml version="1.0"?>\n<protocol name="p">\n  <copyright><![CDATA[\n    Copyright © 2012 Proto Authors\n\n'
+            '    SPDX-License-Identifier: MIT\n  ]]></copyright>\n  <interface name="p" version="1"/>\n</protocol>\n')
 
 
 def sha(text):
@@ -103,6 +158,10 @@ def record():
                              'LICENSE.MIT': sha(MIT_TEXT)},
             'mac 1.0.0': {'LICENSE-MIT': sha(MIT_TEXT)},
         },
+        'components': {'vend-sys 1.0.0': {'found': VEND_FOUND, 'what': 'Vend (C), bundled in vendor/, built into the library it links',
+                                          'licences': ['vendor/COPYING', 'XML-COPYRIGHTS.txt']},
+                       'eng 1.0.0': {'found': ['compiled data: assets/font.pfb'], 'what': 'the font: NOTICE carries its notice',
+                                     'licences': ['LICENSE-MIT']}},
     }
 
 
@@ -315,14 +374,14 @@ class Pins(unittest.TestCase):
         self.fails("NOTICE: notice 'lic' lacks 'Lic (the font):'", notice=NOTICE.replace('Lic (the font):', ''))
 
     def test_a_bsd_notice_whose_recorded_text_is_not_the_whole_licence_fails(self):
-        for part, cut in [('condition 2', 'Redistributions in binary form must'), ('condition 3', 'Neither the name'),
-                          ('the disclaimer', 'IN NO EVENT'), ('the grant', 'Redistribution and use')]:
+        for cut in LICENCES['BSD-3-Clause'][1] + [('Redistribution and use', 'conditions are met: '), ('INCIDENTAL,', 'EXEMPLARY,')]:
             r = record()
-            r['notices']['lic']['text'] = ['Lic (the font):', LIC_TEXT.replace(cut, 'X')]
-            self.fails(f"record: notice 'lic''s text is not the whole BSD-3-Clause licence: no {part}", rec=r)
+            r['notices']['lic']['text'] = ['Lic (the font):', without(LIC_TEXT, *cut)]
+            self.fails("record: notice 'lic''s text is not the whole BSD-3-Clause licence", rec=r)
         r = record()
         r['notices']['lic']['text'] = ['Lic (the font):', 'Copyright 2001 Lic.']
-        self.fails("record: notice 'lic''s text is not the whole BSD-3-Clause licence: no the grant", rec=r)
+        self.fails("record: notice 'lic''s text is not the whole BSD-3-Clause licence", rec=r)
+        self.assertEqual(self.check(), [])
 
     def test_a_notice_without_text_fails(self):
         r = record()
@@ -455,33 +514,51 @@ class Tree:
         w('meta-on.json', json.dumps(meta(graph_on())))
         w('meta-off.json', json.dumps(meta(graph_off())))
         w('repo/NOTICE', NOTICE)
-        w('repo/LICENSE', MIT_TEXT)
-        w('repo/LICENSE-APACHE', APACHE_TEXT)
+        w('repo/LICENSE', MIT_TEXT.replace('2019 Someone', '2026 The Desk'))
+        w('repo/LICENSE-APACHE', APACHE_TEXT.replace('[yyyy] [name of copyright owner]', '2025 The Desk'))
         w('repo/crates/synaps-desktop/assets/fonts/OFL-Sans.txt', 'SIL Open Font License 1.1\n')
         w('repo/crates/synaps-desktop/assets/fonts/Sans.ttf', 'not a licence')
         w('repo/vendor/helper/LICENSE', LIC_TEXT)
         w('repo/crates/client/Cargo.toml', '[package]\nname = "client"\nversion = "0.0.1"\nlicense = "MIT"\n')
         reg = os.path.join(d, 'registry')
-        self.crates = {k: os.path.join(reg, k.replace(' ', '-')) for k in list(r['adds']) + ['base 1.0.0']}
+        self.crates = {k: os.path.join(reg, k.replace(' ', '-')) for k in list(r['adds']) + ['base 1.0.0', 'vend-sys 1.0.0']}
         # A crate the desk had before the feature (MIT, like Tokio); the
         # desk's own crate; a crate from git, its licence and licence file
-        # its workspace's.
+        # its workspace's; a -sys crate vendoring C.
         w('registry/base-1.0.0/Cargo.toml', '[package]\nname = "base"\nversion = "1.0.0"\nlicense = "MIT"\n')
         w('registry/base-1.0.0/LICENSE-MIT', MIT_TEXT)
+        w('registry/base-1.0.0/COPYRIGHT', 'Copyright (c) 2019 Someone, and its contributors.\n')
         w('registry/base-1.0.0/src/lib.rs', '')
         w('git/checkouts/cards-0123/e764803/.cargo-ok', '')
         w('git/checkouts/cards-0123/e764803/Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n[workspace.package]\nlicense = "MIT"\n')
         w('git/checkouts/cards-0123/e764803/LICENSE', MIT_TEXT)
+        w('git/checkouts/cards-0123/e764803/crates/other/LICENSE', 'not this crate\'s')
         w('git/checkouts/cards-0123/e764803/crates/cards/Cargo.toml', '[package]\nname = "cards"\nversion = "0.1.0"\nlicense.workspace = true\n')
+        w('registry/vend-sys-1.0.0/Cargo.toml', '[package]\nname = "vend-sys"\nversion = "1.0.0"\nlicense = "MIT"\nlinks = "vend"\n')
+        w('registry/vend-sys-1.0.0/LICENSE-MIT', MIT_TEXT)
+        w('registry/vend-sys-1.0.0/src/lib.rs', '')
+        w('registry/vend-sys-1.0.0/vendor/vend.c', 'int vend(void) { return 1; }\n')
+        w('registry/vend-sys-1.0.0/vendor/vend.h', 'int vend(void);\n')
+        w('registry/vend-sys-1.0.0/vendor/COPYING', VEND_COPYING)
+        w('registry/vend-sys-1.0.0/vendor/LICENSES/Zlib.txt', canonical('Zlib', '2011 Vend Authors'))
+        w('registry/vend-sys-1.0.0/protocol/p.xml', PROTOCOL)
+        w('registry/vend-sys-1.0.0/tests/t.xml', PROTOCOL.replace('Proto Authors', 'Test Authors'))
+        w('registry/vend-sys-1.0.0/assets/copyright.svg', '<svg/>')
+        w('registry/vend-sys-1.0.0/data/table.bin', 'data')
+        w('registry/vend-sys-1.0.0/.github/LICENSE', 'hidden')
         w('registry/eng-1.0.0/src/lib.rs', '')
         w('registry/eng-1.0.0/assets/font.pfb', '')
         w('registry/eng-1.0.0/LICENSE-APACHE', APACHE_TEXT)
         w('registry/eng-1.0.0/LICENSE-MIT', MIT_TEXT)
+        w('registry/helper-2.0.0/Cargo.toml', '[package]\nname = "helper"\nversion = "2.0.0"\nlicense = "BSD-3-Clause AND MIT"\n')
         w('registry/helper-2.0.0/LICENSE.MIT', MIT_TEXT)
+        w('registry/eng-1.0.0/Cargo.toml', '[package]\nname = "eng"\nversion = "1.0.0"\nlicense = "Apache-2.0 OR MIT"\n')
+        w('registry/mac-1.0.0/Cargo.toml', '[package]\nname = "mac"\nversion = "1.0.0"\nlicense = "MIT/Apache-2.0"\n')
         w('registry/mac-1.0.0/LICENSE-MIT', MIT_TEXT)
         exe = w('elsewhere/out/release/synaps-desktop', '\x7fELF desk')
         os.chmod(exe, 0o755)
         lines = []
+        self.vend_out = self.path('elsewhere/bd/release/build/vend-sys/89abcdef01234567/out')
         for k, files in (('eng 1.0.0', ['src/lib.rs', 'src/gen/table.rs', 'assets/font.pfb']), ('helper 2.0.0', ['src/lib.rs']),
                          ('mac 1.0.0', ['src/lib.rs'])):
             n = k.split(' ')[0]
@@ -491,14 +568,21 @@ class Tree:
             w(os.path.relpath(lib, d), '')
             w(os.path.relpath(os.path.join(out, f'{n}-0123456789abcdef.d'), d), dtext(self.crates[k], files, out))
             lines.append(artifact(k, self.crates[k], lib, kind='proc-macro' if n == 'mac' else 'lib'))
-        for k, pid, crate in (('base 1.0.0', None, self.crates['base 1.0.0']),
-                              ('client 0.0.1', f"path+file://{d}/repo/crates/client#0.0.1", self.path('repo/crates/client')),
-                              ('cards 0.1.0', 'git+https://github.com/o/cards?rev=e76#cards@0.1.0',
-                               self.path('git/checkouts/cards-0123/e764803/crates/cards'))):
+        for k, pid, crate, files in (
+                ('base 1.0.0', None, self.crates['base 1.0.0'], ['src/lib.rs', 'README.md']),
+                ('client 0.0.1', f"path+file://{d}/repo/crates/client#0.0.1", self.path('repo/crates/client'), ['src/lib.rs']),
+                ('cards 0.1.0', 'git+https://github.com/o/cards?rev=e76#cards@0.1.0',
+                 self.path('git/checkouts/cards-0123/e764803/crates/cards'), ['src/lib.rs']),
+                ('vend-sys 1.0.0', None, self.crates['vend-sys 1.0.0'], ['src/lib.rs', 'data/table.bin'])):
             n = k.split(' ')[0]
-            lib = self.path(f'elsewhere/bd/release/deps/lib{n}-0123456789abcdef.rlib')
+            deps = self.path('elsewhere/bd/release/deps')
+            lib = os.path.join(deps, f'lib{n}-0123456789abcdef.rlib')
             w(os.path.relpath(lib, d), '')
+            w(os.path.relpath(os.path.join(deps, f'{n}-0123456789abcdef.d'), d), dtext(crate, files, deps))
             lines.append(artifact(k, crate, lib, **({'package_id': pid} if pid else {})))
+        lines.append(json.dumps({'reason': 'build-script-executed', 'package_id': 'registry+https://x#vend-sys@1.0.0',
+                                 'linked_libs': ['static=vend'], 'linked_paths': [f'native={self.vend_out}'], 'cfgs': [], 'env': [],
+                                 'out_dir': self.vend_out}))
         lines += [desk_artifact(exe), FINISHED]
         self.exe = exe
         w('build.jsonl', '\n'.join(lines) + '\n')
@@ -512,6 +596,9 @@ class Tree:
 
     def path(self, rel):
         return os.path.join(self.d, rel)
+
+    def record(self, r):
+        self.write('record.json', json.dumps(r))
 
     def args(self, cmd, **over):
         a = {'--record': self.path('record.json'), '--build-json': self.path('build.jsonl')}
@@ -528,6 +615,27 @@ class Tree:
         p = subprocess.run([sys.executable, SCRIPT] + self.args(cmd, **over) + list(extra), cwd=self.d, capture_output=True,
                            text=True, env=env, timeout=60)
         return p.returncode, p.stdout, p.stderr
+
+    def units(self):
+        text = P.read(self.path('build.jsonl'))
+        units, desk, misses = P.read_build(text)
+        assert misses == [], misses
+        return units, desk, P.build_scripts(text), P.dep_infos(record(), units, P.read, every=True)[0]
+
+
+# The package of the small engine: every file, as each source has it.
+PACKAGE = sorted(['synaps-desktop', 'NOTICE', 'LICENSE', 'LICENSE-APACHE', 'licenses/README.txt', 'licenses/fonts/OFL-Sans.txt',
+                  'licenses/crates/eng-1.0.0/LICENSE-APACHE', 'licenses/crates/eng-1.0.0/LICENSE-MIT',
+                  'licenses/crates/helper-2.0.0/LICENSE', 'licenses/crates/helper-2.0.0/LICENSE.MIT',
+                  'licenses/crates/mac-1.0.0/LICENSE-MIT', 'licenses/crates/base-1.0.0/COPYRIGHT', 'licenses/crates/base-1.0.0/LICENSE-MIT',
+                  'licenses/crates/cards-0.1.0/LICENSE', 'licenses/crates/vend-sys-1.0.0/LICENSE-MIT',
+                  'licenses/crates/vend-sys-1.0.0/vendor/COPYING', 'licenses/crates/vend-sys-1.0.0/vendor/LICENSES/Zlib.txt',
+                  'licenses/crates/vend-sys-1.0.0/XML-COPYRIGHTS.txt'])
+
+
+def repack(pkg, tar):
+    with tarfile.open(tar, 'w:gz') as t:
+        t.add(pkg, arcname=P.PKG)
 
 
 class Invocation(unittest.TestCase):
@@ -593,13 +701,9 @@ class Invocation(unittest.TestCase):
             names = sorted(m.name for m in t.getmembers() if m.isfile())
             mode = t.getmember(f'{P.PKG}/synaps-desktop').mode
         self.assertTrue(mode & 0o100)
-        self.assertEqual(names, sorted(f'{P.PKG}/{n}' for n in [
-            'synaps-desktop', 'NOTICE', 'LICENSE', 'LICENSE-APACHE', 'licenses/README.txt', 'licenses/fonts/OFL-Sans.txt',
-            'licenses/crates/eng-1.0.0/LICENSE-APACHE', 'licenses/crates/eng-1.0.0/LICENSE-MIT',
-            'licenses/crates/helper-2.0.0/LICENSE', 'licenses/crates/helper-2.0.0/LICENSE.MIT', 'licenses/crates/mac-1.0.0/LICENSE-MIT',
-            'licenses/crates/base-1.0.0/LICENSE-MIT', 'licenses/crates/cards-0.1.0/LICENSE']))
-        self.assertIn("the licence files of the 5 other crates the build compiled (7 files: 1 from their repositories, 1 from a git "
-                      "repository's root)", out)
+        self.assertEqual(names, [f'{P.PKG}/{n}' for n in PACKAGE])
+        self.assertIn("the licence files of the 6 other crates the build compiled (12 files: 2 below a crate's root, 1 not in its "
+                      "archive, 1 from a git repository's root, 1 made of XML files' <copyright>)", out)
         rc, out, err = self.t.run('package-check', tar)
         self.assertEqual(rc, 0, out + err)
         with open(self.t.exe, 'rb') as f:
@@ -614,7 +718,24 @@ class Invocation(unittest.TestCase):
         self.t.write('less.jsonl', text)
         rc, out, _ = self.t.run('package-check', tar, **{'--build-json': self.t.path('less.jsonl')})
         self.assertEqual(rc, 1)
-        self.assertIn('- package: licence files for base 1.0.0, which the build did not compile\n', out)
+        self.assertIn('- package: licenses/crates/base-1.0.0/LICENSE-MIT, not expected\n', out)
+
+    def test_package_check_reads_each_crates_sources_not_the_package(self):
+        # Round 5 (R243-03): what the package must hold comes from the
+        # crates' sources where the check runs, not from the package's index.
+        tar = self.t.path('pkg.tar.gz')
+        self.assertEqual(self.t.run('package', **{'--out': tar})[0], 0)
+        shutil.move(self.t.path('registry/base-1.0.0'), self.t.path('away'))
+        rc, out, err = self.t.run('package-check', tar)
+        self.assertNoTraceback(out, err)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"- package: base 1.0.0's sources are not at {self.t.path('registry/base-1.0.0')} (`cargo fetch --locked` "
+                      "puts them there)\n", out)
+        shutil.move(self.t.path('away'), self.t.path('registry/base-1.0.0'))
+        self.t.write('registry/base-1.0.0/LICENSE-MIT', MIT_TEXT.replace('2019 Someone', '2020 Someone Else'))
+        rc, out, _ = self.t.run('package-check', tar)
+        self.assertEqual(rc, 1)
+        self.assertIn('- package: licenses/crates/base-1.0.0/LICENSE-MIT is not as its source has it\n', out)
 
     def test_package_check_needs_the_builds_json(self):
         rc, out, err = self.t.run('package-check', self.t.path('pkg.tar.gz'), **{'--build-json': None})
@@ -630,6 +751,7 @@ class Invocation(unittest.TestCase):
     def test_every_crate_the_build_compiled_has_its_licence_files_not_only_the_added(self):
         # R243-03: a crate the desk had before the feature (Tokio, say).
         os.remove(self.t.path('registry/base-1.0.0/LICENSE-MIT'))
+        os.remove(self.t.path('registry/base-1.0.0/COPYRIGHT'))
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
         self.assertEqual(rc, 1, out + err)
         self.assertIn('- package: base 1.0.0 has no licence file, and none is recorded\n', out)
@@ -638,34 +760,56 @@ class Invocation(unittest.TestCase):
         r = record()
         r['licences']['base 1.0.0'] = {'LICENSE-MIT': {'sha256': sha(MIT_TEXT), 'from': 'vendor/helper/LICENSE.MIT', 'why': 'none in its archive'}}
         self.t.write('repo/vendor/helper/LICENSE.MIT', MIT_TEXT)
-        self.t.write('record.json', json.dumps(r))
+        self.t.record(r)
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
         self.assertEqual(rc, 0, out + err)
         self.assertIn('  base 1.0.0  MIT  LICENSE-MIT (not in its archive: from its repository)\n',
                       tarfile.open(self.t.path('pkg.tar.gz')).extractfile(f'{P.PKG}/{P.INDEX}').read().decode())
 
-    def test_the_package_before_r243_03_misses_every_crate_but_the_added(self):
-        # What #243 delivered until R243-03: the added crates' licences only.
+    def old_package(self, edit):
+        """The package, `edit`ed (a function of its directory), and its
+        index rewritten to agree with it: what the checks before round 5
+        took for the package, as they read the index."""
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
         self.assertEqual(rc, 0, out + err)
         old = self.t.path('old')
         with tarfile.open(self.t.path('pkg.tar.gz')) as t:
             t.extractall(old, filter='data')
-        for k in ('base-1.0.0', 'cards-0.1.0'):
-            shutil.rmtree(os.path.join(old, P.PKG, 'licenses', 'crates', k))
-        index = os.path.join(old, P.PKG, P.INDEX)
-        text = P.read(index)
-        with open(index, 'w') as f:
-            f.write(''.join(line for line in text.splitlines(True) if not line.startswith(('  base ', '  cards '))))
-        with tarfile.open(self.t.path('old.tar.gz'), 'w:gz') as t:
-            t.add(os.path.join(old, P.PKG), arcname=P.PKG)
+        pkg = os.path.join(old, P.PKG)
+        edit(pkg)
+        crates = {}
+        for k in sorted(os.listdir(os.path.join(pkg, 'licenses', 'crates'))):
+            files = P.walk(os.path.join(pkg, 'licenses', 'crates', k))
+            n, v = k.rsplit('-', 1)
+            crates[f'{n} {v}'] = {'licence': P.parse_index(P.read(os.path.join(pkg, P.INDEX))).get(f'{n} {v}', {}).get('licence', 'MIT'),
+                                  'files': {f: '' for f in files}}
+        with open(os.path.join(pkg, P.INDEX), 'w') as f:
+            f.write(P.index_text(record(), crates, self.t.path('repo')))
+        P.walk.cache_clear()
+        repack(pkg, self.t.path('old.tar.gz'))
         rc, out, err = self.t.run('package-check', self.t.path('old.tar.gz'))
-        self.assertEqual(rc, 1)
-        self.assertEqual([x for x in out.splitlines() if 'which the build compiled' in x],
-                         ['- package: no licence files for base 1.0.0, which the build compiled',
-                          '- package: no licence files for cards 0.1.0, which the build compiled'])
-        self.assertIn('**Misses (3):**', out)
-        self.assertIn('- package: licenses/README.txt is not as recorded\n', out)
+        self.assertNoTraceback(out, err)
+        self.assertEqual(rc, 1, out)
+        return out
+
+    def test_a_package_without_the_licence_files_below_a_crates_root_fails(self):
+        # Round 5 (R243-03, 1): onig_sys's oniguruma/COPYING; here Vend's.
+        out = self.old_package(lambda pkg: [os.remove(os.path.join(pkg, 'licenses/crates/vend-sys-1.0.0', f))
+                                            for f in ('vendor/COPYING', 'vendor/LICENSES/Zlib.txt', 'XML-COPYRIGHTS.txt')])
+        for f in ('vendor/COPYING', 'vendor/LICENSES/Zlib.txt', 'XML-COPYRIGHTS.txt'):
+            self.assertIn(f'- package: no licenses/crates/vend-sys-1.0.0/{f}\n', out)
+
+    def test_a_package_whose_index_agrees_with_a_file_gone_or_changed_fails(self):
+        # Round 5 (R243-03, 3): the index no longer says what the package
+        # must hold, nor a file unpinned go unchecked.
+        def edit(pkg):
+            os.remove(os.path.join(pkg, 'licenses/crates/base-1.0.0/COPYRIGHT'))
+            with open(os.path.join(pkg, 'licenses/crates/eng-1.0.0/LICENSE-MIT'), 'w') as f:
+                f.write(without(MIT_TEXT, 'IN NO EVENT SHALL', 'DEALINGS IN THE SOFTWARE.'))
+        out = self.old_package(edit)
+        self.assertIn('- package: no licenses/crates/base-1.0.0/COPYRIGHT\n', out)
+        self.assertIn('- package: licenses/crates/eng-1.0.0/LICENSE-MIT is not as its source has it\n', out)
+        self.assertIn('- package: licenses/README.txt is not as its source has it\n', out)
 
     def test_the_executable_alone_is_no_package(self):
         # What #243's first head uploaded: the desk, nothing else.
@@ -673,35 +817,47 @@ class Invocation(unittest.TestCase):
         os.makedirs(os.path.join(d, P.PKG))
         os.rename(self.t.exe, os.path.join(d, P.PKG, 'synaps-desktop'))
         tar = self.t.path('only.tar.gz')
-        with tarfile.open(tar, 'w:gz') as t:
-            t.add(os.path.join(d, P.PKG), arcname=P.PKG)
+        repack(os.path.join(d, P.PKG), tar)
         rc, out, err = self.t.run('package-check', tar)
         self.assertEqual(rc, 1)
-        for f in ['NOTICE', 'LICENSE', 'LICENSE-APACHE', 'licenses/README.txt', 'licenses/fonts/OFL-Sans.txt']:
+        for f in [x for x in PACKAGE if x != 'synaps-desktop']:
             self.assertIn(f'- package: no {f}\n', out)
-        for k in ['eng 1.0.0', 'helper 2.0.0', 'mac 1.0.0']:
-            self.assertIn(f'- package: no licence files for {k}, which the feature adds\n', out)
-        for k in ['base 1.0.0', 'cards 0.1.0']:
-            self.assertIn(f'- package: no licence files for {k}, which the build compiled\n', out)
 
     def test_a_crate_with_an_unrecorded_licence_file_or_not_built_fails_the_package(self):
         self.t.write('registry/eng-1.0.0/NOTICE', 'more')
+        self.t.write('registry/eng-1.0.0/assets/LICENSE-FONT', 'more')
         text = ''.join(line for line in P.read(self.t.path('build.jsonl')).splitlines(True) if 'mac@1.0.0' not in line)
         self.t.write('build.jsonl', text)
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
         self.assertEqual(rc, 1, out + err)
         self.assertIn('- package: eng 1.0.0 has NOTICE, not recorded', out)
+        self.assertIn('- package: eng 1.0.0 has assets/LICENSE-FONT, not recorded', out)
         self.assertIn('- package: no licence files for mac 1.0.0, which the feature adds', out)
 
     def test_a_crate_stating_no_licence_or_a_recorded_file_missing_fails_the_package(self):
         self.t.write('registry/base-1.0.0/Cargo.toml', '[package]\nname = "base"\nversion = "1.0.0"\n')
+        self.t.write('registry/eng-1.0.0/Cargo.toml', '[package]\nname = "eng"\nversion = "1.0.0"\nlicense = "MIT"\n')
         os.remove(self.t.path('repo/vendor/helper/LICENSE'))
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
         self.assertNoTraceback(out, err)
         self.assertEqual(rc, 1, out + err)
         self.assertIn('- package: base 1.0.0 states no licence in its manifest\n', out)
         self.assertIn('- package: base 1.0.0 (): no choice of its licences', out)
+        self.assertIn("- package: eng 1.0.0 states 'MIT' in its manifest, recorded 'Apache-2.0 OR MIT'\n", out)
         self.assertIn('- package: helper 2.0.0 has no LICENSE (vendor/helper/LICENSE)\n', out)
+
+    def test_package_reads_every_crates_dep_info_for_what_it_compiles(self):
+        os.remove(self.t.path('elsewhere/bd/release/deps/vend-sys-0123456789abcdef.d'))
+        rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        self.assertNoTraceback(out, err)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("- dep-info: vend-sys 1.0.0's library has none beside it", out)
+        self.assertIn("- components: vend-sys 1.0.0 found ['links: vend', 'C, C++ or assembly sources: vendor/ (2)', 'its build script "
+                      "builds and links: static=vend', 'licence files below its root: vendor/COPYING, vendor/LICENSES/Zlib.txt', "
+                      "'XML with a <copyright>: protocol/ (1)'], recorded", out)
+        # The cost job's check has no dep-info: it leaves compiled data out.
+        rc, out, _ = self.t.run('package-check', self.t.path('pkg.tar.gz'))
+        self.assertEqual(rc, 0, out)
 
     def test_package_needs_its_arguments(self):
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.zip')})
@@ -717,35 +873,34 @@ class Package(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.t = Tree(self.tmp.name)
-        units, desk, misses = P.read_build(P.read(self.t.path('build.jsonl')))
-        self.assertEqual(misses, [])
+        self.units, desk, self.scripts, self.infos = self.t.units()
         self.pkg = self.t.path('pkg')
-        self.assertEqual(P.assemble(record(), self.t.path('repo'), units, desk, self.pkg), [])
-        self.compiled = P.compiled_crates(units, self.t.path('repo'))
+        self.assertEqual(P.assemble(record(), self.t.path('repo'), self.units, desk, self.pkg), [])
+        self.compiled = P.compiled_crates(self.units, self.t.path('repo'))
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def misses(self, rec=None):
-        return P.check_package(rec or record(), self.t.path('repo'), self.pkg, compiled=self.compiled)
-
-    def index(self, edit):
-        """The package's index, `edit`ed (a function of its crates)."""
-        crates = P.parse_index(P.read(self.at(P.INDEX)))
-        edit(crates)
-        with open(self.at(P.INDEX), 'w') as f:
-            f.write(P.index_text(record(), crates, self.t.path('repo')))
+    def misses(self, rec=None, infos=True):
+        return P.check_package(rec or record(), self.t.path('repo'), self.pkg, self.units, scripts=self.scripts,
+                               infos=self.infos if infos else None)
 
     def fails(self, what, rec=None):
         m = self.misses(rec)
         self.assertTrue(any(what in x for x in m), f'no miss with {what!r}: {m}')
+        return m
 
     def at(self, rel):
         return os.path.join(self.pkg, rel)
 
+    def put(self, rel, text):
+        with open(self.at(rel), 'w') as f:
+            f.write(text)
+
     def test_the_package_passes(self):
         self.assertEqual(self.misses(), [])
-        self.assertEqual(sorted(self.compiled), ['base 1.0.0', 'cards 0.1.0', 'eng 1.0.0', 'helper 2.0.0', 'mac 1.0.0'])
+        self.assertEqual(sorted(self.compiled), ['base 1.0.0', 'cards 0.1.0', 'eng 1.0.0', 'helper 2.0.0', 'mac 1.0.0', 'vend-sys 1.0.0'])
+        self.assertEqual(sorted(P.walk(self.pkg)), PACKAGE)
 
     def test_the_desks_own_crates_are_licensed_by_its_licence_a_vendored_one_is_not_its_own(self):
         units = [{'key': 'client 0.0.1', 'dir': self.t.path('repo/crates/client'), 'source': 'path'},
@@ -757,48 +912,39 @@ class Package(unittest.TestCase):
 
     def test_a_crate_the_build_compiled_missing_from_the_package_fails(self):
         shutil.rmtree(self.at('licenses/crates/base-1.0.0'))
-        self.fails('package: no licenses/crates/base-1.0.0/LICENSE-MIT')
-        self.index(lambda c: c.pop('base 1.0.0'))
-        self.assertEqual(self.misses(), ['package: no licence files for base 1.0.0, which the build compiled'])
-        # Not given the build, the added crates are still required.
-        self.assertEqual(P.check_package(record(), self.t.path('repo'), self.pkg), [])
-        self.index(lambda c: c.pop('eng 1.0.0'))
+        self.assertEqual(self.misses(), ['package: no licenses/crates/base-1.0.0/COPYRIGHT',
+                                         'package: no licenses/crates/base-1.0.0/LICENSE-MIT'])
         shutil.rmtree(self.at('licenses/crates/eng-1.0.0'))
-        self.assertIn('package: no licence files for eng 1.0.0, which the feature adds',
-                      P.check_package(record(), self.t.path('repo'), self.pkg))
+        self.fails('package: no licenses/crates/eng-1.0.0/LICENSE-APACHE')
 
-    def test_a_crate_listed_with_files_other_than_recorded_or_a_licence_not_recorded_fails(self):
-        self.index(lambda c: c['eng 1.0.0']['files'].pop('LICENSE-APACHE'))
-        os.remove(self.at('licenses/crates/eng-1.0.0/LICENSE-APACHE'))
-        self.fails("package: eng 1.0.0's files {'LICENSE-MIT': ''}, recorded {'LICENSE-APACHE': '', 'LICENSE-MIT': ''}")
-        self.index(lambda c: c['helper 2.0.0']['files'].update({'LICENSE': ''}))
-        self.fails("package: helper 2.0.0's files {'LICENSE': '', 'LICENSE.MIT': ''}, recorded")
-        self.index(lambda c: c['eng 1.0.0'].update({'licence': 'MIT'}))
-        self.fails("package: eng 1.0.0's licence 'MIT', recorded 'Apache-2.0 OR MIT'")
+    def test_every_file_is_as_its_source_has_it_whatever_the_index_says(self):
+        # Round 5 (R243-03, 3): an unpinned crate's file, and the index.
+        self.put('licenses/crates/base-1.0.0/LICENSE-MIT', MIT_TEXT.replace('2019 Someone', '2019 Someone Else'))
+        self.assertEqual(self.misses(), ['package: licenses/crates/base-1.0.0/LICENSE-MIT is not as its source has it'])
+        self.put('licenses/crates/base-1.0.0/LICENSE-MIT', MIT_TEXT)
+        self.put(P.INDEX, P.read(self.at(P.INDEX)).replace('  base 1.0.0  MIT  ', '  base 1.0.0  Unlicense OR MIT  '))
+        self.assertEqual(self.misses(), ['package: licenses/README.txt is not as its source has it'])
 
     def test_a_file_missing_extra_or_changed_fails(self):
         os.remove(self.at('NOTICE'))
         self.fails('package: no NOTICE')
         with open(self.at('licenses/crates/eng-1.0.0/LICENSE-MIT'), 'a') as f:
             f.write('x')
-        self.fails('package: licenses/crates/eng-1.0.0/LICENSE-MIT is not as recorded')
-        with open(self.at('licenses/extra.txt'), 'w') as f:
-            f.write('x')
+        self.fails('package: licenses/crates/eng-1.0.0/LICENSE-MIT is not as its source has it')
+        self.put('licenses/extra.txt', 'x')
         self.fails('package: licenses/extra.txt, not expected')
-        with open(self.at('licenses/README.txt'), 'a') as f:
-            f.write('x')
-        self.fails('package: licenses/README.txt is not as recorded')
+        self.put('licenses/crates/cards-0.1.0/LICENSE-APACHE', APACHE_TEXT)
+        self.fails('package: licenses/crates/cards-0.1.0/LICENSE-APACHE, not expected')
 
     def test_the_repositorys_files_are_what_the_package_must_carry(self):
         with open(self.t.path('repo/NOTICE'), 'a') as f:
             f.write('more\n')
-        self.fails('package: NOTICE is not as recorded')
+        self.fails('package: NOTICE is not as its source has it')
 
     def test_the_desk_missing_not_elf_or_not_executable_fails(self):
         os.chmod(self.at('synaps-desktop'), 0o644)
         self.fails('package: synaps-desktop is not executable')
-        with open(self.at('synaps-desktop'), 'w') as f:
-            f.write('#!/bin/sh\n')
+        self.put('synaps-desktop', '#!/bin/sh\n')
         self.fails('package: synaps-desktop is not an ELF executable')
         os.remove(self.at('synaps-desktop'))
         self.fails('package: no synaps-desktop')
@@ -822,21 +968,53 @@ class Package(unittest.TestCase):
         r = record()
         r['adds']['mac 1.0.0']['built'] = False
         self.fails('record: licence files for mac 1.0.0, recorded as not built', rec=r)
-        del r['licences']['mac 1.0.0']
-        self.assertFalse(any('mac 1.0.0' in m for m in self.misses(r)), self.misses(r))
 
-    def test_a_licence_file_from_elsewhere_must_say_why_and_be_hashed(self):
+    def test_a_licence_file_from_elsewhere_must_say_why_of_what_kind_and_be_hashed(self):
         r = record()
         del r['licences']['helper 2.0.0']['LICENSE']['why']
         self.fails('record: helper 2.0.0 LICENSE comes from vendor/helper/LICENSE, saying nothing of why', rec=r)
         r = record()
+        r['licences']['helper 2.0.0']['LICENSE']['kind'] = 'found'
+        self.fails("record: helper 2.0.0 LICENSE is of no kind of file the package knows ('found')", rec=r)
+        r = record()
         r['licences']['eng 1.0.0']['LICENSE-MIT'] = 'abc'
         self.fails('record: eng 1.0.0 LICENSE-MIT has no sha256', rec=r)
 
+    def test_each_kind_of_file_from_elsewhere_is_marked_as_such(self):
+        for kind, mark in P.KINDS.items():
+            r = record()
+            r['licences']['helper 2.0.0']['LICENSE']['kind'] = kind
+            crates = P.inventory(r, self.t.path('repo'), self.units)[0]
+            self.assertEqual(crates['helper 2.0.0']['files'], {'LICENSE': mark, 'LICENSE.MIT': ''}, kind)
+            self.assertIn(f'LICENSE{mark}, LICENSE.MIT\n', P.index_text(r, crates, self.t.path('repo')))
+
+    def recorded(self, **entry):
+        """The record with mac's licence file from elsewhere, as `entry`
+        says, and the package made with it."""
+        r = record()
+        r['licences']['mac 1.0.0'] = {'LICENSE-APACHE': dict(entry, why='none in its archive or repository'), 'LICENSE-MIT': sha(MIT_TEXT)}
+        shutil.rmtree(self.pkg)
+        self.assertEqual(P.assemble(r, self.t.path('repo'), self.units, None, self.pkg), [])
+        return r
+
+    def test_a_crates_licence_text_is_never_the_desks_own(self):
+        # Round 5 (R243-03, 2): mac's Apache text was the desk's
+        # LICENSE-APACHE, the desk's copyright holder's.
+        r = self.recorded(sha256=sha(P.read(self.t.path('repo/LICENSE-APACHE'))), **{'from': 'LICENSE-APACHE'})
+        self.fails("package: mac 1.0.0's LICENSE-APACHE is the desk's own licence file (its copyright holder's), not mac 1.0.0's", rec=r)
+        self.t.write('repo/canon/LICENSE-2.0.txt', APACHE_TEXT)
+        r = self.recorded(sha256=sha(APACHE_TEXT), kind='canonical', **{'from': 'canon/LICENSE-2.0.txt'})
+        self.assertEqual([m for m in self.misses(r) if 'mac' in m and 'no copyright' not in m], [])
+
+    def test_a_licences_canonical_text_names_no_copyright_holder(self):
+        self.t.write('repo/canon/LICENSE-2.0.txt', APACHE_TEXT.replace('[yyyy] [name of copyright owner]', '2025 Someone'))
+        r = self.recorded(sha256=sha(P.read(self.t.path('repo/canon/LICENSE-2.0.txt'))), kind='canonical',
+                          **{'from': 'canon/LICENSE-2.0.txt'})
+        self.fails("package: mac 1.0.0's LICENSE-APACHE, a licence's canonical text, names a copyright holder", rec=r)
+
     def test_every_licence_an_and_needs_must_be_whole(self):
-        cut = LIC_TEXT.replace('Redistributions in binary form must', 'X')
-        with open(self.at('licenses/crates/helper-2.0.0/LICENSE'), 'w') as f:
-            f.write(cut)
+        cut = without(LIC_TEXT, 'Redistributions in binary form', 'with the distribution. ')
+        self.t.write('repo/vendor/helper/LICENSE', cut)
         r = record()
         r['licences']['helper 2.0.0']['LICENSE']['sha256'] = sha(cut)
         self.fails("package: helper 2.0.0 (BSD-3-Clause AND MIT): no choice of its licences has every text whole among its files "
@@ -844,107 +1022,236 @@ class Package(unittest.TestCase):
 
     def test_one_choice_of_an_or_whole_is_enough_and_none_fails(self):
         for expr, ok in (('MIT OR BSD-3-Clause', True), ('(BSD-3-Clause OR Zlib) AND MIT', False), ('BSD-3-Clause', False),
-                         ('MIT OR', False), ('', False)):
-            self.index(lambda c: c['base 1.0.0'].update({'licence': expr}))
+                         ('MIT OR', False), ('MIT WITH Nothing', False), ('GPL-2.0-only', False), ('', False)):
+            self.t.write('registry/base-1.0.0/Cargo.toml', f'[package]\nname = "base"\nversion = "1.0.0"\nlicense = "{expr}"\n')
+            m = [x for x in self.misses() if 'licenses/README.txt' not in x and 'states no licence' not in x]
             if ok:
-                self.assertEqual(self.misses(), [])
+                self.assertEqual(m, [], expr)
             else:
-                self.fails(f"package: base 1.0.0 ({expr}): no choice")
-
-    def test_a_licence_text_cut_short_is_not_whole(self):
-        for lic, text, cut in [('MIT', MIT_TEXT, 'shall be included'), ('Apache-2.0', APACHE_TEXT, 'END OF TERMS'),
-                               ('BSD-3-Clause', LIC_TEXT, 'EVEN IF ADVISED')]:
-            self.assertEqual(P.lacks(P.norm(text), lic), [], lic)
-            self.assertNotEqual(P.lacks(P.norm(text.replace(cut, 'X')), lic), [], lic)
-        self.assertEqual(P.lacks(P.norm(MIT_TEXT.replace('Copyright (c) 2019 Someone', '')), 'MIT'), ['a copyright'])
-
-    def test_spdx_choices(self):
-        self.assertEqual(P.alternatives('MIT OR Apache-2.0'), [{'MIT'}, {'Apache-2.0'}])
-        self.assertEqual(P.alternatives('MIT/Apache-2.0'), [{'MIT'}, {'Apache-2.0'}])
-        self.assertEqual(P.alternatives('MIT / Apache-2.0'), [{'MIT'}, {'Apache-2.0'}])
-        self.assertEqual(P.alternatives('BSD-3-Clause AND MIT'), [{'BSD-3-Clause', 'MIT'}])
-        # AND binds tighter than OR; brackets group.
-        self.assertEqual(P.alternatives('A AND B OR C'), [{'A', 'B'}, {'C'}])
-        self.assertEqual(P.alternatives('A OR B AND C'), [{'A'}, {'B', 'C'}])
-        self.assertEqual(P.alternatives('(MIT OR Apache-2.0) AND Unicode-3.0'), [{'MIT', 'Unicode-3.0'}, {'Apache-2.0', 'Unicode-3.0'}])
-        self.assertEqual(P.alternatives('A AND (B OR C) AND D'), [{'A', 'B', 'D'}, {'A', 'C', 'D'}])
-        self.assertEqual(P.alternatives('Apache-2.0 WITH LLVM-exception OR MIT'), [{'Apache-2.0 WITH LLVM-exception'}, {'MIT'}])
-        for bad in ('', 'MIT OR', 'OR MIT', '(MIT', 'MIT)', 'MIT WITH', 'MIT Apache-2.0', '()', 'AND'):
-            self.assertEqual(P.alternatives(bad), [], bad)
-
-    def test_a_licence_text_with_an_exception_or_unknown_is_not_whole(self):
-        self.index(lambda c: c['base 1.0.0'].update({'licence': 'MIT WITH Nothing'}))
-        self.fails('package: base 1.0.0 (MIT WITH Nothing): no choice')
-        self.index(lambda c: c['base 1.0.0'].update({'licence': 'GPL-2.0-only'}))
-        self.fails('package: base 1.0.0 (GPL-2.0-only): no choice')
+                self.assertIn(f'package: base 1.0.0 ({expr}): no choice of its licences has every text whole among its files '
+                              "(whole: ['MIT'])", m, expr)
 
     def test_a_licence_naming_no_copyright_holder_needs_the_record_to_say_so(self):
         bare = MIT_TEXT.replace('Copyright (c) 2019 Someone', '')
-        with open(self.at('licenses/crates/base-1.0.0/LICENSE-MIT'), 'w') as f:
-            f.write(bare)
+        for f in ('LICENSE-MIT', 'COPYRIGHT'):
+            self.t.write(f'registry/base-1.0.0/{f}', bare)
+            self.put(f'licenses/crates/base-1.0.0/{f}', bare)
         self.fails('package: base 1.0.0 (MIT): no choice of its licences has every text whole among its files (whole: none)')
         r = record()
         r['no-copyright'] = {'base 1.0.0': 'it names none'}
-        self.assertEqual(self.misses(r), ['package: licenses/README.txt is not as recorded'])
-        text = P.index_text(r, P.parse_index(P.read(self.at(P.INDEX))), self.t.path('repo'))
-        with open(self.at(P.INDEX), 'w') as f:
-            f.write(text)
+        self.assertEqual(self.misses(r), ['package: licenses/README.txt is not as its source has it'])
+        self.put(P.INDEX, P.index_text(r, P.inventory(r, self.t.path('repo'), self.units)[0], self.t.path('repo')))
         self.assertEqual(self.misses(r), [])
+        self.assertIn('  base 1.0.0  MIT  COPYRIGHT, LICENSE-MIT  (its licence names no copyright holder)\n', P.read(self.at(P.INDEX)))
         r['no-copyright'] = {'base 1.0.0': ''}
         self.fails('record: base 1.0.0 names no copyright holder, saying nothing of why', rec=r)
         # One that does name one is no exception.
         r['no-copyright'] = {'eng 1.0.0': 'it names none'}
         self.fails('record: eng 1.0.0 names no copyright holder, but its licence files name one', rec=r)
 
-    def test_a_copyright_line_in_another_of_its_files_counts_a_template_does_not(self):
-        bare = MIT_TEXT.replace('Copyright (c) 2019 Someone', '')
-        self.assertEqual(P.whole_licences([P.licence_norm(bare)]), set())
-        self.assertIn('MIT', P.whole_licences([P.licence_norm(bare), P.licence_norm('// (C) 2022 Someone\n')]))
-        self.assertIn('MIT', P.whole_licences([P.licence_norm(bare), '© 2022 Someone']))
-        for template in ('Copyright [yyyy] [name of copyright owner]', 'Copyright <YEAR> <COPYRIGHT HOLDER>', 'Copyright {yyyy}'):
-            self.assertNotIn('MIT', P.whole_licences([P.licence_norm(bare), template]), template)
-        self.assertIn('MIT', P.whole_licences([P.licence_norm(bare)], copyright=False))
-        self.assertIn('Apache-2.0', P.whole_licences([P.licence_norm(APACHE_TEXT)]))
-
-    def test_a_licence_quoted_or_commented_is_read_as_its_text(self):
-        quoted = ''.join('> ' + line + '\n' for line in MIT_TEXT.splitlines())
-        self.assertEqual(P.lacks(P.licence_norm(quoted), 'MIT'), [])
-        self.assertNotEqual(P.lacks(P.norm(quoted), 'MIT'), [])
-        commented = ''.join('// ' + line + '\n' for line in MIT_TEXT.splitlines())
-        self.assertEqual(P.lacks(P.licence_norm(commented), 'MIT'), [])
-
-    def test_each_licence_whole_and_cut_short(self):
-        for lic, (text, cut) in LICENCES.items():
-            self.assertEqual(P.lacks(P.licence_norm(text), lic), [], lic)
-            self.assertNotEqual(P.lacks(P.licence_norm(text.replace(cut, 'X')), lic), [], f'{lic} without {cut!r}')
-        self.assertEqual(set(LICENCES), set(P.WHOLE))
-
     def test_a_tarball_of_more_than_the_package_fails(self):
         tar = self.t.path('two.tar.gz')
         with tarfile.open(tar, 'w:gz') as t:
             t.add(self.pkg, arcname=P.PKG)
             t.add(self.t.path('repo/NOTICE'), arcname='NOTICE')
-        self.assertEqual(P.check_tarball(record(), self.t.path('repo'), tar),
+        self.assertEqual(P.check_tarball(record(), self.t.path('repo'), tar, self.units),
                          [f"package: {tar} holds ['NOTICE', '{P.PKG}'], not one directory {P.PKG}"])
-        self.assertTrue(P.check_tarball(record(), self.t.path('repo'), self.t.path('nope.tar.gz'))[0].startswith('package: '))
+        self.assertTrue(P.check_tarball(record(), self.t.path('repo'), self.t.path('nope.tar.gz'), self.units)[0].startswith('package: '))
 
     def test_the_index_names_every_crate_its_licence_and_files(self):
         text = P.read(self.at(P.INDEX))
         for line in ('  helper 2.0.0  BSD-3-Clause AND MIT  LICENSE (not in its archive: from its repository), LICENSE.MIT\n',
-                     '  base 1.0.0  MIT  LICENSE-MIT\n', "  cards 0.1.0  MIT  LICENSE (from its git repository's root)\n"):
+                     '  base 1.0.0  MIT  COPYRIGHT, LICENSE-MIT\n', "  cards 0.1.0  MIT  LICENSE (from its git repository's root)\n",
+                     '  vend-sys 1.0.0  MIT  LICENSE-MIT, XML-COPYRIGHTS.txt (made from its sources: the <copyright> of each of its XML '
+                     'files), vendor/COPYING, vendor/LICENSES/Zlib.txt\n'):
             self.assertIn(line, text)
         self.assertIn('OFL-Sans.txt', text)
-        self.assertIn('licenses/crates/  the licence files of every other crate the release build compiled (5)', text)
-        self.assertEqual(P.index_text(record(), P.parse_index(text), self.t.path('repo')), text)
+        self.assertIn('licenses/crates/  the licence files of every other crate the release build compiled (6)', text)
+        crates = P.parse_index(text)
+        self.assertEqual(crates['vend-sys 1.0.0']['files']['XML-COPYRIGHTS.txt'], P.GENERATED)
+        self.assertEqual(P.index_text(record(), crates, self.t.path('repo')), text)
+        # A line it can't read is left out.
+        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  ', '  base 1.0.0 MIT ')))
+        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  ', '  base  MIT  ')))
+
+
+class Licences(unittest.TestCase):
+    """What makes a licence file the whole licence: its SPDX template, every
+    word of it (round 5, R243-03: 'whole' checks that weren't)."""
+
+    def test_each_licence_whole_and_without_any_clause_of_its_terms_not(self):
+        self.assertEqual(set(LICENCES), set(P.WHOLE))
+        for lic, (text, cuts) in LICENCES.items():
+            self.assertTrue(P.is_whole(text, lic), lic)
+            for start, end in cuts:
+                self.assertFalse(P.is_whole(without(text, start, end), lic), f'{lic} without {start!r}…{end!r}')
+
+    def test_a_word_changed_is_not_the_licence(self):
+        # SynapsCLI's LICENSE, the desk's LICENSE-APACHE until round 5.
+        self.assertFalse(P.is_whole(SYNAPSCLI_APACHE, 'Apache-2.0'))
+        self.assertFalse(P.is_whole(MIT_TEXT.replace('without restriction', 'with restriction'), 'MIT'))
+        self.assertFalse(P.is_whole(LIC_TEXT.replace('must retain', 'may retain'), 'BSD-3-Clause'))
+
+    def test_the_texts_taken_for_whole_before_round_5_are_not(self):
+        for lic, text in ABRIDGED.items():
+            self.assertFalse(P.is_whole(text, lic), lic)
+
+    def test_only_what_the_template_leaves_open_may_differ(self):
+        # Its title, copyright line, numbering and appendix are the file's own.
+        self.assertTrue(P.is_whole(APACHE_TEXT.split('APPENDIX: How to apply')[0], 'Apache-2.0'))
+        self.assertTrue(P.is_whole(APACHE_TEXT.split('END OF TERMS AND CONDITIONS')[0], 'Apache-2.0'))
+        self.assertTrue(P.is_whole(re.sub(r'(?m)^(\s*)\d\. ', r'\1', APACHE_TEXT), 'Apache-2.0'))
+        self.assertTrue(P.is_whole('# The MIT License (MIT)\n\n' + MIT_TEXT.replace('2019 Someone', '2019-2024 A, B and C'), 'MIT'))
+        self.assertTrue(P.is_whole(MIT_TEXT.replace('THE AUTHORS OR COPYRIGHT HOLDERS', 'SOMEONE'), 'MIT'))
+        self.assertTrue(P.is_whole(MIT_TEXT + '\nAnd something else entirely.\n', 'MIT'))
+        self.assertTrue(P.is_whole(LIC_TEXT.replace('Neither the name of Lic nor', 'Neither the name of the copyright holder nor'),
+                                   'BSD-3-Clause'))
+
+    def test_wording_aside_its_layout_and_spelling_are_free(self):
+        quoted = ''.join('> ' + line + '\n' for line in MIT_TEXT.splitlines())
+        commented = ''.join('// ' + line + '\n' for line in MIT_TEXT.splitlines())
+        rewrapped = '\n'.join('    ' + ' '.join(MIT_TEXT.split()[i:i + 7]) for i in range(0, len(MIT_TEXT.split()), 7))
+        for text in (quoted, commented, rewrapped, MIT_TEXT.replace('\n', '\r\n'), MIT_TEXT.replace('“', '"').replace('”', '"'),
+                     MIT_TEXT.replace('“AS IS”', "'AS IS'"), MIT_TEXT.replace('sublicense', 'sub-license'),
+                     '**MIT License**\n\n' + MIT_TEXT.replace('NONINFRINGEMENT', '**NONINFRINGEMENT**')):
+            self.assertTrue(P.is_whole(text, 'MIT'), text[:80])
+        boxed = APACHE_TEXT.replace('   7. Disclaimer of Warranty.', '*****\n*   7. Disclaimer of Warranty.   *\n*****')
+        self.assertTrue(P.is_whole(boxed, 'Apache-2.0'))
+        self.assertTrue(P.is_whole(APACHE_TEXT.replace('http://www.apache.org/licenses/', 'https://www.apache.org/licenses/'), 'Apache-2.0'))
+        self.assertTrue(P.is_whole(APACHE_TEXT.replace('license', 'licence'), 'Apache-2.0'))
+
+    def test_a_template_parses_into_its_parts(self):
+        items = P.template_items('A <<var;name="x";original="o";match="a|b">> B <<beginOptional>>C <<beginOptional>>D<<endOptional>><<endOptional>> E')
+        self.assertEqual(items, [('lit', 'A '), ('var', {'name': 'x', 'original': 'o', 'match': 'a|b'}), ('lit', ' B '),
+                                 ('opt', [('lit', 'C '), ('opt', [('lit', 'D')])]), ('lit', ' E')])
+        self.assertRaises(ValueError, P.template_items, 'A <<beginOptional>> B')
+        self.assertEqual(P.lazy('.{0,20}'), '.{0,20}?')
+        self.assertEqual(P.lazy('a.+b.*c\\+'), 'a.+?b.*?c\\+')
+        self.assertEqual(P.lazy('.{0,5}?'), '.{0,5}?')
+        t = P.Template('<<var;name="c";original="Copyright";match=".{0,100}">>The text <<var;name="w";original="here";match="here|there">> '
+                       'ends.<<beginOptional>> Appendix.<<endOptional>>')
+        self.assertTrue(t.found_in(P.licence_norm('Copyright 2020 X\nThe text there ends. More.')))
+        self.assertFalse(t.found_in(P.licence_norm('The text where ends.')))
+        self.assertEqual(t.text(), 'CopyrightThe text here ends. Appendix.')
+        self.assertRaises(ValueError, P.Template, '<<var;name="a";original="";match="x">>')
+
+    def test_a_copyright_line_counts_a_template_or_a_list_item_does_not(self):
+        bare = MIT_TEXT.replace('Copyright (c) 2019 Someone', '')
+        self.assertEqual(P.whole_licences([bare]), set())
+        for line in ('// (C) 2022 Someone', '© 2022 Someone', 'Copyright 2015 The Project Developers', '> Copyright (c) 2020 A',
+                     '  Copyright © WHATWG', 'Copyright (c) [2021] [Marvin Countryman]'):
+            self.assertIn('MIT', P.whole_licences([bare, line + '\n']), line)
+        for line in ('Copyright [yyyy] [name of copyright owner]', 'Copyright <YEAR> <COPYRIGHT HOLDER>', 'Copyright {yyyy}',
+                     'Copyright (c) <year> <owner>', '      (c) You must retain, in the Source form', '2. Grant of Copyright License.',
+                     'The above copyright notice'):
+            self.assertNotIn('MIT', P.whole_licences([bare, line + '\n']), line)
+        self.assertIn('MIT', P.whole_licences([bare], copyright=False))
+        self.assertEqual(P.whole_licences([APACHE_TEXT]), {'Apache-2.0'})
+
+
+class Components(unittest.TestCase):
+    """What a crate vendors, builds, links or compiles in besides its own
+    code, and the record's account of it (round 5, R243-03, 1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Tree(self.tmp.name)
+        self.units, desk, self.scripts, self.infos = self.t.units()
+        self.pkg = self.t.path('pkg')
+        P.assemble(record(), self.t.path('repo'), self.units, desk, self.pkg)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def misses(self, rec=None, infos=True):
+        return P.check_package(rec or record(), self.t.path('repo'), self.pkg, self.units, scripts=self.scripts,
+                               infos=self.infos if infos else None)
+
+    def test_what_the_audit_finds(self):
+        d = self.t.crates['vend-sys 1.0.0']
+        self.assertEqual(P.audit('vend-sys 1.0.0', d, self.scripts, P.compiled_files(self.infos)), VEND_FOUND)
+        self.assertEqual(P.audit('vend-sys 1.0.0', d, self.scripts), VEND_FOUND[:-1])
+        self.assertEqual(P.audit('base 1.0.0', self.t.crates['base 1.0.0'], self.scripts, P.compiled_files(self.infos)), [])
+        self.assertEqual(P.licence_files(d), ['LICENSE-MIT', 'vendor/COPYING', 'vendor/LICENSES/Zlib.txt'])
+        self.assertEqual(P.licence_files(d, below=False), ['LICENSE-MIT'])
+        self.assertEqual(P.xml_copyrights(d), [('protocol/p.xml', 'Copyright © 2012 Proto Authors\n\nSPDX-License-Identifier: MIT')])
+
+    def test_which_files_are_licence_files(self):
+        for f in ('LICENSE', 'LICENCE.md', 'COPYING.LIB', 'license', 'LICENSE-APACHE', 'LICENSE.BSD-3-Clause', 'NOTICE', 'AUTHORS',
+                  'COPYRIGHT', 'UNLICENSE', 'PATENTS', 'a/b/LICENSE_FOXIT', 'x/LICENSES/MIT.txt', 'x/licenses/anything',
+                  # cfg_aliases's, cosmic-text's fonts', hayro-interpret's ICC profile's: round 4 had the first, not the others.
+                  'NOTICES.md', 'fonts/NotoSans-LICENSE', 'assets/CGATS_LICENSE.txt', 'tests/fonts/colr_1_LICENSE',
+                  'THIRD-PARTY-NOTICES', 'Third_Party_Licenses.txt'):
+            self.assertTrue(P.is_licence_file(f), f)
+        for f in ('assets/icons/copyright.svg', 'src/license.rs', 'LICENSES.json', 'README.md', 'licensing.md', 'x/LICENSES/logo.png',
+                  'tools/update-copyright', 'tools/no-copyright', 'src/base/ftpatent.c', 'LICENSEE'):
+            self.assertFalse(P.is_licence_file(f), f)
+
+    def test_what_a_build_script_links_built_or_the_systems(self):
+        text = '\n'.join(json.dumps(m) for m in [
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#a-sys@1.0.0', 'linked_libs': ['static=a', 'dylib=z'],
+             'linked_paths': ['native=/t/build/a-sys-0123/out/lib'], 'out_dir': '/t/build/a-sys-0123/out'},
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#fc-sys@6.0.1', 'linked_libs': ['fontconfig'],
+             'linked_paths': ['native=/usr/lib'], 'out_dir': '/t/build/fc-sys-4567/out'},
+            {'reason': 'build-script-executed', 'package_id': 'registry+x#probe@1.0.0', 'linked_libs': [], 'linked_paths': [],
+             'out_dir': '/t/build/probe/out'},
+            {'reason': 'compiler-artifact'}, 'not json'])
+        self.assertEqual(P.build_scripts(text), {'a-sys 1.0.0': [('static=a', True), ('dylib=z', True)],
+                                                 'fc-sys 6.0.1': [('fontconfig', False)]})
+        self.assertEqual(P.audit('fc-sys 6.0.1', self.t.path('nowhere'), P.build_scripts(text)), ["its build script links the system's: fontconfig"])
+
+    def test_summaries(self):
+        self.assertEqual(P.summary(['a/x.svg', 'a/y.svg', 'a/z.json', 'b.bin', 'OUT_DIR/g.rs']),
+                         'b.bin, OUT_DIR/g.rs, a/z.json, a/*.svg (2)')
+        self.assertEqual(P.tops(['vendor/a.c', 'vendor/b/c.h', 'x.c']), './ (1), vendor/ (2)')
+
+    def test_the_audited_crate_passes_and_its_licence_files_are_in_the_package(self):
+        self.assertEqual(self.misses(), [])
+        self.assertEqual(P.read(os.path.join(self.pkg, 'licenses/crates/vend-sys-1.0.0/vendor/COPYING')), VEND_COPYING)
+        xml = P.read(os.path.join(self.pkg, 'licenses/crates/vend-sys-1.0.0/XML-COPYRIGHTS.txt'))
+        self.assertEqual(xml, "The <copyright> of each XML file in vend-sys 1.0.0's sources (outside tests, examples and benches), as "
+                              "written there.\n\n== protocol/p.xml ==\n\nCopyright © 2012 Proto Authors\n\nSPDX-License-Identifier: MIT\n")
+
+    def test_a_crate_found_and_not_audited_fails(self):
         r = record()
-        r['no-copyright'] = {'base 1.0.0': 'why'}
-        self.assertIn('  base 1.0.0  MIT  LICENSE-MIT  (its licence names no copyright holder)\n',
-                      P.index_text(r, P.parse_index(text), self.t.path('repo')))
-        self.assertEqual(P.parse_index(P.index_text(r, P.parse_index(text), self.t.path('repo'))), P.parse_index(text))
-        # A line it can't read is left out (so the index no longer matches).
-        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  LICENSE-MIT', '  base 1.0.0 MIT LICENSE-MIT')))
-        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  LICENSE-MIT', '  base  MIT  LICENSE-MIT')))
-        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  LICENSE-MIT', '  base 1.0.0  MIT  x  y')))
+        del r['components']['vend-sys 1.0.0']
+        self.assertEqual(self.misses(r), [f"components: vend-sys 1.0.0 not audited (found: {'; '.join(VEND_FOUND)})"])
+        self.t.write('registry/base-1.0.0/third_party/zlib/inflate.c', '')
+        self.assertIn('components: base 1.0.0 not audited (found: C, C++ or assembly sources: third_party/ (1))', self.misses())
+
+    def test_a_crate_found_otherwise_than_recorded_fails(self):
+        self.t.write('registry/vend-sys-1.0.0/vendor/extra.S', '')
+        self.assertEqual(self.misses(), ["components: vend-sys 1.0.0 found ['links: vend', 'C, C++ or assembly sources: vendor/ (3)', "
+                                         "'its build script builds and links: static=vend', 'licence files below its root: "
+                                         "vendor/COPYING, vendor/LICENSES/Zlib.txt', 'XML with a <copyright>: protocol/ (1)', "
+                                         f"'compiled data: data/table.bin'], recorded {VEND_FOUND}"])
+
+    def test_a_crate_recorded_and_not_compiled_or_found_fails(self):
+        r = record()
+        r['components']['gone 1.0.0'] = {'found': ['links: gone'], 'what': 'x', 'licences': []}
+        r['components']['base 1.0.0'] = {'found': ['links: base'], 'what': 'x', 'licences': []}
+        self.assertEqual(self.misses(r), ['components: base 1.0.0 found [], recorded [\'links: base\']',
+                                          'components: gone 1.0.0, which the build did not compile'])
+
+    def test_the_licence_files_that_cover_it_must_be_its_own(self):
+        r = record()
+        r['components']['vend-sys 1.0.0']['licences'] = ['vendor/COPYING', 'vendor/NOTICE']
+        self.assertEqual(self.misses(r), ['components: vend-sys 1.0.0: vendor/NOTICE, which covers it, is not among its licence files'])
+        r['components']['vend-sys 1.0.0']['what'] = ''
+        self.assertIn('record: components: vend-sys 1.0.0 needs what was found, what it is and the licence files that cover it',
+                      self.misses(r))
+
+    def test_without_dep_info_compiled_data_is_left_out_on_both_sides(self):
+        self.assertEqual(self.misses(infos=False), [])
+        r = record()
+        r['components']['vend-sys 1.0.0']['found'] = VEND_FOUND[:-1]
+        self.assertEqual(self.misses(r, infos=False), [])
+        self.assertEqual(self.misses(r), [f"components: vend-sys 1.0.0 found {VEND_FOUND}, recorded {VEND_FOUND[:-1]}"])
+
+    def test_xml_in_tests_examples_or_benches_is_not_built(self):
+        self.t.write('registry/vend-sys-1.0.0/examples/e.xml', PROTOCOL)
+        self.t.write('registry/vend-sys-1.0.0/protocol/none.xml', '<protocol name="n"/>\n')
+        self.assertEqual(self.misses(), [])
 
 
 class TheRecord(unittest.TestCase):
@@ -989,15 +1296,48 @@ class TheRecord(unittest.TestCase):
     def test_the_licence_files_from_elsewhere_are_here_as_recorded(self):
         for k, files in self.r['licences'].items():
             for f, v in files.items():
-                h, src = P.licence_entry(v)
+                h, src, _ = P.licence_entry(v)
                 if src:
                     self.assertEqual(P.sha256(os.path.join(P.ROOT, src)), h, f'{k} {f}')
                     self.assertTrue(v['why'], f'{k} {f}')
 
     def test_the_repositorys_licences_are_whole(self):
-        self.assertEqual(P.lacks(P.norm(P.read(os.path.join(P.ROOT, 'LICENSE'))), 'MIT'), [])
-        self.assertEqual(P.lacks(P.norm(P.read(os.path.join(P.ROOT, 'LICENSE-APACHE'))), 'Apache-2.0'), [])
+        self.assertEqual(P.whole_licences([P.read(os.path.join(P.ROOT, 'LICENSE'))]), {'MIT'})
+        # Round 5: LICENSE-APACHE, SynapsCLI's, had three words not the
+        # licence's; its terms are now the Apache Software Foundation's.
+        apache = P.read(os.path.join(P.ROOT, 'LICENSE-APACHE'))
+        self.assertTrue(P.is_whole(apache, 'Apache-2.0'))
+        terms = APACHE_TEXT.split('END OF TERMS AND CONDITIONS')[0]
+        self.assertEqual(apache.split('END OF TERMS AND CONDITIONS')[0], terms)
         self.assertTrue(any(d.startswith('licenses/fonts/OFL') for d in P.repo_files(P.ROOT)))
+
+    def test_the_licence_texts_the_check_reads_are_spdxs(self):
+        for lic in P.WHOLE:
+            self.assertTrue(os.path.isfile(os.path.join(P.TEMPLATES, f'{lic}.template.txt')), lic)
+        self.assertEqual(hashlib.sha256(APACHE_TEXT.encode()).hexdigest(),
+                         'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
+
+    def test_every_component_says_what_it_is_and_what_covers_it(self):
+        comps = self.r['components']
+        self.assertIn('onig_sys 69.9.3', comps)
+        self.assertEqual(comps['onig_sys 69.9.3']['licences'], ['oniguruma/COPYING', 'oniguruma/AUTHORS'])
+        for k, e in comps.items():
+            self.assertRegex(k, r'^\S+ \S+$')
+            self.assertTrue(e['found'] and e['what'], k)
+            self.assertIsInstance(e['licences'], list, k)
+            pinned = self.r['licences'].get(k, {})
+            for f in e['licences']:
+                if f in pinned or '/' not in f:
+                    continue
+                self.assertTrue(any(f.split('/')[-1] in x for x in e['found']) or f == 'XML-COPYRIGHTS.txt', f'{k} {f}')
+
+    def test_macs_licence_is_the_canonical_text_and_its_attribution_apart(self):
+        mac = self.r['licences']['mac 0.1.1']
+        self.assertEqual((mac['LICENSE-APACHE']['kind'], mac['ATTRIBUTION']['kind']), ('canonical', 'note'))
+        self.assertEqual(P.read(os.path.join(P.ROOT, mac['LICENSE-APACHE']['from'])), APACHE_TEXT)
+        self.assertFalse(P.names_copyright(APACHE_TEXT))
+        self.assertIn('mac 0.1.1', self.r['no-copyright'])
+        self.assertIn('Jonathan Reem', P.read(os.path.join(P.ROOT, mac['ATTRIBUTION']['from'])))
 
     def test_hayro_is_pinned_exactly_with_its_defaults_off(self):
         h = self.r['manifest']['hayro']
