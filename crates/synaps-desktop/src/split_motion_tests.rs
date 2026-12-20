@@ -186,7 +186,7 @@ pub(crate) fn pointer_seen(cx: &mut TestAppContext, window: AnyWindowHandle, vie
     view.update(cx, |v, cx| v.lane_watch(cx));
     frame(cx, window);
     VisualTestContext::from_window(window, cx).simulate_mouse_move(gpui_kit::point(px(-8.), px(-8.)), None, gpui_kit::Modifiers::none());
-    assert!(view.read_with(cx, |v, _| v.lane.watching && !v.lane.blind), "the pointer seen");
+    assert!(view.read_with(cx, |v, _| v.lane.watching && !v.lane.blind()), "the pointer seen");
 }
 
 /// One 144 Hz frame on the test's clock, drawn (`test_kit`'s

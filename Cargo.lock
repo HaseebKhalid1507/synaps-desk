@@ -7285,6 +7285,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "windows-sys 0.61.2",
+ "x11rb",
  "yeslogic-fontconfig-sys",
  "zbus 6.2.1",
 ]

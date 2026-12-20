@@ -563,7 +563,7 @@ fn a_call_waits_out_the_pointers_lease(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
     split_on(cx, &view, true);
     let g = any(cx, w, &view);
-    view.update(cx, |v, _| v.lane.pointer = Some(crate::control::Pointer { at: (720., 450.), moved: Instant::now(), pressed: false }));
+    view.update(cx, |v, _| v.lane.pointer = Some(crate::control::Pointer { at: (720., 450.), moved: Instant::now() }));
     let at = cx.executor().now();
     assert_eq!(turn(cx, w, &view, waiting("pane.split", json!({ "side": "right" }), g, 1, 5_000)), None, "held: busy: pointer");
     let wake = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.next_wake()).expect("a wake");

@@ -53,7 +53,7 @@ use synaps_client::control::table::{Attach, Failed, Ids, Receipt};
 
 use crate::app::AppView;
 use crate::commands::{SPECS, Spec};
-use crate::control::policy::{Code, Refusal, Why};
+use crate::control::policy::{Code, Refusal, UNKNOWN_INPUT, Why};
 use crate::control::{Landing, MOVED, To, Verb};
 use crate::pane::{Pane, PaneId};
 use crate::split::Side;
@@ -268,6 +268,9 @@ fn phase(call: &DeskCall) -> Failure {
 
 /// A refusal of the desk's, as the wire says it (§3.5): `pane` names the
 /// pane the call acted on (none: the window).
+/// A waiting call's verdict, nothing run ([`AppView::control_verdict`]).
+pub(crate) type Verdict = Result<(), (Fault, bool)>;
+
 pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
     let code = match r.code {
         Code::NotAllowed => Wire::NotAllowed,
@@ -288,6 +291,11 @@ pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
         Why::Gesture => {
             (Some(WireWhy::Gesture), "the user is in the middle of something (a press, a drag, a menu, the palette, a flight)".into())
         }
+        Why::InputUnknown => (
+            Some(WireWhy::Gesture),
+            "whether the user holds a pointer button isn't known yet (control started since they last moved it): wait for the pointer"
+                .into(),
+        ),
         Why::Attaching => (Some(WireWhy::Attaching), format!("the user's own attach is on its way in {at}: wait for it to land")),
         Why::Restoring => (Some(WireWhy::Restoring), "the window is still restoring its tabs".into()),
         Why::Pointer => (Some(WireWhy::Pointer), "the user's pointer is over what it would change".into()),
@@ -371,12 +379,14 @@ impl AppView {
 
     /// What waiting `call` would get if it ran now, nothing run (§4.4):
     /// aimed, planned and judged by the gates as [`AppView::control_run`]
-    /// is before it commits; `Ok` if it would commit. The pump runs the
-    /// waiting calls again when one's verdict changes (Shady #244 R2):
-    /// whatever its plan or a gate reads changed, not a list of those.
-    pub(crate) fn control_verdict(&self, call: &DeskCall, window: &mut Window, cx: &mut App) -> Result<(), Fault> {
-        let aimed = self.control_aim(call).map_err(|f| f.fault)?;
-        self.judged(&aimed.verb, window, cx).map_err(|r| refused(r, aimed.pane).fault)
+    /// is before it commits; `Ok` if it would commit, else its fault and
+    /// whether G4 holds it for the buttons not known alone (6b-3: the
+    /// chip's note). The pump runs the waiting calls again when one's
+    /// verdict changes (Shady #244 R2): whatever its plan or a gate reads
+    /// changed, not a list of those.
+    pub(crate) fn control_verdict(&self, call: &DeskCall, window: &mut Window, cx: &mut App) -> Verdict {
+        let aimed = self.control_aim(call).map_err(|f| (f.fault, false))?;
+        self.judged(&aimed.verb, window, cx).map_err(|r| (refused(r, aimed.pane).fault, r == UNKNOWN_INPUT))
     }
 
     /// `session.open`'s attach into pane `pane`'s tab `tab`, as its receipt

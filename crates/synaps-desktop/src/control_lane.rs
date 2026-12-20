@@ -41,7 +41,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{DaemonLife, DeskCall, Failure, Summary};
-use cards_spec::control::{Code, DeskId, Fault, GrantId, HOST_MAX, RequestId, Why as WireWhy, WindowId};
+use cards_spec::control::{Code, DeskId, GrantId, HOST_MAX, RequestId, Why as WireWhy, WindowId};
 use gpui_kit::*;
 use serde_json::{Map, Value};
 use synaps_client::control::queue::Rx;
@@ -49,6 +49,7 @@ use synaps_client::control::{Desk, Fences, Known, Ran, Reads, Reply, ToDesk};
 
 use crate::app::AppView;
 use crate::commands::{Effects, Kind, SPECS, Spec, listing};
+use crate::control_route::Verdict;
 use crate::control_state::StateRead;
 
 /// A call lights the chip while it runs and this long after (§4.5).
@@ -76,7 +77,17 @@ pub(crate) fn waits(f: &Failure) -> bool {
 
 /// A waiting call's verdict as it was last looked at: its id, and what it
 /// would get if it ran then (`Ok`: it would commit).
-type Judged = (RequestId, Result<(), Fault>);
+type Judged = (RequestId, Verdict);
+
+/// Some waiting call's verdict, among those still waiting, is the buttons
+/// not known alone (6b-3: the chip's note).
+fn noted(judged: &[Judged], desk: &Desk) -> bool {
+    // RED: no note.
+    if judged.is_empty() || !judged.is_empty() {
+        return false;
+    }
+    judged.iter().any(|(id, v)| matches!(v, Err((_, true))) && desk.parked().any(|c| c.request_id == *id))
+}
 
 /// Why a window can't switch Any on here.
 pub(crate) const NO_LANE_OS: &str = "no control lane on this OS yet";
@@ -119,6 +130,11 @@ pub(crate) struct Ctl {
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The waiting calls' verdicts, last looked at.
     judged: Vec<Judged>,
+    /// A waiting call is held for the pointer's buttons not known alone
+    /// (6b-3): the window says so, and what clears it ([`noted`]). Set as
+    /// the waiting calls are looked at, and as any leaves (a turn, STOP,
+    /// Off), each of which redraws the window.
+    pub(crate) note: bool,
     timer: Option<Task<()>>,
     /// The last verb call (the chip brightens) and the last read (its dot).
     pub(crate) lit: Option<Instant>,
@@ -164,6 +180,7 @@ impl Ctl {
             _pump: None,
             wake: None,
             judged: Vec::new(),
+            note: false,
             timer: None,
             lit: None,
             read: None,
@@ -432,9 +449,13 @@ impl Reads for Here<'_, '_> {
             Ok(r) => Ran::Committed(r),
             Err(f) if waits(&f) => {
                 // G5 clears at the lease's end (a held button is G4's,
-                // which comes first); the rest when an event says so.
-                let again = match (f.fault.why(), self.v.lane.pointer) {
-                    (Some(WireWhy::Pointer), Some(p)) => Some(crate::lease::LEASE.saturating_sub(p.moved.elapsed())),
+                // which comes first); buttons not known, on X11, when its
+                // probe may be asked again (`AppView::lane_reask`, as this
+                // call is refused again); the rest when an event says so.
+                let now = Instant::now();
+                let again = match f.fault.why() {
+                    Some(WireWhy::Pointer) => self.v.lane.lease_left(now),
+                    Some(WireWhy::Gesture) => self.v.lane.reask_at().map(|t| t.saturating_duration_since(now)),
                     _ => None,
                 };
                 Ran::Wait { failure: f, again }
@@ -520,6 +541,7 @@ impl AppView {
             for r in c.desk.cut_now(now) {
                 c.send(r);
             }
+            c.note = noted(&c.judged, &c.desk);
         }
         self.control_settle(cx);
     }
@@ -543,6 +565,7 @@ impl AppView {
         for r in c.desk.cut_now(now) {
             c.send(r);
         }
+        c.note = noted(&c.judged, &c.desk);
         self.control_settle(cx);
     }
 
@@ -733,6 +756,7 @@ impl AppView {
                 c.desk.parked().map(|call| (call.request_id.clone(), self.control_verdict(call, window, cx))).collect();
             if c.judged != judged {
                 c.judged = judged;
+                c.note = noted(&c.judged, &c.desk);
                 c.desk.poke();
             }
         }
@@ -779,6 +803,8 @@ impl AppView {
             c.answer(r, its);
         }
         debug_assert!(state.is_none(), "state's read went with its answer");
+        // Those answered, cancelled or out of time wait no more.
+        c.note = noted(&c.judged, &c.desk);
         self.ctl = Some(c);
         // A call that waits on notifies too: the nudge that follows finds
         // nothing changed, and runs nothing.

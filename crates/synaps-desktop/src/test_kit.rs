@@ -34,6 +34,9 @@ mod change_tests;
 pub(crate) mod clock_ui_tests;
 // Unix only, as the lane and STOP's key are (D6 brings Windows').
 #[cfg(unix)]
+#[path = "control_buttons_ui_tests.rs"]
+mod control_buttons_ui_tests;
+#[cfg(unix)]
 #[path = "control_lane_ui_tests.rs"]
 mod control_lane_ui_tests;
 #[cfg(unix)]

@@ -12,11 +12,12 @@
 #[cfg(not(debug_assertions))]
 compile_error!("control-smoke is for the smoke job's debug build only: no release build may preset Any");
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity};
 
 use crate::app::AppView;
+use crate::buttons::Probed;
 
 /// The variable, and the one value it takes.
 pub(crate) const ENV: &str = "SYNAPS_DESK_CONTROL_SMOKE";
@@ -69,4 +70,19 @@ pub(crate) fn preset(window: AnyWindowHandle, view: &Entity<AppView>, cx: &mut A
         }
     })
     .detach();
+}
+
+/// X11's probe, its answer handed over at `now` (6b-3), said on stderr
+/// for the smoke's log: what the server said, and whether it seeded the
+/// buttons (the watch's seed is `now`'s). If it did, when the seed's lease
+/// ends (G5 everywhere, LEASE from the seed), on the wall clock the smoke
+/// reads too.
+pub(crate) fn probed(got: Probed, ordered: bool, seeded: Option<Instant>, now: Instant) {
+    match seeded.filter(|t| *t == now) {
+        Some(at) => {
+            let ends = (SystemTime::now() - at.elapsed() + crate::lease::LEASE).duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            eprintln!("control-smoke: X11's probe: {got:?}, ordered, seeded; the seed's lease ends at unix ms {ends}");
+        }
+        None => eprintln!("control-smoke: X11's probe: {got:?}, ordered {ordered}, not seeded"),
+    }
 }
