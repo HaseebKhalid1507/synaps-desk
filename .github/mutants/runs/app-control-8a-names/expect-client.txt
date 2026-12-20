@@ -1,0 +1,6 @@
+# Strict targeted mutants for D2's 8a round 3b, the client's part
+# (package synaps-client): Desk::called moves the result into its answer.
+# Must be caught (control::desk::tests::a_calls_answer_is_the_bytes_it_was,
+# a_calls_result_is_moved_into_its_answer_not_copied, and every desk test
+# that reads an answer).
+crates/synaps-client/src/control/desk.rs: replace Desk::called -> Value with Default::default()

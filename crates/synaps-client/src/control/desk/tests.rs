@@ -4,13 +4,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use cards_spec::control::frame::{Cmd, DaemonLife, DeskCall};
-use cards_spec::control::{DeskId, GrantId, RelayBoot, WindowId};
+use cards_spec::control::frame::{Called, Cmd, DaemonLife, DeskCall, Life, Reached, Subject};
+use cards_spec::control::{DeskId, GrantId, PaneId, RelayBoot, TabId, WindowId};
 use serde_json::{Map, Value, json};
 
 use super::Desk;
 use crate::control::fence::Fences;
-use crate::control::table::Ids;
+use crate::control::table::{Attach, Failed, Ids, Receipt};
 
 fn desk() -> Desk {
     Desk::new(DeskId::mint([7; 16]), DaemonLife { boot_id: "b-1".into(), generation: 2, pid: 41 }, Arc::new(Fences::new()), Instant::now())
@@ -54,4 +54,56 @@ fn a_calls_result_is_moved_into_its_answer_not_copied() {
     assert_eq!(v["result"]["panes"][0]["tabs"].as_array().map(|t| t.len()), Some(560));
     assert!(std::ptr::eq(v["result"]["panes"][0]["tabs"].as_array().unwrap().as_ptr(), tabs), "the tabs' array copied");
     assert!(std::ptr::eq(v["result"]["panes"][0]["tabs"][0]["label"].as_str().unwrap().as_ptr(), label), "a tab's label copied");
+}
+
+/// Round 3b: the answer `called` gives is the one it gave when `Called`
+/// was serialized with its result in it, byte for byte, as a value and as
+/// the wire's frame (`frame::reply`, its keys sorted): a read's result
+/// (`state`, `log`), a verb's receipt (ids, already open, an attach
+/// pending or failed: the error a result can carry), replayed or not,
+/// and empty results (none, an empty object, an empty array), under a
+/// target and none. With and without serde_json's `preserve_order` (the
+/// workspace's build, the client's own): the result keeps its key's place.
+#[test]
+fn a_calls_answer_is_the_bytes_it_was() {
+    let d = desk();
+    let receipt =
+        |ids: Ids, already_open: bool, attach: Attach| Receipt { rev: 9, ids, already_open, attach, ..Receipt::default() }.result();
+    let ids = Ids::new(PaneId::new(2), TabId::new(5));
+    let results = [
+        ("state", state(3)),
+        ("state", state(0)),
+        ("log", json!([{ "cmd": "pane.split", "outcome": "ok" }, { "cmd": "tab.close", "outcome": { "code": "not_found" } }])),
+        ("session.open", receipt(ids, false, Attach::Pending(4))),
+        ("session.open", receipt(ids, true, Attach::None)),
+        ("session.open", receipt(ids, false, Attach::Failed(Failed::Superseded))),
+        ("pane.split", receipt(Ids::new(PaneId::new(3), None), false, Attach::None)),
+        ("tab.close", Value::Null),
+        ("tab.close", json!({})),
+        ("log", json!([])),
+    ];
+    for (cmd, result) in results {
+        for replayed in [false, true] {
+            for target in [Ids::default(), ids] {
+                let c = call(cmd);
+                let relay = RelayBoot::mint([3; 16]);
+                let was = serde_json::to_value(Called {
+                    request_id: c.request_id.clone(),
+                    target: Reached { desk: d.me, window: c.window, pane: target.pane(), tab: target.tab() },
+                    rev: 7,
+                    result: result.clone(),
+                    subject: Subject::Any,
+                    grant: c.grant,
+                    replayed,
+                    life: Life { daemon: d.daemon.clone(), relay_boot: relay, desk_epoch: d.fences.epoch() },
+                })
+                .unwrap();
+                let now = d.called(&c, relay, 7, target, result.clone(), replayed);
+                let what = format!("{cmd} {result} replayed {replayed}");
+                assert_eq!(serde_json::to_vec(&now).unwrap(), serde_json::to_vec(&was).unwrap(), "{what}");
+                let frame = |v: &Value| cards_spec::control::frame::reply(11, Ok(v));
+                assert_eq!(frame(&now), frame(&was), "{what}: the wire's frame");
+            }
+        }
+    }
 }
