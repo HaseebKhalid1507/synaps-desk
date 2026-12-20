@@ -1,0 +1,54 @@
+# Throwaway (branch check/p3b-g7-units only, never merged): R243-03's data.
+# The units the release desk with the pdf feature compiles (cargo's unit
+# graph, no build), and each unit's crate licence files, manifest and VCS
+# info, as an artifact.
+name: Units (P3b G7, R243-03)
+on:
+  push:
+    branches: [check/p3b-g7-units]
+jobs:
+  units:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Unit graph and licence files
+        env:
+          __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS: nightly
+        run: |
+          cargo fetch --locked
+          for f in on off; do
+            x=; [ $f = on ] && x="--features pdf"
+            cargo build --release --locked -p synaps-desktop $x --unit-graph -Z unstable-options > ug-$f.json
+            cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu $x --manifest-path crates/synaps-desktop/Cargo.toml > meta-$f.json
+          done
+          python3 - <<'PY'
+          import json, os, re, tarfile
+          LIC = re.compile(r'^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|AUTHORS|UNLICENSE)', re.I)
+          g = json.load(open('ug-on.json'))
+          meta = {p['id']: p for p in json.load(open('meta-on.json'))['packages']}
+          t = tarfile.open('lics.tgz', 'w:gz')
+          seen = set()
+          for u in g['units']:
+              p = meta.get(u['pkg_id'])
+              d = os.path.dirname(p['manifest_path'])
+              k = f"{p['name']}-{p['version']}"
+              if k in seen: continue
+              seen.add(k)
+              for f in sorted(os.listdir(d)):
+                  q = os.path.join(d, f)
+                  if f in ('.cargo_vcs_info.json', 'Cargo.toml') or LIC.match(f) or f in ('.licenses', 'licenses', 'LICENSES'):
+                      t.add(q, arcname=f'{k}/{f}')
+          t.close()
+          print(len(g['units']), 'units', len(seen), 'packages')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: units
+          path: |
+            ug-on.json
+            ug-off.json
+            meta-on.json
+            lics.tgz
