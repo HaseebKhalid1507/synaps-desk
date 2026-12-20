@@ -180,11 +180,12 @@ jobs:
 
   # App control never enabled costs no allocation (DESIGN v4.1 §1.7, §6
   # family 5; D2's 6b): `control_alloc_tests`' scripted run, its UI
-  # thread's allocations counted, in the default build twice (the run is
-  # deterministic) and in the desk with its lane compiled out
-  # (`--features lane-less`, a test build no other lane makes). All three
-  # must be equal, phase by phase: startup, idle frames, events, keys,
-  # panes, pointer.
+  # thread's allocations counted, in the default build 24 times and in the
+  # desk with its lane compiled out (`--features lane-less`, a test build
+  # no other lane makes) twice, ordinary runs. All must be equal, phase by
+  # phase: startup, idle frames, events, keys, panes, pointer. gpui's
+  # draw-duration histograms grow with the wall clock: the test sets their
+  # growth aside, by its frames, and reports it (`frame_timings`).
   never-enabled:
     name: never enabled, against the lane-less build (ubuntu)
     runs-on: ubuntu-latest
@@ -205,49 +206,58 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      - name: The run, in each build
+      - name: The runs, in each build
         shell: bash
         run: |
           set -o pipefail
           t=control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does
           mkdir -p never-enabled
           failed=0
+          # A run: its name, the build's features.
           run() {
             SYNAPS_NEVER_ENABLED_OUT="$PWD/never-enabled/$1.json" cargo test -p synaps-desktop --locked $2 -- --exact "$t" 2>&1 | tee "never-enabled/$1.log" || true
             # A filter that matched nothing would pass: it ran, and passed.
             grep -qE '^test result: ok\. 1 passed; 0 failed' "never-enabled/$1.log" || { echo "::error::$1: the test failed or didn't run"; failed=1; }
           }
-          run default-1 ""
-          run default-2 ""
-          run lane-less "--features lane-less"
+          for i in $(seq 24); do run "default-$i" ""; done
+          run lane-less-1 "--features lane-less"
+          run lane-less-2 "--features lane-less"
           exit $failed
       # Their numbers compared even when a run failed (each writes them
       # before its own checks).
-      - name: Equal, phase by phase
+      - name: Equal, phase by phase, run by run
         if: always()
         shell: python3 {0}
         run: |
           import json, os, sys
-          runs = {n: json.load(open(f"never-enabled/{n}.json")) for n in ("default-1", "default-2", "lane-less")}
-          builds = {n: r["build"] for n, r in runs.items()}
-          if builds != {"default-1": "default", "default-2": "default", "lane-less": "lane-less"}:
-              sys.exit(f"::error::the builds aren't what they say: {builds}")
-          rows = ["| phase | default (blocks, bytes) | again | lane-less | delta |", "|---|---|---|---|---|"]
-          bad = []
-          for k, ph in enumerate(runs["lane-less"]["phases"]):
-              a, b = runs["default-1"]["phases"][k], runs["default-2"]["phases"][k]
+          names = [f"default-{i}" for i in range(1, 25)] + ["lane-less-1", "lane-less-2"]
+          runs = {n: json.load(open(f"never-enabled/{n}.json")) for n in names}
+          bad = [f"{n}: built {r['build']}" for n, r in runs.items() if r["build"] != n.rsplit("-", 1)[0]]
+          d = [r for n, r in runs.items() if n.startswith("default-")]
+          ll = [r for n, r in runs.items() if n.startswith("lane-less-")]
+          n = lambda p: (p["blocks"], p["bytes"])
+          rows = ["| phase | default (blocks, bytes) | lane-less | delta | gpui's draw durations, set aside (blocks, bytes) |", "|---|---|---|---|---|"]
+          for k, ph in enumerate(ll[0]["phases"]):
               name = ph["phase"]
-              assert a["phase"] == b["phase"] == name, (a, b, ph)
-              n = lambda p: (p["blocks"], p["bytes"])
-              if n(a) != n(b):
-                  bad.append(f"{name}: the default build's two runs differ, {n(a)} and {n(b)}: not deterministic")
-              if n(a) != n(ph):
-                  bad.append(f"{name}: never enabled {n(a)}, lane-less {n(ph)}")
-              rows.append(f"| {name} | {n(a)} | {n(b)} | {n(ph)} | {(n(a)[0] - n(ph)[0], n(a)[1] - n(ph)[1])} |")
+              if any(r["phases"][k]["phase"] != name for r in runs.values()):
+                  bad.append(f"phase {k}: not {name} in every run")
+                  continue
+              dv = sorted({n(r["phases"][k]) for r in d})
+              lv = sorted({n(r["phases"][k]) for r in ll})
+              if len(dv) > 1:
+                  bad.append(f"{name}: the default build's {len(d)} runs differ, {dv}")
+              if len(lv) > 1:
+                  bad.append(f"{name}: the lane-less build's {len(ll)} runs differ, {lv}")
+              if dv != lv:
+                  bad.append(f"{name}: never enabled {dv}, lane-less {lv}")
+              ft = sorted({tuple(r["phases"][k]["frame_timings"]) for r in runs.values()})
+              span = f"{ft[0]}" if len(ft) == 1 else f"{ft[0]} to {ft[-1]} ({len(ft)} kinds)"
+              delta = (dv[0][0] - lv[0][0], dv[0][1] - lv[0][1])
+              rows.append(f"| {name} | {', '.join(map(str, dv))} | {', '.join(map(str, lv))} | {delta} | {span} |")
           table = "\n".join(rows)
           print(table)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("### Never enabled against the lane-less build (UI thread: blocks, bytes)\n\n" + table + "\n")
+              f.write(f"### Never enabled against the lane-less build (UI thread: blocks, bytes; {len(d)} and {len(ll)} runs)\n\n" + table + "\n")
           for b in bad:
               print(f"::error::{b}")
           sys.exit(1 if bad else 0)
@@ -256,6 +266,94 @@ jobs:
         with:
           name: never-enabled
           path: never-enabled/
+          if-no-files-found: ignore
+
+  # A diagnostic, not required (`ci` doesn't need it): never enabled's run
+  # under stress, a loaded machine (twice as many busy loops as CPUs) and
+  # a cold page cache, where it is not yet shown equal. #257's diagnostics
+  # found, beside gpui's draw durations (set aside): +308 blocks, +67,494 B
+  # in one phase of a few runs, the rail built again as a wall-clock minute
+  # turned (the test now waits out a minute's last 10 s and fails if one
+  # turns: about 10 s of runway, against loaded traced runs of up to
+  # 8.83 s, so no comfortable margin here); and +5 blocks, +169 B in
+  # startup of a few stressed runs, not yet attributed, still counted.
+  # Each run is compared with the job's own ordinary runs and every difference
+  # reported (a warning, in the summary and the artifact); none is dropped,
+  # retried or tolerated, and none fails the run.
+  never-enabled-stress:
+    name: never enabled under stress (diagnostic, not required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: Build
+        run: |
+          cargo test -p synaps-desktop --locked --no-run
+          cargo test -p synaps-desktop --locked --features lane-less --no-run
+      - name: The runs, ordinary, loaded and cold, in each build
+        shell: bash
+        run: |
+          t=control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does
+          mkdir -p stress
+          # A run: its name, ordinary, loaded or cold, the build's features.
+          run() {
+            if [ "$2" = cold ]; then sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null; fi
+            SYNAPS_NEVER_ENABLED_OUT="$PWD/stress/$1.json" cargo test -p synaps-desktop --locked $3 -- --exact "$t" > "stress/$1.log" 2>&1 \
+              || echo "::warning::$1: the test failed or didn't run"
+          }
+          for b in default lane-less; do
+            f=$([ $b = lane-less ] && echo "--features lane-less" || true)
+            for i in 1 2; do run "$b-ordinary-$i" ordinary "$f"; done
+            for i in $(seq 12); do run "$b-cold-$i" cold "$f"; done
+            for i in $(seq $((2 * $(nproc)))); do (yes > /dev/null &); done
+            for i in $(seq 12); do run "$b-loaded-$i" loaded "$f"; done
+            pkill yes || true
+            sleep 1
+          done
+      - name: Each run against the ordinary ones
+        if: always()
+        shell: python3 {0}
+        run: |
+          import collections, glob, json, os, re
+          runs = {os.path.basename(p)[:-5]: json.load(open(p)) for p in sorted(glob.glob("stress/*.json"))}
+          vec = lambda r: tuple((p["phase"], p["blocks"], p["bytes"]) for p in r["phases"])
+          out = []
+          for b in ("default", "lane-less"):
+              base = sorted({vec(r) for n, r in runs.items() if n.startswith(f"{b}-ordinary-")})
+              out.append(f"#### {b}: ordinary {base or 'none'}")
+              if len(base) != 1:
+                  out.append(f"::warning::{b}: its ordinary runs differ, or none ran")
+                  continue
+              by = collections.defaultdict(list)
+              for n, r in runs.items():
+                  if re.fullmatch(rf"{b}-(cold|loaded)-\d+", n):
+                      d = [(a[0], a[1] - c[1], a[2] - c[2]) for a, c in zip(vec(r), base[0]) if a != c]
+                      by[str(d) if d else "equal"].append(n)
+              for d, ns in sorted(by.items(), key=lambda x: -len(x[1])):
+                  out.append(f"- {len(ns)} x {d}: {', '.join(ns)}")
+                  if d != "equal":
+                      out.append(f"::warning::{b}: {len(ns)} stressed runs differ from the ordinary, {d}")
+          print("\n".join(out))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("### Never enabled under stress (diagnostic, not required; delta from the ordinary runs: phase, blocks, bytes)\n\n" + "\n".join(l for l in out if not l.startswith("::")) + "\n")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: never-enabled-stress
+          path: stress/
           if-no-files-found: ignore
 
   # The PDF helper and its parent (`--features pdf`, file-viewer
