@@ -77,7 +77,6 @@ def key(name, version):
 
 
 def check_manifest(record, manifest):
-    return []  # RED
     misses = []
     deps = manifest.get('dependencies', {})
     for name, want in record['manifest'].items():
@@ -97,7 +96,6 @@ def check_manifest(record, manifest):
 
 
 def check_lock(record, lock):
-    return []  # RED
     misses = []
     have = {key(p['name'], p['version']): p.get('checksum') for p in lock.get('package', [])}
     for k, want in record['adds'].items():
@@ -128,7 +126,6 @@ def closure(meta):
 
 
 def check_metadata(record, meta_on, meta_off):
-    return []  # RED
     misses = []
     try:
         on, off = closure(meta_on), closure(meta_off)
@@ -206,7 +203,6 @@ def notices_of(v):
 
 
 def check_compiled(record, dep_infos):
-    return []  # RED
     misses = []
     built = compiled_files(dep_infos)
     for k in sorted(record['compiled']):
@@ -234,7 +230,6 @@ def check_compiled(record, dep_infos):
 
 
 def check_notice(record, notice):
-    return []  # RED
     misses = []
     used = {n for files in record['compiled'].values() for v in files.values() for n in notices_of(v)}
     for n in sorted(used):
@@ -299,7 +294,6 @@ def finite(x, positive=False):
 
 
 def check_size(e):
-    return [], 0  # RED
     misses = []
     s = e.get('size') or {}
     for b in ('off', 'on'):
@@ -327,7 +321,6 @@ def samples(xs, n, what):
 
 
 def check_process(e):
-    return [], 0.0  # RED
     p = e.get('process_start') or {}
     off, m1 = samples(p.get('off'), RUNS, 'process start, the feature off')
     on, m2 = samples(p.get('on'), RUNS, 'process start, the feature on')
@@ -358,7 +351,6 @@ def starts(run, n, what):
 
 
 def check_helper(e):
-    return [], (0.0, 0.0, 0.0)  # RED
     xs, misses = starts(e.get('helper_start'), 1 + RESPAWNS, 'helper start')
     if misses:
         return misses, None
@@ -371,7 +363,6 @@ def check_helper(e):
 
 
 def check_cold(e):
-    return [], (0.0, 0.0, 0.0, 0.0)  # RED
     c = e.get('cold')
     if not isinstance(c, dict):
         return ['cold: not measured'], None

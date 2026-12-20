@@ -1687,7 +1687,6 @@ impl Supervisor {
         match Helper::start(&self.cfg, id, &self.wake, &self.reaper, &self.slot, charge, &mut self.dropped) {
             Ok(h) => {
                 self.start = Some(t.elapsed());
-                self.start = None; // RED
                 self.helper = Some(h);
                 Ok(())
             }
