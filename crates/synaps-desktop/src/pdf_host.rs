@@ -751,9 +751,8 @@ fn spawn_child(cfg: &Config, fonts: &[RawFd]) -> io::Result<Child> {
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_NOFILE, NOFILE),
     ];
-    let mut keep = [-1; proto::FONTS_MAX];
-    let n = fonts.len().min(proto::FONTS_MAX);
-    keep[..n].copy_from_slice(&fonts[..n]);
+    // Copied before the fork: the child only reads it.
+    let keep = fonts.to_vec();
     // SAFETY: getpid before the fork.
     let parent = unsafe { libc::getpid() };
     // SAFETY: after fork in a threaded parent: only async-signal-safe calls
@@ -785,7 +784,7 @@ fn spawn_child(cfg: &Config, fonts: &[RawFd]) -> io::Result<Child> {
             }
             // And the faces, at the numbers Hello names (§6.2): the helper
             // maps and closes them before its lockdown.
-            for &fd in &keep[..n] {
+            for &fd in &keep {
                 if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
