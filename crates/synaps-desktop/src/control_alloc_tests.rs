@@ -6,16 +6,31 @@
 //! counting one (`crate::heap`): every block this thread allocates while
 //! it measures, and its bytes, whatever is freed after.
 //!
-//! **But gpui's frame timings** ([`frame_timings`]), set aside and counted
-//! apart (`heap::set_aside`): gpui's profiler (on in every build) keeps
-//! each window's draw durations, in nanoseconds, in histograms that grow
-//! to cover the slowest draw yet. How big they grow, and in which frame,
-//! is the wall clock's: a run whose first draw was slow (a cold page
-//! cache, a loaded machine) grows them once, in startup; another grows
-//! them again in whichever later frame first outlasts the rest
-//! (#255's CI 50629650260: startup −2 blocks, −458,752 B; panes +2,
-//! +458,752 B). Each build reports them beside its numbers; neither the
-//! comparison nor the check counts them.
+//! **But gpui's draw durations** ([`frame_timings`]), set aside and
+//! counted apart (`heap::set_aside`): gpui's profiler (on in every build)
+//! records each draw's duration, in nanoseconds, twice (the window's
+//! histogram and its refresh interval's: `gpui-pre` 0.3.15
+//! `profiler.rs:1573–1587`), in hdrhistogram histograms that grow to cover
+//! the slowest draw yet (`hdrhistogram` 7.6.0 `lib.rs:1750–1777`). How big
+//! they grow, and in which frame, is the wall clock's: a run whose first
+//! draw was slow (a cold page cache, a loaded machine) grows them once, in
+//! startup; another grows them again in whichever later frame first
+//! outlasts the rest (#255's CI 50629650260: startup −2 blocks, −458,752 B;
+//! panes +2, +458,752 B). Each build reports them beside its numbers
+//! (`frame_timings`, per phase); neither the comparison nor the check
+//! counts them. So what the comparison shows is no allocation but those
+//! growths, not equal raw totals (`blocks` + `frame_timings` is the raw).
+//!
+//! Only those two growths: [`frame_timings`] names their frames, from the
+//! histogram's growth up to `WindowProfiler::record_draw_timing`, as a
+//! Linux debug test build's `std::backtrace` writes them, pinned to those
+//! two versions: a measurement for this test, not a stack format anyone
+//! promises. Any other allocation is counted, the profiler's other
+//! histograms' too. Frames missing or renamed (a new version, a build
+//! without debug info) name nothing: the growths are counted again, and
+//! the startup check (two set aside at least) fails. Off Linux nothing is
+//! set aside: the frames are written otherwise there, and no job compares
+//! the numbers.
 //!
 //! **Never enabled** is a window whose Any was never switched on and that
 //! never ran an agent turn: no daemon client, the synthetic transport's
@@ -36,11 +51,15 @@
 //! The door the user sees with the lane Off (the palette's Agent control
 //! and STOP rows, STOP's key) is in both builds: the palette's static data
 //! (§1.7). Each build writes its numbers to `$SYNAPS_NEVER_ENABLED_OUT`;
-//! CI's `never-enabled` job runs the default build 24 times (the run is
-//! deterministic; two of them with the page cache dropped first, a slow
-//! first draw) and the lane-less build twice, and requires them all
-//! equal, phase by phase (each build writes its numbers before its own
-//! checks).
+//! CI's `never-enabled` job runs the default build 24 times and the
+//! lane-less build twice, ordinary runs, and requires them all equal,
+//! phase by phase (each build writes its numbers before its own checks).
+//! Equal is what's expected of ordinary runs, the growths above set
+//! aside: everything else the run does is on this thread, from the demo's
+//! fixed events, the motion clock pinned. Under stress (a loaded machine,
+//! a cold page cache) it is not shown yet: CI's `never-enabled-stress`
+//! job, a diagnostic and not required, runs both builds so and reports
+//! how they differ.
 //! In either build, the test itself requires the lane's state as a desk
 //! starts with it to allocate nothing, nothing of the lane's to exist
 //! after the run, and the run's events applied (the demo's list).
@@ -103,14 +122,17 @@ const PHASES: [&str; 6] = ["startup", "idle", "events", "keys", "panes", "pointe
 /// gpui's frame timings: an hdrhistogram of its profiler's growing (each
 /// window's draw durations and the like, `gpui::profiler`), sized by the
 /// largest duration it has held.
-fn frame_timings(stack: &str) -> bool {
-    stack.contains("<hdrhistogram::Histogram<u64>>::resize") && stack.contains("gpui::profiler::")
+fn frame_timings(frames: &[&str]) -> bool {
+    frames.iter().any(|f| f.contains("<hdrhistogram::Histogram<u64>>::resize")) && frames.iter().any(|f| f.contains("gpui::profiler::"))
 }
 
 #[gpui_kit::test]
 fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext) {
     heap::mine();
+    #[cfg(target_os = "linux")]
     heap::set_aside(frame_timings);
+    // The rail's clock: the minute its ages are written in.
+    let minute = crate::chrome::now_secs() / 60;
     let mut at = [(0u64, 0u64); PHASES.len() + 1];
     let mut aside = [(0u64, 0u64); PHASES.len() + 1];
     let mut mark = |i: usize| {
@@ -201,14 +223,21 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         std::fs::write(&p, format!("{out:#}\n")).expect("the numbers written");
     }
 
-    // gpui's frame timings, found where they must grow: the window's first
-    // draw (its duration, kept twice). Named nowhere, they would be counted
-    // again, and drift with the wall clock.
-    let found = (aside[1].0 - aside[0].0, aside[1].1 - aside[0].1);
-    assert!(found.0 >= 2, "gpui's frame timings, set aside in startup: {found:?}");
-    // And few: each set aside grew one of a handful of histograms at least
+    // gpui's draw durations, found where they must grow: the window's first
+    // draw (its duration, kept twice). Named nowhere (frames missing or
+    // renamed), they would be counted again, and drift with the wall clock.
+    // And few: each set aside grew one of the two histograms at least
     // twofold.
-    assert!(aside[PHASES.len()].0 <= 16, "gpui's frame timings, set aside: {:?}", aside[PHASES.len()]);
+    if cfg!(target_os = "linux") {
+        let found = (aside[1].0 - aside[0].0, aside[1].1 - aside[0].1);
+        assert!(found.0 >= 2, "gpui's draw durations, set aside in startup: {found:?}");
+        assert!(aside[PHASES.len()].0 <= 16, "gpui's draw durations, set aside: {:?}", aside[PHASES.len()]);
+    }
+
+    // No wall-clock minute turned in the run: the rail's ages are written
+    // by the minute, and built again when one turns (`RailCache::refresh`:
+    // +308 blocks, +67,494 B, in whichever phase it turned).
+    view.read_with(cx, |v, _| assert_eq!(v.rail.minute(), minute, "the rail's minute: a minute turned in the run"));
 
     // The lane's state as a desk starts with it (`AppView::new`'s fields)
     // allocates nothing: both builds make it, so the comparison can't.
@@ -248,7 +277,11 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
 
 /// `heap::set_aside` takes a reallocation its predicate names, from
 /// [`heap::ASIDE_FROM`] up, and only that: any other, or a smaller one
-/// named, is `made`'s. Its own reading of the stack is no one's.
+/// named, is `made`'s. Its own reading of the stack is no one's. On Linux,
+/// where it is used: CI's Windows runner's stacks don't name this test's
+/// own frame (#257's CI 50689654721, its Windows slices: nothing set
+/// aside).
+#[cfg(target_os = "linux")]
 #[test]
 fn set_aside_takes_only_what_it_names() {
     #[inline(never)]
@@ -260,7 +293,7 @@ fn set_aside_takes_only_what_it_names() {
         v.reserve_exact(to);
     }
     heap::mine();
-    heap::set_aside(|stack| stack.contains("::named_grow"));
+    heap::set_aside(|frames| frames.iter().any(|f| f.contains("::named_grow")));
     let mut v: Vec<Vec<u8>> = (0..3).map(|_| Vec::with_capacity(16)).collect();
     let (made, aside) = (heap::made(), heap::aside());
     named_grow(&mut v[0], heap::ASIDE_FROM);
@@ -271,4 +304,91 @@ fn set_aside_takes_only_what_it_names() {
     named_grow(&mut v[2], heap::ASIDE_FROM - 64);
     assert_eq!(heap::made(), (made.0 + 2, made.1 + (64 << 10) + (heap::ASIDE_FROM - 64) as u64), "named, but too small to look at: made's");
     assert_eq!(heap::aside().0, aside.0 + 1, "set aside once");
+}
+
+/// The stacks of gpui's two draw-duration growths, as diagnostic
+/// 50684316233 captured them on CI's Linux runner (`trace-load-6.log`,
+/// the debug test build; frame 0 is that diagnostic's hook in the counting
+/// allocator, where [`heap::set_aside`]'s own frames are now): the
+/// window's histogram, and its refresh interval's.
+const WINDOW_DRAW: &str = include_str!("../fixtures/frame_timings/draw_duration.txt");
+const INTERVAL_DRAW: &str = include_str!("../fixtures/frame_timings/refresh_interval.txt");
+
+/// [`frame_timings`] names gpui's two draw-duration growths, by their
+/// frames as captured, and nothing else: not a histogram's growth outside
+/// the profiler, nor the profiler's allocating without one, nor its other
+/// histograms' growth, nor a stack whose frames are missing, unknown or
+/// renamed, nor one with a frame between the allocation and the growth.
+#[test]
+fn frame_timings_names_the_two_draw_duration_growths_only() {
+    let window = heap::frames(WINDOW_DRAW);
+    let interval = heap::frames(INTERVAL_DRAW);
+    assert_eq!((window.len(), interval.len()), (23, 23), "each frame's name, not where it is");
+    assert_eq!(window[15], "<hdrhistogram::Histogram<u64>>::resize");
+    assert_eq!((window[19], interval[19]), ("<gpui::profiler::WindowProfiler>::record_draw_duration", "gpui::profiler::record_duration"));
+    assert!(frame_timings(&window), "the window's draw duration");
+    assert!(frame_timings(&interval), "its refresh interval's");
+
+    // The stack with frames `at` (a range) in place of `with`.
+    let edit =
+        |stack: &[&'static str], at: std::ops::Range<usize>, with: &[&'static str]| [&stack[..at.start], with, &stack[at.end..]].concat();
+    let not = |what: &str, stack: Vec<&str>| assert!(!frame_timings(&stack), "{what}: named, {stack:#?}");
+
+    // A histogram's growth, not the profiler's.
+    not(
+        "a histogram outside the profiler",
+        edit(&window, 19..23, &["synaps_desktop::metrics::Latency::record", "<synaps_desktop::app::AppView>::render"]),
+    );
+    // The profiler allocating, no histogram's growth.
+    not(
+        "the profiler, no histogram",
+        edit(&window, 14..20, &["<alloc::vec::Vec<gpui::profiler::FrameEvent>>::push", "gpui::profiler::journal::record_draw"]),
+    );
+    // The profiler's other histograms: its refresh intervals' work, and
+    // what it records as a frame is presented (input latency, events per
+    // frame, present intervals, dirty to present).
+    not(
+        "the work histogram",
+        edit(
+            &interval,
+            20..23,
+            &["<gpui::profiler::RefreshIntervalFrames>::record_presented_frame", "<gpui::profiler::WindowProfiler>::record_present_at"],
+        ),
+    );
+    not(
+        "a present's histograms",
+        edit(&window, 19..23, &["<gpui::profiler::WindowProfiler>::record_present_at", "<gpui::profiler::WindowProfiler>::record_present"]),
+    );
+    // Frames missing, unknown or renamed: nothing named.
+    not("no frames", Vec::new());
+    not("unknown frames", vec!["<unknown>"; window.len()]);
+    not("the recording's frame missing", edit(&window, 19..20, &[]));
+    not("the histogram's own frames missing", edit(&window, 16..18, &[]));
+    not("the recording renamed", edit(&window, 20..21, &["<gpui::profiler::WindowProfiler>::record_frame_timing"]));
+    not("another histogram type", edit(&window, 15..16, &["<hdrhistogram::Histogram<u32>>::resize"]));
+    // A frame between the allocation and the growth.
+    not("a frame between", edit(&window, 15..15, &["synaps_desktop::metrics::grow"]));
+}
+
+/// With [`frame_timings`] set, every other block is `made`'s: an ordinary
+/// large allocation, and a large reallocation by the very growth the
+/// histogram's is (`Vec<u64>::resize`) from another caller.
+#[test]
+fn frame_timings_leaves_every_other_block_made() {
+    heap::mine();
+    heap::set_aside(frame_timings);
+    let (made, aside) = (heap::made(), heap::aside());
+    let big = black_box(Vec::<u8>::with_capacity(256 << 10));
+    let mut grown = black_box(Vec::<u64>::with_capacity(16));
+    grown.resize(64 << 10, 0);
+    let mut raw = black_box(Vec::<u8>::with_capacity(16));
+    raw.reserve_exact(4 * heap::ASIDE_FROM);
+    let now = (heap::made(), heap::aside());
+    drop(black_box((big, grown, raw)));
+    assert_eq!(now.1, aside, "nothing set aside");
+    assert_eq!(
+        now.0,
+        (made.0 + 5, made.1 + (256 << 10) + 128 + (512 << 10) + 16 + 4 * heap::ASIDE_FROM as u64),
+        "each made's: the allocations and both reallocations"
+    );
 }

@@ -12,9 +12,13 @@
 //! allocator runs at about the system allocator's speed. A thread's [`here`]
 //! counts from its first [`mine`]; account 0 holds nothing.
 //!
-//! A test may set aside, from [`made`], the reallocations its own call
-//! stacks name ([`set_aside`]): ones whose size the wall clock decides,
-//! counted apart ([`aside`]).
+//! A test may set aside, from [`made`], the reallocations whose call
+//! stacks it names ([`set_aside`]): ones whose size the wall clock
+//! decides, counted apart ([`aside`]). It names them by their frames'
+//! function names, as `std::backtrace` writes them ([`frames`]): a debug
+//! test build's, pinned to its dependencies' versions. Frames missing or
+//! renamed (another version, a build without debug info) name nothing,
+//! and the block is [`made`]'s.
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -42,9 +46,13 @@ thread_local! {
     static MADE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     /// [`set_aside`]: what names a reallocation set aside, by its call
     /// stack; [`aside`]: the blocks set aside, and their bytes.
-    static ASIDE_IF: Cell<Option<fn(&str) -> bool>> = const { Cell::new(None) };
+    static ASIDE_IF: Cell<Option<Names>> = const { Cell::new(None) };
     static ASIDE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
+
+/// What [`set_aside`] asks of a reallocation's call stack: whether its
+/// frames ([`frames`], innermost first) are the ones it names.
+pub type Names = fn(&[&str]) -> bool;
 
 /// The least a reallocation [`set_aside`] reads the stack of: one smaller
 /// is [`made`]'s without a look. (A frame histogram of gpui's, the one
@@ -75,14 +83,29 @@ fn remade_one(size: usize) {
     made_one(size);
 }
 
-/// Whether `f` names this thread's call stack, as `std::backtrace` writes
-/// it. Read with the thread's account off: what reading it allocates is
-/// no one's, and never looked at again.
-fn looks(f: fn(&str) -> bool) -> bool {
+/// Whether `f` names this thread's call stack ([`frames`]). Read with the
+/// thread's account off: what reading it allocates is no one's, and never
+/// looked at again.
+fn looks(f: Names) -> bool {
     let account = ACCOUNT.replace(0);
-    let named = f(&std::backtrace::Backtrace::force_capture().to_string());
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let named = f(&frames(&trace));
     ACCOUNT.set(account);
     named
+}
+
+/// A call stack's functions, innermost first, as `std::backtrace` writes
+/// them: each symbol's numbered line (`N: name`, an inlined one numbered
+/// too), not where it is (`at file:line`). A frame without a symbol is
+/// `<unknown>`.
+pub fn frames(trace: &str) -> Vec<&str> {
+    trace
+        .lines()
+        .filter_map(|l| {
+            let (n, name) = l.trim_start().split_once(": ")?;
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(name)
+        })
+        .collect()
 }
 
 /// A block's account word with this bit: allocated strictly ([`STRICT`]).
@@ -290,11 +313,11 @@ pub fn made() -> (u64, u64) {
 }
 
 /// From now on, a reallocation on this thread of [`ASIDE_FROM`] or more
-/// whose call stack `f` names (as `std::backtrace` writes it) is set aside:
-/// counted in [`aside`], not in [`made`]. Only for blocks whose size and
-/// moment the wall clock decides, never the run: `f` names them by the
-/// code that makes them.
-pub fn set_aside(f: fn(&str) -> bool) {
+/// whose call stack `f` names ([`frames`]) is set aside: counted in
+/// [`aside`], not in [`made`]. Only for blocks whose size and moment the
+/// wall clock decides, never the run: `f` names them by the functions
+/// that make them, never by their size alone.
+pub fn set_aside(f: Names) {
     ASIDE_IF.set(Some(f));
 }
 
