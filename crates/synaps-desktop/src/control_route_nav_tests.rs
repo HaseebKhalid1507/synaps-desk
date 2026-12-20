@@ -11,7 +11,8 @@
 //! wait: `session.open --wait` holds its reply until the attach lands, or
 //! until the wait runs out (`pending`).
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use cards_spec::control::GrantId;
@@ -773,8 +774,13 @@ fn a_show_into_the_users_attach_on_its_way_waits_for_it_to_land_then_runs_once(c
     unanswered(&mut relay, 2);
     assert_eq!(unchanged(cx), (r0, Some(seq), Some(C.into())), "held: nothing ran");
     assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach of B");
+    // The pump (dropped here, its turns by hand) is woken by C's landing:
+    // the attachment's event is an update of the window.
+    let nudged = nudges(cx, &view);
     c.send(attached(C, None));
     test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    cx.run_until_parked();
+    assert!(nudged.load(Ordering::SeqCst) > 0, "C's landing nudged the pump");
     let r = relay.reply(cx, w, &view, 2);
     let (p, b) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, of(B)));
     assert_eq!((&r["result"]["result"], r["result"].get("replayed")), (&json!({ "pane": p, "tab": b }), None), "{r}");
@@ -796,7 +802,10 @@ fn a_show_held_on_the_users_attach_runs_once_when_it_fails(cx: &mut TestAppConte
     let call = waiting(show_b(cx, &view, g, 1), 5_000);
     held(&mut relay, cx, w, &view, 1, &call);
     assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C), "held: not run");
+    let nudged = nudges(cx, &view);
     later(cx, &view, seq, None);
+    cx.run_until_parked();
+    assert!(nudged.load(Ordering::SeqCst) > 0, "the failure nudged the pump");
     view.read_with(cx, |v, _| assert!(v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].active.is_none()), "C never landed"));
     let r = relay.reply(cx, w, &view, 1);
     assert!(r.get("result").is_some(), "committed: {r}");
@@ -884,4 +893,215 @@ fn the_gates_held_attach_is_the_users_on_its_way(cx: &mut TestAppContext) {
     assert_eq!(r["result"]["tab"], json!(b), "{r}");
     assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(B), "B in P1");
     assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// The pump's nudges from here on (`Ctl::nudge`, while a call waits):
+/// this counts them where the pump would wake, which these tests drop
+/// and stand in for, by hand (`control_by_hand`).
+fn nudges(cx: &mut TestAppContext, view: &Entity<AppView>) -> Arc<AtomicUsize> {
+    let n = Arc::new(AtomicUsize::new(0));
+    let k = n.clone();
+    view.update(cx, |v, _| v.ctl.as_mut().expect("the lane").wake = Some(Arc::new(move || _ = k.fetch_add(1, Ordering::SeqCst))));
+    n
+}
+
+/// One turn of the window, as the pump takes it when woken: whether it
+/// had anything to do.
+fn turn(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> bool {
+    let did = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();
+    frame(cx, w);
+    did
+}
+
+/// Frame `n`'s answer, already sent: no turn taken for it.
+fn answered(relay: &mut Relay, n: u64) -> Value {
+    loop {
+        match relay.next(5_000) {
+            Ok(v) if v["id"] == json!(n) => return v,
+            Ok(v) => assert_eq!(v["method"], "desk.summary", "{v}"),
+            Err(closed) => panic!("no answer to {n} (closed: {closed})"),
+        }
+    }
+}
+
+/// What the pump's last look held before Shady #244 B1: G2's, G4's and
+/// G5's inputs, with the attaching panes only (not the chats their stores
+/// have). A change that leaves this as it was woke no held call then.
+type Coarse = (Vec<PaneId>, [bool; 2], Option<crate::control::policy::Why>, Vec<PaneId>, Option<(f32, f32)>);
+fn coarse(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Coarse {
+    cx.update_window(w, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let world = v.world(window, cx);
+            (world.frozen, world.attention, world.under_way, world.attaching, world.lease)
+        })
+    })
+    .unwrap()
+}
+
+/// The user goes back to B's tab in P1, as a click on it would, or
+/// (`key`) a tab key held down, which its gate holds B's attach back for.
+fn users_switch_to_b(cx: &mut TestAppContext, view: &Entity<AppView>, key: bool) {
+    let now = cx.executor().now();
+    view.update(cx, |v, cx| {
+        v.in_pane(P1, |v| {
+            if key {
+                v.panes.cur.gate.key_down(now);
+            }
+            let ix = v.model.tabs.find(B).expect("B's tab");
+            let _ = v.model.tabs.focus(ix);
+            v.reconcile(None);
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Shady #244 B1: a call held on the user's C in P1 (`tab.show B`), and
+/// the user's P1 asks for B instead, its attach sent at once (past the
+/// gate's gap). Nothing the pump looked at before changes (P1 attaching,
+/// nothing frozen or under way, no lease), yet the call can run now: the
+/// show keeps the user's B on its way. The update nudges the pump; its
+/// next look runs the call once, before either attach lands and long
+/// before its wait is up, sends no attach of its own and leaves the
+/// user's B on its way. An update that changes nothing it waits on runs
+/// nothing (no spin), and the call's id again is its receipt.
+#[gpui_kit::test]
+fn a_held_show_runs_when_the_users_pane_asks_for_its_chat_instead(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "g4-attaching-instead");
+    let (c_seq, _c) = users_attach_of_c(cx, w, &view, &attaches);
+    let call = waiting(show_b(cx, &view, g, 1), 5_000);
+    held(&mut relay, cx, w, &view, 1, &call);
+    let nudged = nudges(cx, &view);
+    // Unrelated updates: a nudge each, and the look finds nothing changed.
+    poll(cx, &view, &[(A, 4, 0), (B, 1, 0), (C, 2, 0), (D, 3, 0)]);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(nudged.load(Ordering::SeqCst) > 0, "an update nudges the pump");
+    assert!(!turn(cx, w, &view), "nothing it waits on changed: no run");
+    unanswered(&mut relay, 1);
+    let before = coarse(cx, w, &view);
+    assert_eq!(before.3, vec![P1], "P1 attaching: C");
+    cx.executor().advance_clock(crate::tabs::AttachGate::GAP);
+    let was = nudged.load(Ordering::SeqCst);
+    users_switch_to_b(cx, &view, false);
+    assert!(nudged.load(Ordering::SeqCst) > was, "the user's switch nudged the pump");
+    let _b = test_waits::next_attach(cx, w, &attaches, "B's attach, the user's");
+    let b_seq = wanted(cx, &view, P1).expect("P1 waits on B");
+    assert_ne!(b_seq, c_seq);
+    assert_eq!(coarse(cx, w, &view), before, "the coarse look: as it was");
+    assert!(turn(cx, w, &view), "the next look runs it");
+    let r = answered(&mut relay, 1);
+    let (p, b) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, of(B)));
+    assert_eq!((&r["result"]["result"], r["result"].get("replayed")), (&json!({ "pane": p, "tab": b }), None), "{r}");
+    assert!(!turn(cx, w, &view), "drained: once");
+    view.read_with(cx, |v, _| {
+        let l = &v.model.lives[v.panes.get(P1).expect("P1").live];
+        assert_eq!((l.landing(), l.active.as_ref().map(|a| a.session_id.clone())), (Some(b_seq), None), "the user's B on its way");
+        assert!(v.lane.sent.is_empty(), "no attach of the agent's");
+    });
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no second attach of B");
+    // The same id again: its receipt, nothing run.
+    let r0 = rev(cx, &view);
+    let again = ask(&mut relay, cx, w, &view, 2, &call).expect("its receipt");
+    assert_eq!((&again["result"], &again["replayed"]), (&json!({ "pane": p, "tab": b }), &json!(true)), "{again}");
+    assert_eq!(rev(cx, &view), r0, "nothing ran again");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach");
+    assert_eq!((tabs_of_b(cx, &view), tabs_of_c(cx, &view)), (1, 1), "no tab opened or closed");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// Shady #244 B1, the gate's: the user's P1 goes back to B with a tab key
+/// held, so B's attach is held back (shown OPENING, no seq sent: the
+/// store asked for B by name only). The call held on C can run now and
+/// does, at the next look, before anything of B's is sent; the gate's
+/// attach goes once the key is up, once, the user's.
+#[gpui_kit::test]
+fn a_held_show_runs_when_the_users_pane_asks_for_its_chat_held_back_by_its_gate(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "g4-attaching-instead-gated");
+    let (_c_seq, _c) = users_attach_of_c(cx, w, &view, &attaches);
+    let call = waiting(show_b(cx, &view, g, 1), 5_000);
+    held(&mut relay, cx, w, &view, 1, &call);
+    let before = coarse(cx, w, &view);
+    assert_eq!(before.3, vec![P1], "P1 attaching: C");
+    let nudged = nudges(cx, &view);
+    users_switch_to_b(cx, &view, true);
+    assert!(nudged.load(Ordering::SeqCst) > 0, "the user's switch nudged the pump");
+    view.read_with(cx, |v, _| {
+        let p = v.panes.get(P1).expect("P1");
+        assert_eq!(p.attach_wait.as_ref().map(|w| w.0.as_str()), Some(B), "B's attach held back by the gate");
+        assert_eq!(v.model.lives[p.live].wanted, None, "nothing of B's sent");
+    });
+    assert_eq!(coarse(cx, w, &view), before, "the coarse look: as it was");
+    assert!(turn(cx, w, &view), "the next look runs it");
+    let r = answered(&mut relay, 1);
+    let (p, b) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, of(B)));
+    assert_eq!(r["result"]["result"], json!({ "pane": p, "tab": b }), "{r}");
+    assert!(!turn(cx, w, &view), "drained: once");
+    view.read_with(cx, |v, _| {
+        let p = v.panes.get(P1).expect("P1");
+        assert!(p.attach_wait.is_some(), "the gate still holds the user's B");
+        assert!(v.lane.sent.is_empty(), "no attach of the agent's");
+    });
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "nothing sent of B's yet");
+    let now = cx.executor().now();
+    view.update(cx, |v, _| v.in_pane(P1, |v| v.panes.cur.gate.key_up(now)));
+    let mut b_conn = test_waits::next_attach(cx, w, &attaches, "B's attach, the gate's");
+    view.read_with(cx, |v, _| assert!(v.lane.sent.is_empty(), "the user's, not the agent's"));
+    b_conn.send(attached(B, None));
+    test_waits::feed(cx, w, &view, &events, "B landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(B)));
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "B's attach once");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// §4.4 G4 through a fallback (Shady #244 lifecycle): the user's attach
+/// of a named chat finds it gone (`unknown session`), and the desk resumes
+/// its journal in its place in the same update: the resume is the user's
+/// next attach on its way, so a SHOW there is still `busy: attaching`;
+/// there is no moment between the two a call could slip into.
+#[gpui_kit::test]
+fn a_fallback_resume_keeps_the_users_attach_on_its_way(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "g4-attaching-fallback");
+    // C named, so its tab's attach carries its journal as a fallback.
+    let list: Vec<SessionMeta> = [(A, None), (B, None), (C, Some("cee")), (D, None)]
+        .iter()
+        .map(|&(id, name)| {
+            serde_json::from_value(json!({"id": id, "lifecycle": "live", "busy": false, "messages": 2, "awaiting_input": 0, "name": name}))
+                .expect("a session")
+        })
+        .collect();
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(list)], cx));
+    let (c_seq, _c) = users_attach_of_c(cx, w, &view, &attaches);
+    let ev = Event::Detached { attach_seq: c_seq, session_id: None, reason: "unknown session".into() };
+    view.update(cx, |v, cx| v.apply_batch(vec![ev], cx));
+    let resume = view.read_with(cx, |v, _| {
+        let p = v.panes.get(P1).expect("P1");
+        let l = &v.model.lives[p.live];
+        assert!(v.attaching(p), "the resume: the user's, on its way");
+        l.landing()
+    });
+    assert!(resume.is_some_and(|s| s != c_seq), "a new seq: the resume's ({resume:?})");
+    let call = show_b(cx, &view, g, 1);
+    let e = ask(&mut relay, cx, w, &view, 1, &call).expect_err("refused");
+    assert_eq!(said(&e), ("busy", Some("attaching")), "{e}");
+}
+
+/// The plans as the desk makes them (Shady #244: production planning, not
+/// a fabricated plan): with the user's C on its way in P1, a SHOW there of
+/// C's own tab keeps it, of B's tab doesn't; a close of C's tab that
+/// reveals B doesn't. Only P1 is attaching.
+#[gpui_kit::test]
+fn the_desks_plans_keep_the_users_attach_only_for_its_own_chat(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, _relay, _g) = up(cx, "g4-attaching-plans");
+    let (_seq, _c) = users_attach_of_c(cx, w, &view, &attaches);
+    view.read_with(cx, |v, _| {
+        let p1 = v.panes.get(P1).expect("P1");
+        let tab = |s: &str| v.tabs_of(p1).iter().find(|t| t.session.as_deref() == Some(s)).map(|t| t.id).expect("a tab");
+        let p0_tab = v.tabs_of(v.panes.get(P0).expect("P0")).current().map(|t| t.id).expect("P0's tab");
+        let keeps = |verb: Verb| v.plan(&verb, 1.).map(|p| p.keeps).expect("planned");
+        assert_eq!(keeps(Verb::TabShow { pane: P1, tab: tab(C) }), vec![P1], "C's own tab: keeps it");
+        assert_eq!(keeps(Verb::TabShow { pane: P1, tab: tab(B) }), Vec::<PaneId>::new(), "B's: replaces it");
+        assert_eq!(keeps(Verb::TabClose { pane: P1, tab: tab(C) }), Vec::<PaneId>::new(), "C's closed, B revealed: replaces it");
+        assert_eq!(keeps(Verb::TabShow { pane: P0, tab: p0_tab }), vec![P0], "P0's store has A: kept, nothing on its way there");
+        assert!(v.attaching(p1) && !v.attaching(v.panes.get(P0).expect("P0")), "P1 attaching, P0 not");
+    });
 }
