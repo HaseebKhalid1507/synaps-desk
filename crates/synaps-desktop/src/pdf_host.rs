@@ -597,7 +597,7 @@ pub(crate) fn accept_hello(h: &HelloReply, a: &Accept) -> Result<(), String> {
     if h.filter != want_filter || (h.caps & proto::CAP_SECCOMP != 0 && want_filter == 0) {
         return Err("seccomp filter".into());
     }
-    let want_fonts = ((1u16 << a.fonts) - 1) as u8;
+    let want_fonts = supplied(a.fonts);
     if h.fonts != want_fonts {
         return Err(format!("fonts {:#x}, supplied {}", h.fonts, a.fonts));
     }
@@ -605,6 +605,23 @@ pub(crate) fn accept_hello(h: &HelloReply, a: &Accept) -> Result<(), String> {
         return Err("reserved bytes".into());
     }
     Ok(())
+}
+
+/// Hello's fonts bits for `n` entries supplied: bit k for each entry k.
+fn supplied(n: usize) -> u8 {
+    ((1u16 << n) - 1) as u8
+}
+
+/// The faces a refused Hello says didn't map (bit k: entry k), when that's
+/// all that's wrong with it (§4.6): no bit set past those supplied, and
+/// every other row holds. Those are dropped for the next spawn; a Hello
+/// wrong in any other way drops none.
+pub(crate) fn unmapped(h: &HelloReply, a: &Accept) -> u8 {
+    #[cfg(test)] // RED
+    return 0; // RED
+    let all = supplied(a.fonts);
+    let rest = accept_hello(&HelloReply { fonts: all, ..*h }, a).is_ok();
+    if rest && h.fonts & !all == 0 { all & !h.fonts } else { 0 }
 }
 
 /// The `/proc` row of the matrix: the rlimits as set, no-new-privs and
@@ -785,10 +802,19 @@ impl Helper {
     /// Spawn, Hello, the acceptance matrix, `/proc`, then `RLIMIT_AS` to
     /// VmSize + bytes + headroom, read back. Any failure kills it. The
     /// faces are found first (the process's first spawn chooses them),
-    /// outside Hello's deadline.
-    fn start(cfg: &Config, id: u64, wake: &Wake, reaper: &Arc<Reaper>, slot: &Slot, charge: Charge) -> Result<Helper, Failure> {
+    /// outside Hello's deadline. Those `dropped` aren't passed; those its
+    /// Hello says didn't map are added (§4.6).
+    fn start(
+        cfg: &Config,
+        id: u64,
+        wake: &Wake,
+        reaper: &Arc<Reaper>,
+        slot: &Slot,
+        charge: Charge,
+        dropped: &mut Vec<FontEntry>,
+    ) -> Result<Helper, Failure> {
         let faces = cfg.faces.get();
-        let (fds, fonts) = faces.as_deref().map(Fonts::for_spawn).unwrap_or_default();
+        let (fds, fonts) = faces.as_deref().map(|f| f.for_spawn(dropped)).unwrap_or_default();
         let born = Instant::now();
         let mut child = spawn_child(cfg, &fds).map_err(|e| Failure::Spawn(e.to_string()))?;
         let pid = child.id();
@@ -813,7 +839,7 @@ impl Helper {
             as_limit: cfg.as_backstop,
         };
         slot.set(SlotPhase::Live);
-        match h.hello(cfg, &fonts, wake, born + cfg.hello_time) {
+        match h.hello(cfg, &fonts, wake, born + cfg.hello_time, dropped) {
             Ok(()) => Ok(h),
             Err(f) => {
                 h.kill(reaper, slot, Vec::new());
@@ -822,7 +848,14 @@ impl Helper {
         }
     }
 
-    fn hello(&mut self, cfg: &Config, fonts: &[FontEntry], wake: &Wake, deadline: Instant) -> Result<(), Failure> {
+    fn hello(
+        &mut self,
+        cfg: &Config,
+        fonts: &[FontEntry],
+        wake: &Wake,
+        deadline: Instant,
+        dropped: &mut Vec<FontEntry>,
+    ) -> Result<(), Failure> {
         for fd in [self.stdin.as_raw_fd(), self.stdout.as_raw_fd()].into_iter().chain(self.stderr.as_ref().map(|e| e.as_raw_fd())) {
             set_nonblocking(fd).map_err(|e| Failure::Spawn(e.to_string()))?;
         }
@@ -834,7 +867,15 @@ impl Helper {
         })?;
         let Reply::Hello(h) = reply else { return Err(Failure::Violation("not a Hello".into())) };
         let accept = Accept { mandatory: cfg.mandatory, fonts: fonts.len(), filter: pdf_sandbox::program_hash(self.pid) };
-        accept_hello(&h, &accept).map_err(Failure::Rejected)?;
+        if let Err(why) = accept_hello(&h, &accept) {
+            // Refused; a face it didn't map, when that's all that's wrong
+            // with it, is dropped for the spawn after (§4.6).
+            let bits = unmapped(&h, &accept);
+            #[cfg(test)] // RED
+            let bits = 0u8; // RED
+            dropped.extend(fonts.iter().enumerate().filter(|(k, _)| (bits >> k) & 1 != 0).map(|(_, e)| *e));
+            return Err(Failure::Rejected(why));
+        }
         // A helper that exits after its Hello takes its /proc with it: that
         // is a helper gone, not a control that didn't verify.
         // An exiting process's /proc is root's from the moment its memory
@@ -1321,6 +1362,9 @@ pub(crate) struct Supervisor {
     failed: HashMap<FailKey, PdfError>,
     failures: VecDeque<Instant>,
     disabled: Option<String>,
+    /// Faces a Hello said didn't map (§4.6): left out of every spawn
+    /// after, a retry's too.
+    dropped: Vec<FontEntry>,
     spawns: u64,
     /// Renders sent to a helper (tests: what ran, not answered unrun).
     rendered: u64,
@@ -1348,6 +1392,7 @@ impl Supervisor {
             failed: HashMap::new(),
             failures: VecDeque::new(),
             disabled: None,
+            dropped: Vec::new(),
             spawns: 0,
             rendered: 0,
             recycles: 0,
@@ -1382,7 +1427,8 @@ impl Supervisor {
     }
 
     /// An explicit retry: forgets this document's failures, the pause and a
-    /// failed setup.
+    /// failed setup; not the faces dropped, so a Hello refused for a face
+    /// that didn't map is tried again without it (§4.6).
     pub(crate) fn retry(&mut self, doc: u32, gen_: u32) {
         self.failed.retain(|k, _| (k.doc, k.gen_) != (doc, gen_));
         self.failures.clear();
@@ -1635,7 +1681,7 @@ impl Supervisor {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         self.spawns += 1;
         let id = (u64::from(std::process::id()) << 32) | ((NEXT.fetch_add(1, Ordering::Relaxed) + 1) & 0xffff_ffff);
-        match Helper::start(&self.cfg, id, &self.wake, &self.reaper, &self.slot, charge) {
+        match Helper::start(&self.cfg, id, &self.wake, &self.reaper, &self.slot, charge, &mut self.dropped) {
             Ok(h) => {
                 self.helper = Some(h);
                 Ok(())

@@ -93,6 +93,50 @@ fn hello_is_accepted_only_by_the_whole_matrix() {
     assert!(fonts(2, 0b111).is_err(), "one it wasn't given");
 }
 
+/// §4.6, R239-02: the faces a Hello refused for its fonts row alone
+/// didn't map: each supplied entry whose bit is clear.
+#[test]
+fn a_hello_refused_for_its_fonts_alone_names_the_faces_unmapped() {
+    let a = Accept { mandatory: proto::CAP_SECCOMP | proto::CAP_NPROC | proto::CAP_NO_NEW_PRIVS, fonts: 3, filter: 77 };
+    let un = |m| unmapped(&HelloReply { fonts: m, ..hello_ok() }, &a);
+    assert_eq!(un(0b111), 0, "every one mapped: accepted");
+    assert_eq!(un(0b101), 0b010);
+    assert_eq!(un(0b011), 0b100);
+    assert_eq!(un(0b000), 0b111);
+    assert_eq!(unmapped(&hello_ok(), &Accept { fonts: 0, ..a }), 0, "none supplied");
+}
+
+/// A Hello wrong in another row too drops no face: that row's refusal
+/// stands, as any other Hello's.
+#[test]
+fn a_hello_wrong_in_another_row_drops_no_face() {
+    let a = Accept { mandatory: proto::CAP_SECCOMP | proto::CAP_NPROC | proto::CAP_NO_NEW_PRIVS, fonts: 2, filter: 77 };
+    let rows: [fn(&mut HelloReply); 7] = [
+        |h| h.version = 2,
+        |h| h.engine = 0,
+        |h| h.compat ^= 1,
+        |h| h.caps |= 1 << 6,
+        |h| h.caps &= !proto::CAP_NPROC,
+        |h| h.filter = 78,
+        |h| h.reserved = [0, 0, 1],
+    ];
+    for (k, wrong) in rows.iter().enumerate() {
+        let mut h = HelloReply { fonts: 0b01, ..hello_ok() };
+        wrong(&mut h);
+        assert!(accept_hello(&HelloReply { fonts: 0b11, ..h }, &a).is_err(), "row {k}: wrong, its faces mapped or not");
+        assert_eq!(unmapped(&h, &a), 0, "row {k}");
+    }
+}
+
+/// Nor does one claiming a face it wasn't given.
+#[test]
+fn a_hello_claiming_a_face_not_supplied_drops_none() {
+    let a = Accept { mandatory: proto::CAP_SECCOMP | proto::CAP_NPROC | proto::CAP_NO_NEW_PRIVS, fonts: 2, filter: 77 };
+    assert_eq!(unmapped(&HelloReply { fonts: 0b101, ..hello_ok() }, &a), 0);
+    assert_eq!(unmapped(&HelloReply { fonts: 0b100, ..hello_ok() }, &a), 0);
+    assert_eq!(unmapped(&HelloReply { fonts: 0b1, ..hello_ok() }, &Accept { fonts: 0, ..a }), 0);
+}
+
 #[test]
 fn proc_text_is_read_as_the_kernel_writes_it() {
     let status = "Name:\tsynaps-desktop\nVmPeak:\t  184320 kB\nVmSize:\t  122880 kB\nVmHWM:\t   10240 kB\nThreads:\t1\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n";
@@ -717,6 +761,47 @@ fn a_face_changed_since_it_was_chosen_is_not_passed_and_the_helper_starts() {
     assert_ne!(r.flags & proto::P_CJK_JAPAN1, 0, "flags {:#x}", r.flags);
     s.shutdown();
     let _ = std::fs::remove_file(p);
+}
+
+/// §4.6, R239-02: a face that didn't map refuses Hello, fail closed: the
+/// renderer disabled with the reason and no Open sent, until an explicit
+/// retry. The face is dropped: the retry's spawn leaves it out, so it's
+/// accepted, and the face that mapped still draws. Here the KR face's
+/// entry names a length its file isn't, so the helper maps the JP face
+/// alone.
+#[test]
+fn a_face_that_didnt_map_is_dropped_for_the_retrys_spawn() {
+    let fonts = pdf_fonts::Fc::of(&[&pdf_fonts::fixture("cjk-sans.ttc")], |fc| pdf_fonts::choose(fc)).unwrap().misstated(1);
+    let (jp, kr) = (fonts.entries()[0], fonts.entries()[1]);
+    assert_eq!((jp.colls, kr.colls), (0b0001, 0b1110));
+    let mut cfg = config("helper");
+    cfg.faces = Faces::Given(Arc::new(fonts));
+    let mut s = sup_with(cfg);
+    let d = doc(1, roles::japanese());
+    let refused = Err(PdfError::Disabled("fonts 0x1, supplied 2".into()));
+    assert_eq!(s.open(&d).map(drop), refused);
+    assert_eq!(s.dropped, [kr], "the face that didn't map");
+    assert_eq!(s.open(&d).map(drop), refused, "fail closed until a retry");
+    assert_eq!(s.spawns, 1);
+    s.retry(1, 1);
+    s.open(&d).unwrap();
+    assert_eq!((s.spawns, &s.dropped[..]), (2, &[kr][..]), "accepted without it");
+    let r = s.render(&d, 0, 1.0, 612, 792).unwrap();
+    assert_eq!(r.flags & proto::P_CJK_JAPAN1, 0, "the JP face, still passed, draws: {:#x}", r.flags);
+    s.shutdown();
+}
+
+/// R239-02: a Hello refused for another row drops no face, though it
+/// mapped none: the refusal is that row's.
+#[test]
+fn a_hello_refused_otherwise_drops_no_face() {
+    let fonts = pdf_fonts::Fc::of(&[&pdf_fonts::fixture("cjk-sans.ttc")], |fc| pdf_fonts::choose(fc)).unwrap();
+    assert_eq!(fonts.entries().len(), 2);
+    let mut cfg = config("fake:h_version");
+    cfg.faces = Faces::Given(Arc::new(fonts));
+    let mut s = sup_with(cfg);
+    assert_eq!(s.open(&doc(1, vec![1])).map(drop), Err(PdfError::Disabled("version 2".into())));
+    assert!(s.dropped.is_empty(), "{:?}", s.dropped);
 }
 
 /// Which faces a helper is passed: none; the process's, the one choice;

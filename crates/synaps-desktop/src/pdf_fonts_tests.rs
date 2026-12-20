@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -112,7 +112,7 @@ fn a_face_passes_with_its_index_there_and_its_probe_covered() {
     let (file, m) = check(&at(&copy, 0), COLLS[JAPAN1].probe).unwrap();
     assert_eq!((m.len(), file.metadata().unwrap().len()), (len(TTC), len(TTC)), "the file checked, open");
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    assert!(!maps.contains(copy.to_str().unwrap()), "unmapped once checked");
+    assert!(!maps.contains(copy.to_str().unwrap()), "its bytes read, never mapped");
 }
 
 /// Only a regular file of at most `FILE_MAX` bytes is read: not a
@@ -138,6 +138,87 @@ fn only_a_regular_file_of_at_most_96_mib_is_read() {
     std::fs::OpenOptions::new().write(true).open(&big).unwrap().set_len(FILE_MAX + 1).unwrap();
     assert!(!passes(&at(&big, 0), JAPAN1), "a byte past it");
     assert!(!passes(&at(&d.0.join("none"), 0), JAPAN1), "no file");
+    assert!(!passes(&at(Path::new("/proc/self/status"), 0), JAPAN1), "a regular file whose bytes aren't its length");
+}
+
+// ---- a file's bytes, read (R239-01) -------------------------------------------------------
+
+/// A reader of `inner`, counting the bytes it gave.
+struct Counted<R>(R, u64);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+}
+
+/// A reader that fails.
+struct Fails;
+
+impl Read for Fails {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("a failed read"))
+    }
+}
+
+/// Exactly its length or none: not one with more (grown since its length
+/// was taken) or fewer (cut short).
+#[test]
+fn a_files_bytes_are_exactly_its_length() {
+    assert_eq!(read_len(&b"abcd"[..], 4), Some(b"abcd".to_vec()));
+    assert_eq!(read_len(&b""[..], 0), Some(Vec::new()));
+    assert_eq!(read_len(&b"abcde"[..], 4), None, "grown");
+    assert_eq!(read_len(&b"abc"[..], 4), None, "cut short");
+    assert_eq!(read_len(&b"a"[..], 0), None, "grown from nothing");
+    let data = std::fs::read(fixture(TTC)).unwrap();
+    assert_eq!(read_len(std::fs::File::open(fixture(TTC)).unwrap(), len(TTC)), Some(data), "a file's, owned");
+}
+
+/// A read that fails is none, before its length or at it.
+#[test]
+fn a_failed_read_is_no_bytes() {
+    assert_eq!(read_len(Fails, 4), None);
+    assert_eq!(read_len((&b"ab"[..]).chain(Fails), 4), None, "before its length");
+    assert_eq!(read_len((&b"abcd"[..]).chain(Fails), 4), None, "past it");
+}
+
+/// Never more than a byte past its length is read, however much more
+/// there is.
+#[test]
+fn a_read_stops_a_byte_past_its_length() {
+    let mut r = Counted(std::io::repeat(7).take(1 << 20), 0);
+    let _ = read_len(&mut r, 1000);
+    assert!(r.1 <= 1001, "{} bytes read", r.1);
+    let mut r = Counted(std::io::repeat(7).take(1000), 0);
+    assert_eq!(read_len(&mut r, 1000), Some(vec![7; 1000]));
+    assert_eq!(r.1, 1000);
+}
+
+/// The descriptor held is the file checked, not its path: replaced at its
+/// path (another file renamed over it), the descriptor passed still reads
+/// the bytes checked, read-only, and its entry names their length.
+#[test]
+fn the_descriptor_held_is_the_file_checked_not_its_path() {
+    let d = Dir::new("held");
+    let p = d.copy(TTC);
+    let checked = std::fs::metadata(&p).unwrap();
+    let mut g = Given::default();
+    g.named.insert("Noto Sans CJK JP", at(&p, 0));
+    let fonts = choose(&g);
+    std::fs::rename(d.copy(LIGHT), &p).unwrap();
+    assert_ne!(std::fs::metadata(&p).unwrap().ino(), checked.ino(), "the path names another file");
+    let (fds, entries) = fonts.for_spawn(&[]);
+    assert_eq!(fds.len(), 1);
+    assert_eq!(entries, [entry(&fonts, fds[0], 0b0001, 0, len(TTC))]);
+    let fd = format!("/proc/self/fd/{}", fds[0]);
+    let held = std::fs::metadata(&fd).unwrap();
+    assert_eq!((held.dev(), held.ino()), (checked.dev(), checked.ino()), "the file checked");
+    assert_eq!(std::fs::read(&fd).unwrap(), std::fs::read(fixture(TTC)).unwrap(), "its bytes");
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fds[0])).unwrap();
+    let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).map(|f| u32::from_str_radix(f.trim(), 8).unwrap()).unwrap();
+    assert_eq!(flags & libc::O_ACCMODE as u32, libc::O_RDONLY as u32, "read-only");
 }
 
 /// The probe is every one of its characters, each a glyph; a face that
@@ -227,7 +308,7 @@ fn one_descriptor_a_file_and_one_entry_a_face() {
     let n = len(TTC);
     let want = [entry(&fonts, fds[0], 0b0001, 0, n), entry(&fonts, fds[0], 0b0110, 1, n), entry(&fonts, fds[1], 0b1000, 1, n)];
     assert_eq!(fonts.entries(), want);
-    assert_eq!(fonts.for_spawn(), (fds.clone(), want.to_vec()), "all of them passed");
+    assert_eq!(fonts.for_spawn(&[]), (fds.clone(), want.to_vec()), "all of them passed");
 }
 
 /// Nothing found is nothing passed.
@@ -236,12 +317,14 @@ fn nothing_found_is_nothing_passed() {
     let g = Given::default();
     let fonts = choose(&g);
     assert!(fonts.entries().is_empty() && fonts.fds().is_empty());
-    assert_eq!(fonts.for_spawn(), (Vec::new(), Vec::new()));
+    assert_eq!(fonts.for_spawn(&[]), (Vec::new(), Vec::new()));
     assert_eq!(g.asked.borrow().iter().filter(|a| a.starts_with(":lang=")).count(), 4, "each collection's language asked about");
 }
 
 /// A file changed since it was checked (here grown by a byte, then cut
-/// short) isn't passed, nor its entries; the others are.
+/// short) isn't passed, nor its entries; the others are. A length check,
+/// not one of the bytes: its length again, or written in place at its
+/// length, it's passed (the helper's to survive, §6.2).
 #[test]
 fn a_file_changed_since_its_check_is_not_passed() {
     let d = Dir::new("changed");
@@ -253,13 +336,36 @@ fn a_file_changed_since_its_check_is_not_passed() {
     let fds = fonts.fds();
     let n = len(TTC);
     let (jp, kr) = (entry(&fonts, fds[0], 0b0001, 0, n), entry(&fonts, fds[1], 0b1000, 1, n));
-    assert_eq!(fonts.for_spawn(), (fds.clone(), vec![jp, kr]));
+    assert_eq!(fonts.for_spawn(&[]), (fds.clone(), vec![jp, kr]));
     std::fs::OpenOptions::new().append(true).open(&copy).unwrap().write_all(b"x").unwrap();
-    assert_eq!(fonts.for_spawn(), (vec![fds[1]], vec![kr]), "grown");
+    assert_eq!(fonts.for_spawn(&[]), (vec![fds[1]], vec![kr]), "grown");
     std::fs::OpenOptions::new().write(true).open(&copy).unwrap().set_len(n - 1).unwrap();
-    assert_eq!(fonts.for_spawn(), (vec![fds[1]], vec![kr]), "cut short");
+    assert_eq!(fonts.for_spawn(&[]), (vec![fds[1]], vec![kr]), "cut short");
     std::fs::OpenOptions::new().write(true).open(&copy).unwrap().set_len(n).unwrap();
-    assert_eq!(fonts.for_spawn().1, [jp, kr], "its size again");
+    assert_eq!(fonts.for_spawn(&[]).1, [jp, kr], "its size again");
+    std::fs::OpenOptions::new().write(true).open(&copy).unwrap().write_all(b"not a font").unwrap();
+    assert_eq!(fonts.for_spawn(&[]), (fds.clone(), vec![jp, kr]), "written in place at its length");
+}
+
+/// The faces dropped (a Hello said they didn't map, §4.6) aren't passed;
+/// the others are, and a descriptor only while an entry passed names it.
+#[test]
+fn the_faces_dropped_are_not_passed() {
+    let d = Dir::new("dropped");
+    let copy = d.copy(TTC);
+    let mut g = Given::default();
+    g.named.insert("Noto Sans CJK JP", face(TTC, 0));
+    g.named.insert("Noto Sans CJK SC", face(TTC, 1));
+    g.named.insert("Noto Sans CJK KR", at(&copy, 1));
+    let fonts = choose(&g);
+    let fds = fonts.fds();
+    let n = len(TTC);
+    let (jp, sc, kr) = (entry(&fonts, fds[0], 0b0001, 0, n), entry(&fonts, fds[0], 0b0010, 1, n), entry(&fonts, fds[1], 0b1000, 1, n));
+    assert_eq!(fonts.for_spawn(&[sc]), (fds.clone(), vec![jp, kr]), "one of a file's faces");
+    assert_eq!(fonts.for_spawn(&[kr]), (vec![fds[0]], vec![jp, sc]), "a file's every face: not its descriptor");
+    assert_eq!(fonts.for_spawn(&[jp, sc, kr]), (Vec::new(), Vec::new()));
+    let other = FontEntry { colls: 0b0100, ..kr };
+    assert_eq!(fonts.for_spawn(&[other]), (fds.clone(), vec![jp, sc, kr]), "only an entry itself drops it");
 }
 
 // ---- fontconfig ---------------------------------------------------------------------------------

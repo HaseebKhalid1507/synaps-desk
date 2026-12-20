@@ -9,13 +9,27 @@
 //! for the next; a collection none passes is passed nothing, so the helper
 //! reports it missing (`cjk_*`) and the page says so.
 //!
+//! What's checked is the file's bytes, read whole into the parent's own
+//! memory ([`read_len`]): never a mapping of an installed file, whose
+//! contents or length could change under it (R239-01).
+//!
 //! The chosen files are held open read-only, one descriptor a file however
 //! many faces it serves, and passed to each helper at its spawn
-//! (`pdf_host`): inherited, named by Hello's font entries. Chosen once a
-//! process, by the first spawn, on its supervisor's thread ([`system`]).
+//! (`pdf_host`): inherited, named by Hello's font entries. A descriptor
+//! pins the file checked, not its bytes: a file replaced at its path isn't
+//! what's passed, but one written in place is (see [`Fonts::for_spawn`]).
+//!
+//! Chosen once a process, by the first spawn, on its supervisor's thread
+//! ([`system`]): a face installed or removed later is seen after a restart.
+//! "Regular style" is upright, the weight nearest regular: a family with no
+//! Regular gives its nearest (a Medium before a Bold), not none. Step 2
+//! checks the first [`CANDIDATES`] of fontconfig's ranked list (it still
+//! lists them all): a face that would pass ranked ninth or later is missed,
+//! and its collection reported missing.
 
 use std::ffi::{CStr, CString, c_int};
 use std::fs::{File, Metadata, OpenOptions};
+use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -31,7 +45,8 @@ use crate::pdf_proto::FontEntry;
 
 /// The largest face file passed (§6.1); the helper maps none larger.
 pub(crate) const FILE_MAX: u64 = 96 << 20;
-/// Step 2's candidates looked at for a collection, best first.
+/// Step 2's candidates checked for a collection, best first: what bounds
+/// the checks (each reads a file), not fontconfig's list.
 pub(crate) const CANDIDATES: usize = 8;
 /// fontconfig's regular weight (`FC_WEIGHT_REGULAR`).
 const REGULAR: c_int = 80;
@@ -129,16 +144,37 @@ impl Fonts {
         self.files.iter().map(|h| h.file.as_raw_fd()).collect()
     }
 
-    /// For one spawn: the descriptors to pass and the entries naming them,
-    /// of the files still the size they were checked at.
-    /// One changed since isn't passed, so its collections are reported
-    /// missing; the helper would refuse its mapping, and its Hello be
-    /// refused for that.
-    pub(crate) fn for_spawn(&self) -> (Vec<RawFd>, Vec<FontEntry>) {
+    /// For one spawn: the entries to pass and the descriptors they name.
+    /// Left out, so their collections are reported missing: those `dropped`
+    /// (a Hello said they didn't map, §4.6), and those of a file no longer
+    /// the length it was checked at. The helper maps exactly the length an
+    /// entry names: it would refuse that one, and its Hello be refused.
+    ///
+    /// A length check, not a check of the bytes: a file written in place,
+    /// its length the same (or the same again), is passed. The parent's
+    /// check was of the bytes it read then; what the helper maps after is
+    /// its own to survive, as a document is. It checks the coverage again,
+    /// and a file cut short under its mapping ends it (a helper failure).
+    pub(crate) fn for_spawn(&self, dropped: &[FontEntry]) -> (Vec<RawFd>, Vec<FontEntry>) {
+        #[cfg(test)] // RED
+        let dropped: &[FontEntry] = &[]; // RED
+        let same = |h: &Held| h.file.metadata().is_ok_and(|m| m.len() == h.bytes);
+        let held = |e: &FontEntry| self.files.iter().any(|h| h.file.as_raw_fd() as u32 == e.handle && same(h));
+        let entries: Vec<FontEntry> = self.entries.iter().copied().filter(|e| !dropped.contains(e) && held(e)).collect();
         let fds: Vec<RawFd> =
-            self.files.iter().filter(|h| h.file.metadata().is_ok_and(|m| m.len() == h.bytes)).map(|h| h.file.as_raw_fd()).collect();
-        let entries = self.entries.iter().filter(|e| fds.contains(&(e.handle as RawFd))).copied().collect();
+            self.files.iter().map(|h| h.file.as_raw_fd()).filter(|&fd| entries.iter().any(|e| e.handle == fd as u32)).collect();
+        #[cfg(test)] // RED
+        let fds: Vec<RawFd> = self.files.iter().filter(|h| same(h)).map(|h| h.file.as_raw_fd()).collect(); // RED
         (fds, entries)
+    }
+
+    /// Tests: entry `k` naming a length its file isn't, so a helper doesn't
+    /// map it (as when a file changes between a spawn's check and the
+    /// helper's own).
+    #[cfg(test)]
+    pub(crate) fn misstated(mut self, k: usize) -> Fonts {
+        self.entries[k].bytes -= 1;
+        self
     }
 
     /// Face `face` of `file` (as `m` says it is) for collection `c`: a file
@@ -183,14 +219,29 @@ pub(crate) fn choose(look: &dyn Lookup) -> Fonts {
 /// `face` checked before it's passed (§6.1): a regular file of at most
 /// [`FILE_MAX`] bytes, its face index there, its `cmap` covering `probe`.
 /// The file, open, and what it is, if so. Opened without blocking (a FIFO
-/// waits for no writer) and refused unless it's a regular file.
+/// waits for no writer) and refused unless it's a regular file; its bytes
+/// read whole, exactly its length ([`read_len`]), checked, then let go.
 pub(crate) fn check(face: &Face, probe: &str) -> Option<(File, Metadata)> {
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&face.path).ok()?;
     let m = file.metadata().ok()?;
     if !(m.is_file() && m.len() <= FILE_MAX) {
         return None;
     }
-    mapped(&file, m.len() as usize, |data| covers(data, face.index, probe))?.then_some((file, m))
+    let data = read_len(&file, m.len())?;
+    covers(&data, face.index, probe).then_some((file, m))
+}
+
+/// Exactly `len` bytes of `r`, read into memory of their own: none if it
+/// has fewer, or more (a file changed since its length was taken), or a
+/// read fails. Never more than a byte past `len` is read.
+pub(crate) fn read_len(mut r: impl Read, len: u64) -> Option<Vec<u8>> {
+    #[cfg(test)] // RED
+    return Some(std::io::BufReader::new(r.by_ref()).bytes().map_while(Result::ok).collect()); // RED
+    let mut data = vec![0; usize::try_from(len).ok()?];
+    r.read_exact(&mut data).ok()?;
+    let mut past = Vec::new();
+    r.take(1).read_to_end(&mut past).ok()?;
+    past.is_empty().then_some(data)
 }
 
 /// Whether face `index` of `data` maps every character of `probe` to a
@@ -205,24 +256,6 @@ pub(crate) fn covers(data: &[u8], index: u32, probe: &str) -> bool {
 pub(crate) fn system() -> Arc<Fonts> {
     static FONTS: OnceLock<Arc<Fonts>> = OnceLock::new();
     FONTS.get_or_init(|| Arc::new(Fc::system(|fc| choose(fc)).unwrap_or_default())).clone()
-}
-
-// ---- a file, mapped to be read ------------------------------------------------------------
-
-/// What `f` makes of `file`'s `len` bytes, mapped read-only and unmapped
-/// after; none if they can't be mapped (an empty file, a directory).
-fn mapped<T>(file: &File, len: usize, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
-    // SAFETY: a read-only private mapping of `len` bytes of a regular file
-    // of that size, read by `f` alone and unmapped once it's done.
-    unsafe {
-        let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0);
-        if p == libc::MAP_FAILED {
-            return None;
-        }
-        let out = f(std::slice::from_raw_parts(p as *const u8, len));
-        libc::munmap(p, len);
-        Some(out)
-    }
 }
 
 // ---- fontconfig ---------------------------------------------------------------------------
