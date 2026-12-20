@@ -48,6 +48,8 @@ thread_local! {
     /// name looked up), the tabs it built, and the JSON bytes its room's
     /// checks sized, on this thread.
     pub(crate) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the exports made JSON on this thread.
+    pub(crate) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -286,6 +288,8 @@ impl AppView {
             out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
         out.fit_to(cap);
+        #[cfg(test)]
+        MADE.with(|m| m.set(m.get() + 1));
         Ok(serde_json::to_value(&out).expect("serializes"))
     }
 
