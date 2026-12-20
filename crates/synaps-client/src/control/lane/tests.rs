@@ -329,6 +329,37 @@ fn calls_go_to_the_ui_and_replies_come_back_in_any_order() {
     assert!(t.rx.try_recv().is_err());
 }
 
+/// D2's 8a, round 4 (§5.3): a reply whose result is made here
+/// ([`Lane::reply_later`]: `state`'s, fitted to its room and made JSON) is
+/// made on the thread as it is taken, never on the UI's, and written
+/// whole, its result in its key's place. One for another connection is
+/// dropped unmade; a refusal has no result to make.
+#[test]
+fn a_result_made_here_is_made_on_the_thread_and_written_whole() {
+    let t = start();
+    let mut p = t.connected();
+    let ui = std::thread::current().id();
+    let (made_tx, made) = std::sync::mpsc::channel();
+    let later = |n: u64, made_tx: std::sync::mpsc::Sender<(u64, std::thread::ThreadId)>| -> Later {
+        Box::new(move || {
+            let _ = made_tx.send((n, std::thread::current().id()));
+            json!({ "panes": [{ "id": "p1", "n": n }] })
+        })
+    };
+    let answer = json!({ "request_id": "r1", "rev": 7, "result": null, "subject": "any" });
+    t.lane.reply_later(Reply { conn: 9, id: 4, outcome: Ok(answer.clone()), seal: None }, later(4, made_tx.clone()));
+    let busy = Failure::new(Fault::with(Code::Busy, Why::NeedsYou), "later");
+    t.lane.reply_later(Reply { conn: 1, id: 5, outcome: Err(busy), seal: None }, later(5, made_tx.clone()));
+    t.lane.reply_later(Reply { conn: 1, id: 6, outcome: Ok(answer), seal: None }, later(6, made_tx));
+    assert_eq!(p.read(), json!({ "id": 5, "error": { "code": "busy", "why": "needs_you", "message": "later" } }));
+    let whole = json!({ "request_id": "r1", "rev": 7, "result": { "panes": [{ "id": "p1", "n": 6 }] }, "subject": "any" });
+    assert_eq!(p.read(), json!({ "id": 6, "result": whole }));
+    let (n, on) = made.recv_timeout(Duration::from_secs(5)).expect("made");
+    assert_eq!(n, 6, "only this connection's answer made");
+    assert_ne!(on, ui, "made on the lane's thread");
+    assert!(made.recv_timeout(Duration::from_millis(200)).is_err(), "the other connection's, and the refusal's, never made");
+}
+
 /// The UI is woken once its message is there, never before (a wake taken
 /// first would find nothing, and be lost). The interleaving behind
 /// [`calls_go_to_the_ui_and_replies_come_back_in_any_order`]'s flake (CI
@@ -969,7 +1000,7 @@ fn read_all(p: &mut Peer, n: usize) -> Vec<usize> {
 /// Replies for `ids`, each `pad` long, put where the thread takes them in
 /// one go: they all arrive between two of its passes.
 fn burst(t: &T, ids: std::ops::Range<u64>, pad: &str) {
-    t.lane.sh.out.lock().unwrap().extend(ids.map(|id| Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None }));
+    t.lane.sh.out.lock().unwrap().extend(ids.map(|id| (Reply { conn: 1, id, outcome: Ok(json!({ "pad": pad })), seal: None }, None)));
     t.lane.poke();
 }
 

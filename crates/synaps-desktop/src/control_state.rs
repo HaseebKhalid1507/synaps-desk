@@ -187,7 +187,8 @@ impl AppView {
         }
     }
 
-    /// `state` (§3.4), built now, in this turn.
+    /// Tests: `state` read and made JSON at once, on this thread.
+    #[cfg(test)]
     pub(crate) fn control_state(
         &self,
         names: &Names,
@@ -196,6 +197,22 @@ impl AppView {
         window: &Window,
         cx: &App,
     ) -> Result<Value, Failure> {
+        self.control_state_read(names, grant, args, window, cx).map(StateRead::value)
+    }
+
+    /// `state` (§3.4), read now, in this turn: its args checked, the window's
+    /// export built to its room's cap, every string from its source as the
+    /// window holds it now ([`StateRead`]). Fitted to its room and made JSON
+    /// after, anywhere: the lane's thread does it as it takes the reply
+    /// (§5.3), off the window's.
+    pub(crate) fn control_state_read(
+        &self,
+        names: &Names,
+        grant: Option<GrantId>,
+        args: &Map<String, Value>,
+        window: &Window,
+        cx: &App,
+    ) -> Result<StateRead, Failure> {
         let bad = |m: &str| Failure::new(Fault::plain(Code::BadParams), m.to_string());
         if let Some(k) = args.keys().find(|k| !matches!(k.as_str(), "sessions" | "cursor")) {
             return Err(bad(&format!("{k}: state takes --sessions and --cursor")));
@@ -218,10 +235,7 @@ impl AppView {
         if sessions {
             out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
-        out.fit_to(cap);
-        #[cfg(test)]
-        MADE.with(|m| m.set(m.get() + 1));
-        Ok(serde_json::to_value(&out).expect("serializes"))
+        Ok(StateRead { out, cap })
     }
 
     /// Tests: `state` as it was before D2's 8a's cap (main at 0100c905):
@@ -323,6 +337,32 @@ struct PaneStrip<'a> {
     tabs: Strip<'a>,
     drafts: &'a crate::tabs::Drafts,
     composer: bool,
+}
+
+/// `state` read in its turn ([`AppView::control_state_read`]): its export
+/// built to its room's cap, and the chat page with it, all of it owned.
+/// What is left needs nothing of the window, and is made anywhere.
+pub(crate) struct StateRead {
+    out: Export,
+    cap: Cap,
+}
+
+// The read goes to the lane's thread: it is Send, and owns all it holds
+// (nothing of the window's or the model's is borrowed: 'static).
+const _: fn() = || {
+    fn owned<T: Send + 'static>() {}
+    owned::<StateRead>();
+};
+
+impl StateRead {
+    /// Fitted to its room ([`Export::fit_to`]) and made JSON: `state`'s
+    /// result, byte for byte what it was made in its turn.
+    pub(crate) fn value(mut self) -> Value {
+        self.out.fit_to(self.cap);
+        #[cfg(test)]
+        MADE.with(|m| m.set(m.get() + 1));
+        serde_json::to_value(&self.out).expect("serializes")
+    }
 }
 
 /// A pane's strip, as [`Export::tabs`] reads it: how many tabs, and
