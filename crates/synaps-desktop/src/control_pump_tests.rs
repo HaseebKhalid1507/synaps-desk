@@ -14,20 +14,27 @@
 //! the parent asks (`frame`), until nothing is under way (G4), and says
 //! so. Motion isn't what this test is about.
 //!
-//! Then STOP with work queued (§4.5: at most 16 ms on the UI thread;
-//! family 4). A call of the flood's own kind commits first, through the
-//! pump: `scroll.to` of a real pane (p2, open and not focused). Then the
-//! child holds its UI thread (`hold`), so the pump can't turn, and the
-//! relay floods the lane with the same, each one admissible: the lane's
-//! thread queues them for the UI, and a malformed frame after them, which
-//! that thread answers itself, says it has. STOP is pressed in that held
-//! turn, timed, with the window's rev, its panes and the flood's commits
-//! read in the same turn: the linearization point. After it, read again
-//! by the child as the authority (not inferred from the closed lane):
-//! nothing of the flood committed, the rev and the panes are where STOP
-//! left them; and a call of the flood handed to the window afterwards is
-//! refused, `cancelled: grant_ended`, never run.
+//! Then STOP with every queue full (§4.5, §5.3: at most 16 ms on the UI
+//! thread; family 4). A call of the flood's own kind commits first,
+//! through the pump: `scroll.to` of a real pane (p2, open and not
+//! focused). The audit's ring is filled to its 512 lines by refusals
+//! through the lane, and the replay table to its cap less the flood's
+//! room (`fill`), so the flood stays admissible. Then the child holds its
+//! UI thread (`hold`), so the pump can't turn, and the relay floods the
+//! lane with the same calls until its queue to the UI is full: 64, each
+//! one admissible, at the lane's own pace (its arrival bucket's
+//! `rate_limited` resent once its `retry_ms` is up). A malformed frame
+//! after each batch, which the lane's thread answers itself, says it has
+//! handled the batch; one call more is refused `overloaded` there, the
+//! queue full. STOP is pressed in that held turn, timed, with the
+//! window's rev, its panes and the flood's commits read in the same turn:
+//! the linearization point. After it, read again by the child as the
+//! authority (not inferred from the closed lane): nothing of the flood
+//! committed, the rev and the panes are where STOP left them; and a call
+//! of the flood handed to the window afterwards is refused, `cancelled:
+//! grant_ended`, never run.
 
+use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -37,10 +44,13 @@ use std::time::{Duration, Instant};
 
 use cards_spec::control::frame::{Cmd, DeskCall, EntryState};
 use cards_spec::control::target::Target;
-use cards_spec::control::{BootTag, Clock, DeskId, GrantId, PaneId, RelayBoot, RequestId};
+use cards_spec::control::{BootTag, Clock, Code, DeskId, ENTRIES_MAX, Fault, GrantId, PaneId, RelayBoot, RequestId};
 use serde_json::{Value, json};
 
 use synaps_client::control::ToDesk;
+use synaps_client::control::audit::RING;
+use synaps_client::control::lane::{ARRIVAL_PER_S, TO_DESK_MAX};
+use synaps_client::control::table::Is;
 
 use crate::control_lane::{test_daemon, w1};
 
@@ -50,16 +60,19 @@ const SOCK: &str = "SYNAPS_PUMP_SMOKE_SOCK";
 const FRAMES: usize = 8;
 /// STOP's budget on the UI thread (§4.5).
 const STOP_MS: u128 = 16;
-/// The flood: under the lane's arrival bucket (40 at once, less what came
-/// before) and its queue to the UI (64), so the lane's thread queues every
-/// one; none is refused there.
-const FLOOD: u8 = 32;
+/// The flood: the lane's queue to the UI, full (64). Past its arrival
+/// bucket (40 at once, then 40 a second), at the bucket's own pace.
+const FLOOD: u8 = TO_DESK_MAX as u8;
 /// The flood's first call's `n` ([`call`]): its ids are the child's to
 /// look up too.
 const FLOOD_N: u8 = 20;
-/// The frame after the flood that the lane's thread answers itself
-/// (`bad_params`): its answer says every frame before it was handled.
+/// The frames after each batch of the flood that the lane's thread answers
+/// itself (`bad_params`), from this id on: an answer says every frame
+/// before it was handled.
 const SENTINEL: u64 = 999;
+/// The ids that fill the audit's ring: refused afresh each time (18, under
+/// the reservation bucket's burst of 20).
+const RING_N: u8 = 150;
 
 /// The child, killed and reaped however the test leaves it.
 struct Kid(Child);
@@ -179,6 +192,16 @@ fn flood(i: u8, grant: GrantId) -> DeskCall {
     scroll(FLOOD_N + i, "p2", grant)
 }
 
+/// `pane.close` of p99, a pane there isn't, as call `n`: `not_found`.
+fn close_none(n: u8, grant: GrantId) -> DeskCall {
+    call(n, "pane.close", json!({ "_": ["p99"] }), grant)
+}
+
+/// A `rate_limited` answer's `retry_ms`.
+fn retry_ms(v: &Value) -> u64 {
+    v["error"]["retry_ms"].as_u64().unwrap_or_else(|| panic!("rate_limited, its retry_ms: {v}"))
+}
+
 fn call(n: u8, cmd: &str, args: Value, grant: GrantId) -> DeskCall {
     DeskCall {
         request_id: rid(n),
@@ -283,33 +306,92 @@ fn the_real_pump_answers_the_lane_and_stop_is_one_short_turn() {
     let scrolled = relay.reply(13);
     assert_eq!((&scrolled["result"]["target"]["pane"], &scrolled["result"]["result"]), (&json!("p2"), &json!({})), "{scrolled}");
 
-    // The UI thread held: the flood, each call admissible, all queued by
-    // the lane's thread for the UI; the sentinel's answer says it has
-    // handled them all.
-    writeln!(cmd, "hold").unwrap();
-    said(&out, "held");
-    let mut sent = String::new();
-    for i in 0..FLOOD {
-        let frame = json!({ "id": 100 + u64::from(i), "method": "desk.call", "params": flood(i, g) });
-        sent.push_str(&format!("{frame}\n"));
-    }
-    sent.push_str(&format!("{}\n", json!({ "id": SENTINEL, "method": "desk.call", "params": {} })));
-    relay.w.write_all(sent.as_bytes()).unwrap();
-    let mut refused_at_the_lane = 0;
+    // The audit's ring, full: refusals through the lane and the pump, a
+    // line each (`pane.close` of a pane there isn't), at the lane's pace.
+    let mut frame = 2_000;
+    let mut k = 0u8;
+    let by = Instant::now() + Duration::from_secs(60);
     loop {
-        let v = relay.next(30_000).expect("the lane closed");
-        if v["id"] == json!(SENTINEL) {
-            assert_eq!(v["error"]["code"], "bad_params", "{v}");
+        let mut wait = 0;
+        for _ in 0..18 {
+            frame += 1;
+            relay.send(&json!({ "id": frame, "method": "desk.call", "params": close_none(RING_N + k % 18, g) }));
+            k = k.wrapping_add(1);
+            let v = relay.reply(frame);
+            match v["error"]["code"].as_str() {
+                Some("not_found") => {}
+                Some("rate_limited") => wait = wait.max(retry_ms(&v)),
+                _ => panic!("a refusal for the ring: {v}"),
+            }
+        }
+        writeln!(cmd, "ring").unwrap();
+        let lines: usize = said(&out, "ring").parse().expect("the ring's lines");
+        if lines >= RING {
             break;
         }
-        if v["method"] == "desk.summary" {
-            continue;
-        }
-        // The UI is held: only the lane's thread answers.
-        assert!(v["error"].is_object(), "nothing ran while the UI was held: {v}");
-        refused_at_the_lane += 1;
+        assert!(Instant::now() < by, "the ring at {lines} of {RING} after a minute");
+        std::thread::sleep(Duration::from_millis(wait));
     }
-    assert_eq!(refused_at_the_lane, 0, "the lane's thread queued the whole flood for the UI");
+    // The table: to its cap, less the flood's room (`fill`).
+    writeln!(cmd, "fill").unwrap();
+    let filled = said(&out, "table");
+    assert_eq!(filled, format!("{} of {ENTRIES_MAX}", ENTRIES_MAX - TO_DESK_MAX), "the table, the flood's room left");
+
+    // The UI thread held: the flood, each call admissible, until the
+    // lane's thread has queued 64 for the UI. Only its arrival bucket
+    // refuses meanwhile (`rate_limited`: resent once the bucket has room
+    // for the batch, by its own `retry_ms`); each batch's sentinel says
+    // the lane's thread has handled it.
+    writeln!(cmd, "hold").unwrap();
+    said(&out, "held");
+    let mut pending: Vec<u8> = (0..FLOOD).collect();
+    let (mut frame, mut sentinel) = (100, SENTINEL);
+    let by = Instant::now() + Duration::from_secs(30);
+    while !pending.is_empty() {
+        assert!(Instant::now() < by, "the queue not full after 30 s: {} of the flood left", pending.len());
+        let mut of = HashMap::new();
+        let mut batch = String::new();
+        for &i in &pending {
+            frame += 1;
+            of.insert(frame, i);
+            batch.push_str(&format!("{}\n", json!({ "id": frame, "method": "desk.call", "params": flood(i, g) })));
+        }
+        sentinel += 1;
+        batch.push_str(&format!("{}\n", json!({ "id": sentinel, "method": "desk.call", "params": {} })));
+        relay.w.write_all(batch.as_bytes()).unwrap();
+        let (mut again, mut wait) = (Vec::new(), 0);
+        loop {
+            let v = relay.next(30_000).expect("the lane closed");
+            if v["id"] == json!(sentinel) {
+                assert_eq!(v["error"]["code"], "bad_params", "{v}");
+                break;
+            }
+            if v["method"] == "desk.summary" {
+                continue;
+            }
+            // The UI is held: only the lane's thread answers, and with the
+            // queue not yet full only its bucket refuses.
+            assert_eq!(v["error"]["code"], "rate_limited", "nothing ran while the UI was held, the queue had room: {v}");
+            again.push(of[&v["id"].as_u64().expect("a frame's id")]);
+            wait = wait.max(retry_ms(&v));
+        }
+        if let Some(more) = (again.len() as u64).checked_sub(1) {
+            // The first back by its `retry_ms`, then one each 1/40 s.
+            std::thread::sleep(Duration::from_millis(wait + more * 1_000 / u64::from(ARRIVAL_PER_S) + 1));
+        }
+        pending = again;
+    }
+    // The queue full: the next call is refused there, `overloaded`.
+    loop {
+        frame += 1;
+        relay.send(&json!({ "id": frame, "method": "desk.call", "params": flood(FLOOD, g) }));
+        let v = relay.reply(frame);
+        match v["error"]["code"].as_str() {
+            Some("overloaded") => break,
+            Some("rate_limited") => std::thread::sleep(Duration::from_millis(retry_ms(&v))),
+            _ => panic!("one more, the queue full: {v}"),
+        }
+    }
 
     // STOP, in the held turn, with the flood queued.
     writeln!(cmd, "stop").unwrap();
@@ -378,6 +460,9 @@ fn account(v: &crate::app::AppView) -> (String, usize) {
 /// stdin's lines:
 /// - `frame`: frames drawn, as the platform would, until nothing is under
 ///   way (G4), at most [`FRAMES`]; how many, and what's left, said;
+/// - `ring`: the audit ring's lines, said;
+/// - `fill`: the replay table filled to its cap less [`TO_DESK_MAX`]
+///   (Refused entries, as the scroll's), its size said;
 /// - `hold`: its UI thread held in one turn until the next line, `stop`,
 ///   then STOP pressed in that turn (timed) and the window's account read
 ///   in it;
@@ -454,6 +539,23 @@ fn pump_child() {
                                 n += 1;
                             };
                             println!("pump: drawn {n} under way {left:?}");
+                        });
+                    }
+                    "ring" => {
+                        let _ = cx.update_window(w, |_, _, cx| {
+                            view.update(cx, |v, _| println!("pump: ring {}", v.ctl.as_ref().map_or(0, |c| c.desk.audit().len())));
+                        });
+                    }
+                    "fill" => {
+                        let _ = cx.update_window(w, |_, _, cx| {
+                            view.update(cx, |v, _| {
+                                let d = &mut v.ctl.as_mut().expect("Any is on").desk;
+                                let mut e = *d.table().get(&rid(3)).expect("the scroll's entry");
+                                e.is = Is::Refused(Fault::plain(Code::NotFound));
+                                let room = ENTRIES_MAX - TO_DESK_MAX - d.table().len();
+                                d.table_mut().fill(room, e);
+                                println!("pump: table {} of {ENTRIES_MAX}", d.table().len());
+                            })
                         });
                     }
                     "hold" => {
