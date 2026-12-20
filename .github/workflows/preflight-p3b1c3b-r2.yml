@@ -1,0 +1,31 @@
+# Throwaway (branch check/p3b1c3b-preflight only, never merged): a compile
+# and lint check of #239 round 2's head before its gates start (no local
+# build machine free). The code it changes is built only with `pdf` on
+# Linux, so the one clippy that reaches it, and fmt.
+name: Preflight (P3b-1c-3b, R239 round 2)
+on:
+  push:
+    branches: ["check/p3b1c3b-preflight"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pdf
+          save-if: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - run: cargo clippy -p synaps-desktop --all-targets --locked --features pdf -- -D warnings
