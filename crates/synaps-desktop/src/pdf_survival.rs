@@ -185,12 +185,15 @@ pub(crate) fn run(cfg: Config, args: impl Iterator<Item = String>, out: &mut dyn
                 row["doc_flags"] = json!(info.flags);
                 let (mut ok, mut errors, mut max_ms, mut flags, mut largest) = (0, Vec::new(), 0f64, 0u32, (0u16, 0u16));
                 let mut rasters = Vec::new();
+                let mut page_ms = Vec::new();
                 for page in 0..pages.min(info.sizes.len() as u32) {
                     let t = Instant::now();
                     let (tx, rx) = mpsc::channel();
                     svc.send(Job::Render { doc: job(), page, scale, box_w: box_px, box_h: box_px, reply: tx, charge: None });
                     let Ok(r) = rx.recv() else { return 1 };
-                    max_ms = max_ms.max(t.elapsed().as_secs_f64() * 1e3);
+                    let ms = t.elapsed().as_secs_f64() * 1e3;
+                    max_ms = max_ms.max(ms);
+                    page_ms.push((ms * 100.0).round() / 100.0);
                     each.push(r.as_ref().ok().map(|px| px.flags));
                     rasters.push(r.as_ref().ok().map(|px| [px.w, px.h]));
                     match r {
@@ -219,6 +222,7 @@ pub(crate) fn run(cfg: Config, args: impl Iterator<Item = String>, out: &mut dyn
                 row["rendered"] = json!(ok);
                 row["render_errors"] = json!(errors);
                 row["render_ms_max"] = json!((max_ms * 10.0).round() / 10.0);
+                row["render_ms"] = json!(page_ms);
                 row["pixel_flags"] = json!(flags);
                 row["largest_raster"] = json!([largest.0, largest.1]);
                 row["sizes"] = json!(info.sizes);

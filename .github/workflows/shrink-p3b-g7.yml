@@ -1,0 +1,138 @@
+# Throwaway (branch check/p3b-g7-shrink only, never merged): #243's size
+# miss, the shrink candidates each measured on its own. a52b8c38 plus
+# per-page render times in --pdf-survival's rows (`render_ms`). Each build
+# is the release desk as CI builds it, its variant's lines appended to
+# .cargo/config.toml; then one runner measures every build's size and its
+# render time on the G6 set, interleaved (.github/shrink/measure.py).
+name: Shrink (P3b G7, #243)
+on:
+  push:
+    branches: ["check/p3b-g7-shrink"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  build:
+    name: build (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each: variant=features=the config lines' names, in build order.
+          - group: profile
+            seq: "base-on=pdf= base-off== opts-tables-on=pdf=tables opts-fonts-on=pdf=fonts opts-syntax-on=pdf=syntax"
+          - group: simd-v3
+            seq: "simd-v3-on=pdf=v3 simd-v3-off==v3"
+          - group: simd-no512
+            seq: "simd-no512-on=pdf=no512"
+          - group: simd-v2
+            seq: "simd-v2-on=pdf=v2"
+          - group: relr
+            seq: "relr-on=pdf=relr relr-off==relr"
+          - group: combo
+            seq: "combo-on=pdf=v3,relr,fonts combo-off==v3,relr,fonts"
+          - group: fat
+            seq: "fat-on=pdf=fat fat-off==fat"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: Build each variant
+        shell: bash
+        env:
+          SYNAPS_DESK_COMMIT: a52b8c38
+        run: |
+          set -euo pipefail
+          cp .cargo/config.toml "$RUNNER_TEMP/config.orig"
+          lines() {
+            local flags=()
+            for k in ${1//,/ }; do
+              case $k in
+                v3) flags+=('"--cfg"' '"disable_dispatch_avx512"' '"--cfg"' '"disable_dispatch_sse4_2"') ;;
+                no512) flags+=('"--cfg"' '"disable_dispatch_avx512"') ;;
+                v2) flags+=('"--cfg"' '"disable_dispatch_avx512"' '"--cfg"' '"disable_dispatch_avx2"') ;;
+                relr) flags+=('"-C"' '"link-arg=-Wl,-z,pack-relative-relocs"') ;;
+                tables) for p in read-fonts@0.47.0 hayro-font hayro-cmap hayro-postscript brotli brotli-decompressor alloc-no-stdlib alloc-stdlib; do
+                          printf '[profile.release.package."%s"]\nopt-level = "s"\n' "$p"; done ;;
+                fonts) for p in read-fonts@0.47.0 skrifa@0.50.0 hayro-font hayro-cmap hayro-postscript brotli brotli-decompressor alloc-no-stdlib alloc-stdlib; do
+                         printf '[profile.release.package."%s"]\nopt-level = "s"\n' "$p"; done ;;
+                syntax) printf '[profile.release.package.hayro-syntax]\nopt-level = "s"\n' ;;
+                fat) printf '[profile.release]\nlto = "fat"\n' ;;
+              esac
+            done
+            if [ ${#flags[@]} -gt 0 ]; then
+              local IFS=,
+              printf '[target.x86_64-unknown-linux-gnu]\nrustflags = [%s]\n' "${flags[*]}"
+            fi
+          }
+          for item in ${{ matrix.seq }}; do
+            IFS== read -r v feat keys <<< "$item"
+            { cat "$RUNNER_TEMP/config.orig"; echo; lines "$keys"; } > .cargo/config.toml
+            echo "::group::$v (features: ${feat:-none}; $keys)"
+            sed -n '/^\[target.x86_64-unknown-linux-gnu\]/,$p;/^\[profile.release/,+1p' .cargo/config.toml | sort -u
+            t0=$(date +%s)
+            rm -f target/release/synaps-desktop
+            if ! cargo build --release --locked -p synaps-desktop ${feat:+--features $feat} > "$RUNNER_TEMP/$v.log" 2>&1; then
+              tail -60 "$RUNNER_TEMP/$v.log"; exit 1
+            fi
+            grep -E "^warning: profile|Finished" "$RUNNER_TEMP/$v.log" || true
+            mkdir -p "out/$v" && cp target/release/synaps-desktop "out/$v/"
+            echo "$v: $(stat -c %s out/$v/synaps-desktop) bytes, $(( $(date +%s) - t0 )) s"
+            echo "::endgroup::"
+            echo "$v: $(stat -c %s out/$v/synaps-desktop) bytes" >> "$GITHUB_STEP_SUMMARY"
+          done
+          objdump -T out/*-on/synaps-desktop | grep -oE 'GLIBC_[0-9.]+|GLIBC_ABI_DT_RELR' | sort -uV | tail -3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shrink-${{ matrix.group }}
+          path: out
+          retention-days: 7
+  measure:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev fonts-noto-cjk
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shrink-*
+          path: bins
+          merge-multiple: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pdf-compat
+          key: pdf-compat-${{ hashFiles('scripts/pdf_compat.py') }}
+      - name: The G6 set, made
+        run: |
+          python3 -m venv "$RUNNER_TEMP/compat"
+          "$RUNNER_TEMP/compat/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps -r scripts/pdf-compat-requirements.txt
+          "$RUNNER_TEMP/compat/bin/python" scripts/pdf_compat.py "$RUNNER_TEMP/compat-set" --cache="$HOME/.cache/pdf-compat"
+      - name: Sizes and render times
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "Runner: ${ImageOS:-?} ${ImageVersion:-?}, $(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), flags: $(grep -m1 -oE 'avx512f|avx2' /proc/cpuinfo | sort -u | tr '\n' ' ')" | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -la bins/*/
+          python3 .github/shrink/measure.py bins "$RUNNER_TEMP/compat-set" --rounds=25 --out=shrink.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shrink-measure
+          path: shrink.json
