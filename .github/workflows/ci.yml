@@ -237,9 +237,11 @@ jobs:
           if-no-files-found: ignore
       # G7: the release package with the helper, as delivered: the desk
       # this build made, NOTICE, the licences NOTICE names and the licence
-      # files of each crate the feature adds, checked from the tarball
+      # files of every crate this build compiled, checked from the tarball
       # (scripts/pdf-packaging.py package). For runs elsewhere (the full
-      # corpus on a test machine, the cost job), whatever G1 said.
+      # corpus on a test machine, the cost job), whatever G1 said. The
+      # build's messages go with it, for the cost job's check of the package
+      # as downloaded against what this build compiled.
       - name: The release package with the PDF helper (G7)
         id: package
         if: ${{ !cancelled() && steps.release.outcome == 'success' }}
@@ -249,6 +251,13 @@ jobs:
         with:
           name: synaps-desktop-pdf-Linux
           path: synaps-desktop-pdf-linux-x86_64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        with:
+          name: pdf-build-json
+          path: ${{ runner.temp }}/pdf-build.jsonl
           retention-days: 7
           if-no-files-found: error
       # G6 on Linux (p3-pdf-spike.md §7, with §6.3's CJK row): the
@@ -351,9 +360,13 @@ jobs:
         with:
           name: synaps-desktop-pdf-Linux
           path: on
+      - uses: actions/download-artifact@v4
+        with:
+          name: pdf-build-json
+          path: build
       - name: The package with the PDF helper, as downloaded (G7)
         run: |
-          python3 scripts/pdf-packaging.py package-check on/synaps-desktop-pdf-linux-x86_64.tar.gz
+          python3 scripts/pdf-packaging.py package-check on/synaps-desktop-pdf-linux-x86_64.tar.gz --build-json=build/pdf-build.jsonl
           tar -xzf on/synaps-desktop-pdf-linux-x86_64.tar.gz -C on
       - name: Size and start, the feature off and on (G7)
         env:

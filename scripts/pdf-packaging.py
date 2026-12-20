@@ -3,7 +3,7 @@
 
     python3 scripts/pdf-packaging.py pins --build-json=F [--metadata-on=F --metadata-off=F]
     python3 scripts/pdf-packaging.py package --build-json=F --out=FILE.tar.gz
-    python3 scripts/pdf-packaging.py package-check FILE.tar.gz [--bin-sha256=H]
+    python3 scripts/pdf-packaging.py package-check FILE.tar.gz --build-json=F [--bin-sha256=H]
     python3 scripts/pdf-packaging.py cost --off=BIN --on=BIN [--out=FILE.json]
 
 --build-json is what `cargo build --release --message-format=json-render-diagnostics
@@ -38,17 +38,24 @@ the engine's crates fails the version check first, which is the cue to
 audit again.
 
 `package`: the release package with the feature, FILE.tar.gz, one
-directory (synaps-desktop-pdf-linux-x86_64/): the desk that build made, NOTICE, the licences NOTICE names (LICENSE, LICENSE-APACHE,
-the bundled fonts' OFL texts) and each added crate's licence files as
-recorded (`licences`: from its archive, sha256-pinned, or where it has
-none from the repository it was published from; each crate the build
-compiles, none it doesn't), with an index. Then
+directory (synaps-desktop-pdf-linux-x86_64/): the desk that build made,
+NOTICE, the licences NOTICE names (LICENSE, LICENSE-APACHE, the bundled
+fonts' OFL texts), and the licence files of every crate that build
+compiled but the desk's own (crates/, which LICENSE covers): linked into
+the desk or only run by its build, each as its published archive has
+them (a git crate's: its directory's, or else its checkout root's); those
+the record pins (`licences`: every added crate's, and those an archive
+lacks, from the repository it was published from) as recorded. With an
+index: each crate, its licence as its manifest states it, its files. Then
 `package-check` on it.
 
-`package-check`: the package holds exactly that: every file, nothing else, each
-byte for byte (the repository's own, the record's hashes, the index), the
-desk executable (and the build's, with --bin-sha256); every added crate's
-licence expression covered by whole licence texts among its files.
+`package-check`: the package holds exactly that: every file, nothing else,
+each byte for byte where it can be known (the repository's own, the
+record's hashes, the index); the desk executable (and the build's, with
+--bin-sha256); a crate's licence files for every crate the build (its
+JSON) compiled, and none it didn't; each crate's licence expression
+covered by whole licence texts among its files, a copyright line among
+them unless the record says it names none (`no-copyright`).
 
 `cost`: the binary's size and its starts, the release desk with the feature
 off (--off, the shipped build) and on (--on), on this machine, against the
@@ -138,6 +145,12 @@ def package_key(pid):
     return key(n, v)
 
 
+def package_source(pid):
+    """Where a package id's package comes from: registry, git or path."""
+    src = pid.split(' (', 1)[1] if ' (' in pid else pid
+    return next((s for s in ('git', 'path') if src.startswith(s + '+')), 'registry')
+
+
 def read_build(text):
     """cargo's JSON messages: the build's library units (key, crate
     directory, its dep-info file), the desk's binary, and the misses that
@@ -175,7 +188,8 @@ def read_build(text):
                 misses.append(f'build: {k} built a library with no library file: {names}')
                 continue
             stem = LIBRARY_FILE.match(os.path.basename(lib)).group(1)
-            units.append({'key': k, 'dir': crate_dir, 'dep_info': os.path.join(os.path.dirname(lib), stem + '.d')})
+            units.append({'key': k, 'dir': crate_dir, 'dep_info': os.path.join(os.path.dirname(lib), stem + '.d'),
+                          'source': package_source(m['package_id'])})
     if not units and not desks:
         misses.append('build: no compiler-artifact messages (not the output of `cargo build --message-format=json`?)')
     if finished is not True:
@@ -376,31 +390,33 @@ def check_compiled(record, infos):
     return misses
 
 
-# What makes a text the whole BSD 3-Clause licence (over `norm`ed text): a
-# heading and a copyright are not a licence.
-BSD3 = [
-    ('a copyright', r'Copyright \S'),
-    ('the grant', re.escape('Redistribution and use in source and binary forms, with or without modification, '
-                            'are permitted provided that the following conditions are met:')),
-    ('condition 1', re.escape('Redistributions of source code must retain the above copyright notice, '
-                              'this list of conditions and the following disclaimer.')),
-    ('condition 2', re.escape('Redistributions in binary form must reproduce the above copyright notice, this list of '
-                              'conditions and the following disclaimer in the documentation and/or other materials '
-                              'provided with the distribution.')),
-    ('condition 3', r'Neither the name of .+? nor the names of (?:its|their) contributors may be used to endorse or '
-                    r'promote products derived from this software without specific prior written permission\.'),
-    ('the disclaimer', re.escape('THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY '
-                                 'EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES '
-                                 'OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.')
-     + r' IN NO EVENT SHALL THE COPYRIGHT (?:OWNER|HOLDER) OR CONTRIBUTORS BE LIABLE .+'
-     + re.escape('EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.')),
-]
+# What makes a text a whole licence (over `licence_norm`ed text): a
+# heading and a copyright are not a licence. Each licence's copyright line,
+# where it has one, is a part like the rest.
+COPYRIGHT = ('a copyright', r'(?:Copyright|\([Cc]\)|©) (?![\[{<])\S')
+BSD_GRANT = ('the grant', re.escape('Redistribution and use in source and binary forms, with or without modification, '
+                                    'are permitted provided that the following conditions are met:'))
+BSD_1 = ('condition 1', re.escape('Redistributions of source code must retain the above copyright notice, '
+                                  'this list of conditions and the following disclaimer.'))
+BSD_2 = ('condition 2', re.escape('Redistributions in binary form must reproduce the above copyright notice, this list of '
+                                  'conditions and the following disclaimer in the documentation and/or other materials '
+                                  'provided with the distribution.'))
+BSD_DISCLAIMER = ('the disclaimer', re.escape('THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND '
+                                              'ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED '
+                                              'WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.')
+                  + r' IN NO EVENT SHALL THE COPYRIGHT (?:OWNER|HOLDER) OR CONTRIBUTORS BE LIABLE .+'
+                  + re.escape('EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.'))
+BSD3 = [COPYRIGHT, BSD_GRANT, BSD_1, BSD_2,
+        ('condition 3', r'Neither the name of .+? nor the names of (?:its|their) contributors may be used to endorse or '
+                        r'promote products derived from this software without specific prior written permission\.'),
+        BSD_DISCLAIMER]
+AS_IS = r"""THE SOFTWARE IS PROVIDED ["']AS IS["'], WITHOUT WARRANTY OF ANY KIND"""
 MIT = [
-    ('a copyright', r'Copyright \S'),
+    COPYRIGHT,
     ('the grant', re.escape('Permission is hereby granted, free of charge, to any person obtaining a copy')),
     ('the condition', re.escape('The above copyright notice and this permission notice shall be included in all '
                                 'copies or substantial portions of the Software.')),
-    ('the disclaimer', re.escape('THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND')),
+    ('the disclaimer', AS_IS),
 ]
 APACHE = [
     ('the title', re.escape('Apache License Version 2.0, January 2004')),
@@ -409,12 +425,59 @@ APACHE = [
     ('the disclaimer', re.escape('7. Disclaimer of Warranty.')),
     ('the end', re.escape('END OF TERMS AND CONDITIONS')),
 ]
-WHOLE = {'BSD-3-Clause': BSD3, 'MIT': MIT, 'Apache-2.0': APACHE}
+ISC_DISCLAIMER = ('the disclaimer', re.escape('THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES'))
+WHOLE = {
+    'BSD-3-Clause': BSD3,
+    'MIT': MIT,
+    'Apache-2.0': APACHE,
+    'BSD-2-Clause': [COPYRIGHT, BSD_GRANT, BSD_1, BSD_2, BSD_DISCLAIMER],
+    'ISC': [COPYRIGHT,
+            ('the grant', r'Permission to use, copy, modify, and(?:/or)? distribute this software for any purpose with or '
+                          r'without fee is hereby granted, provided that the above copyright notice and this permission '
+                          r'notice appear in all copies\.'),
+            ISC_DISCLAIMER],
+    '0BSD': [COPYRIGHT,
+             ('the grant', re.escape('Permission to use, copy, modify, and/or distribute this software for any purpose with '
+                                     'or without fee is hereby granted.')),
+             ISC_DISCLAIMER],
+    'Zlib': [COPYRIGHT,
+             ('the disclaimer', r"""This software is provided ['"]as-is['"], without any express or implied warranty\."""),
+             ('the grant', re.escape('Permission is granted to anyone to use this software for any purpose, including '
+                                     'commercial applications, and to alter it and redistribute it freely, subject to the '
+                                     'following restrictions:')),
+             ('condition 1', re.escape('The origin of this software must not be misrepresented;')),
+             ('condition 3', re.escape('This notice may not be removed or altered from any source distribution.'))],
+    'Unicode-3.0': [COPYRIGHT,
+                    ('the title', 'UNICODE LICENSE V3'),
+                    ('the grant', re.escape('Permission is hereby granted, free of charge, to any person obtaining a copy of '
+                                            'data files and any associated documentation')),
+                    ('the disclaimer', re.escape('THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS"'))],
+    'Unlicense': [('the dedication', re.escape('This is free and unencumbered software released into the public domain.')),
+                  ('the disclaimer', AS_IS)],
+    'CC0-1.0': [('the title', r'CC0 1\.0 Universal'), ('the waiver', r'2\. Waiver\.'),
+                ('the disclaimer', r'4\. Limitations and Disclaimers\.')],
+    'BSL-1.0': [('the title', re.escape('Boost Software License - Version 1.0 - August 17th, 2003')),
+                ('the grant', re.escape('Permission is hereby granted, free of charge, to any person or organization '
+                                        'obtaining a copy of the software and accompanying documentation covered by this '
+                                        'license')),
+                ('the disclaimer', AS_IS)],
+    'MPL-2.0': [('the title', re.escape('Mozilla Public License Version 2.0')), ('the definitions', re.escape('1. Definitions')),
+                ('the disclaimer', r'6\. Disclaimer of Warranty'),
+                ('exhibit A', re.escape('Exhibit A - Source Code Form License Notice'))],
+}
 
 
-def lacks(text, licence):
-    """The parts of `licence` (an id in WHOLE) that `norm`ed `text` lacks."""
-    return [name for name, rx in WHOLE[licence] if not re.search(rx, text)]
+def lacks(text, licence, copyright=True):
+    """The parts of `licence` (an id in WHOLE) that `norm`ed `text` lacks,
+    its copyright line aside unless `copyright`."""
+    return [name for name, rx in WHOLE[licence] if (copyright or (name, rx) != COPYRIGHT) and not re.search(rx, text)]
+
+
+def licence_norm(text):
+    """A licence file's text as the package reads it: `norm`ed, with
+    Markdown's quoting (`> `) and comment leaders (`//`, `#`) at line
+    starts dropped."""
+    return norm(re.sub(r'(?m)^[ \t]*(?:>|//|#)[ \t]?', '', text))
 
 
 def short(text, n=72):
@@ -502,6 +565,11 @@ LICENCE_FILE = re.compile(r'^(LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|AUTHORS|UNLICE
 INDEX = 'licenses/README.txt'
 # The package: one directory, in a gzipped tar (it keeps the desk executable).
 PKG = 'synaps-desktop-pdf-linux-x86_64'
+# How the index marks a crate's licence file that isn't from its archive or
+# its own directory, and a crate whose licence names no copyright holder.
+FROM_REPO = ' (not in its archive: from its repository)'
+FROM_ROOT = " (from its git repository's root)"
+NO_COPYRIGHT = '(its licence names no copyright holder)'
 
 
 def sha256(path):
@@ -529,49 +597,224 @@ def crate_dest(k, f):
     return f"licenses/crates/{k.replace(' ', '-')}/{f}"
 
 
-def index_text(record, root):
+def manifest_of(d):
+    try:
+        return tomllib.loads(read(os.path.join(d, 'Cargo.toml')))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def own_crates(root):
+    """The names of the workspace's own packages (crates/*): LICENSE covers
+    them."""
+    d = os.path.join(root, 'crates')
+    names = [manifest_of(os.path.join(d, x)).get('package', {}).get('name') for x in sorted(os.listdir(d))] if os.path.isdir(d) else []
+    return {n for n in names if n}
+
+
+def compiled_crates(units, root):
+    """Every crate the build compiled, the desk's own aside."""
+    own = own_crates(root)
+    return {u['key'] for u in units if not (u.get('source') == 'path' and u['key'].split(' ')[0] in own)}
+
+
+def checkout_root(d):
+    """A git crate's checkout (the directory above it, or it, that cargo
+    marked `.cargo-ok`), or None."""
+    while not os.path.exists(os.path.join(d, '.cargo-ok')):
+        if os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+    return d
+
+
+def declared_licence(d, top=None):
+    """A crate's licence expression as its manifest states it, or as its
+    workspace's (within `top`) when it inherits it; None if it states none."""
+    lic = manifest_of(d).get('package', {}).get('license')
+    while isinstance(lic, dict) and lic.get('workspace') is True and top and d != top:
+        d = os.path.dirname(d)
+        ws = manifest_of(d).get('workspace')
+        if ws is not None:
+            lic = ws.get('package', {}).get('license')
+    return ' '.join(lic.split()) if isinstance(lic, str) else None
+
+
+def licence_files(d):
+    return sorted(f for f in os.listdir(d) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(d, f)))
+
+
+def inventory(record, root, units):
+    """The licence files of every crate the build compiled, the desk's own
+    aside: (crates, sources, misses). crates: key -> {'licence': its
+    expression, 'files': {name: mark}}; sources: (key, name) -> path. Each
+    crate's files as its published archive (or its directory) has them;
+    where it has none, from the root of its git checkout, or as recorded."""
+    crates, sources, misses = {}, {}, []
+    own = own_crates(root)
+    for u in units:
+        k, d = u['key'], u['dir']
+        if k in crates or (u.get('source') == 'path' and k.split(' ')[0] in own):
+            continue
+        top = checkout_root(d) if u.get('source') == 'git' else None
+        expr = record['adds'][k].get('licence') if k in record['adds'] else declared_licence(d, top)
+        if not expr:
+            misses.append(f'package: {k} states no licence in its manifest')
+        try:
+            found = licence_files(d)
+        except OSError as e:
+            misses.append(f'package: {k}\'s directory unreadable ({e})')
+            continue
+        files = {}
+        if k in record['licences']:
+            rec = record['licences'][k]
+            for f in found:
+                if f not in rec:
+                    misses.append(f'package: {k} has {f}, not recorded')
+            for f, v in sorted(rec.items()):
+                src = licence_entry(v)[1]
+                p = os.path.join(root, src) if src else os.path.join(d, f)
+                if not os.path.isfile(p):
+                    misses.append(f'package: {k} has no {f}' + (f' ({src})' if src else ''))
+                    continue
+                files[f] = FROM_REPO if src else ''
+                sources[(k, f)] = p
+        else:
+            where, mark = d, ''
+            if not found and top:
+                where, mark = top, FROM_ROOT
+                found = licence_files(top)
+            for f in found:
+                files[f] = mark
+                sources[(k, f)] = os.path.join(where, f)
+            if not found:
+                misses.append(f'package: {k} has no licence file, and none is recorded')
+        if files:
+            crates[k] = {'licence': expr or '', 'files': files}
+    return crates, sources, misses
+
+
+def index_text(record, crates, root):
+    """The package's index: what it carries, and every crate's licence and
+    licence files, one line each."""
     lines = [f'{DESK} with the `pdf` feature: what this package carries.', '',
              f'{DESK}  the desk (Linux x86_64), built with the `pdf` feature',
              'NOTICE  its notices, and those of what the PDF engine builds in (fonts, CMaps, AFM data, glyph lists,',
              '        encodings, ICC profiles)',
-             'LICENSE  the desk\'s licence (MIT)',
+             'LICENSE  the desk\'s licence (MIT), which covers its own crates (crates/ in its repository)',
              'LICENSE-APACHE  the Apache License, Version 2.0, which NOTICE names',
              'licenses/fonts/  the SIL Open Font License texts of the fonts the desk bundles: ' +
              ', '.join(sorted(os.path.basename(p) for d, p in repo_files(root).items() if d.startswith('licenses/fonts/'))),
-             'licenses/crates/  the licence files of each crate the `pdf` feature adds to the desk, as its published',
-             '        archive has them, or where it has none, as the repository it was published from has them:', '']
-    for k in sorted(record['licences']):
-        files = []
-        for f, v in sorted(record['licences'][k].items()):
-            files.append(f + (' (not in its archive: from its repository)' if licence_entry(v)[1] else ''))
-        lines.append(f"  {k}  {record['adds'].get(k, {}).get('licence', '?')}  {', '.join(files)}")
+             f'licenses/crates/  the licence files of every other crate the release build compiled ({len(crates)}): those',
+             '        linked into the desk, and those only its build ran (procedural macros, build scripts\' dependencies).',
+             '        Each as its published archive has them (a crate from git: its directory, or else its repository\'s',
+             '        root, as built); where the archive has none, from the repository it was published from, at that',
+             '        version where it can be told, as marked (scripts/pdf-engine.json says where and why). Each line: the',
+             '        crate, its licence as its manifest states it, its files.', '']
+    no_copyright = record.get('no-copyright', {})
+    for k in sorted(crates):
+        files = ', '.join(f + m for f, m in sorted(crates[k]['files'].items()))
+        lines.append(f"  {k}  {crates[k]['licence']}  {files}" + (f'  {NO_COPYRIGHT}' if k in no_copyright else ''))
     return '\n'.join(lines) + '\n'
 
 
-def expected_package(record, root):
-    """Package path -> sha256, every file but the desk."""
+def parse_index(text):
+    """The crates an index names, as `inventory` has them (marks from the
+    text); lines it can't read are left out, so the index won't match."""
+    crates = {}
+    tail = text.split('\n\n')[-1]
+    for line in tail.splitlines():
+        parts = line[2:].split('  ') if line.startswith('  ') else []
+        if parts and parts[-1] == NO_COPYRIGHT:
+            parts.pop()
+        if len(parts) != 3 or not re.fullmatch(r'\S+ \S+', parts[0]):
+            continue
+        files = {}
+        for item in parts[2].split(', '):
+            mark = next((m for m in (FROM_REPO, FROM_ROOT) if item.endswith(m)), '')
+            files[item[:len(item) - len(mark)]] = mark
+        crates[parts[0]] = {'licence': parts[1], 'files': files}
+    return crates
+
+
+def expected_package(record, root, crates):
+    """Package path -> sha256 (None: any), every file but the desk."""
     want = {d: sha256(p) for d, p in repo_files(root).items()}
-    for k, files in record['licences'].items():
-        for f, v in files.items():
-            want[crate_dest(k, f)] = licence_entry(v)[0]
-    want[INDEX] = hashlib.sha256(index_text(record, root).encode()).hexdigest()
+    for k, c in crates.items():
+        rec = record['licences'].get(k, {})
+        for f in c['files']:
+            want[crate_dest(k, f)] = licence_entry(rec[f])[0] if f in rec else None
+    want[INDEX] = hashlib.sha256(index_text(record, crates, root).encode()).hexdigest()
     return want
 
 
 def alternatives(expr):
-    """An SPDX expression (`A OR B`, `A/B`, `A AND B`) as its choices, each
-    the set of licences it needs."""
-    expr = expr.replace('(', ' ').replace(')', ' ').replace('/', ' OR ')
-    return [set(a.split(' AND ')) if ' AND ' in a else {a.strip()} for a in (x.strip() for x in expr.split(' OR ')) if a]
+    """An SPDX expression as its choices, each the set of licences it needs:
+    AND binds tighter than OR, `/` is OR, `X WITH Y` is one licence; [] if
+    it can't be read."""
+    toks = re.findall(r'\(|\)|/|[^\s()/]+', expr or '')
+    pos = 0
+
+    def peek():
+        return toks[pos] if pos < len(toks) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return toks[pos - 1]
+
+    def atom():
+        t = take() if peek() is not None else None
+        if t == '(':
+            r = any_of()
+            if peek() != ')':
+                raise ValueError(expr)
+            take()
+            return r
+        if t is None or t in (')', '/', 'AND', 'OR', 'WITH'):
+            raise ValueError(expr)
+        if peek() == 'WITH':
+            take()
+            if peek() is None:
+                raise ValueError(expr)
+            return [{f'{t} WITH {take()}'}]
+        return [{t}]
+
+    def all_of():
+        r = atom()
+        while peek() == 'AND':
+            take()
+            more = atom()
+            r = [a | b for a in r for b in more]
+        return r
+
+    def any_of():
+        r = all_of()
+        while peek() in ('OR', '/'):
+            take()
+            r = r + all_of()
+        return r
+    try:
+        r = any_of()
+        return r if pos == len(toks) else []
+    except ValueError:
+        return []
 
 
-def check_package(record, root, pkg, bin_sha=None):
+def whole_licences(texts, copyright=True):
+    """The licences in WHOLE that the `licence_norm`ed texts have whole: one
+    text with every part, its copyright line aside; the copyright line in
+    any of them (unless not `copyright`)."""
+    named = any(re.search(COPYRIGHT[1], t) for t in texts)
+    return {lic for lic in WHOLE if any(not lacks(t, lic, copyright=False) for t in texts)
+            and (named or not copyright or COPYRIGHT not in WHOLE[lic])}
+
+
+def record_misses(record, compiled=None):
     misses = []
     built = {k for k, v in record['adds'].items() if v.get('built') is not False}
     for k in sorted(built - set(record['licences'])):
         misses.append(f'record: no licence files for {k}')
-    for k in sorted(set(record['licences']) - set(record['adds'])):
-        misses.append(f'record: licence files for {k}, not a crate the feature adds')
     for k in sorted((set(record['licences']) & set(record['adds'])) - built):
         misses.append(f'record: licence files for {k}, recorded as not built')
     for k, files in sorted(record['licences'].items()):
@@ -583,14 +826,28 @@ def check_package(record, root, pkg, bin_sha=None):
                 misses.append(f'record: {k} {f} has no sha256')
             if src is not None and not (isinstance(v, dict) and v.get('why')):
                 misses.append(f'record: {k} {f} comes from {src}, saying nothing of why')
-    try:
-        want = expected_package(record, root)
-    except OSError as e:
-        return misses + [f'package: the repository\'s files unreadable ({e})']
+    for k, why in sorted(record.get('no-copyright', {}).items()):
+        if not why:
+            misses.append(f'record: {k} names no copyright holder, saying nothing of why')
+    if compiled is not None:
+        for k in sorted((set(record['licences']) | set(record.get('no-copyright', {}))) - compiled - set(record['adds'])):
+            misses.append(f'record: {k}, which the build did not compile')
+    return misses
+
+
+def check_package(record, root, pkg, bin_sha=None, compiled=None):
+    """The package directory `pkg` against the record, the repository, its
+    index and (given `compiled`, the build's crates) the build."""
+    misses = record_misses(record, compiled)
     have = set()
     for d, _, files in os.walk(pkg):
         for f in files:
             have.add(os.path.relpath(os.path.join(d, f), pkg).replace(os.sep, '/'))
+    crates = parse_index(read(os.path.join(pkg, INDEX))) if INDEX in have else {}
+    try:
+        want = expected_package(record, root, crates)
+    except OSError as e:
+        return misses + [f'package: the repository\'s files unreadable ({e})']
     exe = os.path.join(pkg, DESK)
     if DESK not in have:
         misses.append(f'package: no {DESK}')
@@ -607,25 +864,42 @@ def check_package(record, root, pkg, bin_sha=None):
     for f in sorted(have - set(want) - {DESK}):
         misses.append(f'package: {f}, not expected')
     for f in sorted(set(want) & have):
-        if sha256(os.path.join(pkg, f)) != want[f]:
+        if want[f] is not None and sha256(os.path.join(pkg, f)) != want[f]:
             misses.append(f'package: {f} is not as recorded')
-    for k in sorted(set(record['licences']) & set(record['adds'])):
-        texts = {}
-        for f in record['licences'][k]:
+    built = {k for k, v in record['adds'].items() if v.get('built') is not False}
+    for k in sorted(built - set(crates)):
+        misses.append(f'package: no licence files for {k}, which the feature adds')
+    if compiled is not None:
+        for k in sorted(compiled - set(crates) - built):
+            misses.append(f'package: no licence files for {k}, which the build compiled')
+        for k in sorted(set(crates) - compiled):
+            misses.append(f'package: licence files for {k}, which the build did not compile')
+    for k in sorted(set(crates) & set(record['licences'])):
+        rec = {f: FROM_REPO if licence_entry(v)[1] else '' for f, v in record['licences'][k].items()}
+        if crates[k]['files'] != rec:
+            misses.append(f"package: {k}'s files {crates[k]['files']}, recorded {rec}")
+    for k in sorted(set(crates) & set(record['adds'])):
+        if crates[k]['licence'] != record['adds'][k].get('licence'):
+            misses.append(f"package: {k}'s licence {crates[k]['licence']!r}, recorded {record['adds'][k].get('licence')!r}")
+    no_copyright = record.get('no-copyright', {})
+    for k, c in sorted(crates.items()):
+        texts = []
+        for f in c['files']:
             p = os.path.join(pkg, crate_dest(k, f))
             if os.path.isfile(p):
                 with open(p, errors='replace') as fh:
-                    texts[f] = norm(fh.read())
-        expr = record['adds'][k].get('licence', '')
-        whole = {lic for lic in WHOLE if any(not lacks(t, lic) for t in texts.values())}
-        choices = alternatives(expr)
-        if not choices or not any(c <= whole for c in choices):
+                    texts.append(licence_norm(fh.read()))
+        whole = whole_licences(texts, copyright=k not in no_copyright)
+        expr = c['licence']
+        if not any(choice <= whole for choice in alternatives(expr)):
             misses.append(f'package: {k} ({expr}): no choice of its licences has every text whole among its files '
                           f'(whole: {sorted(whole) or "none"})')
+        if k in no_copyright and any(re.search(COPYRIGHT[1], t) for t in texts):
+            misses.append(f'record: {k} names no copyright holder, but its licence files name one')
     return misses
 
 
-def check_tarball(record, root, tar, bin_sha=None):
+def check_tarball(record, root, tar, bin_sha=None, compiled=None):
     """The package as delivered: `tar` holds one directory, PKG, and that
     directory passes `check_package`."""
     with tempfile.TemporaryDirectory() as d:
@@ -637,24 +911,33 @@ def check_tarball(record, root, tar, bin_sha=None):
                 t.extractall(d, filter='data')
         except (OSError, tarfile.TarError) as e:
             return [f'package: {tar} unreadable ({e})']
-        return check_package(record, root, os.path.join(d, PKG), bin_sha)
+        return check_package(record, root, os.path.join(d, PKG), bin_sha, compiled)
 
 
-def package_table(record, misses, tar):
-    n = sum(len(v) for v in record['licences'].values())
+def tar_index(tar):
+    """The crates the index in `tar` names ({} if none)."""
+    try:
+        with tarfile.open(tar, 'r:gz') as t:
+            return parse_index(t.extractfile(f'{PKG}/{INDEX}').read().decode(errors='replace'))
+    except (OSError, tarfile.TarError, KeyError, AttributeError):
+        return {}
+
+
+def package_table(misses, tar):
+    crates = tar_index(tar)
+    files = [m for c in crates.values() for m in c['files'].values()]
     lines = ['## The release package with the feature (G7, Linux)', '',
-             f"`{os.path.basename(tar)}`: {PKG}/ with {DESK}, {', '.join(REPO_FILES)}, the fonts' licences, {n} licence "
-             f"files of the {len(record['licences'])} crates the feature adds, and {INDEX}.", '']
+             f"`{os.path.basename(tar)}`: {PKG}/ with {DESK}, {', '.join(REPO_FILES)}, the fonts' licences, and the "
+             f"licence files of the {len(crates)} other crates the build compiled ({len(files)} files: "
+             f"{files.count(FROM_REPO)} from their repositories, {files.count(FROM_ROOT)} from a git repository's root), "
+             f'indexed in {INDEX}.', '']
     lines += ([f'**Misses ({len(misses)}):**'] + [f'- {x}' for x in misses]) if misses else ['ok: every file, nothing else, each as recorded']
     return '\n'.join(lines) + '\n'
 
 
 def assemble(record, root, units, desk, out):
     """The package in `out` (made empty): the misses that kept a file out."""
-    misses = []
-    dirs = {}
-    for u in units:
-        dirs.setdefault(u['key'], u['dir'])
+    crates, sources, misses = inventory(record, root, units)
     if os.path.exists(out):
         shutil.rmtree(out)
     os.makedirs(out)
@@ -664,26 +947,13 @@ def assemble(record, root, units, desk, out):
     for d, p in repo_files(root).items():
         os.makedirs(os.path.dirname(os.path.join(out, d)), exist_ok=True)
         shutil.copyfile(p, os.path.join(out, d))
-    for k, files in sorted(record['licences'].items()):
-        crate = dirs.get(k)
-        if crate is None:
-            misses.append(f'package: {k} not in the build')
-            continue
-        found = {f for f in os.listdir(crate) if LICENCE_FILE.match(f) and os.path.isfile(os.path.join(crate, f))}
-        for f in sorted(found - set(files)):
-            misses.append(f'package: {k} has {f}, not recorded')
-        for f, v in sorted(files.items()):
-            src = licence_entry(v)[1]
-            p = os.path.join(root, src) if src else os.path.join(crate, f)
-            if not os.path.isfile(p):
-                misses.append(f'package: {k} has no {f}' + (f' ({src})' if src else ''))
-                continue
-            dest = os.path.join(out, crate_dest(k, f))
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            shutil.copyfile(p, dest)
+    for (k, f), p in sorted(sources.items()):
+        dest = os.path.join(out, crate_dest(k, f))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(p, dest)
     os.makedirs(os.path.join(out, 'licenses'), exist_ok=True)
     with open(os.path.join(out, INDEX), 'w') as f:
-        f.write(index_text(record, root))
+        f.write(index_text(record, crates, root))
     return misses
 
 
@@ -700,18 +970,24 @@ def package_main(args):
         misses += assemble(record, root, units, desk, os.path.join(d, PKG))
         with tarfile.open(out, 'w:gz') as t:
             t.add(os.path.join(d, PKG), arcname=PKG)
-    misses += check_tarball(record, root, out, bin_sha)
-    report(package_table(record, misses, out))
+    misses += check_tarball(record, root, out, bin_sha, compiled_crates(units, root))
+    report(package_table(misses, out))
     return 1 if misses else 0
 
 
 def package_check_main(args):
     tars = [a for a in args if not a.startswith('--')]
-    if len(tars) != 1:
-        return usage('package-check needs the package (FILE.tar.gz)')
+    build = opt(args, '--build-json')
+    if len(tars) != 1 or not build:
+        return usage('package-check needs the package (FILE.tar.gz) and --build-json=FILE')
     record = json.loads(read(opt(args, '--record') or RECORD))
-    misses = check_tarball(record, opt(args, '--root') or ROOT, tars[0], opt(args, '--bin-sha256'))
-    report(package_table(record, misses, tars[0]))
+    root = opt(args, '--root') or ROOT
+    try:
+        units, _, misses = read_build(read(build))
+    except OSError as e:
+        units, misses = [], [f'build: cannot read {build} ({e.strerror})']
+    misses += check_tarball(record, root, tars[0], opt(args, '--bin-sha256'), compiled_crates(units, root))
+    report(package_table(misses, tars[0]))
     return 1 if misses else 0
 
 

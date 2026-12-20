@@ -15,7 +15,7 @@ changed, and licences that aren't whole. `cost` is fed complete evidence
 inside every threshold, then evidence at each threshold (it passes) and
 past it, short, malformed or missing (it fails). The real record and NOTICE
 are checked for their own consistency. No build, no binary."""
-import copy, hashlib, importlib.util, json, math, os, subprocess, sys, tarfile, tempfile, unittest
+import copy, hashlib, importlib.util, json, math, os, shutil, subprocess, sys, tarfile, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, 'pdf-packaging.py')
@@ -42,6 +42,40 @@ MIT_TEXT = ('Copyright (c) 2019 Someone\n\nPermission is hereby granted, free of
             'ANY KIND.\n')
 APACHE_TEXT = ('Apache License\n  Version 2.0, January 2004\n\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND '
                'DISTRIBUTION\n\n4. Redistribution. ...\n\n7. Disclaimer of Warranty. ...\n\nEND OF TERMS AND CONDITIONS\n')
+
+
+# Each licence `lacks` knows, whole, and a part to cut from it.
+LICENCES = {
+    'MIT': (MIT_TEXT.replace('“AS IS”', "'AS IS'"), 'shall be included'),
+    'Apache-2.0': (APACHE_TEXT, 'END OF TERMS'),
+    'BSD-3-Clause': (LIC_TEXT, 'Neither the name'),
+    'BSD-2-Clause': (LIC_TEXT.replace('Neither the name of Lic nor the names of its contributors may be used to endorse or promote '
+                                      'products derived from this software without specific prior written permission. ', ''),
+                     'Redistributions in binary form'),
+    'ISC': ('Copyright (c) 2020 A\n\nPermission to use, copy, modify, and distribute this software for any purpose with or without '
+            'fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.\n\n'
+            'THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES ...', 'appear in all copies'),
+    '0BSD': ('Copyright (C) 2020 A\n\nPermission to use, copy, modify, and/or distribute this software for any purpose with or '
+             'without fee is hereby granted.\n\nTHE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES ...',
+             'AUTHOR DISCLAIMS'),
+    'Zlib': ('(C) 2024 A\n\nThis software is provided \'as-is\', without any express or implied\nwarranty.\n\nPermission is '
+             'granted to anyone to use this software for any purpose, including commercial applications, and to alter it and '
+             'redistribute it freely, subject to the following restrictions:\n\n1. The origin of this software must not be '
+             'misrepresented; ...\n3. This notice may not be removed or altered from any source distribution.',
+             'must not be misrepresented'),
+    'Unicode-3.0': ('UNICODE LICENSE V3\n\nCOPYRIGHT AND PERMISSION NOTICE\n\nCopyright © 1991-2023 Unicode, Inc.\n\nPermission is '
+                    'hereby granted, free of charge, to any person obtaining a copy of data files and any associated '
+                    'documentation ...\n\nTHE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS" ...', 'UNICODE LICENSE V3'),
+    'Unlicense': ('This is free and unencumbered software released into the public domain.\n\nTHE SOFTWARE IS PROVIDED "AS IS", '
+                  'WITHOUT WARRANTY OF ANY KIND ...', 'public domain'),
+    'CC0-1.0': ('Creative Commons Legal Code\n\nCC0 1.0 Universal\n\n... 2. Waiver. ... 4. Limitations and Disclaimers. ...',
+                '2. Waiver.'),
+    'BSL-1.0': ('Boost Software License - Version 1.0 - August 17th, 2003\n\nPermission is hereby granted, free of charge, to any '
+                'person or organization obtaining a copy of the software and accompanying documentation covered by this license '
+                '...\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND ...', 'person or organization'),
+    'MPL-2.0': ('Mozilla Public License Version 2.0\n==================================\n\n1. Definitions\n...\n6. Disclaimer of '
+                'Warranty\n...\nExhibit A - Source Code Form License Notice\n...', 'Exhibit A'),
+}
 
 
 def sha(text):
@@ -325,6 +359,34 @@ FINISHED = json.dumps({'reason': 'build-finished', 'success': True})
 
 
 class Build(unittest.TestCase):
+    def test_a_git_crates_licence_and_files_are_its_checkouts(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Tree(d)
+            crate = t.path('git/checkouts/cards-0123/e764803/crates/cards')
+            self.assertEqual(P.checkout_root(crate), t.path('git/checkouts/cards-0123/e764803'))
+            self.assertEqual(P.declared_licence(crate, P.checkout_root(crate)), 'MIT')
+            self.assertIsNone(P.declared_licence(crate))
+            self.assertIsNone(P.checkout_root(t.path('registry')))
+            t.write('git/checkouts/cards-0123/e764803/Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n')
+            self.assertIsNone(P.declared_licence(crate, P.checkout_root(crate)))
+            t.write('git/checkouts/cards-0123/e764803/Cargo.toml', 'not toml [')
+            self.assertIsNone(P.declared_licence(crate, P.checkout_root(crate)))
+            # Its own directory's licence files first.
+            t.write('git/checkouts/cards-0123/e764803/crates/cards/LICENSE-MIT', MIT_TEXT)
+            units = [{'key': 'cards 0.1.0', 'dir': crate, 'source': 'git'}]
+            crates, sources, _ = P.inventory(record(), t.path('repo'), units)
+            self.assertEqual(crates['cards 0.1.0']['files'], {'LICENSE-MIT': ''})
+            self.assertEqual(sources, {('cards 0.1.0', 'LICENSE-MIT'): os.path.join(crate, 'LICENSE-MIT')})
+
+    def test_where_a_package_comes_from(self):
+        self.assertEqual(P.package_source('registry+https://github.com/rust-lang/crates.io-index#hayro@0.10.0'), 'registry')
+        self.assertEqual(P.package_source('sparse+https://index.crates.io/#hayro@0.10.0'), 'registry')
+        self.assertEqual(P.package_source('git+https://github.com/o/cards?rev=e76#cards-spec@0.1.0'), 'git')
+        self.assertEqual(P.package_source('path+file:///w/crates/synaps-client#0.0.1'), 'path')
+        self.assertEqual(P.package_source('hayro 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)'), 'registry')
+        self.assertEqual(P.package_source('desk 0.0.1 (path+file:///w/crates/desk)'), 'path')
+        self.assertEqual(P.package_source('cards 0.1.0 (git+https://github.com/o/cards?rev=e76#e76)'), 'git')
+
     def test_package_ids_in_every_form(self):
         self.assertEqual(P.package_key('registry+https://github.com/rust-lang/crates.io-index#hayro-font@0.6.0'), 'hayro-font 0.6.0')
         self.assertEqual(P.package_key('path+file:///w/crates/synaps-desktop#0.0.1'), 'synaps-desktop 0.0.1')
@@ -398,8 +460,19 @@ class Tree:
         w('repo/crates/synaps-desktop/assets/fonts/OFL-Sans.txt', 'SIL Open Font License 1.1\n')
         w('repo/crates/synaps-desktop/assets/fonts/Sans.ttf', 'not a licence')
         w('repo/vendor/helper/LICENSE', LIC_TEXT)
+        w('repo/crates/client/Cargo.toml', '[package]\nname = "client"\nversion = "0.0.1"\nlicense = "MIT"\n')
         reg = os.path.join(d, 'registry')
-        self.crates = {k: os.path.join(reg, k.replace(' ', '-')) for k in r['adds']}
+        self.crates = {k: os.path.join(reg, k.replace(' ', '-')) for k in list(r['adds']) + ['base 1.0.0']}
+        # A crate the desk had before the feature (MIT, like Tokio); the
+        # desk's own crate; a crate from git, its licence and licence file
+        # its workspace's.
+        w('registry/base-1.0.0/Cargo.toml', '[package]\nname = "base"\nversion = "1.0.0"\nlicense = "MIT"\n')
+        w('registry/base-1.0.0/LICENSE-MIT', MIT_TEXT)
+        w('registry/base-1.0.0/src/lib.rs', '')
+        w('git/checkouts/cards-0123/e764803/.cargo-ok', '')
+        w('git/checkouts/cards-0123/e764803/Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n[workspace.package]\nlicense = "MIT"\n')
+        w('git/checkouts/cards-0123/e764803/LICENSE', MIT_TEXT)
+        w('git/checkouts/cards-0123/e764803/crates/cards/Cargo.toml', '[package]\nname = "cards"\nversion = "0.1.0"\nlicense.workspace = true\n')
         w('registry/eng-1.0.0/src/lib.rs', '')
         w('registry/eng-1.0.0/assets/font.pfb', '')
         w('registry/eng-1.0.0/LICENSE-APACHE', APACHE_TEXT)
@@ -418,6 +491,14 @@ class Tree:
             w(os.path.relpath(lib, d), '')
             w(os.path.relpath(os.path.join(out, f'{n}-0123456789abcdef.d'), d), dtext(self.crates[k], files, out))
             lines.append(artifact(k, self.crates[k], lib, kind='proc-macro' if n == 'mac' else 'lib'))
+        for k, pid, crate in (('base 1.0.0', None, self.crates['base 1.0.0']),
+                              ('client 0.0.1', f"path+file://{d}/repo/crates/client#0.0.1", self.path('repo/crates/client')),
+                              ('cards 0.1.0', 'git+https://github.com/o/cards?rev=e76#cards@0.1.0',
+                               self.path('git/checkouts/cards-0123/e764803/crates/cards'))):
+            n = k.split(' ')[0]
+            lib = self.path(f'elsewhere/bd/release/deps/lib{n}-0123456789abcdef.rlib')
+            w(os.path.relpath(lib, d), '')
+            lines.append(artifact(k, crate, lib, **({'package_id': pid} if pid else {})))
         lines += [desk_artifact(exe), FINISHED]
         self.exe = exe
         w('build.jsonl', '\n'.join(lines) + '\n')
@@ -515,15 +596,76 @@ class Invocation(unittest.TestCase):
         self.assertEqual(names, sorted(f'{P.PKG}/{n}' for n in [
             'synaps-desktop', 'NOTICE', 'LICENSE', 'LICENSE-APACHE', 'licenses/README.txt', 'licenses/fonts/OFL-Sans.txt',
             'licenses/crates/eng-1.0.0/LICENSE-APACHE', 'licenses/crates/eng-1.0.0/LICENSE-MIT',
-            'licenses/crates/helper-2.0.0/LICENSE', 'licenses/crates/helper-2.0.0/LICENSE.MIT', 'licenses/crates/mac-1.0.0/LICENSE-MIT']))
-        rc, out, err = self.t.run('package-check', tar, **{'--build-json': None})
+            'licenses/crates/helper-2.0.0/LICENSE', 'licenses/crates/helper-2.0.0/LICENSE.MIT', 'licenses/crates/mac-1.0.0/LICENSE-MIT',
+            'licenses/crates/base-1.0.0/LICENSE-MIT', 'licenses/crates/cards-0.1.0/LICENSE']))
+        self.assertIn("the licence files of the 5 other crates the build compiled (7 files: 1 from their repositories, 1 from a git "
+                      "repository's root)", out)
+        rc, out, err = self.t.run('package-check', tar)
         self.assertEqual(rc, 0, out + err)
         with open(self.t.exe, 'rb') as f:
             good = hashlib.sha256(f.read()).hexdigest()
-        self.assertEqual(self.t.run('package-check', tar, **{'--build-json': None, '--bin-sha256': good})[0], 0)
-        rc, out, _ = self.t.run('package-check', tar, **{'--build-json': None, '--bin-sha256': '0' * 64})
+        self.assertEqual(self.t.run('package-check', tar, **{'--bin-sha256': good})[0], 0)
+        rc, out, _ = self.t.run('package-check', tar, **{'--bin-sha256': '0' * 64})
         self.assertEqual(rc, 1)
         self.assertIn("synaps-desktop is not the build's", out)
+        # Checked against a build that compiled less: what it didn't compile
+        # is no part of its package.
+        text = ''.join(line for line in P.read(self.t.path('build.jsonl')).splitlines(True) if 'base@1.0.0' not in line)
+        self.t.write('less.jsonl', text)
+        rc, out, _ = self.t.run('package-check', tar, **{'--build-json': self.t.path('less.jsonl')})
+        self.assertEqual(rc, 1)
+        self.assertIn('- package: licence files for base 1.0.0, which the build did not compile\n', out)
+
+    def test_package_check_needs_the_builds_json(self):
+        rc, out, err = self.t.run('package-check', self.t.path('pkg.tar.gz'), **{'--build-json': None})
+        self.assertNoTraceback(out, err)
+        self.assertEqual(rc, 2)
+        self.assertIn('package-check needs the package (FILE.tar.gz) and --build-json=FILE', err)
+        self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        rc, out, err = self.t.run('package-check', self.t.path('pkg.tar.gz'), **{'--build-json': self.t.path('nope.jsonl')})
+        self.assertNoTraceback(out, err)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"- build: cannot read {self.t.path('nope.jsonl')} (No such file or directory)", out)
+
+    def test_every_crate_the_build_compiled_has_its_licence_files_not_only_the_added(self):
+        # R243-03: a crate the desk had before the feature (Tokio, say).
+        os.remove(self.t.path('registry/base-1.0.0/LICENSE-MIT'))
+        rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('- package: base 1.0.0 has no licence file, and none is recorded\n', out)
+        self.assertIn('- package: no licence files for base 1.0.0, which the build compiled\n', out)
+        # Recorded, from its repository, it passes.
+        r = record()
+        r['licences']['base 1.0.0'] = {'LICENSE-MIT': {'sha256': sha(MIT_TEXT), 'from': 'vendor/helper/LICENSE.MIT', 'why': 'none in its archive'}}
+        self.t.write('repo/vendor/helper/LICENSE.MIT', MIT_TEXT)
+        self.t.write('record.json', json.dumps(r))
+        rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('  base 1.0.0  MIT  LICENSE-MIT (not in its archive: from its repository)\n',
+                      tarfile.open(self.t.path('pkg.tar.gz')).extractfile(f'{P.PKG}/{P.INDEX}').read().decode())
+
+    def test_the_package_before_r243_03_misses_every_crate_but_the_added(self):
+        # What #243 delivered until R243-03: the added crates' licences only.
+        rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        self.assertEqual(rc, 0, out + err)
+        old = self.t.path('old')
+        with tarfile.open(self.t.path('pkg.tar.gz')) as t:
+            t.extractall(old, filter='data')
+        for k in ('base-1.0.0', 'cards-0.1.0'):
+            shutil.rmtree(os.path.join(old, P.PKG, 'licenses', 'crates', k))
+        index = os.path.join(old, P.PKG, P.INDEX)
+        text = P.read(index)
+        with open(index, 'w') as f:
+            f.write(''.join(line for line in text.splitlines(True) if not line.startswith(('  base ', '  cards '))))
+        with tarfile.open(self.t.path('old.tar.gz'), 'w:gz') as t:
+            t.add(os.path.join(old, P.PKG), arcname=P.PKG)
+        rc, out, err = self.t.run('package-check', self.t.path('old.tar.gz'))
+        self.assertEqual(rc, 1)
+        self.assertEqual([x for x in out.splitlines() if 'which the build compiled' in x],
+                         ['- package: no licence files for base 1.0.0, which the build compiled',
+                          '- package: no licence files for cards 0.1.0, which the build compiled'])
+        self.assertIn('**Misses (3):**', out)
+        self.assertIn('- package: licenses/README.txt is not as recorded\n', out)
 
     def test_the_executable_alone_is_no_package(self):
         # What #243's first head uploaded: the desk, nothing else.
@@ -533,11 +675,14 @@ class Invocation(unittest.TestCase):
         tar = self.t.path('only.tar.gz')
         with tarfile.open(tar, 'w:gz') as t:
             t.add(os.path.join(d, P.PKG), arcname=P.PKG)
-        rc, out, err = self.t.run('package-check', tar, **{'--build-json': None})
+        rc, out, err = self.t.run('package-check', tar)
         self.assertEqual(rc, 1)
-        for f in ['NOTICE', 'LICENSE', 'LICENSE-APACHE', 'licenses/README.txt', 'licenses/fonts/OFL-Sans.txt',
-                  'licenses/crates/helper-2.0.0/LICENSE']:
+        for f in ['NOTICE', 'LICENSE', 'LICENSE-APACHE', 'licenses/README.txt', 'licenses/fonts/OFL-Sans.txt']:
             self.assertIn(f'- package: no {f}\n', out)
+        for k in ['eng 1.0.0', 'helper 2.0.0', 'mac 1.0.0']:
+            self.assertIn(f'- package: no licence files for {k}, which the feature adds\n', out)
+        for k in ['base 1.0.0', 'cards 0.1.0']:
+            self.assertIn(f'- package: no licence files for {k}, which the build compiled\n', out)
 
     def test_a_crate_with_an_unrecorded_licence_file_or_not_built_fails_the_package(self):
         self.t.write('registry/eng-1.0.0/NOTICE', 'more')
@@ -546,7 +691,17 @@ class Invocation(unittest.TestCase):
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
         self.assertEqual(rc, 1, out + err)
         self.assertIn('- package: eng 1.0.0 has NOTICE, not recorded', out)
-        self.assertIn('- package: mac 1.0.0 not in the build', out)
+        self.assertIn('- package: no licence files for mac 1.0.0, which the feature adds', out)
+
+    def test_a_crate_stating_no_licence_or_a_recorded_file_missing_fails_the_package(self):
+        self.t.write('registry/base-1.0.0/Cargo.toml', '[package]\nname = "base"\nversion = "1.0.0"\n')
+        os.remove(self.t.path('repo/vendor/helper/LICENSE'))
+        rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.tar.gz')})
+        self.assertNoTraceback(out, err)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('- package: base 1.0.0 states no licence in its manifest\n', out)
+        self.assertIn('- package: base 1.0.0 (): no choice of its licences', out)
+        self.assertIn('- package: helper 2.0.0 has no LICENSE (vendor/helper/LICENSE)\n', out)
 
     def test_package_needs_its_arguments(self):
         rc, out, err = self.t.run('package', **{'--out': self.t.path('pkg.zip')})
@@ -566,12 +721,20 @@ class Package(unittest.TestCase):
         self.assertEqual(misses, [])
         self.pkg = self.t.path('pkg')
         self.assertEqual(P.assemble(record(), self.t.path('repo'), units, desk, self.pkg), [])
+        self.compiled = P.compiled_crates(units, self.t.path('repo'))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def misses(self, rec=None):
-        return P.check_package(rec or record(), self.t.path('repo'), self.pkg)
+        return P.check_package(rec or record(), self.t.path('repo'), self.pkg, compiled=self.compiled)
+
+    def index(self, edit):
+        """The package's index, `edit`ed (a function of its crates)."""
+        crates = P.parse_index(P.read(self.at(P.INDEX)))
+        edit(crates)
+        with open(self.at(P.INDEX), 'w') as f:
+            f.write(P.index_text(record(), crates, self.t.path('repo')))
 
     def fails(self, what, rec=None):
         m = self.misses(rec)
@@ -582,6 +745,36 @@ class Package(unittest.TestCase):
 
     def test_the_package_passes(self):
         self.assertEqual(self.misses(), [])
+        self.assertEqual(sorted(self.compiled), ['base 1.0.0', 'cards 0.1.0', 'eng 1.0.0', 'helper 2.0.0', 'mac 1.0.0'])
+
+    def test_the_desks_own_crates_are_licensed_by_its_licence_a_vendored_one_is_not_its_own(self):
+        units = [{'key': 'client 0.0.1', 'dir': self.t.path('repo/crates/client'), 'source': 'path'},
+                 {'key': 'markdown 1.0.0', 'dir': self.t.path('repo/vendor/markdown'), 'source': 'path'},
+                 {'key': 'client 0.0.1', 'dir': '/r/client-0.0.1', 'source': 'registry'}]
+        self.assertEqual(P.compiled_crates(units, self.t.path('repo')), {'markdown 1.0.0', 'client 0.0.1'})
+        self.assertEqual(P.own_crates(self.t.path('repo')), {'client'})
+        self.assertEqual(P.own_crates(self.t.path('nowhere')), set())
+
+    def test_a_crate_the_build_compiled_missing_from_the_package_fails(self):
+        shutil.rmtree(self.at('licenses/crates/base-1.0.0'))
+        self.fails('package: no licenses/crates/base-1.0.0/LICENSE-MIT')
+        self.index(lambda c: c.pop('base 1.0.0'))
+        self.assertEqual(self.misses(), ['package: no licence files for base 1.0.0, which the build compiled'])
+        # Not given the build, the added crates are still required.
+        self.assertEqual(P.check_package(record(), self.t.path('repo'), self.pkg), [])
+        self.index(lambda c: c.pop('eng 1.0.0'))
+        shutil.rmtree(self.at('licenses/crates/eng-1.0.0'))
+        self.assertIn('package: no licence files for eng 1.0.0, which the feature adds',
+                      P.check_package(record(), self.t.path('repo'), self.pkg))
+
+    def test_a_crate_listed_with_files_other_than_recorded_or_a_licence_not_recorded_fails(self):
+        self.index(lambda c: c['eng 1.0.0']['files'].pop('LICENSE-APACHE'))
+        os.remove(self.at('licenses/crates/eng-1.0.0/LICENSE-APACHE'))
+        self.fails("package: eng 1.0.0's files {'LICENSE-MIT': ''}, recorded {'LICENSE-APACHE': '', 'LICENSE-MIT': ''}")
+        self.index(lambda c: c['helper 2.0.0']['files'].update({'LICENSE': ''}))
+        self.fails("package: helper 2.0.0's files {'LICENSE': '', 'LICENSE.MIT': ''}, recorded")
+        self.index(lambda c: c['eng 1.0.0'].update({'licence': 'MIT'}))
+        self.fails("package: eng 1.0.0's licence 'MIT', recorded 'Apache-2.0 OR MIT'")
 
     def test_a_file_missing_extra_or_changed_fails(self):
         os.remove(self.at('NOTICE'))
@@ -617,9 +810,15 @@ class Package(unittest.TestCase):
         r = record()
         r['licences']['mac 1.0.0'] = {}
         self.fails('record: no licence files for mac 1.0.0', rec=r)
+        # Any crate the build compiled may have its files recorded; one it
+        # didn't may not.
         r = record()
         r['licences']['shared 1.0.0'] = {'LICENSE': sha(MIT_TEXT)}
-        self.fails('record: licence files for shared 1.0.0, not a crate the feature adds', rec=r)
+        r['no-copyright'] = {'other 1.0.0': 'why'}
+        self.assertEqual(P.record_misses(r, self.compiled | {'shared 1.0.0'}), ['record: other 1.0.0, which the build did not compile'])
+        self.assertEqual(P.record_misses(r, self.compiled), ['record: other 1.0.0, which the build did not compile',
+                                                             'record: shared 1.0.0, which the build did not compile'])
+        self.assertEqual(P.record_misses(r), [])
         r = record()
         r['adds']['mac 1.0.0']['built'] = False
         self.fails('record: licence files for mac 1.0.0, recorded as not built', rec=r)
@@ -644,15 +843,13 @@ class Package(unittest.TestCase):
                    "(whole: ['MIT'])", rec=r)
 
     def test_one_choice_of_an_or_whole_is_enough_and_none_fails(self):
-        r = record()
-        for expr, ok in (('MIT OR BSD-3-Clause', True), ('BSD-3-Clause', False), ('', False)):
-            r['adds']['eng 1.0.0']['licence'] = expr
-            with open(self.at('licenses/README.txt'), 'w') as f:
-                f.write(P.index_text(r, self.t.path('repo')))
+        for expr, ok in (('MIT OR BSD-3-Clause', True), ('(BSD-3-Clause OR Zlib) AND MIT', False), ('BSD-3-Clause', False),
+                         ('MIT OR', False), ('', False)):
+            self.index(lambda c: c['base 1.0.0'].update({'licence': expr}))
             if ok:
-                self.assertEqual(self.misses(r), [])
+                self.assertEqual(self.misses(), [])
             else:
-                self.fails(f"package: eng 1.0.0 ({expr}): no choice", rec=r)
+                self.fails(f"package: base 1.0.0 ({expr}): no choice")
 
     def test_a_licence_text_cut_short_is_not_whole(self):
         for lic, text, cut in [('MIT', MIT_TEXT, 'shall be included'), ('Apache-2.0', APACHE_TEXT, 'END OF TERMS'),
@@ -664,8 +861,63 @@ class Package(unittest.TestCase):
     def test_spdx_choices(self):
         self.assertEqual(P.alternatives('MIT OR Apache-2.0'), [{'MIT'}, {'Apache-2.0'}])
         self.assertEqual(P.alternatives('MIT/Apache-2.0'), [{'MIT'}, {'Apache-2.0'}])
+        self.assertEqual(P.alternatives('MIT / Apache-2.0'), [{'MIT'}, {'Apache-2.0'}])
         self.assertEqual(P.alternatives('BSD-3-Clause AND MIT'), [{'BSD-3-Clause', 'MIT'}])
-        self.assertEqual(P.alternatives(''), [])
+        # AND binds tighter than OR; brackets group.
+        self.assertEqual(P.alternatives('A AND B OR C'), [{'A', 'B'}, {'C'}])
+        self.assertEqual(P.alternatives('A OR B AND C'), [{'A'}, {'B', 'C'}])
+        self.assertEqual(P.alternatives('(MIT OR Apache-2.0) AND Unicode-3.0'), [{'MIT', 'Unicode-3.0'}, {'Apache-2.0', 'Unicode-3.0'}])
+        self.assertEqual(P.alternatives('A AND (B OR C) AND D'), [{'A', 'B', 'D'}, {'A', 'C', 'D'}])
+        self.assertEqual(P.alternatives('Apache-2.0 WITH LLVM-exception OR MIT'), [{'Apache-2.0 WITH LLVM-exception'}, {'MIT'}])
+        for bad in ('', 'MIT OR', 'OR MIT', '(MIT', 'MIT)', 'MIT WITH', 'MIT Apache-2.0', '()', 'AND'):
+            self.assertEqual(P.alternatives(bad), [], bad)
+
+    def test_a_licence_text_with_an_exception_or_unknown_is_not_whole(self):
+        self.index(lambda c: c['base 1.0.0'].update({'licence': 'MIT WITH Nothing'}))
+        self.fails('package: base 1.0.0 (MIT WITH Nothing): no choice')
+        self.index(lambda c: c['base 1.0.0'].update({'licence': 'GPL-2.0-only'}))
+        self.fails('package: base 1.0.0 (GPL-2.0-only): no choice')
+
+    def test_a_licence_naming_no_copyright_holder_needs_the_record_to_say_so(self):
+        bare = MIT_TEXT.replace('Copyright (c) 2019 Someone', '')
+        with open(self.at('licenses/crates/base-1.0.0/LICENSE-MIT'), 'w') as f:
+            f.write(bare)
+        self.fails('package: base 1.0.0 (MIT): no choice of its licences has every text whole among its files (whole: none)')
+        r = record()
+        r['no-copyright'] = {'base 1.0.0': 'it names none'}
+        self.assertEqual(self.misses(r), ['package: licenses/README.txt is not as recorded'])
+        text = P.index_text(r, P.parse_index(P.read(self.at(P.INDEX))), self.t.path('repo'))
+        with open(self.at(P.INDEX), 'w') as f:
+            f.write(text)
+        self.assertEqual(self.misses(r), [])
+        r['no-copyright'] = {'base 1.0.0': ''}
+        self.fails('record: base 1.0.0 names no copyright holder, saying nothing of why', rec=r)
+        # One that does name one is no exception.
+        r['no-copyright'] = {'eng 1.0.0': 'it names none'}
+        self.fails('record: eng 1.0.0 names no copyright holder, but its licence files name one', rec=r)
+
+    def test_a_copyright_line_in_another_of_its_files_counts_a_template_does_not(self):
+        bare = MIT_TEXT.replace('Copyright (c) 2019 Someone', '')
+        self.assertEqual(P.whole_licences([P.licence_norm(bare)]), set())
+        self.assertIn('MIT', P.whole_licences([P.licence_norm(bare), P.licence_norm('// (C) 2022 Someone\n')]))
+        self.assertIn('MIT', P.whole_licences([P.licence_norm(bare), '© 2022 Someone']))
+        for template in ('Copyright [yyyy] [name of copyright owner]', 'Copyright <YEAR> <COPYRIGHT HOLDER>', 'Copyright {yyyy}'):
+            self.assertNotIn('MIT', P.whole_licences([P.licence_norm(bare), template]), template)
+        self.assertIn('MIT', P.whole_licences([P.licence_norm(bare)], copyright=False))
+        self.assertIn('Apache-2.0', P.whole_licences([P.licence_norm(APACHE_TEXT)]))
+
+    def test_a_licence_quoted_or_commented_is_read_as_its_text(self):
+        quoted = ''.join('> ' + line + '\n' for line in MIT_TEXT.splitlines())
+        self.assertEqual(P.lacks(P.licence_norm(quoted), 'MIT'), [])
+        self.assertNotEqual(P.lacks(P.norm(quoted), 'MIT'), [])
+        commented = ''.join('// ' + line + '\n' for line in MIT_TEXT.splitlines())
+        self.assertEqual(P.lacks(P.licence_norm(commented), 'MIT'), [])
+
+    def test_each_licence_whole_and_cut_short(self):
+        for lic, (text, cut) in LICENCES.items():
+            self.assertEqual(P.lacks(P.licence_norm(text), lic), [], lic)
+            self.assertNotEqual(P.lacks(P.licence_norm(text.replace(cut, 'X')), lic), [], f'{lic} without {cut!r}')
+        self.assertEqual(set(LICENCES), set(P.WHOLE))
 
     def test_a_tarball_of_more_than_the_package_fails(self):
         tar = self.t.path('two.tar.gz')
@@ -677,10 +929,22 @@ class Package(unittest.TestCase):
         self.assertTrue(P.check_tarball(record(), self.t.path('repo'), self.t.path('nope.tar.gz'))[0].startswith('package: '))
 
     def test_the_index_names_every_crate_its_licence_and_files(self):
-        r = record()
-        text = P.index_text(r, self.t.path('repo'))
-        self.assertIn('  helper 2.0.0  BSD-3-Clause AND MIT  LICENSE (not in its archive: from its repository), LICENSE.MIT\n', text)
+        text = P.read(self.at(P.INDEX))
+        for line in ('  helper 2.0.0  BSD-3-Clause AND MIT  LICENSE (not in its archive: from its repository), LICENSE.MIT\n',
+                     '  base 1.0.0  MIT  LICENSE-MIT\n', "  cards 0.1.0  MIT  LICENSE (from its git repository's root)\n"):
+            self.assertIn(line, text)
         self.assertIn('OFL-Sans.txt', text)
+        self.assertIn('licenses/crates/  the licence files of every other crate the release build compiled (5)', text)
+        self.assertEqual(P.index_text(record(), P.parse_index(text), self.t.path('repo')), text)
+        r = record()
+        r['no-copyright'] = {'base 1.0.0': 'why'}
+        self.assertIn('  base 1.0.0  MIT  LICENSE-MIT  (its licence names no copyright holder)\n',
+                      P.index_text(r, P.parse_index(text), self.t.path('repo')))
+        self.assertEqual(P.parse_index(P.index_text(r, P.parse_index(text), self.t.path('repo'))), P.parse_index(text))
+        # A line it can't read is left out (so the index no longer matches).
+        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  LICENSE-MIT', '  base 1.0.0 MIT LICENSE-MIT')))
+        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  LICENSE-MIT', '  base  MIT  LICENSE-MIT')))
+        self.assertNotIn('base 1.0.0', P.parse_index(text.replace('  base 1.0.0  MIT  LICENSE-MIT', '  base 1.0.0  MIT  x  y')))
 
 
 class TheRecord(unittest.TestCase):
@@ -694,7 +958,8 @@ class TheRecord(unittest.TestCase):
 
     def test_every_added_crate_has_its_checksum_features_licence_and_files(self):
         built = {k for k, v in self.r['adds'].items() if v.get('built') is not False}
-        self.assertEqual(set(self.r['licences']), built)
+        self.assertLessEqual(built, set(self.r['licences']))
+        self.assertFalse(set(self.r['licences']) & (set(self.r['adds']) - built))
         for k, v in self.r['adds'].items():
             self.assertRegex(v['checksum'], r'^[0-9a-f]{64}$', k)
             self.assertEqual(v['features'], sorted(v['features']), k)
@@ -714,6 +979,12 @@ class TheRecord(unittest.TestCase):
             self.assertIsInstance(e['text'], list, n)
             self.assertIn('licence', e, n)
         self.assertEqual(P.check_notice(self.r, P.read(os.path.join(P.ROOT, 'NOTICE'))), [])
+
+    def test_every_crate_naming_no_copyright_holder_says_why(self):
+        for k, why in self.r['no-copyright'].items():
+            self.assertRegex(k, r'^\S+ \S+$')
+            self.assertTrue(why, k)
+        self.assertEqual(P.record_misses(self.r), [])
 
     def test_the_licence_files_from_elsewhere_are_here_as_recorded(self):
         for k, files in self.r['licences'].items():

@@ -3,7 +3,7 @@
   "G7 (file-viewer p3-pdf-spike.md §8): the PDF engine as the `pdf` feature builds it, pinned, and what it builds into the desk.",
   "Checked by scripts/pdf-packaging.py pins against the manifest, Cargo.lock, cargo metadata (the feature on and off) and the release build's dep-info, and its notices against NOTICE.",
   "A change to any of it fails the check until this record is changed with it: that is the re-audit (the crates' sources, upstream's provenance for their data, NOTICE).",
-  "`licences`: the licence files of each added crate the build compiles, as its published archive has them (sha256), or, where it has none, from the repository it was published from; `scripts/pdf-packaging.py package` puts them in the release package with the feature, beside NOTICE and the licences NOTICE names."
+  "`licences`: licence files pinned (sha256): each added crate's, as its published archive has them, and, for any crate the release build compiles, those its archive lacks, from the repository it was published from (`from`, `why`; scripts/pdf-licences/). `no-copyright`: the crates whose licence names no copyright holder, and why. `scripts/pdf-packaging.py package` puts every crate's licence files in the release package with the feature, beside NOTICE and the licences NOTICE names: these as recorded, every other crate's as its archive has them."
  ],
  "manifest": {
   "hayro": {
@@ -391,6 +391,94 @@
   "ab_glyph_rasterizer 0.1.10": {
    "LICENSE": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
   },
+  "accesskit 0.25.2": {
+   "AUTHORS": {
+    "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/AUTHORS",
+    "why": "the crate's archive has no licence file: AUTHORS from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (its authors, for copyright)"
+   },
+   "LICENSE-APACHE": {
+    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE-MIT": {
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE.chromium": {
+    "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE.chromium",
+    "why": "the crate's archive has no licence file: LICENSE.chromium from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (code from Chromium, BSD-3-Clause)"
+   }
+  },
+  "accesskit_atspi_common 0.21.1": {
+   "AUTHORS": {
+    "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/AUTHORS",
+    "why": "the crate's archive has no licence file: AUTHORS from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (its authors, for copyright)"
+   },
+   "LICENSE-APACHE": {
+    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE-MIT": {
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE.chromium": {
+    "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE.chromium",
+    "why": "the crate's archive has no licence file: LICENSE.chromium from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (code from Chromium, BSD-3-Clause)"
+   }
+  },
+  "accesskit_consumer 0.39.2": {
+   "AUTHORS": {
+    "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/AUTHORS",
+    "why": "the crate's archive has no licence file: AUTHORS from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (its authors, for copyright)"
+   },
+   "LICENSE-APACHE": {
+    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE-MIT": {
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE.chromium": {
+    "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE.chromium",
+    "why": "the crate's archive has no licence file: LICENSE.chromium from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (code from Chromium, BSD-3-Clause)"
+   }
+  },
+  "accesskit_unix 0.24.1": {
+   "AUTHORS": {
+    "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/AUTHORS",
+    "why": "the crate's archive has no licence file: AUTHORS from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (its authors, for copyright)"
+   },
+   "LICENSE-APACHE": {
+    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE-MIT": {
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0"
+   },
+   "LICENSE.chromium": {
+    "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+    "from": "scripts/pdf-licences/AccessKit-accesskit-f3026222/LICENSE.chromium",
+    "why": "the crate's archive has no licence file: LICENSE.chromium from its repository's root at the revision its .cargo_vcs_info.json names, AccessKit/accesskit f3026222559c7f5f46d8f25cb7404de68eb149f0 (code from Chromium, BSD-3-Clause)"
+   }
+  },
   "alloc-no-stdlib 2.0.4": {
    "LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
   },
@@ -420,9 +508,50 @@
    "LICENSE-APACHE": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
    "LICENSE-MIT": "ff163f86ca3a41820a81c942df2d4324b404d91d2af8824e6f12ce33e01667fa"
   },
+  "gpui-kit 0.12.0": {
+   "LICENSE-APACHE": {
+    "sha256": "d1b0449e5478c574ba4f686c2656df7fe77d66821a61f8b6ed3378a58ed9a811",
+    "from": "scripts/pdf-licences/longbridge-gpui-kit-7fa360ad/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, longbridge/gpui-kit 7fa360ad951364126c9d76b4842e2765b054c19f (LICENSE-DOCS.md beside it covers the project's website documentation, not the crate)"
+   }
+  },
+  "gpui-kit-assets 0.12.0": {
+   "LICENSE-LUCIDE": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
+   "LICENSE-APACHE": {
+    "sha256": "d1b0449e5478c574ba4f686c2656df7fe77d66821a61f8b6ed3378a58ed9a811",
+    "from": "scripts/pdf-licences/longbridge-gpui-kit-7fa360ad/LICENSE-APACHE",
+    "why": "the crate's archive has only LICENSE-LUCIDE (the Lucide icons' ISC licence), not its own (Apache-2.0): LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, longbridge/gpui-kit 7fa360ad951364126c9d76b4842e2765b054c19f"
+   }
+  },
+  "granit-parser 1.3.0": {
+   "LICENSE": "1af262e6647807eecaec988ecf2b783fb8fdbdecba396d582c1aab90615f6845",
+   ".licenses/ChenYuheng-Apache": {
+    "sha256": "b2174e5bfaba26c7a78172221e190e57897b643ee21ed8ce582cf72c9b381589",
+    "why": "its archive's LICENSE names this file (in .licenses/) for the code it was forked from"
+   },
+   ".licenses/ChenYuheng-MIT": {
+    "sha256": "70480dc70c2fe1d9bbb64dab9a0abce266332905ffef9cabeae26dd027716ecb",
+    "why": "its archive's LICENSE names this file (in .licenses/) for the code it was forked from"
+   },
+   ".licenses/Ethiraric-Apache": {
+    "sha256": "e0f2efbe68fb02db5485f2bef61d8b49e788def182d3262af2df50e87c0d19f8",
+    "why": "its archive's LICENSE names this file (in .licenses/) for the code it was forked from"
+   },
+   ".licenses/Ethiraric-MIT": {
+    "sha256": "90f4ea53f408858ba4886f57b8e3ceac876eefbb59c20f0844f0abbfa59e2749",
+    "why": "its archive's LICENSE names this file (in .licenses/) for the code it was forked from"
+   }
+  },
   "guillotiere 0.7.0": {
    "LICENSE-APACHE": "644d05561bc2dc5993f19d6602894315d925744d854a0413876e203f86c35830",
    "LICENSE-MIT": "cab31b979edfb1d6ff72a9a84e1092a9b68954022fc3f253338e64879961b8d2"
+  },
+  "harfrust 0.5.2": {
+   "LICENSE": {
+    "sha256": "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2",
+    "from": "scripts/pdf-licences/harfbuzz-harfrust-efdae314/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, harfbuzz/harfrust efdae3142ab76a2f1524d72cff9e3dfdc5afd7ca"
+   }
   },
   "hayro 0.10.0": {
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
@@ -460,6 +589,61 @@
    "LICENSE-APACHE": "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9",
    "LICENSE-MIT": "51b50e6120c344dcc146bbd6375ca1c78e079d97c8bea76e67a53d6ff0efebac"
   },
+  "lyon_geom 1.0.20": {
+   "LICENSE-APACHE": {
+    "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+    "from": "scripts/pdf-licences/nical-lyon-db98d26a/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, nical/lyon db98d26a1a90076a7a894262dcb51117eef643c8 (a short notice, not the licence: the crate's MIT choice is LICENSE-MIT)"
+   },
+   "LICENSE-MIT": {
+    "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+    "from": "scripts/pdf-licences/nical-lyon-db98d26a/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, nical/lyon db98d26a1a90076a7a894262dcb51117eef643c8"
+   }
+  },
+  "lyon_path 1.0.19": {
+   "LICENSE-APACHE": {
+    "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+    "from": "scripts/pdf-licences/nical-lyon-db98d26a/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, nical/lyon 56219c95c658d4f39de7b190d98e57d5773ba241, byte for byte the copy kept for lyon_geom (db98d26a) (a short notice, not the licence: the crate's MIT choice is LICENSE-MIT)"
+   },
+   "LICENSE-MIT": {
+    "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+    "from": "scripts/pdf-licences/nical-lyon-db98d26a/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, nical/lyon 56219c95c658d4f39de7b190d98e57d5773ba241, byte for byte the copy kept for lyon_geom (db98d26a)"
+   }
+  },
+  "mac 0.1.1": {
+   "LICENSE-APACHE": {
+    "sha256": "8254a9278e60b42a043e7724a509dcc76cfa848efcb2c42ad50eb561ad1a9304",
+    "from": "LICENSE-APACHE",
+    "why": "the crate's archive has no licence file and no .cargo_vcs_info.json, and its repository, reem/rust-mac, has none at its 0.1.1 tag (66afc663b68a65633ea165c742b5a9c6734581c2) or since; its README: 'MIT/Apache-2.0, like rust itself'. Under its Apache-2.0 choice, the licence's own text, as the desk's LICENSE-APACHE has it"
+   }
+  },
+  "pathfinder_geometry 0.5.1": {
+   "LICENSE-APACHE": {
+    "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+    "from": "scripts/pdf-licences/servo-pathfinder-1cd5966d/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: the revision its .cargo_vcs_info.json names, a5e98fac00f433fe2ff4b2135383d82491b8bfc5, is not in its repository, servo/pathfinder: the repository's root LICENSE-APACHE at 1cd5966d3d7c3d395b6886d1ed63eb7b306f9be3, the commit that made it 0.5.1 (2020-04-17); unchanged there since f4b8212280 (2017-08-07)"
+   },
+   "LICENSE-MIT": {
+    "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720",
+    "from": "scripts/pdf-licences/servo-pathfinder-1cd5966d/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: the revision its .cargo_vcs_info.json names, a5e98fac00f433fe2ff4b2135383d82491b8bfc5, is not in its repository, servo/pathfinder: the repository's root LICENSE-MIT at 1cd5966d3d7c3d395b6886d1ed63eb7b306f9be3, the commit that made it 0.5.1 (2020-04-17); unchanged there since f4b8212280 (2017-08-07)"
+   }
+  },
+  "pathfinder_simd 0.5.6": {
+   "LICENSE-APACHE": {
+    "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+    "from": "scripts/pdf-licences/servo-pathfinder-1cd5966d/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, servo/pathfinder 6c3c0466f451c5bd2007087728cd168798cd64e8, byte for byte the copy kept for pathfinder_geometry (1cd5966d)"
+   },
+   "LICENSE-MIT": {
+    "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720",
+    "from": "scripts/pdf-licences/servo-pathfinder-1cd5966d/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, servo/pathfinder 6c3c0466f451c5bd2007087728cd168798cd64e8, byte for byte the copy kept for pathfinder_geometry (1cd5966d)"
+   }
+  },
   "peniko 0.6.1": {
    "LICENSE-APACHE": "f9946796a8a5bd5981565142fa42e3b0cc36aef6f80e86beaf5905b3c0fef1b5",
    "LICENSE-MIT": "23c23145f6eac25c28cdcc03d38506a5712a9a8cffb5bd5301457f6173ea696e"
@@ -467,6 +651,30 @@
   "pic-scale 0.7.17": {
    "LICENSE-APACHE.md": "90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5",
    "LICENSE.md": "2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff"
+  },
+  "profiling 1.0.18": {
+   "LICENSE-APACHE": {
+    "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+    "from": "scripts/pdf-licences/aclysma-profiling-82715511/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, aclysma/profiling 8271551172eb6fa4cba47369aedd93790c623df9"
+   },
+   "LICENSE-MIT": {
+    "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+    "from": "scripts/pdf-licences/aclysma-profiling-82715511/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, aclysma/profiling 8271551172eb6fa4cba47369aedd93790c623df9"
+   }
+  },
+  "profiling-procmacros 1.0.18": {
+   "LICENSE-APACHE": {
+    "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+    "from": "scripts/pdf-licences/aclysma-profiling-82715511/LICENSE-APACHE",
+    "why": "the crate's archive has no licence file: LICENSE-APACHE from its repository's root at the revision its .cargo_vcs_info.json names, aclysma/profiling 8271551172eb6fa4cba47369aedd93790c623df9"
+   },
+   "LICENSE-MIT": {
+    "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+    "from": "scripts/pdf-licences/aclysma-profiling-82715511/LICENSE-MIT",
+    "why": "the crate's archive has no licence file: LICENSE-MIT from its repository's root at the revision its .cargo_vcs_info.json names, aclysma/profiling 8271551172eb6fa4cba47369aedd93790c623df9"
+   }
   },
   "pxfm 0.2.2": {
    "LICENSE-APACHE.md": "90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5",
@@ -476,9 +684,51 @@
    "LICENSE-APACHE": "eba684204073ed715c4abb48129acdfd2bff8ae48339e6a7da3b341d3027b7f0",
    "LICENSE-MIT": "7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427"
   },
+  "rust-i18n-macro 4.2.4": {
+   "LICENSE": {
+    "sha256": "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5",
+    "from": "scripts/pdf-licences/longbridge-rust-i18n-5f3ea5ba/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, longbridge/rust-i18n 5f3ea5ba03395f2f2908e3587e01788cfdfd3555"
+   }
+  },
+  "rust-i18n-support 4.2.4": {
+   "LICENSE": {
+    "sha256": "d6fde6c28ecbccfc7f6d97c0badbb14bbea2cc8f5e81a8c1537204bdfed9a6d5",
+    "from": "scripts/pdf-licences/longbridge-rust-i18n-5f3ea5ba/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, longbridge/rust-i18n 5f3ea5ba03395f2f2908e3587e01788cfdfd3555"
+   }
+  },
+  "seahash 4.1.0": {
+   "LICENSE": {
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "from": "scripts/pdf-licences/redox-os-seahash-3088c5c9/LICENSE",
+    "why": "the crate's archive has no licence file, nor has its repository (gitlab.redox-os.org/redox-os/seahash) at the revision its .cargo_vcs_info.json names, 94b632aeac099031c373599313d5b5f0acbbaec0 (release: v4.1.0): the LICENSE (MIT) the next commit added, 3088c5c912b70b586d27bf553fbe964e025a2c89 ('fix: add missing MIT license text', 2023)"
+   }
+  },
   "skrifa 0.50.0": {
    "LICENSE-APACHE": "eba684204073ed715c4abb48129acdfd2bff8ae48339e6a7da3b341d3027b7f0",
    "LICENSE-MIT": "7b4c9a3946dfcea7967582760e963e27799e225dcf20565c8ef55324bb017427"
+  },
+  "spirv 0.4.0+sdk-1.4.341.0": {
+   "LICENSE": {
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "from": "scripts/pdf-licences/gfx-rs-rspirv-8afc3d0a/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, gfx-rs/rspirv 8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4"
+   }
+  },
+  "svg_fmt 0.4.5": {
+   "LICENSE": {
+    "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+    "from": "scripts/pdf-licences/nical-rust_debug-93f414cd/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, nical/rust_debug 93f414cd572b5c2781df93dbdc068ed13443d05a"
+   }
+  },
+  "taffy 0.15.1": {
+   "LICENSE": {
+    "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a",
+    "from": "scripts/pdf-licences/DioxusLabs-taffy-0064bd54/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, DioxusLabs/taffy 0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a"
+   }
   },
   "vello_common 0.4.0": {
    "LICENSE-APACHE": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
@@ -487,6 +737,65 @@
   "vello_cpu 0.4.0": {
    "LICENSE-APACHE": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
    "LICENSE-MIT": "adf157330f722fe7cfd5964a2a6974eff851b718228c6735724a11706e6f4dec"
+  },
+  "winnow 0.7.15": {
+   "LICENSE-MIT": "cb5aedb296c5246d1f22e9099f925a65146f9f0d6b4eebba97fd27a6cdbbab2d",
+   "COPYRIGHT": {
+    "sha256": "472ecdadaee65c564f323a4fcb3f1ef21a23bd51dddb6d8d336f32122a680cd1",
+    "from": "scripts/pdf-licences/winnow-rs-winnow-eae4d4a2/COPYRIGHT",
+    "why": "the crate's archive has LICENSE-MIT, which names no copyright holder, and not the COPYRIGHT beside it in its repository's root at the revision its .cargo_vcs_info.json names, winnow-rs/winnow eae4d4a23c400fec27a01cfb7115bc7808374f40 (who holds the copyrights)"
+   }
+  },
+  "winnow 1.0.5": {
+   "LICENSE-MIT": "cb5aedb296c5246d1f22e9099f925a65146f9f0d6b4eebba97fd27a6cdbbab2d",
+   "COPYRIGHT": {
+    "sha256": "472ecdadaee65c564f323a4fcb3f1ef21a23bd51dddb6d8d336f32122a680cd1",
+    "from": "scripts/pdf-licences/winnow-rs-winnow-eae4d4a2/COPYRIGHT",
+    "why": "the crate's archive has LICENSE-MIT, which names no copyright holder, and not the COPYRIGHT beside it in its repository's root at the revision its .cargo_vcs_info.json names, winnow-rs/winnow 21b3ab2535a675768a170a851efda83253b9eb21 (who holds the copyrights), byte for byte the copy kept for winnow 0.7.15 (eae4d4a2)"
+   }
+  },
+  "xim-ctext 0.3.0": {
+   "LICENSE": {
+    "sha256": "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e",
+    "from": "scripts/pdf-licences/Riey-xim-rs-65f77e44/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, Riey/xim-rs 65f77e44524ba487285a63aac4080faf2c05b4ed"
+   }
+  },
+  "xim-parser 0.2.2": {
+   "LICENSE": {
+    "sha256": "efa1224931b98468f5005f77285457f8d2eab0a77a15941aa10abbab1ae9a74e",
+    "from": "scripts/pdf-licences/Riey-xim-rs-65f77e44/LICENSE",
+    "why": "the crate's archive has no licence file: LICENSE from its repository's root at the revision its .cargo_vcs_info.json names, Riey/xim-rs 7300de35a111de2df1a694bf70454532a8419685, byte for byte the copy kept for xim-ctext (65f77e44)"
+   }
+  },
+  "zune-inflate 0.2.54": {
+   "LICENSE-ZLIB": {
+    "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352",
+    "from": "scripts/pdf-licences/etemesi254-zune-image-69502ce8/LICENSE-ZLIB",
+    "why": "the crate's archive has no licence file: LICENSE-ZLIB from its repository's root at the revision its .cargo_vcs_info.json names, etemesi254/zune-image 69502ce83fdfecdd0beefd677e2abb3781b29d98"
+   },
+   "LICENSE.md": {
+    "sha256": "e870d7fd7819a9f0453c62798cb52ae95d148a8c91dc2de1d983f997143c72de",
+    "from": "scripts/pdf-licences/etemesi254-zune-image-69502ce8/LICENSE.md",
+    "why": "the crate's archive has no licence file: LICENSE.md from its repository's root at the revision its .cargo_vcs_info.json names, etemesi254/zune-image 69502ce83fdfecdd0beefd677e2abb3781b29d98 (its copyright line and choice of licences)"
+   }
+  },
+  "zvariant_utils 4.2.0": {
+   "LICENSE": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+   "LICENSE-MIT": {
+    "sha256": "260e4ff3fc493695880c90774283eb1e3d018f898fabe655bbd52dd2cbd2fcad",
+    "from": "scripts/pdf-licences/z-galaxy-zbus-0f4db698/LICENSE-MIT",
+    "why": "the crate's own LICENSE names no copyright holder: the root LICENSE-MIT of its repository's repository at the revision its .cargo_vcs_info.json names, z-galaxy/zbus 0f4db6980bc1566278618a46c9ffa7f5f025c18a, which names it"
+   }
   }
+ },
+ "no-copyright": {
+  "endi 1.1.1": "its LICENSE-MIT names no copyright holder, nor does its repository (zeenix/endi) at the revision it was published from, 226224559725a9ef0e0687b3a54eca9ad6a5a6c7; its manifest names its author, Zeeshan Ali Khan",
+  "seahash 4.1.0": "its LICENSE (from its repository, above) names no copyright holder; its manifest names its authors, ticki and Tom Almeida",
+  "winnow 0.7.15": "its LICENSE-MIT names no copyright holder; its COPYRIGHT (from its repository, above) says copyrights are retained by its contributors, and nom's",
+  "winnow 1.0.5": "its LICENSE-MIT names no copyright holder; its COPYRIGHT (from its repository, above) says copyrights are retained by its contributors, and nom's",
+  "zbus-lockstep 0.5.2": "its LICENSE-MIT names no copyright holder, nor does its repository (luukvanderduim/zbus-lockstep) at the revision it was published from, 9bda5264dfe1dc7eaa7738f839ff977315c31b84, have another licence file; its manifest names its authors, Luuk van der Duim and Tait Hoyem",
+  "zbus-lockstep-macros 0.5.2": "its LICENSE-MIT names no copyright holder, nor does its repository (luukvanderduim/zbus-lockstep) at the revision it was published from, 9bda5264dfe1dc7eaa7738f839ff977315c31b84, have another licence file; its manifest names its author, Luuk van der Duim",
+  "zmij 1.0.23": "its LICENSE-MIT names no copyright holder, nor does its repository (dtolnay/zmij) at the revision it was published from, 7b7cc48b58028e8af7be87e94c0c1c8936f1a57c; its manifest names its author, David Tolnay"
  }
 }
