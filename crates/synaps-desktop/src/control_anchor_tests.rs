@@ -104,6 +104,11 @@ fn anchor(cx: &mut TestAppContext, desk: &Desk) -> (bool, usize, bool) {
     })
 }
 
+/// P0's list's box height, as its last layout laid it out (px).
+fn box_h(cx: &mut TestAppContext, desk: &Desk) -> f32 {
+    desk.view.read_with(cx, |v, _| f32::from(v.panes.get(P0).expect("P0").list.viewport_bounds().size.height))
+}
+
 /// The layouts the desk undid so far ([`crate::app::KEPT_REFILLED`]).
 fn refilled() -> u64 {
     crate::app::KEPT_REFILLED.with(std::cell::Cell::get)
@@ -139,8 +144,8 @@ fn scroll_to_end(cx: &mut TestAppContext, desk: &Desk, max: usize) {
 /// would follow the tail it now finds in view). Rows that arrive after
 /// don't move it; the user's own wheel to the end follows again, and the
 /// next rows are followed.
-fn close_keeps_the_anchor(cx: &mut TestAppContext, name: &str, motion: crate::motion::Level) {
-    let mut desk = desk(cx, name, motion, 12, Side::Down);
+fn close_keeps_the_anchor(cx: &mut TestAppContext, name: &str, motion: crate::motion::Level, side: Side) {
+    let mut desk = desk(cx, name, motion, 12, side);
     scroll_back(cx, &desk, 6);
     let (following, top, _) = anchor(cx, &desk);
     assert!(!following && top > 0, "scrolled back, at row {top}");
@@ -148,17 +153,33 @@ fn close_keeps_the_anchor(cx: &mut TestAppContext, name: &str, motion: crate::mo
     let refills = refilled();
     agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: P1 }).expect("admitted");
     assert_eq!(d(cx, desk.w, &desk.view), before, "the user's D, after the step");
+    // Its first frame (the update drew it): the list's box is the pane's,
+    // as at rest, never its padding's (a room taller than the box would
+    // push it past the pane, over the composer).
+    let first = box_h(cx, &desk);
+    let (room, pad) = (kept(cx, &desk).expect("kept").room, cx.update(|cx| crate::app::list_pad_b(&crate::theme::metrics(cx))));
+    assert!(
+        room + pad < first,
+        "the room leaves the rows a part of the box ({room} + {pad} of {first}): GPUI paints no row in one all padding"
+    );
     frame(cx, desk.w);
     assert_eq!(d(cx, desk.w, &desk.view), before, "after its frame");
     rest(cx, &desk);
     assert_eq!(d(cx, desk.w, &desk.view), before, "at rest");
+    assert_eq!(first, box_h(cx, &desk), "the list's box in the close's first frame, as at rest");
     assert_eq!(anchor(cx, &desk), (false, top, true), "its top row, not following, the end in view (GPUI would follow it)");
     assert_eq!(refilled(), refills, "no frame drew the view filled from above");
-    // Rows that arrive: below, unfollowed; the top row holds.
-    replies(cx, &mut desk, 2);
-    let (following, now, end) = anchor(cx, &desk);
-    assert_eq!((following, now), (false, top), "the rows that came after don't move it");
-    assert!(!end, "they are below the view");
+    // Rows that arrive, one reply at a time until the end is below the
+    // view: none moves it or is followed.
+    for k in 0.. {
+        replies(cx, &mut desk, 1);
+        let (following, now, end) = anchor(cx, &desk);
+        assert_eq!((following, now), (false, top), "reply {k} after the close doesn't move it");
+        if !end {
+            break;
+        }
+        assert!(k < 8, "8 replies and the end still in view");
+    }
     // The user's own wheel to the end: it follows again, and the next rows.
     scroll_to_end(cx, &desk, 60);
     replies(cx, &mut desk, 2);
@@ -168,14 +189,22 @@ fn close_keeps_the_anchor(cx: &mut TestAppContext, name: &str, motion: crate::mo
 
 #[gpui_kit::test]
 fn an_agents_close_that_grows_the_users_pane_past_its_end_keeps_its_anchor(cx: &mut TestAppContext) {
-    close_keeps_the_anchor(cx, "i4-close-off", crate::motion::Level::Off);
+    close_keeps_the_anchor(cx, "i4-close-off", crate::motion::Level::Off, Side::Down);
+}
+
+/// [`an_agents_close_that_grows_the_users_pane_past_its_end_keeps_its_anchor`]
+/// beside: the close of the P1 to its right widens P0, its rows re-wrap
+/// shorter and its end comes into view (seed 1's step 62, as a case).
+#[gpui_kit::test]
+fn an_agents_close_beside_that_rewraps_the_users_pane_past_its_end_keeps_its_anchor(cx: &mut TestAppContext) {
+    close_keeps_the_anchor(cx, "i4-close-beside", crate::motion::Level::Off, Side::Right);
 }
 
 /// [`an_agents_close_that_grows_the_users_pane_past_its_end_keeps_its_anchor`]
 /// at Full: the wheel is the desk's scroller's, and glides.
 #[gpui_kit::test]
 fn at_full_an_agents_close_that_grows_the_users_pane_past_its_end_keeps_its_anchor(cx: &mut TestAppContext) {
-    close_keeps_the_anchor(cx, "i4-close-full", crate::motion::Level::Full);
+    close_keeps_the_anchor(cx, "i4-close-full", crate::motion::Level::Full, Side::Down);
 }
 
 /// A list that follows its tail as the agent's layout changes follows on:
@@ -222,8 +251,8 @@ fn offset(cx: &mut TestAppContext, desk: &Desk) -> f32 {
 /// [`desk`] with P0 scrolled back past its end and the agent's close of
 /// P1 grown it past it again: kept, its top row and the room under its
 /// end measured.
-fn closed(cx: &mut TestAppContext, name: &str) -> (Desk, usize) {
-    let desk = desk(cx, name, crate::motion::Level::Off, 12, Side::Down);
+fn closed(cx: &mut TestAppContext, name: &str, side: Side) -> (Desk, usize) {
+    let desk = desk(cx, name, crate::motion::Level::Off, 12, side);
     scroll_back(cx, &desk, 6);
     let top = anchor(cx, &desk).1;
     agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: P1 }).expect("admitted");
@@ -238,7 +267,7 @@ fn closed(cx: &mut TestAppContext, name: &str) -> (Desk, usize) {
 /// of it, so the user's one notch down lands at the true end, following.
 #[gpui_kit::test]
 fn one_notch_down_after_an_agents_close_follows_the_tail(cx: &mut TestAppContext) {
-    let (desk, _) = closed(cx, "i4-one-notch");
+    let (desk, _) = closed(cx, "i4-one-notch", Side::Down);
     wheel(cx, &desk, -1.);
     let (following, _, end) = anchor(cx, &desk);
     assert!(following && end, "one notch: at the end, following");
@@ -250,7 +279,7 @@ fn one_notch_down_after_an_agents_close_follows_the_tail(cx: &mut TestAppContext
 /// row is theirs, and nothing follows.
 #[gpui_kit::test]
 fn the_users_notch_up_after_an_agents_close_shrinks_the_room_with_it(cx: &mut TestAppContext) {
-    let (desk, _) = closed(cx, "i4-notch-up");
+    let (desk, _) = closed(cx, "i4-notch-up", Side::Down);
     let (room, at) = (kept(cx, &desk).expect("kept").room, offset(cx, &desk));
     wheel(cx, &desk, 1.);
     let k = kept(cx, &desk).expect("still kept: the end in view");
@@ -261,18 +290,25 @@ fn the_users_notch_up_after_an_agents_close_shrinks_the_room_with_it(cx: &mut Te
 }
 
 /// A layout that fills the view anyway (here: its room taken away) is
-/// undone after it: paused, at the user's top row, and the room measured
-/// again, so the next frames draw it as it was.
+/// undone after it: paused, at the user's top row as the last layout left
+/// it (the close beside re-wrapped it: the same part of the row, not the
+/// px into it the close found), and the room measured again, so the next
+/// frames draw it as it was.
 #[gpui_kit::test]
 fn a_layout_that_fills_a_kept_view_is_undone(cx: &mut TestAppContext) {
-    let (desk, top) = closed(cx, "i4-refill");
+    let (desk, top) = closed(cx, "i4-refill", Side::Right);
     let k = kept(cx, &desk).expect("kept");
-    desk.view.update(cx, |v, _| v.panes.get(P0).expect("P0").kept.set(Some(crate::app::Kept { room: 0., ..k })));
+    let at = desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top());
+    // (The update draws the frame it asks for as it ends.)
     let refills = refilled();
+    desk.view.update(cx, |v, cx| {
+        v.panes.get(P0).expect("P0").kept.set(Some(crate::app::Kept { room: 0., ..k }));
+        cx.notify();
+    });
     frame(cx, desk.w);
     assert_eq!(refilled(), refills + 1, "the filled layout undone");
     assert!(!anchor(cx, &desk).0, "paused");
-    assert_eq!(desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top()), k.top, "at the user's row");
+    assert_eq!(desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top()), at, "at the user's row");
     rest(cx, &desk);
     assert_eq!(refilled(), refills + 1, "and none after: the room measured again");
     assert_eq!(anchor(cx, &desk), (false, top, true));
@@ -283,7 +319,7 @@ fn a_layout_that_fills_a_kept_view_is_undone(cx: &mut TestAppContext) {
 /// `return_to_end`), kept or not.
 #[gpui_kit::test]
 fn a_send_after_an_agents_close_follows_the_tail(cx: &mut TestAppContext) {
-    let (desk, _) = closed(cx, "i4-send");
+    let (desk, _) = closed(cx, "i4-send", Side::Down);
     assert!(desk.view.update(cx, |v, cx| v.enter("on with it".into(), cx)), "sent");
     rest(cx, &desk);
     let (following, _, end) = anchor(cx, &desk);
@@ -295,7 +331,7 @@ fn a_send_after_an_agents_close_follows_the_tail(cx: &mut TestAppContext) {
 /// now, kept or not: to the bottom, it follows.
 #[gpui_kit::test]
 fn an_agents_scroll_to_of_a_kept_pane_is_its_anchor(cx: &mut TestAppContext) {
-    let (desk, _) = closed(cx, "i4-scroll-to");
+    let (desk, _) = closed(cx, "i4-scroll-to", Side::Down);
     agent(cx, desk.w, &desk.view, &Verb::PaneSplit { pane: P0, side: Some(Side::Down) }).expect("admitted");
     rest(cx, &desk);
     cx.update_window(desk.w, |_, _, cx| desk.view.update(cx, |v, cx| v.focus_pane(P1, crate::pane::KeysTo::Pane, cx))).expect("the window");

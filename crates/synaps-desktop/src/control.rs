@@ -1015,16 +1015,22 @@ impl AppView {
     /// The panes an agent's layout change (`before` to `after`) grows (I4):
     /// each one scrolled back keeps its anchor through it, where GPUI would
     /// fill a view grown past the list's end from the rows above and follow
-    /// its tail ([`crate::app::keep_anchor`]). Until its first layout
-    /// measures the rows at its size, its room is the pane's height: no
-    /// view in it reaches farther past the end. A list following its tail
-    /// follows on; a pane that only shrinks or moves can't bring its end
-    /// into view.
+    /// its tail ([`crate::app::keep_anchor`]). Until a layout measures the
+    /// rows at its size, its room is the pane's height, as much of it as the
+    /// list's box holds ([`crate::app::Roomed`]): no view in it reaches
+    /// farther past the end. A list following its tail follows on; a pane
+    /// that only shrinks or moves can't bring its end into view.
     fn keep_anchors(&self, before: &crate::layout::Layout, after: &crate::layout::Layout) {
         for p in &after.panes {
             let Some(was) = before.panes.iter().find(|q| q.id == p.id) else { continue };
             let Some(pane) = self.panes.get(p.id) else { continue };
             if (p.rect.w > was.rect.w || p.rect.h > was.rect.h) && !pane.list.is_following_tail() {
+                // Another width re-wraps its rows: the top row is held at
+                // the same part of it (GPUI keeps the px into it, which a
+                // row half as tall no longer has).
+                if p.rect.w != was.rect.w {
+                    pane.list.remeasure();
+                }
                 let top = pane.list.logical_scroll_top();
                 pane.kept.set(Some(crate::app::Kept { list: pane.list_gen, top, room: p.rect.h.ceil(), theirs: false }));
             }
