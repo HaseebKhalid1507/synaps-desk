@@ -659,8 +659,10 @@ fn state_says_the_windows_facts(cx: &mut TestAppContext) {
         n.set(n.get() + 1);
         turn(cx, w, &view, call("state", args, g, n.get())).unwrap().outcome
     };
+    // The window's root has the keys (nothing focused is `none`:
+    // `state_says_which_kind_of_element_has_the_keys`).
     let blur = |cx: &mut TestAppContext| {
-        cx.update_window(w, |_, window, cx| window.blur(cx)).unwrap();
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).unwrap();
         settle(cx, w, 8);
     };
     let resolve = |cx: &mut TestAppContext| {
@@ -772,6 +774,135 @@ fn state_says_the_windows_facts(cx: &mut TestAppContext) {
     let named = view.read_with(cx, |v, _| v.ctl_names.named());
     let _ = state(cx, json!({}));
     assert_eq!(view.read_with(cx, |v, _| v.ctl_names.named()), named);
+}
+
+/// §3.4's focus kind is what has the keys, never inferred from what the
+/// pane shows (D2 checklist 12, Shady #245 B3.4): nothing focused is
+/// `none`, whatever is on screen; the window's root is the focused pane's
+/// `list`, its card's (`card`) or its view's (`view`: Settings, an image);
+/// each input is its own kind (the rail's find and the pane's Find field
+/// are `find`; a card's secret field and Allow all box, an entered card's
+/// keys and a draft's are its `card`; a pane's walk is its `list`; the op
+/// log is a `view`); the naming row's field, and the root while a menu
+/// has the keys there, are `other`.
+#[gpui_kit::test]
+fn state_says_which_kind_of_element_has_the_keys(cx: &mut TestAppContext) {
+    use synaps_client::protocol::SessionEvent;
+    let (w, view) = window(cx);
+    let g = any(cx, w, &view);
+    let n = std::cell::Cell::new(0u8);
+    let kind = |cx: &mut TestAppContext| {
+        n.set(n.get() + 1);
+        let st = turn(cx, w, &view, call("state", json!({}), g, n.get())).unwrap().outcome.expect("state");
+        st["result"]["window"]["focus"].as_str().map(str::to_string).expect("a kind")
+    };
+    // The element `of` gives has the keys (no frame between: nothing
+    // moves them).
+    let to = |cx: &mut TestAppContext, of: &dyn Fn(&AppView, &gpui_kit::App) -> gpui_kit::FocusHandle| {
+        cx.update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let f = of(v, cx);
+                window.focus(&f, cx);
+            })
+        })
+        .unwrap();
+    };
+    let blur = |cx: &mut TestAppContext| cx.update_window(w, |_, window, cx| window.blur(cx)).unwrap();
+    blur(cx);
+    assert_eq!(kind(cx), "none", "nothing has the keys: a chat on screen");
+    to(cx, &|v, _| v.focus.clone());
+    assert_eq!(kind(cx), "list", "the root, a chat on screen");
+    to(cx, &|v, cx| v.panes.cur.composer.read(cx).focus_handle(cx));
+    assert_eq!(kind(cx), "composer");
+    to(cx, &|v, _| v.panes.cur.walk.focus.clone().expect("the walk's focus, drawn"));
+    assert_eq!(kind(cx), "list", "the pane's walk");
+    to(cx, &|v, cx| v.find_input.read(cx).focus_handle(cx));
+    assert_eq!(kind(cx), "find", "the rail's find");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.find_open(window, cx))).unwrap();
+    assert_eq!(kind(cx), "find", "the pane's Find field");
+    to(cx, &|v, _| v.panes.cur.edit.focus.clone().expect("the draft keys' focus, drawn"));
+    assert_eq!(kind(cx), "card", "a draft's keys");
+    // The entered card's focus, as its first entry makes it.
+    view.update(cx, |v, cx| v.panes.cur.ask.focus = Some(cx.focus_handle()));
+    to(cx, &|v, _| v.panes.cur.ask.focus.clone().expect("made"));
+    assert_eq!(kind(cx), "card", "an entered card's keys");
+    // The op log, over the pane: its keys are a view's.
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.oplog_toggle(window, cx))).unwrap();
+    assert!(view.read_with(cx, |v, _| v.oplog.is_some()), "the op log is open");
+    assert_eq!(kind(cx), "view", "the op log");
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.oplog_toggle(window, cx))).unwrap();
+    to(cx, &|v, cx| v.name_input.read(cx).focus_handle(cx));
+    assert_eq!(kind(cx), "other", "the naming row's field");
+    view.update(cx, |v, _| v.gear_menu = true);
+    to(cx, &|v, _| v.focus.clone());
+    assert_eq!(kind(cx), "other", "the root while the gear's menu has its keys");
+    view.update(cx, |v, _| v.gear_menu = false);
+    to(cx, &|v, _| v.focus.clone());
+    assert_eq!(kind(cx), "list", "the menu closed");
+    // A secret prompt: the card is up.
+    view.update(cx, |v, cx| {
+        let request = synaps_client::protocol::PromptRequest {
+            id: 41,
+            kind: json!("secret"),
+            title: "Secret requested".into(),
+            prompt: "Password for sudo".into(),
+            raised_at: None,
+            confirm_scope: None,
+        };
+        v.model.transcript.apply(&SessionEvent::Prompt { request });
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert!(view.read_with(cx, |v, _| v.card_up()), "the card is up");
+    to(cx, &|v, _| v.focus.clone());
+    assert_eq!(kind(cx), "card", "the root has the card's keys");
+    to(cx, &|v, cx| v.panes.cur.secret_input.read(cx).focus_handle(cx));
+    assert_eq!(kind(cx), "card", "its secret field");
+    to(cx, &|v, _| v.panes.cur.allow_all_focus.clone());
+    assert_eq!(kind(cx), "card", "its Allow all box");
+    to(cx, &|v, cx| v.panes.cur.composer.read(cx).focus_handle(cx));
+    assert_eq!(kind(cx), "composer", "the composer, the card up");
+    blur(cx);
+    assert_eq!(kind(cx), "none", "nothing has the keys: the card up");
+    view.update(cx, |v, cx| {
+        v.model.transcript.apply(&SessionEvent::PromptResolved { prompt_id: 41 });
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    // Settings: the root is its surface, its find field its own.
+    view.update(cx, |v, cx| {
+        v.model.tabs.open_view(crate::tabs::Kind::Settings);
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    to(cx, &|v, _| v.focus.clone());
+    assert_eq!(kind(cx), "view", "the root, Settings on screen");
+    to(cx, &|v, cx| v.settings_find.read(cx).focus_handle(cx));
+    assert_eq!(kind(cx), "view", "Settings' find field");
+    blur(cx);
+    assert_eq!(kind(cx), "none", "nothing has the keys: Settings on screen");
+    // An image: a view too.
+    view.update(cx, |v, cx| {
+        let image = crate::tabs::ImageTab {
+            key: "img-1".into(),
+            hash: 7,
+            dims: Some((64, 48)),
+            caption: "64×48".into(),
+            own: true,
+            view: Default::default(),
+        };
+        v.model.tabs.open_image(image, "a.png");
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    assert_eq!(view.read_with(cx, |v, _| v.model.tabs.visible().map(|t| t.kind)), Some(crate::tabs::Kind::Image));
+    to(cx, &|v, _| v.focus.clone());
+    assert_eq!(kind(cx), "view", "the root, an image on screen");
+    // The palette's field.
+    VisualTestContext::from_window(w, cx).simulate_keystrokes(crate::app::palette_keys(cfg!(target_os = "macos")).1);
+    settle(cx, w, 8);
+    assert!(view.read_with(cx, |v, _| v.palette.is_some()), "the palette is open");
+    assert_eq!(kind(cx), "palette");
 }
 
 /// §2.1: each pane and each tab has a name of its own, and a name gone is

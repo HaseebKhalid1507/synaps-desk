@@ -240,6 +240,70 @@ fn a_following_list_follows_on_through_an_agents_close_and_split(cx: &mut TestAp
     assert_eq!((anchor(cx, &desk).0, anchor(cx, &desk).2), (true, true), "following after the split, the rows in view");
 }
 
+/// `state`'s scroll of the focused pane, or of the other one (§3.4: at
+/// bottom, following, top item): `following` is the list's own (I4's
+/// `Tail`), `top` its top row (`Top(n)`).
+fn scroll(cx: &mut TestAppContext, desk: &Desk, focused: bool) -> (Option<bool>, Option<bool>, Option<u64>) {
+    let st = cx
+        .update_window(desk.w, |_, window, cx| {
+            desk.view.update(cx, |v, cx| {
+                let mut names = crate::control_state::Names::default();
+                names.settle(v);
+                v.control_state(&names, None, &serde_json::Map::new(), window, cx).expect("state")
+            })
+        })
+        .expect("the window");
+    let p = st["panes"].as_array().expect("panes").iter().find(|p| p["focused"] == focused).cloned().expect("the pane");
+    (p["scroll"]["following"].as_bool(), p["scroll"]["at_bottom"].as_bool(), p["scroll"]["top"].as_u64())
+}
+
+/// D2 checklist 12 (Shady #245 B3.4): `state` says each pane's scroll as
+/// the user has it, at the bottom and following apart. P0 at its end
+/// follows it; an empty P1 is at its bottom and its top. Ten px up from
+/// the end (less than the list's bottom padding), or scrolled back,
+/// neither. After the agent's close grew P0 past its end, the desk keeps
+/// the user's anchor: the end is in view and the list doesn't follow it,
+/// at the bottom and not following, at the user's row. Rows that come
+/// after take the end out of view: neither again. The user's wheel to the
+/// end: both.
+#[gpui_kit::test]
+fn state_says_the_users_scroll_at_the_bottom_and_following_apart(cx: &mut TestAppContext) {
+    let mut desk = desk(cx, "d2-12-scroll", crate::motion::Level::Off, 12, Side::Down);
+    let (_, top, _) = anchor(cx, &desk);
+    assert!(top > 0, "P0 runs past its view");
+    assert_eq!(scroll(cx, &desk, true), (Some(true), Some(true), Some(top as u64)), "P0 at its end, following");
+    let (_, empty_end, empty_top) = scroll(cx, &desk, false);
+    assert_eq!((empty_end, empty_top), (Some(true), Some(0)), "the empty P1, at its bottom and its top");
+    // Ten px up from the end: not at the bottom (the list's bottom padding
+    // is no part of where its end rests), and not following.
+    desk.view.update(cx, |v, _| v.panes.get(P0).expect("P0").list.scroll_by(px(-10.)));
+    frame(cx, desk.w);
+    let (following, top, _) = anchor(cx, &desk);
+    assert!(!following, "ten px up: scrolled back");
+    assert_eq!(scroll(cx, &desk, true), (Some(false), Some(false), Some(top as u64)), "ten px up: neither");
+    scroll_to_end(cx, &desk, 60);
+    scroll_back(cx, &desk, 6);
+    let (following, top, end) = anchor(cx, &desk);
+    assert!(!following && !end, "scrolled back, the end out of view");
+    assert_eq!(scroll(cx, &desk, true), (Some(false), Some(false), Some(top as u64)), "scrolled back: neither");
+    agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: P1 }).expect("admitted");
+    rest(cx, &desk);
+    assert_eq!(anchor(cx, &desk), (false, top, true), "kept: its top row, not following, the end in view");
+    assert!(kept(cx, &desk).is_some(), "the desk keeps the user's anchor");
+    assert_eq!(scroll(cx, &desk, true), (Some(false), Some(true), Some(top as u64)), "kept: at the bottom, not following");
+    for k in 0.. {
+        replies(cx, &mut desk, 1);
+        if !anchor(cx, &desk).2 {
+            break;
+        }
+        assert!(k < 8, "8 replies and the end still in view");
+    }
+    assert_eq!(scroll(cx, &desk, true), (Some(false), Some(false), Some(top as u64)), "rows came: the end out of view, still theirs");
+    scroll_to_end(cx, &desk, 60);
+    let (following, at_bottom, _) = scroll(cx, &desk, true);
+    assert_eq!((following, at_bottom), (Some(true), Some(true)), "the user's wheel to the end: both");
+}
+
 /// The user's own scroll after the agent's close ends what the desk kept:
 /// a notch up and back down to the end follows again at once, as a list
 /// the agent never touched does.
