@@ -30,7 +30,7 @@ use crate::pane::{Pane, PaneId};
 #[path = "control_state/text.rs"]
 mod text;
 pub(crate) use text::Text;
-use text::{Listed, TabRef};
+use text::{Listed, Strip};
 
 /// The provenance probe (§4.6 "Tests"): CI's compile-fail step builds it,
 /// and the compiler must refuse each of its lines. Never in a build.
@@ -210,7 +210,9 @@ impl AppView {
             }
             Some(_) => return Err(bad("cursor: one state --sessions gave")),
         };
-        let (mut out, cap) = self.control_export(names, grant, window, cx);
+        let (mut out, strips) = self.control_export(names, grant, window, cx);
+        let shapes: Vec<Shape> = strips.iter().map(|s| Shape { len: s.tabs.len(), current: s.tabs.current() }).collect();
+        let cap = out.tabs(&shapes, |k, i, current| self.tab_out(names, &strips[k], i, current));
         if sessions {
             out.sessions = Some(Sessions::page(&Listed::all(self), from));
         }
@@ -218,38 +220,38 @@ impl AppView {
         Ok(serde_json::to_value(&out).expect("serializes"))
     }
 
-    /// The export, each pane's tabs built only as far as its room could
-    /// keep them ([`Export::tabs`]); what `fit` must know of those it
-    /// didn't build.
-    fn control_export(&self, names: &Names, grant: Option<GrantId>, window: &Window, cx: &App) -> (Export, Cap) {
+    /// Tests: `state` as it was before D2's 8a's cap (main at 0100c905):
+    /// every tab of every strip read, named and built, then
+    /// [`Export::fit_as_was`]. The oracle.
+    #[cfg(test)]
+    pub(crate) fn control_state_as_was(&self, names: &Names, grant: Option<GrantId>, window: &Window, cx: &App) -> Value {
+        let (mut out, strips) = self.control_export(names, grant, window, cx);
+        for (p, s) in out.panes.iter_mut().zip(&strips) {
+            let current = s.tabs.current();
+            p.tabs = (0..s.tabs.len()).filter_map(|i| self.tab_out(names, s, i, current == Some(i))).collect();
+        }
+        out.fit_as_was();
+        serde_json::to_value(&out).expect("serializes")
+    }
+
+    /// The export without its tabs, and each of its panes' strips, read
+    /// by place only when a tab is built ([`AppView::tab_out`]).
+    fn control_export<'a>(&'a self, names: &Names, grant: Option<GrantId>, window: &Window, cx: &App) -> (Export, Vec<PaneStrip<'a>>) {
         let l = crate::layout::effective(&self.layout_in(1.));
         let side = |s: Side| if matches!(s, Side::Open(_)) { "open" } else { "strip" };
         let choice = &cx.global::<crate::theme::Scheme>().choice;
         let right_attention = matches!(self.rail_now(), crate::agent_rail::Now::Prompt(_) | crate::agent_rail::Now::Card);
         let focused = self.panes.get(self.panes.focused).and_then(|p| names.pane(p));
         let mut panes = Vec::new();
-        // Each pane's named tabs, in its strip's order, and what building
-        // one needs of its pane: its drafts, and whether its composer holds
-        // text.
-        let mut rows: Vec<Vec<Row<'_>>> = Vec::new();
-        let mut held = Vec::new();
+        let mut strips = Vec::new();
         for p in self.panes.tree.leaves().iter().filter_map(|id| self.panes.get(*id)) {
             let Some(n) = names.pane(p) else { continue };
-            let current = self.tabs_of(p).current().map(|t| t.id);
+            // Names are settled over every tab as the turn begins and after
+            // a verb commits (§2.1): each tab `state` reads has one.
+            debug_assert!(self.tabs_of(p).iter().all(|t| names.tab(n, t.id).is_some()), "state reads names settled against the window");
             let drafts = if p.id == self.panes.cur.id { &self.drafts } else { &p.parked.drafts };
             let composer = !p.composer.read(cx).value().is_empty() || !p.secret_input.read(cx).value().is_empty();
-            let pane = held.len();
-            held.push((drafts, composer));
-            rows.push(
-                TabRef::strip(self, p.id)
-                    .into_iter()
-                    .filter_map(|t| {
-                        #[cfg(test)]
-                        WALKED.with(|b| b.set(b.get() + 1));
-                        Some(Row { pane, t, id: names.tab(n, t.id)?, current: current == Some(t.id) })
-                    })
-                    .collect(),
-            );
+            strips.push(PaneStrip { n, tabs: Strip::of(self, p), drafts, composer });
             panes.push(PaneOut {
                 id: n,
                 focused: p.id == self.panes.focused,
@@ -259,7 +261,7 @@ impl AppView {
                 tabs: Vec::new(),
             });
         }
-        let mut out = Export {
+        let out = Export {
             window: WindowOut {
                 id: "w1",
                 rev: self.rev(),
@@ -282,39 +284,49 @@ impl AppView {
             sessions: None,
             truncated: None,
         };
-        let cap = out.tabs(
-            rows,
-            |r| r.current,
-            |r| {
-                let (drafts, composer) = held[r.pane];
-                let t = r.t;
-                #[cfg(test)]
-                BUILT.with(|b| b.set(b.get() + 1));
-                TabOut {
-                    id: r.id,
-                    kind: kind(t.kind),
-                    chat: Text::tab_chat(t),
-                    label: Text::tab_label(t),
-                    worker: Text::tab_worker(t),
-                    path: Text::tab_path(t),
-                    current: r.current,
-                    needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
-                    has_unsent: t.session.as_deref().is_some_and(|s| drafts.holds_text(s) || self.block_drafts.holds(s))
-                        || (r.current && composer),
-                }
-            },
-        );
-        (out, cap)
+        (out, strips)
+    }
+
+    /// Strip `s`'s tab at place `i`, built: read, and named, only now.
+    /// None past its end, or (never, names settled) unnamed.
+    fn tab_out(&self, names: &Names, s: &PaneStrip<'_>, i: usize, current: bool) -> Option<TabOut> {
+        let t = s.tabs.tab(i)?;
+        #[cfg(test)]
+        WALKED.with(|b| b.set(b.get() + 1));
+        let id = names.tab(s.n, t.id)?;
+        #[cfg(test)]
+        BUILT.with(|b| b.set(b.get() + 1));
+        Some(TabOut {
+            id,
+            kind: kind(t.kind),
+            chat: Text::tab_chat(t),
+            label: Text::tab_label(t),
+            worker: Text::tab_worker(t),
+            path: Text::tab_path(t),
+            current,
+            needs_you: t.session.as_deref().is_some_and(|s| self.asks(s)),
+            has_unsent: t.session.as_deref().is_some_and(|k| s.drafts.holds_text(k) || self.block_drafts.holds(k))
+                || (current && s.composer),
+        })
     }
 }
 
-/// A named tab of an open pane, before it's built: its pane's place in
-/// the export, the tab, its name, and whether it's its pane's current.
-struct Row<'a> {
-    pane: usize,
-    t: TabRef<'a>,
-    id: Tid,
-    current: bool,
+/// An open pane's strip as `state` reads it: the pane's name, its tabs,
+/// and what building one needs of the pane: its drafts, and whether its
+/// composer holds text.
+struct PaneStrip<'a> {
+    n: Pid,
+    tabs: Strip<'a>,
+    drafts: &'a crate::tabs::Drafts,
+    composer: bool,
+}
+
+/// A pane's strip, as [`Export::tabs`] reads it: how many tabs, and
+/// where its current one is.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    len: usize,
+    current: Option<usize>,
 }
 
 /// The window's minimized state as the platform knows it natively (§3.4
@@ -599,10 +611,10 @@ impl Export {
         self.size() > ROOM
     }
 
-    /// Each pane's tabs, into panes that have none yet: `rows[i]` is
-    /// `self.panes[i]`'s, in its strip's order (`current` says which is its
-    /// current one), each built by `build` only if the room could keep it
-    /// (app-control D2's 8a: §5.3's budget on 9 panes × 500 tabs).
+    /// Each pane's tabs, into panes that have none yet: `shapes[k]` is
+    /// `self.panes[k]`'s strip, its tab at place `i` built by
+    /// `build(k, i, current)` only if the room could keep it (app-control
+    /// D2's 8a: §5.3's budget on 9 panes × 500 tabs), and read only then.
     ///
     /// [`fit_to`](Self::fit_to) keeps each pane's first `per` tabs and its
     /// current one, `per` halved from the most any pane has ([`halvings`])
@@ -612,21 +624,48 @@ impl Export {
     /// built to the largest count whose bound fits (and its current tab),
     /// and `fit_to` makes every larger count's cut unsized: the same cuts,
     /// the same tabs kept, the same bytes as every tab built.
-    fn tabs<T>(&mut self, rows: Vec<Vec<T>>, current: impl Fn(&T) -> bool, mut build: impl FnMut(&T) -> TabOut) -> Cap {
-        debug_assert_eq!(rows.len(), self.panes.len(), "a row of tabs for each pane");
+    fn tabs(&mut self, shapes: &[Shape], mut build: impl FnMut(usize, usize, bool) -> Option<TabOut>) -> Cap {
+        debug_assert_eq!(shapes.len(), self.panes.len(), "a strip for each pane");
         let bare = self.size();
-        // Each pane's tab count, and where its current tabs are.
-        let shape: Vec<(usize, Vec<usize>)> =
-            rows.iter().map(|r| (r.len(), r.iter().enumerate().filter(|(_, t)| current(t)).map(|(i, _)| i).collect())).collect();
-        let most = shape.iter().map(|s| s.0).max().unwrap_or(0);
+        let most = shapes.iter().map(|s| s.len).max().unwrap_or(0);
         // The tabs `keep(per)` leaves: each pane's first `per`, and its
-        // current ones past them.
-        let kept = |per: usize| shape.iter().map(|(n, cur)| (*n).min(per) + cur.iter().filter(|&&i| i >= per).count()).sum::<usize>();
+        // current one past them.
+        let kept = |per: usize| shapes.iter().map(|s| s.len.min(per) + usize::from(s.current.is_some_and(|c| c >= per))).sum::<usize>();
         let at = halvings(most).find(|&per| bare.saturating_add(kept(per).saturating_mul(TAB_MIN)) <= ROOM).unwrap_or(most.min(1));
-        for (p, r) in self.panes.iter_mut().zip(&rows) {
-            p.tabs = r.iter().enumerate().filter(|(i, t)| *i < at || current(t)).map(|(_, t)| build(t)).collect();
+        for (k, (p, s)) in self.panes.iter_mut().zip(shapes).enumerate() {
+            let past = s.current.filter(|&c| c >= at);
+            p.tabs = (0..s.len.min(at)).chain(past).filter_map(|i| build(k, i, s.current == Some(i))).collect();
         }
         Cap { most, at }
+    }
+
+    /// Tests: `fit` as it was before D2's 8a's cap (main at 0100c905),
+    /// every tab built and every size serialized whole: the oracle.
+    #[cfg(test)]
+    fn fit_as_was(&mut self) {
+        let over = |e: &Export| serde_json::to_vec(e).unwrap().len() > ROOM;
+        if !over(&*self) {
+            return;
+        }
+        let mut cut = Truncated::default();
+        while over(&*self) {
+            let Some(s) = self.sessions.as_mut().filter(|s| !s.chats.is_empty()) else { break };
+            let keep = s.chats.len() / 2;
+            s.cursor = Some(Cursor(s.chats[keep].at));
+            s.chats.truncate(keep);
+            cut.chats = Some(keep);
+        }
+        let most = self.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
+        for per in std::iter::successors(Some(most), |p| (*p > 1).then_some(p / 2)).skip(1) {
+            if !over(&*self) {
+                break;
+            }
+            for p in &mut self.panes {
+                p.keep(per);
+            }
+            cut.tabs_per_pane = Some(per);
+        }
+        self.truncated = Some(cut);
     }
 
     /// Tests: [`fit_to`](Self::fit_to) with every tab built.
@@ -679,8 +718,8 @@ mod tests {
     use cards_spec::control::{LABEL_MAX, PATH_MAX, PaneId as Pid, STATE_MAX, TabId as Tid};
 
     use super::{
-        Attention, Cap, Cursor, Export, KIND_MIN, Listed, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, SplitOut, TAB_MIN, TabOut,
-        Text, Truncated, WindowOut, halvings, kind,
+        Attention, Cap, Cursor, Export, KIND_MIN, Listed, PaneOut, ROOM, SESSIONS_PAGE, ScrollOut, Sessions, Shape, SplitOut, TAB_MIN,
+        TabOut, Text, Truncated, WindowOut, halvings, kind,
     };
 
     fn tab(n: u64, current: bool, path: usize) -> TabOut {
@@ -994,34 +1033,6 @@ mod tests {
         }
     }
 
-    /// `fit` as it was before D2's 8a's cap (main at 0100c905), every tab
-    /// built and every size serialized whole: the oracle.
-    fn fit_as_was(e: &mut Export) {
-        let over = |e: &Export| serde_json::to_vec(e).unwrap().len() > ROOM;
-        if !over(e) {
-            return;
-        }
-        let mut cut = Truncated::default();
-        while over(e) {
-            let Some(s) = e.sessions.as_mut().filter(|s| !s.chats.is_empty()) else { break };
-            let keep = s.chats.len() / 2;
-            s.cursor = Some(Cursor(s.chats[keep].at));
-            s.chats.truncate(keep);
-            cut.chats = Some(keep);
-        }
-        let most = e.panes.iter().map(|p| p.tabs.len()).max().unwrap_or(0);
-        for per in std::iter::successors(Some(most), |p| (*p > 1).then_some(p / 2)).skip(1) {
-            if !over(e) {
-                break;
-            }
-            for p in &mut e.panes {
-                p.keep(per);
-            }
-            cut.tabs_per_pane = Some(per);
-        }
-        e.truncated = Some(cut);
-    }
-
     /// A window of `rows.len()` panes and no tabs, its theme `theme` bytes.
     fn bare(rows: &[Vec<Spec>], theme: usize) -> Export {
         let mut e = export(rows.len() as u64, 0, 0, 0);
@@ -1036,7 +1047,7 @@ mod tests {
     }
 
     /// One fixture through `state`'s export as it was (every tab built,
-    /// then [`fit_as_was`]) and as it is ([`Export::tabs`], then
+    /// then [`Export::fit_as_was`]) and as it is ([`Export::tabs`], then
     /// [`Export::fit_to`]), with a page of `chats` chats: the same bytes,
     /// the cap the largest halving whose tabs at [`TAB_MIN`] fit, only its
     /// tabs built, and none of them under the bound. The cap, and what the
@@ -1051,19 +1062,18 @@ mod tests {
             }
         }
         was.sessions = (chats > 0).then(|| page(&self::chats(chats), 0));
-        fit_as_was(&mut was);
+        was.fit_as_was();
 
         let mut now = bare(rows, theme);
         let room = ROOM.saturating_sub(serde_json::to_vec(&now).unwrap().len());
         let mut n = 0;
-        let cap = now.tabs(
-            rows.iter().map(|r| r.iter().collect::<Vec<_>>()).collect(),
-            |t| t.current,
-            |t| {
-                n += 1;
-                built(t)
-            },
-        );
+        let shapes: Vec<Shape> = rows.iter().map(|r| Shape { len: r.len(), current: r.iter().position(|t| t.current) }).collect();
+        let cap = now.tabs(&shapes, |k, i, current| {
+            n += 1;
+            let t = &rows[k][i];
+            assert_eq!(current, t.current, "pane {k}'s tab {i}: built as its current or not");
+            Some(built(t))
+        });
         now.sessions = (chats > 0).then(|| page(&self::chats(chats), 0));
         now.fit_to(cap);
 

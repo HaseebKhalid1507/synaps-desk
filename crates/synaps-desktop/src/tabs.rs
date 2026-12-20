@@ -428,6 +428,11 @@ impl Tabs {
         self.tabs.len()
     }
 
+    /// The tab at place `i`, in the strip's order.
+    pub fn get(&self, i: usize) -> Option<&Tab> {
+        self.tabs.get(i)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
@@ -479,7 +484,8 @@ impl Tabs {
         self.tabs.get(self.current_index()?)
     }
 
-    fn current_index(&self) -> Option<usize> {
+    /// Where [`Tabs::current`] is.
+    pub(crate) fn current_index(&self) -> Option<usize> {
         let a = self.active?;
         if self.tabs[a].kind.attaches() {
             return Some(a);
