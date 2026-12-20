@@ -9,11 +9,49 @@ BINARY is a desk built with `--features pdf`. With no CORPUS_DIR the corpus
 is generated into a temporary directory. Checks: the parent survives every
 file and reports on each; ordinary documents render; no window is left
 stranded, paused, disabled or out of budget; every helper failure has its
-exit attributed. Prints a table (and appends it to $GITHUB_STEP_SUMMARY)."""
+exit attributed. Prints a table (and appends it to $GITHUB_STEP_SUMMARY).
+
+The corpus runs with the system's fonts, so the parent passes whatever CJK
+faces it finds (§6.2). Its non-embedded Japanese document must then say
+either that no Japanese face was found (`cjk_japan1`) or that a substitute
+drew it (`font_substituted`), never neither nor both. Then it runs once more
+alone, in a desk whose fontconfig has no fonts (FONTCONFIG_FILE), where no
+face is passed: there it must render and warn `cjk_japan1`."""
 import json, os, subprocess, sys, tempfile
 
 PAGES = 4
 BAD = ('stranded', 'paused', 'no_budget', 'disabled', 'helper:spawn', 'helper:rejected', 'raster_size')
+CJK = 'ok-cjk-not-embedded'
+P_CJK_JAPAN1, P_FONT_SUBSTITUTED = 1 << 0, 1 << 9
+EMPTY_FONTS = '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig></fontconfig>\n'
+
+
+def cjk_misses(r, faces):
+    """The Japanese document's misses: `faces` False, run with no fonts (it
+    must warn); None, with the system's (it must warn or substitute)."""
+    if r is None:
+        return ['no report']
+    if r.get('open') != 'ok' or r.get('rendered') != 1 or r.get('render_errors'):
+        return [f'did not render: {r}']
+    f = r.get('pixel_flags')
+    if type(f) is not int:
+        return [f'pixel flags {f!r}']
+    warned, substituted = bool(f & P_CJK_JAPAN1), bool(f & P_FONT_SUBSTITUTED)
+    if faces is False:
+        return [] if warned and not substituted else [f'no fonts: cjk_japan1 {warned}, font_substituted {substituted}; the warning alone expected']
+    return [] if warned != substituted else [f'system fonts: cjk_japan1 {warned}, font_substituted {substituted}; exactly one expected']
+
+
+def run_alone(binary, path):
+    """`path` alone in a desk with no fonts: its report, or None."""
+    with tempfile.TemporaryDirectory(prefix='pdf-survival-nofonts-') as d:
+        conf = os.path.join(d, 'no-fonts.conf')
+        with open(conf, 'w') as f:
+            f.write(EMPTY_FONTS)
+        p = subprocess.run([binary, '--pdf-survival', '--pages', str(PAGES), '--box', '1024', '--scale', '2', '--fresh', path],
+                           capture_output=True, text=True, timeout=600, env=dict(os.environ, FONTCONFIG_FILE=conf))
+    rows = [json.loads(l) for l in p.stdout.splitlines() if l.startswith('{')]
+    return next((r for r in rows if 'file' in r), None), p.returncode
 
 
 def main():
@@ -63,8 +101,8 @@ def main():
             want = min(PAGES, r.get('pages', 0))
             if r.get('open') != 'ok' or r.get('rendered') != want or errs:
                 fails.append(f'{name}: an ordinary document did not render: {r}')
-        if name == 'ok-cjk-not-embedded' and not r.get('pixel_flags', 0) & 1:
-            fails.append(f'{name}: no cjk_japan1 warning')
+        if name == CJK:
+            fails += [f'{name}: {m}' for m in cjk_misses(r, None)]
         if any(o.endswith(':allocator') for o in helper):
             who = 'allocator'
         elif any('deadline' in o for o in helper):
@@ -78,12 +116,23 @@ def main():
         vm = (r.get('helper') or {}).get('vm_peak_kb')
         table.append(f"| {name} | {cls} | {r.get('open')} | {r.get('rendered', '')} | {', '.join(sorted(set(errs)))} | {who} | "
                      f"{r.get('open_ms', '')} | {r.get('render_ms_max', '')} | {round(vm / 1024, 1) if vm else ''} |")
+    cjk = []
+    if any(n == CJK for n, *_ in index):
+        alone, code = run_alone(binary, os.path.join(corpus, CJK + '.pdf'))
+        if code != 0:
+            fails.append(f'{CJK} with no fonts: the desk exited {code}')
+        fails += [f'{CJK} with no fonts: {m}' for m in cjk_misses(alone, False)]
+        say = lambda r: 'none' if r is None else ', '.join(n for b, n in ((P_CJK_JAPAN1, 'cjk_japan1'), (P_FONT_SUBSTITUTED, 'font_substituted'))
+                                                            if (r.get('pixel_flags') or 0) & b) or 'neither'
+        cjk = [f"{CJK}: with the system's fonts {say(rows.get(CJK))}; alone with no fonts {say(alone)}.", '']
+    else:
+        fails.append(f'{CJK}: not in the corpus')
     summary = ['### PDF survival (G1, Linux, the re-executed desk)', '',
                f"{len(rows)} of {len(index)} files reported; parent peak RSS "
                f"{round(parent['vm_hwm_kb'] / 1024, 1) if parent else '?'} MiB, {parent['threads'] if parent else '?'} threads at the end.", '',
                '| class | attributed to | files |', '|---|---|---|']
     summary += [f'| {c} | {w} | {n} |' for (c, w), n in sorted(tally.items())]
-    text = '\n'.join(summary + [''] + table) + '\n'
+    text = '\n'.join(summary + [''] + cjk + table) + '\n'
     print(text)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write(text)

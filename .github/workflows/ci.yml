@@ -222,8 +222,9 @@ jobs:
           path: pdf-survival.jsonl
           if-no-files-found: ignore
       # The release desk with the helper, for runs elsewhere (the full
-      # corpus on a test machine).
+      # corpus on a test machine), whatever G1 said.
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
         with:
           name: synaps-desktop-pdf-Linux
           path: target/release/synaps-desktop
@@ -236,23 +237,54 @@ jobs:
       # encrypted and W-4 documents, hash-pinned; the two real files fetched
       # once, pinned by sha256, and cached.
       - uses: actions/cache@v4
-        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         with:
           path: ~/.cache/pdf-compat
           key: pdf-compat-${{ hashFiles('scripts/pdf_compat.py') }}
-      - name: PDF compatibility set (G6 on Linux, the re-executed desk)
-        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+      # The set made once; then the oracle's own tests (scripts/
+      # pdf_compat_test.py: the checker fails closed on incomplete or
+      # mismatched evidence, the probes miss on wrong renders), and G1's CJK
+      # check's. The runner's font packages are recorded: apt's Noto CJK is
+      # not pinned by content.
+      - name: PDF compatibility set, made; its oracle's own tests
+        id: compat-set
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/compat"
           "$RUNNER_TEMP/compat/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps -r scripts/pdf-compat-requirements.txt
-          "$RUNNER_TEMP/compat/bin/python" scripts/pdf-compat.py target/release/synaps-desktop \
-            --cache="$HOME/.cache/pdf-compat" --out=pdf-compat.jsonl
+          "$RUNNER_TEMP/compat/bin/python" scripts/pdf_compat.py "$RUNNER_TEMP/compat-set" --cache="$HOME/.cache/pdf-compat"
+          PDF_COMPAT_SET="$RUNNER_TEMP/compat-set" "$RUNNER_TEMP/compat/bin/python" scripts/pdf_compat_test.py -v 2>&1 | tee pdf-compat-tests.log
+          grep -E '^Ran [1-9][0-9]* tests' pdf-compat-tests.log
+          {
+            echo "Runner: ${ImageOS:-?} ${ImageVersion:-?}. Font packages:"
+            echo '```'
+            dpkg-query -W -f '${Package} ${Version}\n' fonts-noto-cjk fontconfig libfontconfig1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: PDF compatibility set (G6 on Linux, the re-executed desk)
+        if: ${{ !cancelled() && steps.release.outcome == 'success' && steps.compat-set.outcome == 'success' }}
+        shell: bash
+        run: |
+          cp "$RUNNER_TEMP/compat-set/expect.json" pdf-compat-expect.json
+          "$RUNNER_TEMP/compat/bin/python" scripts/pdf-compat.py target/release/synaps-desktop "$RUNNER_TEMP/compat-set" \
+            --out=pdf-compat.jsonl --keep="$RUNNER_TEMP/compat-rasters"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pdf-compat
-          path: pdf-compat.jsonl
+          path: |
+            pdf-compat.jsonl
+            pdf-compat-expect.json
+            pdf-compat-tests.log
+          if-no-files-found: ignore
+      # Every page the desk drew for G6, as PNGs: the calibration's evidence.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-compat-rasters
+          path: ${{ runner.temp }}/compat-rasters
+          retention-days: 14
           if-no-files-found: ignore
 
   # Text drawn with this platform's real text system and its fallback

@@ -19,7 +19,27 @@ document's flags and each page's, by name, exactly; what the viewer shows
 (its card, or its banners and each page's line); and probes on the real
 rasters. A probe is a box in fractions of the shown page (left, top,
 right, bottom) and a colour (a range per channel): at least `min`, or at
-most `max`, of the box's pixels are in it."""
+most `max`, of the box's pixels are in it.
+
+Negative controls (`controls` in expect.json): a document's probes read on
+another document's rasters, a wrong render of the same feature (all blend
+modes Normal, or each drawn as the next; the bars one unit taller in the
+next series' colour; a soft mask that steps instead of fading; the
+appearance-less twin; the opposite rotation): each listed group of probes
+must miss there. Some controls are documents of their own (`ctl-*`), made
+only to be the wrong render.
+
+Calibration. Colours are analytic where the page allows: the blend modes
+by ISO 32000-2 11.3.5's formulas, the soft mask's fade as its linear
+luminosity, the charts' and fills' colours as drawn. Shares were set on
+poppler 26.07's rasters (supporting evidence only: §7 records where it and
+hayro disagree) and then held against hayro's release rasters: CI run
+50567578787 (b30d9c7e) passed all 33 documents, its readings in that run's
+pdf-compat.jsonl. Each run records every probe's reading and margins (share,
+and for a colour the mean's distance inside its range) in its --out lines,
+and can keep the rasters (`--keep`; CI uploads them). The documents p3-pdf-spike.md §7 calls
+known limitations (knockout and non-isolated groups, overprint, UserUnit)
+render with no flag; their wrong pixels aren't probed."""
 import hashlib, io, json, math, os, struct, sys, urllib.request, zlib
 
 args = [a for a in sys.argv[1:] if not a.startswith('--cache=')]
@@ -29,7 +49,9 @@ OUT = args[0]
 CACHE = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--cache=')),
              os.path.join(os.path.dirname(os.path.abspath(OUT)), 'pdf-compat-cache'))
 os.makedirs(OUT, exist_ok=True)
-EXPECT = []
+EXPECT, CONTROLS = [], []
+# A fetched file is at most this big (both are under 3 MiB).
+FETCH_MAX = 8 << 20
 
 FETCH = {
     'fw4-2026.pdf': ('https://www.irs.gov/pub/irs-prior/fw4--2026.pdf',
@@ -71,11 +93,13 @@ def lines_for(page_flags):
     return out
 
 
-def expect(name, row, data, sizes=None, doc_flags=(), page_flags=None, probes=(), open_='ok', fonts=True):
-    """One document and what the desk must do with it."""
+def expect(name, row, data, sizes=None, doc_flags=(), page_flags=None, probes=(), open_='ok', fonts=True, control=False):
+    """One document and what the desk must do with it (`control`: made only
+    to be a wrong render for the negative controls)."""
+    assert name not in {e['name'] for e in EXPECT}, name
     with open(os.path.join(OUT, name + '.pdf'), 'wb') as f:
         f.write(data)
-    e = {'name': name, 'row': row, 'fonts': fonts, 'open': open_}
+    e = {'name': name, 'row': row, 'fonts': fonts, 'open': open_, 'control': control}
     if open_ == 'ok':
         page_flags = page_flags or [[] for _ in sizes]
         assert len(page_flags) == len(sizes), name
@@ -85,6 +109,25 @@ def expect(name, row, data, sizes=None, doc_flags=(), page_flags=None, probes=()
     else:
         e['card'] = PASSWORD if open_ == 'doc:Password' else None
     EXPECT.append(e)
+
+
+def control(what, probes_of, on, groups):
+    """`probes_of`'s probes read on `on`'s rasters: in each group (probe
+    indices), at least one must miss."""
+    docs = {e['name']: e for e in EXPECT}
+    n = len(docs[probes_of]['probes'])
+    groups = [list(g) for g in groups]
+    assert groups and all(g and all(0 <= i < n for i in g) for g in groups), what
+    assert all(docs[probes_of]['probes'][i]['page'] < len(docs[on]['sizes']) for g in groups for i in g), what
+    CONTROLS.append({'what': what, 'probes_of': probes_of, 'on': on, 'groups': groups})
+
+
+def where(name, pred):
+    """The indices of `name`'s probes whose `what` passes `pred`."""
+    e = next(e for e in EXPECT if e['name'] == name)
+    out = [i for i, p in enumerate(e['probes']) if pred(p['what'])]
+    assert out, name
+    return out
 
 
 # ---- probes ------------------------------------------------------------------------------------
@@ -114,8 +157,8 @@ def near(r, g, b, tol=40):
     return [[max(0, c - tol), min(255, c + tol)] for c in (r, g, b)]
 
 
-def probe(what, page, box, rgb, lo=None, hi=None):
-    p = {'what': what, 'page': page, 'box': box, 'rgb': rgb}
+def probe(what, page, box, rgb, lo=None, hi=None, **more):
+    p = {'what': what, 'page': page, 'box': box, 'rgb': rgb, **more}
     if lo is not None:
         p['min'] = lo
     if hi is not None:
@@ -314,28 +357,119 @@ def cell(i):
     return 40 + (i % 4) * 140, 600 - (i // 4) * 150
 
 
-def blend():
-    gs = b' '.join(b'/B%d << /BM /%s >>' % (i, m) for i, m in enumerate(MODES))
+# Each mode's cell: the source, orange, over four backdrop stripes chosen
+# so that every mode differs from every other by at least 61 levels in some
+# channel over some stripe (asserted below), then probed on each stripe.
+SOURCE = (1, 0.6, 0.1)
+BACKDROPS = [('crimson', (0.6, 0, 0.3)), ('lavender', (0.5, 0.4, 0.8)), ('mint', (0.3, 1, 0.6)), ('lilac', (0.8, 0.6, 1))]
+BLEND_TOL = 20
+
+
+def _lum(c):
+    return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+
+
+def _clip(c):
+    lu, lo, hi = _lum(c), min(c), max(c)
+    if lo < 0:
+        c = [lu + (v - lu) * lu / (lu - lo) for v in c]
+    if hi > 1:
+        c = [lu + (v - lu) * (1 - lu) / (hi - lu) for v in c]
+    return c
+
+
+def _set_lum(c, lu):
+    d = lu - _lum(c)
+    return _clip([v + d for v in c])
+
+
+def _set_sat(c, sa):
+    hi, lo = max(c), min(c)
+    return [0, 0, 0] if hi == lo else [(v - lo) * sa / (hi - lo) for v in c]
+
+
+def _sat(c):
+    return max(c) - min(c)
+
+
+def _hard(b, s):
+    return b * 2 * s if s <= 0.5 else b + (2 * s - 1) - b * (2 * s - 1)
+
+
+def _soft(b, s):
+    if s <= 0.5:
+        return b - (1 - 2 * s) * b * (1 - b)
+    d = ((16 * b - 12) * b + 4) * b if b <= 0.25 else math.sqrt(b)
+    return b + (2 * s - 1) * (d - b)
+
+
+def _sep(f):
+    return lambda cb, cs: [f(b, s) for b, s in zip(cb, cs)]
+
+
+# ISO 32000-2 11.3.5: B(backdrop, source).
+BLEND_FN = {
+    'Normal': _sep(lambda b, s: s), 'Multiply': _sep(lambda b, s: b * s), 'Screen': _sep(lambda b, s: b + s - b * s),
+    'Overlay': _sep(lambda b, s: _hard(s, b)), 'Darken': _sep(min), 'Lighten': _sep(max),
+    'ColorDodge': _sep(lambda b, s: 0 if b == 0 else 1 if s >= 1 else min(1, b / (1 - s))),
+    'ColorBurn': _sep(lambda b, s: 1 if b == 1 else 0 if s <= 0 else 1 - min(1, (1 - b) / s)),
+    'HardLight': _sep(_hard), 'SoftLight': _sep(_soft), 'Difference': _sep(lambda b, s: abs(b - s)),
+    'Exclusion': _sep(lambda b, s: b + s - 2 * b * s),
+    'Hue': lambda cb, cs: _set_lum(_set_sat(cs, _sat(cb)), _lum(cb)),
+    'Saturation': lambda cb, cs: _set_lum(_set_sat(cb, _sat(cs)), _lum(cb)),
+    'Color': lambda cb, cs: _set_lum(cs, _lum(cb)), 'Luminosity': lambda cb, cs: _set_lum(cb, _lum(cs)),
+}
+assert [m.decode() for m in MODES] == list(BLEND_FN)
+
+
+def blended(mode, backdrop):
+    return tuple(round(v * 255) for v in BLEND_FN[mode](backdrop, SOURCE))
+
+
+# The probes discriminate by construction: every other mode's colour is
+# more than twice the tolerance away from this one's, over some stripe.
+for _a in BLEND_FN:
+    for _b in BLEND_FN:
+        if _a != _b:
+            assert max(max(abs(x - y) for x, y in zip(blended(_a, bd), blended(_b, bd))) for _, bd in BACKDROPS) > 2 * BLEND_TOL + 20
+
+
+def stripe_box(i, k):
+    """Inside stripe `k` of cell `i` and inside its circle (user space)."""
+    x, y = cell(i)
+    x0 = x + (18, 42, 72, 96)[k]
+    return (x0, y + 47, x0 + 6, y + 53)
+
+
+def blend(modes=MODES):
+    """The cells, each its stripes then the orange circle in `modes[i]`."""
+    gs = b' '.join(b'/B%d << /BM /%s >>' % (i, m) for i, m in enumerate(modes))
     body = b''
     for i, m in enumerate(MODES):
         x, y = cell(i)
-        body += b'q 1 0 0 rg %g %g 40 100 re f 0 0.7 0 rg %g %g 40 100 re f 0 0 1 rg %g %g 40 100 re f Q\n' % (x, y, x + 40, y, x + 80, y)
-        body += b'q /B%d gs 1 0.6 0.1 rg %s f Q\n' % (i, circle(x + 60, y + 50, 38))
+        body += b'q ' + b' '.join(b'%g %g %g rg %g %g 30 100 re f' % (*c, x + 30 * k, y) for k, (_, c) in enumerate(BACKDROPS)) + b' Q\n'
+        body += b'q /B%d gs %g %g %g rg %s f Q\n' % (i, *SOURCE, circle(x + 60, y + 50, 50))
         body += b'0 g ' + text(x, y - 16, m.decode(), 10)
     return build(one_page(body, b'/ExtGState << %s >>' % gs))[0]
 
 
-# The orange circle (1 0.6 0.1) over the green bar (0 0.7 0), for the
-# separable modes: the colour each gives.
-BLEND = {'Normal': (255, 153, 26), 'Multiply': (0, 107, 0), 'Screen': (255, 224, 26), 'Darken': (0, 153, 0),
-         'Lighten': (255, 179, 26), 'Difference': (255, 26, 26)}
-expect('tr-blend-modes', '16 blend modes', blend(), [(612, 792)],
-       probes=[probe(f'{m} over green', 0, frac((cell(i)[0] + 55, cell(i)[1] + 45, cell(i)[0] + 65, cell(i)[1] + 55), LETTER),
-                     near(*BLEND[m], 30), lo=0.8)
-               for i, m in enumerate(x.decode() for x in MODES) if m in BLEND])
+expect('tr-blend-modes', '16 blend modes, each over four backdrops (analytic, ISO 32000-2 11.3.5)', blend(), [(612, 792)],
+       probes=[probe(f'{m} over {bn}', 0, frac(stripe_box(i, k), LETTER), near(*blended(m, bd), BLEND_TOL), lo=0.8,
+                     mode=m, backdrop=list(bd), rgb_at=list(blended(m, bd)))
+               for i, m in enumerate(x.decode() for x in MODES) for k, (bn, bd) in enumerate(BACKDROPS)])
+# Wrong renders: every mode drawn as Normal; each drawn as the next.
+expect('ctl-blend-normal', 'Control: the blend page with every mode Normal', blend([b'Normal'] * 16), [(612, 792)], control=True)
+expect('ctl-blend-shifted', 'Control: the blend page with each mode drawn as the next', blend(MODES[1:] + MODES[:1]), [(612, 792)],
+       control=True)
+control('every mode but Normal is not Normal', 'tr-blend-modes', 'ctl-blend-normal',
+        [where('tr-blend-modes', lambda w, m=m: w.startswith(m + ' over ')) for m in BLEND_FN if m != 'Normal'])
+control('no mode is the next one', 'tr-blend-modes', 'ctl-blend-shifted',
+        [where('tr-blend-modes', lambda w, m=m: w.startswith(m + ' over ')) for m in BLEND_FN])
 
 
-def groups():
+def groups(step=False):
+    """`step`: the soft mask black on its left half and white on its right,
+    a step where the real one fades."""
     two = b'/A50 gs 1 0 0 rg %s f 0 0 1 rg %s f' % (circle(60, 60, 45), circle(110, 60, 45))
 
     def form_x(group):
@@ -347,7 +481,7 @@ def groups():
     more[13] = stream(multiply, form_x(b'<< /S /Transparency /I false >>'))
     # The soft mask: the luminosity of a left-to-right gradient.
     more[14] = b'<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 180 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> /Extend [true true] >>'
-    more[15] = stream(b'/Sh0 sh', b'/Type /XObject /Subtype /Form /BBox [0 0 180 120] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh0 14 0 R >> >>')
+    more[15] = stream(b'0 g 0 0 90 120 re f 1 g 90 0 90 120 re f' if step else b'/Sh0 sh', b'/Type /XObject /Subtype /Form /BBox [0 0 180 120] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh0 14 0 R >> >>')
     body = b'0 g ' + text(40, 740, 'Groups: normal | knockout | isolated multiply | non-isolated multiply | soft mask', 10)
     body += b'q 1 0 0 1 40 560 cm /X0 Do Q q 1 0 0 1 300 560 cm /X1 Do Q\n'
     body += b'q 1 0.8 0 rg 40 380 180 120 re f 300 380 180 120 re f Q q 1 0 0 1 40 380 cm /X2 Do Q q 1 0 0 1 300 380 cm /X3 Do Q\n'
@@ -358,14 +492,28 @@ def groups():
     return build(one_page(body, res, more=more))[0]
 
 
+
+
+def faded(t):
+    """The soft mask's colour at `t` across it: the orange (1 0.3 0) at
+    alpha `t` (the mask's luminosity, linear) over the blue (0.2 0.2 0.8)."""
+    return tuple(round(255 * ((1 - t) * b + t * o)) for b, o in zip((0.2, 0.2, 0.8), (1, 0.3, 0)))
+
+
 # The knockout and the non-isolated group are a known limitation (§7): they
 # render with no flag, and their (wrong) pixels aren't pinned.
+FADE = [0.25, 0.5, 0.75]
 expect('tr-groups', 'Knockout and non-isolated groups (known limitation); soft mask; constant alpha', groups(), [(612, 792)],
        probes=[probe('soft mask: transparent at its left (the blue under it)', 0, frac((42, 230, 50, 290), LETTER),
                      [[0, 100], [0, 100], [150, 255]], lo=0.8),
                probe('soft mask: opaque at its right (orange)', 0, frac((210, 230, 218, 290), LETTER),
-                     [[220, 255], [50, 120], [0, 60]], lo=0.8),
-               probe('constant alpha 0.5: green over white', 0, frac((343, 228, 347, 232), LETTER), near(128, 191, 128, 30), lo=0.8)])
+                     [[220, 255], [50, 120], [0, 60]], lo=0.8)] +
+              [probe(f'soft mask: faded at {t}', 0, frac((40 + 180 * t - 1, 230, 40 + 180 * t + 1, 290), LETTER), near(*faded(t), 20),
+                     lo=0.8, rgb_at=list(faded(t))) for t in FADE] +
+              [probe('constant alpha 0.5: green over white', 0, frac((343, 228, 347, 232), LETTER), near(128, 191, 128, 30), lo=0.8)])
+expect('ctl-softmask-step', 'Control: the same page, its soft mask a step (no fade)', groups(step=True), [(612, 792)], control=True)
+control('the soft mask fades, not steps', 'tr-groups', 'ctl-softmask-step',
+        [where('tr-groups', lambda w: w == 'soft mask: faded at 0.25'), where('tr-groups', lambda w: w == 'soft mask: faded at 0.75')])
 
 
 def srgb_icc():
@@ -490,17 +638,29 @@ def rg(c):
     return b'%.4f %.4f %.4f rg' % tuple(v / 255 for v in c)
 
 
-def charts():
-    vals = [[(k * 7 + g * 3) % 9 + 2 for g in range(5)] for k in range(6)]
+# Series k's value in group g, and its bar (user space: left, bottom, top).
+VALS = [[(k * 7 + g * 3) % 9 + 2 for g in range(5)] for k in range(6)]
+
+
+def bar(k, g, more=0):
+    return 70 + g * 100 + k * 13, 50, 50 + (VALS[k][g] + more) * 25
+
+
+def charts(wrong=False):
+    """`wrong`: the legend as it is, but each bar one unit taller and drawn
+    in the next series' colour, and each wedge in the next wedge's."""
+    turn = 1 if wrong else 0
     p1 = b'0 g ' + text(60, 410, 'Colour is the only key: six series', 14) + b'0 G 1 w 50 50 m 50 330 l S 50 50 m 580 50 l S\n'
     for k, c in enumerate(TAB10):
         p1 += rg(c) + b' %g 360 12 12 re f\n' % (60 + k * 90)
         p1 += b'0 g ' + text(76 + k * 90, 362, f'region {k + 1}', 9)
         for g in range(5):
-            p1 += rg(c) + b' %g 50 12 %g re f\n' % (70 + g * 100 + k * 13, vals[k][g] * 25)
+            x, y0, y1 = bar(k, g, turn)
+            p1 += rg(TAB10[(k + turn) % 6]) + b' %g %g 12 %g re f\n' % (x, y0, y1 - y0)
     p2 = b'0 g ' + text(60, 410, 'Pie: legend by colour only', 14)
     a = math.pi / 2
-    for share, c in PIE:
+    for i, (share, _) in enumerate(PIE):
+        c = PIE[(i + turn) % len(PIE)][1]
         b = a - 2 * math.pi * share / 100
         pts = [(306 + 150 * math.cos(a + (b - a) * t / 40), 200 + 150 * math.sin(a + (b - a) * t / 40)) for t in range(41)]
         p2 += rg(c) + b' 306 200 m ' + b' '.join(b'%.2f %.2f l' % p for p in pts) + b' h f\n'
@@ -523,11 +683,22 @@ def wedges():
 
 
 CHART = (0, 0, 612, 432)
+WHITE = [[235, 255]] * 3
+# Each bar: its series' colour just under its value's height, and nothing
+# just above it (its height is the data's, to 1.5 pt: 0.06 of a unit).
 expect('chart-colour-key', 'Charts where colour is the only key (bars, pie)', charts(), [(612, 432), (612, 432)],
-       probes=[probe(f'legend {k + 1}', 0, frac((63 + k * 90, 363, 69 + k * 90, 369), CHART), near(*c, 30), lo=0.8)
+       probes=[probe(f'legend {k + 1}', 0, frac((63 + k * 90, 363, 69 + k * 90, 369), CHART), near(*c, 25), lo=0.8)
                for k, c in enumerate(TAB10)] +
-              [probe(f'wedge {k + 1}', 1, frac((x - 4, y - 4, x + 4, y + 4), CHART), near(*c, 30), lo=0.8)
+              [p for k, c in enumerate(TAB10) for g in range(5) for x, _, top in [bar(k, g)] for p in (
+                  probe(f'bar {g + 1}.{k + 1}: series {k + 1}\'s colour up to {VALS[k][g]}', 0, frac((x + 3, top - 5, x + 9, top - 1.5), CHART),
+                        near(*c, 25), lo=0.8),
+                  probe(f'bar {g + 1}.{k + 1}: nothing above {VALS[k][g]}', 0, frac((x + 3, top + 1.5, x + 9, top + 5), CHART), WHITE, lo=0.9))] +
+              [probe(f'wedge {k + 1}', 1, frac((x - 4, y - 4, x + 4, y + 4), CHART), near(*c, 25), lo=0.8)
                for k, (x, y, c) in enumerate(wedges())])
+expect('ctl-chart-shifted', 'Control: the charts, legend as it is, each bar a unit taller in the next colour, wedges recoloured',
+       charts(wrong=True), [(612, 432), (612, 432)], control=True)
+control('each bar\'s colour, each bar\'s height and each wedge\'s colour are checked', 'chart-colour-key', 'ctl-chart-shifted',
+        [[i] for i in where('chart-colour-key', lambda w: w.startswith(('bar ', 'wedge ')))])
 
 # ---- XFA ------------------------------------------------------------------------------------------
 
@@ -664,20 +835,38 @@ def fetched(name):
     url, sha = FETCH[name]
     os.makedirs(CACHE, exist_ok=True)
     path = os.path.join(CACHE, name)
-    if not (os.path.exists(path) and hashlib.sha256(open(path, 'rb').read()).hexdigest() == sha):
+    data = None
+    if os.path.isfile(path) and os.path.getsize(path) <= FETCH_MAX:
+        with open(path, 'rb') as f:
+            data = f.read(FETCH_MAX + 1)
+    if data is None or hashlib.sha256(data).hexdigest() != sha:
         with urllib.request.urlopen(url, timeout=60) as r:
-            data = r.read()
+            data = r.read(FETCH_MAX + 1)
+        if len(data) > FETCH_MAX:
+            sys.exit(f'{name}: over {FETCH_MAX} bytes ({url})')
         got = hashlib.sha256(data).hexdigest()
         if got != sha:
             sys.exit(f'{name}: sha256 {got}, pinned {sha} ({url})')
         with open(path, 'wb') as f:
             f.write(data)
-    return open(path, 'rb').read()
+    return data
 
 
+# The real IMM 1344's PDF page is Adobe's own "Please wait..." placeholder
+# (the form is in its XFA, which no PDF renderer here draws): p3-pdf-spike.md
+# §7 called it complete, which poppler's and hayro's rasters both refute.
+# What is probed is that placeholder, region by region (its lines' boxes
+# from poppler at 144 dpi; minimums at about 0.4 of poppler's share), and
+# nothing else on the page.
 imm = fetched('xfa_filled_imm1344e.pdf')
-expect('form-xfa-imm1344', 'XFA, IMM 1344: NeedsRendering, but its PDF page is complete', imm, [(612, 792)],
-       doc_flags=['xfa', 'xfa_dynamic'], probes=[probe('the page is drawn', 0, [0, 0, 1, 1], DARK, lo=0.005)])
+IMM = [('"Please wait..."', (72, 702, 200, 721), 0.07), ('its first paragraph', (72, 655, 515, 682), 0.04),
+       ('its second paragraph', (72, 615, 511, 642), 0.04), ('its third', (72, 588, 470, 602), 0.05),
+       ('its trademark lines', (72, 549, 539, 576), 0.03)]
+expect('form-xfa-imm1344', 'XFA, IMM 1344 (real): NeedsRendering; its PDF page is Adobe\'s "Please wait..." placeholder', imm,
+       [(612, 792)], doc_flags=['xfa', 'xfa_dynamic'],
+       probes=[probe(f'the placeholder: {w}', 0, frac(r, LETTER), DARK, lo=m) for w, r, m in IMM] +
+              [probe('nothing right of its heading', 0, frac((220, 700, 576, 740), LETTER), DARK, hi=0.0005),
+               probe('nothing below it', 0, frac((36, 36, 576, 540), LETTER), DARK, hi=0.0005)])
 
 try:
     import logging
@@ -769,6 +958,30 @@ for ap, name in ((True, 'form-w4-filled-ap'), (False, 'form-w4-filled-noap')):
            probes=[probe(f'{f.split(".")[-1]} {"drawn" if ap else "not drawn"}', i, bx, INK, **({'lo': 0.01} if ap else {'hi': 0.002}))
                    for i, f, bx in boxes])
 
+# ---- negative controls: each document's probes on a wrong render of the same thing ----------------
+
+
+def each(name, on, what):
+    control(what, name, on, [[i] for i in range(len(next(e for e in EXPECT if e['name'] == name)['probes']))])
+
+
+each('form-filled-ap', 'form-filled-noap', 'the values drawn are not absent')
+each('form-filled-noap', 'form-filled-ap', 'the values not drawn are not drawn')
+control('the update, not the first revision', 'form-incremental', 'form-filled-ap',
+        [where('form-incremental', lambda w: 'green' in w), where('form-incremental', lambda w: 'first revision' in w)])
+each('annots-markup-ap', 'annots-markup-noap', 'the markup drawn is not absent')
+each('annots-markup-noap', 'annots-markup-ap', 'the markup not drawn is not drawn')
+each('geo-rotate-90', 'geo-rotate-270', '90 is not 270')
+each('geo-rotate-270', 'geo-rotate-90', '270 is not 90')
+each('geo-rotate-180', 'geo-mediabox-offset', '180 is not 0')
+each('cjk-nonembedded', 'cjk-nonembedded-nofonts', 'the CJK drawn with faces is not blank')
+each('cjk-nonembedded-nofonts', 'cjk-nonembedded', 'the CJK blank without faces is not drawn')
+each('form-w4-filled-ap', 'form-w4-filled-noap', 'the W-4 values drawn are not absent')
+each('form-w4-filled-noap', 'form-w4-filled-ap', 'the W-4 values not drawn are not drawn')
+control('not a two-line placeholder', 'form-xfa-imm1344', 'xfa-dynamic',
+        [where('form-xfa-imm1344', lambda w, k=k: w.endswith(k)) for k in ('second paragraph', 'its third', 'trademark lines')])
+control('not a complete form page', 'form-xfa-imm1344', 'form-w4-filled-ap', [where('form-xfa-imm1344', lambda w: w == 'nothing below it')])
+
 with open(os.path.join(OUT, 'expect.json'), 'w') as f:
-    json.dump(EXPECT, f, indent=1, ensure_ascii=False)
-print(len(EXPECT), 'documents')
+    json.dump({'documents': EXPECT, 'controls': CONTROLS}, f, indent=1, ensure_ascii=False)
+print(len(EXPECT), 'documents,', len(CONTROLS), 'controls')
