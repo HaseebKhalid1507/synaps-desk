@@ -60,6 +60,13 @@ jobs:
       - name: Clippy (the desktop with the measuring harness)
         if: runner.os == 'Linux'
         run: cargo clippy -p synaps-desktop --all-targets --locked --features measure -- -D warnings
+      # The turn budget's harness (`control-budget`, src/control_budget.rs),
+      # its tests included: the budget job lints its release binary alone.
+      # Debug, as above: a release test build drops cfg(debug_assertions)
+      # tests and leaves what only they use unused (Shady #251 R3).
+      - name: Clippy (the desktop with the turn budget's harness)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p synaps-desktop --all-targets --locked --features control-budget -- -D warnings
       # Provenance is a type (app-control DESIGN §4.6 "Tests", Shady #238
       # B2): the probe (`src/control_state/probe.rs`) makes an export's
       # string from a raw `String`, from desk surfaces through each of
@@ -664,6 +671,48 @@ jobs:
           path: control-budget/
           if-no-files-found: ignore
 
+  # The turn budget's harness's own tests, built with its feature, which
+  # no test lane builds (Shady #251 R3): the seven in
+  # control_budget::tests, each by name, run and passed, and no others
+  # selected. A test added there is added here too.
+  control-budget-tests:
+    name: turn budget harness, its tests with the feature (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      # The test lanes' cache, read only.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+      - name: The harness's own tests (all seven, by name)
+        shell: bash
+        run: |
+          set +e
+          cargo test -p synaps-desktop --bin synaps-desktop --locked --features control-budget -- control_budget::tests:: 2>&1 | tee control-budget-tests.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          [ "$rc" -eq 0 ] || { echo "::error::cargo test exited $rc"; exit 1; }
+          failed=0
+          for t in nearest_rank stats_sort_and_say_every_sample the_gate_is_the_median_and_the_maximum_if_asked \
+              a_reply_says_its_outcome each_case_has_its_outcome a_run_says_exactly_its_cases samples_pair_with_their_frames; do
+            n=$(grep -cxF "test control_budget::tests::$t ... ok" control-budget-tests.log || true)
+            [ "$n" -eq 1 ] || { echo "::error::control_budget::tests::$t passed $n times, not once"; failed=1; }
+          done
+          # A filter that matched nothing, or more than these, fails here.
+          grep -qE '^test result: ok\. 7 passed; 0 failed' control-budget-tests.log || { echo "::error::not exactly seven run, all passed"; failed=1; }
+          exit $failed
+
   # D2's trace families (app-control DESIGN §6) that need the real relay
   # and CLI: `cards-ext` and `synaps-desk`, built from the commit the
   # `cards-spec` pin names (one cache per pin), then families 1, 3 and 4
@@ -912,7 +961,7 @@ jobs:
   ci:
     name: CI result
     if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, never-enabled, pdf, pdf-cost, real-text, control-smoke, control-traces, control-budget, release, macos]
+    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, never-enabled, pdf, pdf-cost, real-text, control-smoke, control-traces, control-budget, control-budget-tests, release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

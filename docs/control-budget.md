@@ -37,10 +37,10 @@ The socket's waits, the lane's thread and the frames drawn between calls are not
 | Fixture | What it is | Cases |
 |---|---|---|
 | items | two panes, as the user split them: the first holds the chat of 10k items or more (`synaps_client::synthetic::history`) and is the agent's target; the second, empty, has the focus. G1 refuses an agent's call that touches the focused pane, so the target is never the focused one (the harness checks). | `state`; `scroll.to` top and bottom of the first pane in turn, each checked to have moved its list there with the chat unchanged; a refusal (`pane.close p99`: `not_found`); the replay of a `scroll.to` checked to have committed; a `pane.split` of the first pane and then the `pane.close` of the pane it made, as two cases |
-| tabs | then 9 panes × 500 tabs; the first pane still shows its 10k items (checked); the focus stays where the user left it | `state` (cut to its 64 KiB, checked); `scroll.to` (checked as above); a refusal; a replay |
+| tabs | then 9 panes, each given 500 tabs on top of what it had (at least 500 a pane; the harness checks at least 4,500 in all, and the JSON's `tabs_per_pane` is that minimum, not a count); the first pane still shows its 10k items (checked); the focus stays where the user left it | `state` (cut to its 64 KiB, checked); `scroll.to` (checked as above); a refusal; a replay |
 
 **The worst parked turn (`parked`, on each fixture; Shady's #244 R3).** A pump turn with calls parked first judges each one again, dry: its plan and the gates, nothing run (`control_turn` → `control_verdict`). If any verdict changed, every parked call is poked, and the desk then attempts one for real. The case times the worst such turn at this head: the window's every waiting call parked (`WAITING_PER_WINDOW`, 8), all eight judged changed, and one attempt that commits. Each round:
-1. The user presses a button outside the window (G4: a gesture). Eight `scroll.to` calls on the target are sent, each with a 20 s wait, each answering `busy: gesture` and parked. The harness checks each one parked and nothing due on the desk before the next.
+1. The user presses a button outside the window (G4: a gesture). Eight `scroll.to` calls on the target are sent, each with a 20 s wait, each held on `busy: gesture` (parked: no `busy` goes back on the wire while it waits). The harness checks each one parked and nothing due on the desk before the next.
 2. The timed turns so far are dropped, and the user lets go (a mouse-up, which nudges the pump).
 3. The pump's next turn judges all eight again, finds them changed, and attempts one: it commits. That turn is the sample. The next seven, each with one parked call fewer, are not.
 4. Every call must answer `ok`, and exactly one turn after the release must have judged eight parked calls (the harness's hook records how many each turn judged). Otherwise the run is an error (exit 2).
@@ -68,7 +68,11 @@ CI's `control-budget` job builds the harness in release. It then runs it with th
 
 The job itself records its machine and build (`scripts/bench-provenance.sh`): the checkout (a PR's merge commit) and the PR head, the toolchain, the release profile and build command, the CPU model and count, the governor if exposed, memory, and the load before and after. These go into the summary and the `control-budget` artifact with the JSON and both logs, whether the run passed or failed. Before the run it writes a sentinel where the user's audit would be, and fails if the harness changed it or rotated it.
 
-Then it checks the gate itself: `--slow-turn-us 1500` spins every timed turn to 1.5 ms, and the run must exit 1, with every case over its median.
+Then it checks the gate itself: `--slow-turn-us 1500` spins every timed turn to 1.5 ms, and the run must exit 1, with every case over its median. Last, clippy on the release binary with the feature.
+
+Two more checks build the feature in debug, which no test lane does:
+- the `control-budget-tests` job runs `control_budget::tests` with the feature, and fails unless each of its seven tests, by name, ran once and passed, and no others ran;
+- the lint job runs clippy on all targets with the feature.
 
 ## The manual acceptance (before the flip)
 
