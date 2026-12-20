@@ -915,6 +915,94 @@ fn the_root_tracks_the_pointer_for_the_lease(cx: &mut TestAppContext) {
     assert_eq!(held.lease(moved + crate::lease::LEASE * 10), Some((1., 2.)), "a press holds it");
 }
 
+/// The first agent call of a run straight to the view (the direct entry),
+/// the pointer as it was before the lane watched: answered and nothing
+/// more (`AppView::agent`, not [`agent`]'s first move).
+fn first(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: &Verb) -> Result<Option<PaneId>, Refusal> {
+    user(cx, w, view, |v, window, cx| v.agent(verb.clone(), window, cx).map(|r| r.pane))
+}
+
+/// P0's drawn rect's point 20 px in from its corner.
+fn in_p0(cx: &mut TestAppContext, view: &Entity<AppView>) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let r = view.read_with(cx, |v, _| v.effective_now(1.).panes.iter().find(|p| p.id == P0).unwrap().rect);
+    gpui_kit::point(gpui_kit::px(r.x + 20.), gpui_kit::px(r.y + 20.))
+}
+
+/// B1 (Shady #253), at the boundary: a press held as the lane starts
+/// watching, the pointer never moving. GPUI keeps the pointer's position
+/// but not its buttons, and the watch is only in the frames drawn after
+/// the lane starts: until the watch sees a move, a press or a release,
+/// whether a button is held is unknown, and unknown is held. Every
+/// admission is `busy: gesture` (G4), before a frame and after, however
+/// many calls; the release ends it, its lease is G5's as any release's
+/// (LEASE from it, over P0, which the split resizes); then the split runs.
+/// The calls renew nothing: the pointer is as the release left it. And
+/// none of it re-aims: a press in the new pane before any move there is
+/// refused.
+#[gpui_kit::test]
+fn a_press_held_as_the_lane_starts_watching_holds_every_call_until_its_release(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, VisualTestContext};
+    let (w, view, _client, _a, _attaches, _events) = on_a_listing(cx, "b1-held", (1600., 900.), false);
+    frame(cx, w);
+    let at = in_p0(cx, &view);
+    VisualTestContext::from_window(w, cx).simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    assert_eq!(view.read_with(cx, |v, _| (v.lane.watching, v.lane.pointer)), (false, None), "Off: nothing watched");
+    let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
+    let gesture = Err(Refusal::new(Code::Busy, policy::GESTURE));
+    assert_eq!(first(cx, w, &view, &split), gesture, "the first call, before any frame drew the watch");
+    assert!(view.read_with(cx, |v, _| v.lane.watching), "watching from that call on");
+    for n in 0..3 {
+        frame(cx, w);
+        assert_eq!(first(cx, w, &view, &split), gesture, "the watch drawn, the press held still: call {n}");
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "nothing refused changed anything");
+    VisualTestContext::from_window(w, cx).simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    let seen = view.read_with(cx, |v, _| v.lane.pointer).expect("the release, seen");
+    assert_eq!((seen.at, seen.pressed), ((f32::from(at.x), f32::from(at.y)), false), "released where it was held");
+    assert_eq!(first(cx, w, &view, &split), Err(policy::LEASE), "the release's lease, over P0");
+    let parked = seen.moved.checked_sub(crate::lease::LEASE).unwrap();
+    view.update(cx, |v, _| v.lane.pointer.as_mut().unwrap().moved = parked);
+    assert_eq!(first(cx, w, &view, &split), Ok(Some(P1)), "known released, the lease out: admitted");
+    assert!(first(cx, w, &view, &Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Down) }).is_ok(), "and the next");
+    let p = view.read_with(cx, |v, _| v.lane.pointer).expect("the pointer");
+    assert_eq!((p.at, p.moved, p.pressed), (seen.at, parked, false), "no call renewed a lease or a press");
+    assert_eq!(world(cx, w, &view).under_way, None, "nothing under way");
+    // Re-aim: P1 is the agent's, drawn, and no move has been in it.
+    frame(cx, w);
+    let r1 = view.read_with(cx, |v, _| v.effective_now(1.).panes.iter().find(|p| p.id == P1).unwrap().rect);
+    let in_p1 = gpui_kit::point(gpui_kit::px(r1.x + 20.), gpui_kit::px(r1.y + 20.));
+    VisualTestContext::from_window(w, cx).simulate_mouse_down(in_p1, MouseButton::Left, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.aims.note.is_some()), "a press in P1 before a move there: refused");
+    VisualTestContext::from_window(w, cx).simulate_mouse_up(in_p1, MouseButton::Left, Modifiers::none());
+}
+
+/// B1 (Shady #253), at the boundary: the pointer moved over P0 just
+/// before the lane watched, then still. The first call is held without a
+/// second move (G4: the button unknown), and so is every call after the
+/// watch is drawn, until the watch's first move: from it, G5's lease over
+/// P0 holds the split, and its expiry lets it run (a still pointer, known
+/// released, freezes nothing).
+#[gpui_kit::test]
+fn a_move_just_before_the_lane_watches_holds_the_first_call_without_another(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, VisualTestContext};
+    let (w, view, _client, _a, _attaches, _events) = on_a_listing(cx, "b1-moved", (1600., 900.), false);
+    frame(cx, w);
+    let at = in_p0(cx, &view);
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+    assert_eq!(view.read_with(cx, |v, _| v.lane.pointer), None, "Off: not watched");
+    let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
+    let gesture = Err(Refusal::new(Code::Busy, policy::GESTURE));
+    assert_eq!(first(cx, w, &view, &split), gesture, "the first call, no second move");
+    frame(cx, w);
+    assert_eq!(first(cx, w, &view, &split), gesture, "the watch drawn, the pointer still");
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+    let seen = view.read_with(cx, |v, _| v.lane.pointer).expect("the move, seen");
+    assert!(!seen.pressed, "no button");
+    assert_eq!(first(cx, w, &view, &split), Err(policy::LEASE), "the move's lease, over P0");
+    view.update(cx, |v, _| v.lane.pointer.as_mut().unwrap().moved = seen.moved.checked_sub(crate::lease::LEASE).unwrap());
+    assert_eq!(first(cx, w, &view, &split), Ok(Some(P1)), "still since: admitted");
+}
+
 /// `rev` (§2.2, §6 "Temporal"): the view's, computed on demand. The user's
 /// structural changes bump it: a divider moved 1 % or more, a tab shown,
 /// a panel toggled, the focus moved, a resize that changes a yield. What
