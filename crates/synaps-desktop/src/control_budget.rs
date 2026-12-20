@@ -998,8 +998,23 @@ mod run {
                 let Paired { by, no_call: none } = pair(&sends, window(ask, Ask::Take)?)?;
                 // Each made before its answer was written: all here. The
                 // first `--warm` aren't counted, as the turns' aren't.
+                // Each `state` call of the phase answered `ok`, its answer
+                // made on the lane's thread before it was written: exactly
+                // one each, the first `--warm` not counted, as the turns'
+                // aren't (Shady #254 R3: a counted, nonempty set).
                 let lane = take_made();
-                let lane = if kind == "state" { stats(lane.get(o.warm..).unwrap_or_default()) } else { None };
+                let lane = if kind == "state" {
+                    if lane.len() != o.warm + o.samples {
+                        return Err(format!(
+                            "{fixture} state: {} answers made on the lane's thread, of {} calls",
+                            lane.len(),
+                            o.warm + o.samples
+                        ));
+                    }
+                    Some(stats(&lane[o.warm..]).ok_or_else(|| format!("{fixture} state: no answer made on the lane's thread"))?)
+                } else {
+                    None
+                };
                 no_call.extend(none);
                 // Each name's first `--warm` turns, whatever their outcome,
                 // aren't counted.
@@ -1084,7 +1099,7 @@ mod run {
             "measures": "each control pump turn that took a call: the update_in around AppView::control_turn, effects flushed",
             "not_measured": ["the control timer's work (control_timer, Desk::tick, expiry)", "an attach's landing", "the replay table at its cap", "of a parked call's life, all but the worst turn: an unchanged look (untimed), the sweep's later turns, one verdict changing, a call arriving with the window's all parked, a wake by its time"],
             "pump_turns_without_a_call": { "n": no_call.len(), "note": "said, not gated, not timer work" },
-            "lane": "state's answer made on the lane's thread as it takes it (its export fitted to its room and made JSON, off the window's turn): timed there, each case's after its warm-up, said, not gated",
+            "lane": "state's answer made on the lane's thread as it takes it: StateRead::value alone (its export fitted to its room and made a JSON value), timed there, each case's after its warm-up, said, not gated; not queue residence, framing, the socket's write, the lane's total cost or the reply's latency",
             "isolated": { "audit": audit.display().to_string(), "audit_lines": audit_lines },
             "target": target,
             "budget": { "p50_us": P50_US, "max_us": o.max_us },
