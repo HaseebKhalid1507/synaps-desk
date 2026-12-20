@@ -2,4 +2,24 @@
 # synaps-client): the lane's thread makes a later result as it takes its
 # reply. Must be caught (control::lane::tests::
 # a_result_made_here_is_made_on_the_thread_and_written_whole).
-crates/synaps-client/src/control/lane.rs: replace Lane::reply_later with ()
+# Round 5 (Shady #254 R3-1, R3-2): the deferred-state allowance and the
+# desk's teardown. Each must be caught (control::lane::tests::
+# results_made_here_are_bounded_and_past_the_bound_overloaded,
+# a_result_being_made_holds_the_replies_after_it_and_says_what_was_captured,
+# the_desks_teardown_refuses_a_read_being_made_and_the_lane_ends).
+# Admitted only within the count and the weight, to the weight exactly ...
+crates/synaps-client/src/control/lane.rs: replace Pending::admit -> Option<Place> with None
+crates/synaps-client/src/control/lane.rs:146:16: replace >= with < in Pending::admit
+crates/synaps-client/src/control/lane.rs:146:29: replace || with && in Pending::admit
+crates/synaps-client/src/control/lane.rs:146:59: replace > with >= in Pending::admit
+crates/synaps-client/src/control/lane.rs:149:19: replace + with - in Pending::admit
+crates/synaps-client/src/control/lane.rs:149:28: replace + with * in Pending::admit
+# ... each place given back whole, however it goes ...
+crates/synaps-client/src/control/lane.rs: replace <impl Drop for Place>::drop with ()
+crates/synaps-client/src/control/lane.rs:170:19: replace - with + in <impl Drop for Place>::drop
+crates/synaps-client/src/control/lane.rs:170:28: replace - with / in <impl Drop for Place>::drop
+# ... past the allowance, overloaded at once ...
+crates/synaps-client/src/control/lane.rs: replace Lane::reply_later -> bool with true
+crates/synaps-client/src/control/lane.rs: replace Lane::reply_later -> bool with false
+# ... and the owner's teardown ends every grant in the fences.
+crates/synaps-client/src/control/desk.rs: replace Desk::teardown with ()

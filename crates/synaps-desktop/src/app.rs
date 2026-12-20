@@ -3461,6 +3461,9 @@ impl AppView {
         // process's writer, which the app's quit waits for, this window
         // open or not (`rail_wishes::Home::on_quit`).
         subs.push(cx.on_release(|this, cx| {
+            // Agents' reads of this window end before anything else goes
+            // (app-control §4.5): its grants, then its lane.
+            this.control_teardown();
             theme::closing(|| {
                 this.flush_panels();
                 this.flush_tabs();
@@ -3474,6 +3477,7 @@ impl AppView {
             this.md_outlive(cx);
         }));
         subs.push(cx.on_app_quit(|this, cx| {
+            this.control_teardown();
             theme::closing(|| {
                 this.flush_panels();
                 this.flush_tabs();

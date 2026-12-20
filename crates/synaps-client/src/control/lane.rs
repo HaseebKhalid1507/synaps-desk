@@ -1,6 +1,10 @@
 //! The control thread (§5.3), Unix. It runs while some window has Any, off
 //! the UI thread, and owns the socket, the framing, the parsing and the
-//! arrival and read buckets. It holds no UI snapshot and no replay state.
+//! arrival and read buckets. It holds no replay state, and never reads the
+//! UI: the one thing of the UI's it holds is a `state` read's export, owned
+//! and captured in its turn, until it has made that answer
+//! ([`Lane::reply_later`]: at most [`LATER_MAX`] of them, weighing at most
+//! [`LATER_BYTES`], at once).
 //!
 //! - **Dial** (§1.3): connect; the server must be this user, asked of the
 //!   connection; `hello {role: desk}`; the relay's daemon lifetime must be
@@ -14,9 +18,12 @@
 //!   the connection (overload's fallback), so none is ever lost. Replies come back in any order
 //!   and are written as they come. A reply whose result is made here
 //!   ([`Lane::reply_later`]: `state`'s, fitted to its room and made JSON
-//!   off the UI's turn) is made as it is taken. A read's reply keeps its seal in the
-//!   output until its first byte is written, and is checked against the
-//!   fences immediately before the write that would begin it (§4.5).
+//!   off the UI's turn) is made as it is taken, in the order the UI's
+//!   replies came: one made here holds those queued after it until it is
+//!   made. A read's reply keeps its seal in the output until its first
+//!   byte is written, and is checked against the fences immediately before
+//!   the write that would begin it (§4.5): made or not, a read whose grant
+//!   ended first is refused there, its payload never written.
 //!   Summaries go on change, at most 4 a second, the newest only.
 //! - **Redial:** a lost connection, a `duplicate` or a `wrong_daemon` waits
 //!   1 s, doubling to 30 s, then dials again; a handshake through resets
@@ -52,10 +59,15 @@ pub const STATE_PER_S: u32 = 10;
 pub const COMMANDS_PER_S: u32 = 2;
 pub const LOG_PER_S: u32 = 2;
 
-/// Results made here ([`Lane::reply_later`]) pending at once (red: not
-/// yet bounded).
+/// Results made here ([`Lane::reply_later`]) pending at once: queued for
+/// the thread, taken in its batch, or being made, until each one's line is
+/// in the output, or it is dropped unmade.
 pub const LATER_MAX: usize = 8;
-/// What those pending at once weigh, at most (red: not yet bounded).
+/// What those pending at once weigh, each as its maker says
+/// ([`Lane::reply_later`]'s `weight`: the heap its snapshot holds), at
+/// most: the deferred-state allowance, apart from the output's
+/// [`PENDING_DESK_MAX`]. One made at a time also has its working memory:
+/// its JSON value, at most `state`'s room as text, and its framed line.
 pub const LATER_BYTES: usize = 4 * 1024 * 1024;
 
 /// How the thread dials.
@@ -103,7 +115,9 @@ struct Shared {
     /// Not in a build the app ships.
     #[cfg(any(test, feature = "test-support"))]
     sever: AtomicBool,
-    out: Mutex<VecDeque<(Reply, Option<Later>)>>,
+    out: Mutex<VecDeque<(Reply, Option<Made>)>>,
+    /// The results made here pending, and their weight.
+    later: Arc<Pending>,
     summary: Mutex<Summary>,
     dirty: AtomicBool,
     status: Mutex<Status>,
@@ -120,6 +134,48 @@ struct Shared {
 /// UI's turn (§5.3): `state`'s export, fitted to its room and made JSON.
 /// It becomes the answer's `result`, in its key's place.
 pub type Later = Box<dyn FnOnce() -> Value + Send>;
+
+/// The results made here pending: how many, and their weight.
+#[derive(Default)]
+struct Pending(Mutex<(usize, usize)>);
+
+impl Pending {
+    /// A place for one of `weight`, if the allowance has it.
+    fn admit(self: &Arc<Self>, weight: usize) -> Option<Place> {
+        let mut p = self.0.lock().expect("lane");
+        if p.0 >= LATER_MAX || p.1.saturating_add(weight) > LATER_BYTES {
+            return None;
+        }
+        *p = (p.0 + 1, p.1 + weight);
+        Some(Place { of: self.clone(), weight })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn now(&self) -> (usize, usize) {
+        *self.0.lock().expect("lane")
+    }
+}
+
+/// One result's place in the allowance, given back when it goes, however
+/// it goes: made and its line in the output, dropped unmade (its
+/// connection gone, the lane ended), or its reply refused.
+struct Place {
+    of: Arc<Pending>,
+    weight: usize,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut p = self.of.0.lock().unwrap_or_else(|e| e.into_inner());
+        *p = (p.0 - 1, p.1 - self.weight);
+    }
+}
+
+/// A result to make, admitted.
+struct Made {
+    make: Later,
+    place: Place,
+}
 
 /// The UI's handle on the thread.
 pub struct Lane {
@@ -139,6 +195,7 @@ impl Lane {
             #[cfg(any(test, feature = "test-support"))]
             sever: AtomicBool::new(false),
             out: Mutex::new(VecDeque::new()),
+            later: Arc::default(),
             summary: Mutex::new(summary),
             dirty: AtomicBool::new(false),
             status: Mutex::new(Status::Dialing("dialing".into())),
@@ -162,23 +219,39 @@ impl Lane {
 
     /// Write `r` when its turn comes, its answer's `result` made by `later`
     /// on this thread as it is taken, off the UI's turn (§5.3); dropped,
-    /// `later` never run, if its connection is gone.
-    /// `weight`: the heap `later` holds, bytes (red: not yet counted).
-    pub fn reply_later(&self, r: Reply, _weight: usize, later: Later) -> bool {
-        self.queue(r, Some(later));
-        true
+    /// `later` never run, if its connection is gone. `weight`: the heap
+    /// `later` holds, bytes.
+    ///
+    /// Never blocks: past the allowance ([`LATER_MAX`] pending, or
+    /// [`LATER_BYTES`] of weight), `later` is dropped now, unmade, and `r`
+    /// is answered `overloaded` in its place, for its id (false). A read is
+    /// never reserved: the same id sent again is read afresh.
+    pub fn reply_later(&self, r: Reply, weight: usize, later: Later) -> bool {
+        match self.sh.later.admit(weight) {
+            Some(place) => {
+                self.queue(r, Some(Made { make: later, place }));
+                true
+            }
+            None => {
+                drop(later);
+                let f =
+                    Failure::new(Fault::plain(Code::Overloaded), "the desk is still making its earlier state answers; resend the same id");
+                self.queue(Reply { outcome: Err(f), seal: None, ..r }, None);
+                false
+            }
+        }
     }
 
-    /// The results made here pending, and their weight (red: not yet
-    /// counted).
+    fn queue(&self, r: Reply, made: Option<Made>) {
+        self.sh.out.lock().expect("lane").push_back((r, made));
+        self.poke();
+    }
+
+    /// The results made here pending, and their weight (tests: within the
+    /// allowance, and given back however each goes).
     #[cfg(any(test, feature = "test-support"))]
     pub fn later(&self) -> (usize, usize) {
-        (0, 0)
-    }
-
-    fn queue(&self, r: Reply, later: Option<Later>) {
-        self.sh.out.lock().expect("lane").push_back((r, later));
-        self.poke();
+        self.sh.later.now()
     }
 
     /// The newest summary, sent at most 4 a second.
@@ -602,14 +675,19 @@ fn serve(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream,
 
 /// The UI's replies, queued in the order they came; a read's with its
 /// seal, checked when its write begins ([`Out::write`]). A result made
-/// here is made now, outside the lock.
+/// here is made now, outside the lock, and its place in the allowance
+/// given back once its line is in the output. Another connection's, and
+/// any left when this one ends, go unmade.
 fn queue_replies(sh: &Shared, c: &mut Live) -> bool {
-    let replies: Vec<(Reply, Option<Later>)> = sh.out.lock().expect("lane").drain(..).collect();
+    let replies: Vec<(Reply, Option<Made>)> = sh.out.lock().expect("lane").drain(..).collect();
     let conn = c.conn;
-    for (mut r, later) in replies.into_iter().filter(|(r, _)| r.conn == conn) {
-        if let (Some(make), Ok(answer)) = (later, r.outcome.as_mut()) {
-            answer["result"] = make();
-        }
+    for (mut r, made) in replies.into_iter().filter(|(r, _)| r.conn == conn) {
+        let _place = made.map(|Made { make, place }| {
+            if let Ok(answer) = r.outcome.as_mut() {
+                answer["result"] = make();
+            }
+            place
+        });
         let line = match &r.outcome {
             Ok(v) => frame::reply(r.id, Ok(v)),
             Err(f) => frame::reply(r.id, Err::<&Value, _>(f)),

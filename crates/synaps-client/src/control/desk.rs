@@ -282,9 +282,18 @@ impl Desk {
         self.table.end(Some(g), Why::GrantEnded);
     }
 
-    /// The desk's owner goes (its window closes, the app quits). Red: its
-    /// grants are left in the fences.
-    pub fn teardown(&mut self) {}
+    /// The desk's owner goes (its window closes, the app quits): every
+    /// grant ends as Off ends one, stored in the fences, before its lane is
+    /// let go (§4.5). A read made under one and not yet begun is refused
+    /// `grant_ended` at the write that would begin it, its payload never
+    /// written; one already begun is finished whole, as at Off.
+    pub fn teardown(&mut self) {
+        for n in 1..=WINDOWS_MAX as u64 {
+            if let Some(w) = WindowId::new(n) {
+                self.disable(w);
+            }
+        }
+    }
 
     /// STOP, in one UI turn (§4.5): every grant ends and the epoch moves,
     /// stored where the control thread reads them; every Waiting or
