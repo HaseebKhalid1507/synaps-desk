@@ -478,14 +478,14 @@ fn the_gates_read_the_window_as_it_is(cx: &mut TestAppContext) {
     // G5: over P1, just moved; then long parked; a press held anywhere.
     let r1 = view.read_with(cx, |v, _| v.effective_now(1.).panes.iter().find(|p| p.id == P1).unwrap().rect);
     let at = (r1.x + 20., r1.y + 20.);
-    view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at, moved: Instant::now(), pressed: false }));
+    view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at, moved: Instant::now() }));
     assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }), Err(policy::LEASE));
     let parked = Instant::now().checked_sub(crate::lease::LEASE + Duration::from_millis(1)).unwrap();
-    view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at, moved: parked, pressed: false }));
+    view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at, moved: parked }));
     assert!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }).is_ok(), "parked: no lease");
-    view.update(cx, |v, _| v.lane.pointer = Some(Pointer { at: (1., 1.), moved: parked, pressed: true }));
+    view.update(cx, |v, _| (v.lane.pointer, v.lane.buttons.held) = (Some(Pointer { at: (1., 1.), moved: parked }), Buttons::LEFT));
     assert_eq!(agent(cx, w, &view, &Verb::ScrollTo { pane: P1, to: To::Top }), Err(Refusal::new(Code::Busy, policy::GESTURE)), "a press");
-    view.update(cx, |v, _| v.lane.pointer = None);
+    view.update(cx, |v, _| (v.lane.pointer, v.lane.buttons.held) = (None, Buttons::NONE));
     assert!(agent(cx, w, &view, &Verb::PaneClose { pane: P1 }).is_ok(), "nothing in the way");
 }
 
@@ -904,22 +904,26 @@ fn the_root_tracks_the_pointer_for_the_lease(cx: &mut TestAppContext) {
     // An agent's turn (refused: P0 is the user's, G1 before G4) and the
     // lane watches, blind until the watch sees the pointer.
     assert_eq!(first(cx, w, &view, &Verb::PaneClose { pane: P0 }), Err(policy::FOCUSED_PANE));
-    assert_eq!(view.read_with(cx, |v, _| (v.lane.watching, v.lane.blind)), (true, true), "watching, blind");
+    assert_eq!(view.read_with(cx, |v, _| (v.lane.watching, v.lane.blind())), (true, true), "watching, blind");
     frame(cx, w);
     let mut vcx = VisualTestContext::from_window(w, cx);
     vcx.simulate_mouse_move(at, None, Modifiers::none());
     let p = view.read_with(&vcx, |v, _| v.lane.pointer).expect("seen");
-    assert_eq!((p.at, p.pressed), ((700., 450.), false), "moved");
-    assert!(!view.read_with(&vcx, |v, _| v.lane.blind), "seen: no longer blind");
+    assert_eq!((p.at, view.read_with(&vcx, |v, _| v.lane.buttons.held)), ((700., 450.), Buttons::NONE), "moved");
+    assert!(!view.read_with(&vcx, |v, _| v.lane.blind()), "seen: no longer blind");
     vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    assert!(view.read_with(&vcx, |v, _| v.lane.pointer.is_some_and(|p| p.pressed)), "pressed");
+    assert_eq!(view.read_with(&vcx, |v, _| v.lane.buttons.held), Buttons::LEFT, "pressed");
     vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-    assert!(view.read_with(&vcx, |v, _| v.lane.pointer.is_some_and(|p| !p.pressed)), "released");
+    assert_eq!(view.read_with(&vcx, |v, _| v.lane.buttons.held), Buttons::NONE, "released");
     let moved = Instant::now();
-    let lane = Lane { pointer: Some(Pointer { at: (1., 2.), moved, pressed: false }), ..Lane::default() };
+    let lane = Lane { pointer: Some(Pointer { at: (1., 2.), moved }), ..Lane::default() };
     assert_eq!(lane.lease(moved + crate::lease::LEASE - Duration::from_nanos(1)), Some((1., 2.)), "just inside");
     assert_eq!(lane.lease(moved + crate::lease::LEASE), None, "at LEASE: gone");
-    let held = Lane { pointer: Some(Pointer { at: (1., 2.), moved, pressed: true }), ..Lane::default() };
+    let held = Lane {
+        pointer: Some(Pointer { at: (1., 2.), moved }),
+        buttons: Known { held: Buttons::LEFT, unknown: Buttons::NONE },
+        ..Lane::default()
+    };
     assert_eq!(held.lease(moved + crate::lease::LEASE * 10), Some((1., 2.)), "a press holds it");
 }
 
@@ -939,14 +943,16 @@ fn in_p0(cx: &mut TestAppContext, view: &Entity<AppView>) -> gpui_kit::Point<gpu
 /// B1 (Shady #253), at the boundary: a press held as the lane starts
 /// watching, the pointer never moving. GPUI keeps the pointer's position
 /// but not its buttons, and the watch is only in the frames drawn after
-/// the lane starts: until the watch sees a move, a press or a release,
-/// whether a button is held is unknown, and unknown is held. Every
-/// admission is `busy: gesture` (G4), before a frame and after, however
-/// many calls; the release ends it, its lease is G5's as any release's
-/// (LEASE from it, over P0, which the split resizes); then the split runs.
-/// The calls renew nothing: the pointer is as the release left it. And
-/// none of it re-aims: a press in the new pane before any move there is
-/// refused.
+/// the lane starts: until what the watch hears covers every button,
+/// whether one is held is unknown, and unknown is held. Every admission
+/// is `busy: gesture` (G4, the buttons not known), before a frame and
+/// after, however many calls. The release says its own button and no
+/// other (6b-3: one release isn't all released): still held. A move with
+/// no button, where it was, says the rest (this platform's move is the
+/// whole state); its lease is G5's as any move's (LEASE from it, over P0,
+/// which the split resizes); then the split runs. The calls renew
+/// nothing: the pointer is as the move left it. And none of it re-aims:
+/// a press in the new pane before any move there is refused.
 #[gpui_kit::test]
 fn a_press_held_as_the_lane_starts_watching_holds_every_call_until_its_release(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, VisualTestContext};
@@ -956,24 +962,32 @@ fn a_press_held_as_the_lane_starts_watching_holds_every_call_until_its_release(c
     VisualTestContext::from_window(w, cx).simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
     assert_eq!(view.read_with(cx, |v, _| (v.lane.watching, v.lane.pointer)), (false, None), "Off: nothing watched");
     let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
-    let gesture = Err(Refusal::new(Code::Busy, policy::GESTURE));
-    assert_eq!(first(cx, w, &view, &split), gesture, "the first call, in the turn the watch starts in: before any frame");
+    let unknown = Err(policy::UNKNOWN_INPUT);
+    assert_eq!(first(cx, w, &view, &split), unknown, "the first call, in the turn the watch starts in: before any frame");
     assert!(view.read_with(cx, |v, _| v.lane.watching), "watching from that call on");
     for n in 0..3 {
         frame(cx, w);
-        assert_eq!(first(cx, w, &view, &split), gesture, "the watch drawn, the press held still: call {n}");
+        assert_eq!(first(cx, w, &view, &split), unknown, "the watch drawn, the press held still: call {n}");
     }
     assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1, "nothing refused changed anything");
     VisualTestContext::from_window(w, cx).simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
-    let seen = view.read_with(cx, |v, _| v.lane.pointer).expect("the release, seen");
-    assert_eq!((seen.at, seen.pressed), ((f32::from(at.x), f32::from(at.y)), false), "released where it was held");
-    assert_eq!(first(cx, w, &view, &split), Err(policy::LEASE), "the release's lease, over P0");
+    let known = view.read_with(cx, |v, _| v.lane.buttons);
+    assert_eq!(known, Known { held: Buttons::NONE, unknown: Buttons::ALL.minus(Buttons::LEFT) }, "the release: left alone");
+    assert_eq!(first(cx, w, &view, &split), unknown, "one release isn't all released");
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+    let seen = view.read_with(cx, |v, _| v.lane.pointer).expect("the move, seen");
+    assert_eq!((seen.at, view.read_with(cx, |v, _| v.lane.buttons)), ((f32::from(at.x), f32::from(at.y)), Known::default()), "all known");
+    assert_eq!(first(cx, w, &view, &split), Err(policy::LEASE), "the move's lease, over P0");
     let parked = seen.moved.checked_sub(crate::lease::LEASE).unwrap();
     view.update(cx, |v, _| v.lane.pointer.as_mut().unwrap().moved = parked);
     assert_eq!(first(cx, w, &view, &split), Ok(Some(P1)), "known released, the lease out: admitted");
     assert!(first(cx, w, &view, &Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Down) }).is_ok(), "and the next");
     let p = view.read_with(cx, |v, _| v.lane.pointer).expect("the pointer");
-    assert_eq!((p.at, p.moved, p.pressed), (seen.at, parked, false), "no call renewed a lease or a press");
+    assert_eq!(
+        (p.at, p.moved, view.read_with(cx, |v, _| v.lane.buttons)),
+        (seen.at, parked, Known::default()),
+        "no call renewed a lease or a press"
+    );
     assert_eq!(world(cx, w, &view).under_way, None, "nothing under way");
     // Re-aim: P1 is the agent's, drawn, and no move has been in it.
     frame(cx, w);
@@ -986,7 +1000,7 @@ fn a_press_held_as_the_lane_starts_watching_holds_every_call_until_its_release(c
 
 /// B1 (Shady #253), at the boundary: the pointer moved over P0 just
 /// before the lane watched, then still. The first call is held without a
-/// second move (G4: the button unknown), and so is every call after the
+/// second move (G4: the buttons unknown), and so is every call after the
 /// watch is drawn, until the watch's first move: from it, G5's lease over
 /// P0 holds the split, and its expiry lets it run (a still pointer, known
 /// released, freezes nothing).
@@ -999,13 +1013,13 @@ fn a_move_just_before_the_lane_watches_holds_the_first_call_without_another(cx: 
     VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
     assert_eq!(view.read_with(cx, |v, _| v.lane.pointer), None, "Off: not watched");
     let split = Verb::PaneSplit { pane: P0, side: Some(crate::split::Side::Right) };
-    let gesture = Err(Refusal::new(Code::Busy, policy::GESTURE));
-    assert_eq!(first(cx, w, &view, &split), gesture, "the first call, no second move");
+    let unknown = Err(policy::UNKNOWN_INPUT);
+    assert_eq!(first(cx, w, &view, &split), unknown, "the first call, no second move");
     frame(cx, w);
-    assert_eq!(first(cx, w, &view, &split), gesture, "the watch drawn, the pointer still");
+    assert_eq!(first(cx, w, &view, &split), unknown, "the watch drawn, the pointer still");
     VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
     let seen = view.read_with(cx, |v, _| v.lane.pointer).expect("the move, seen");
-    assert!(!seen.pressed, "no button");
+    assert_eq!(view.read_with(cx, |v, _| v.lane.buttons), Known::default(), "no button");
     assert_eq!(first(cx, w, &view, &split), Err(policy::LEASE), "the move's lease, over P0");
     view.update(cx, |v, _| v.lane.pointer.as_mut().unwrap().moved = seen.moved.checked_sub(crate::lease::LEASE).unwrap());
     assert_eq!(first(cx, w, &view, &split), Ok(Some(P1)), "still since: admitted");
@@ -1080,4 +1094,15 @@ fn rev_follows_the_layouts_structure(cx: &mut TestAppContext) {
     view.update(cx, |v, _| share(v, 0.6));
     let r = agent(cx, w, &view, &Verb::PaneClose { pane: r.pane.unwrap() }).expect("a close");
     assert_eq!(r.rev, last + 3, "the user's divider, then the agent's close");
+}
+
+/// The answer's own runnable (6b-3): X11's probe hands its answer over in
+/// a runnable after the one GPUI's queue of events is dispatched as
+/// (`AppView::lane_ready`): `yield_once` gives the executor one turn.
+#[test]
+fn yield_once_yields_once() {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut y = std::pin::pin!(yield_once());
+    assert!(y.as_mut().poll(&mut cx).is_pending(), "pending at first");
+    assert!(y.as_mut().poll(&mut cx).is_ready(), "then ready");
 }

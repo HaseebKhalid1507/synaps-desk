@@ -36,7 +36,12 @@
 //! region), and frames are drawn until nothing is under way (G4): the
 //! fixture's split lands its flight. Headless, nothing draws a frame
 //! unless asked, so without this the flight never lands and every call is
-//! `busy: gesture`. Checked, or the run is an error.
+//! `busy: gesture`. Any's switch starts the watch knowing no button
+//! (6b-3, `crate::buttons`): GPUI's headless platform names its
+//! compositor `headless` whatever `DISPLAY` says, so the watch reads its
+//! events as synthetic ones, and the move says all five released. No
+//! X11 probe is asked, so none seeds G5's lease on every region: no case
+//! measures one. Checked, or the run is an error.
 //!
 //! - **items:** two panes, as the user split them: the first holds the
 //!   chat of 10k items or more (synthetic history) and is the agent's
@@ -54,7 +59,8 @@
 //!   claim of the ring at its cap).
 //! - **parked**, on each fixture (Shady #244 R3): the worst parked turn,
 //!   the window's every waiting call judged again, dry, then one attempted
-//!   for real (`run::parked`).
+//!   for real (`run::parked`). Each call parks on the button the user
+//!   holds, every button known, never on one not known (6b-3): checked.
 //!
 //! **Not measured here** (open under 8a): the control timer's work
 //! (`control_timer`, `Desk::tick`, expiry), which runs in its own update
@@ -231,6 +237,7 @@ mod run {
     use serde_json::{Value, json};
     use synaps_client::control::ToDesk;
 
+    use crate::buttons::{Buttons, Known, Platform};
     use crate::control_lane::w1;
 
     /// The items fixture's chat: at least this many items.
@@ -242,6 +249,8 @@ mod run {
     /// its reads' (10 a second).
     const GAP: Duration = Duration::from_millis(30);
     const READ_GAP: Duration = Duration::from_millis(110);
+    /// Every button known, none held: the watch, the user idle.
+    const RELEASED: Known = Known { held: Buttons::NONE, unknown: Buttons::NONE };
     /// The worst parked turn (Shady #244 R3): a window's every waiting
     /// call parked, each judged again in the turn the user lets go.
     const PARKED: usize = cards_spec::control::WAITING_PER_WINDOW;
@@ -367,10 +376,11 @@ mod run {
         /// The audit ring's lines.
         Ring(mpsc::Sender<usize>),
         /// The user's button, outside the window: pressed (`true`) or let
-        /// go; whether the window's watch has it held.
-        Press(bool, mpsc::Sender<bool>),
-        /// The calls parked on the desk, and whether one is due a turn.
-        Parked(mpsc::Sender<(usize, bool)>),
+        /// go; the buttons as the window's watch then knows them.
+        Press(bool, mpsc::Sender<Known>),
+        /// The calls parked on the desk, whether one is due a turn, and
+        /// whether the window notes one held for buttons not known (6b-3).
+        Parked(mpsc::Sender<(usize, bool, bool)>),
         /// The items pane's wire name (none until a turn settles the
         /// names), and whether it has the focus.
         Target(mpsc::Sender<(Option<String>, bool)>),
@@ -522,11 +532,23 @@ mod run {
                     if view.read(cx).lane.pointer.is_none() {
                         return Err("the pointer's move never reached the window's watch".to_string());
                     }
-                    // Any's switch started the watch blind (#253: G4 says
-                    // `gesture` until the watch has seen the pointer); the
-                    // move ended it.
-                    if !view.read(cx).lane.watching || view.read(cx).lane.blind {
-                        return Err("the lane's watch isn't watching, or still blind after the move".to_string());
+                    // Any's switch started the watch knowing no button (6b-3:
+                    // G4 says `gesture` until every one is known). Headless,
+                    // the move says all five released; no X11 probe is asked,
+                    // so no lease is seeded on every region (G5), which every
+                    // case would measure.
+                    let lane = &view.read(cx).lane;
+                    if !lane.watching || lane.buttons != RELEASED {
+                        return Err(format!(
+                            "the lane's watch, after the move: watching {}, the buttons {:?}, not every one known and released",
+                            lane.watching, lane.buttons
+                        ));
+                    }
+                    if lane.watch.platform == Platform::X11 || lane.watch.seeded.is_some() {
+                        return Err(format!(
+                            "the watch reads {:?}, seeded {:?}: X11's probe would seed G5's lease on every region",
+                            lane.watch.platform, lane.watch.seeded
+                        ));
                     }
                     match settle(&view, window, cx) {
                         None => Ok(()),
@@ -596,11 +618,16 @@ mod run {
                                 gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button, position, modifiers, click_count: 1 })
                             };
                             let _ = window.dispatch_event(ev, cx);
-                            let _ = tx.send(view.read(cx).lane.pointer.is_some_and(|p| p.pressed));
+                            let _ = tx.send(view.read(cx).lane.buttons);
                         }
                         Ask::Parked(tx) => {
                             let now = cx.background_executor().now();
-                            let _ = tx.send(view.read(cx).ctl.as_ref().map_or((0, false), |c| (c.desk.parked().count(), c.desk.due(now))));
+                            let _ = tx.send(
+                                view.read(cx)
+                                    .ctl
+                                    .as_ref()
+                                    .map_or((0, false, false), |c| (c.desk.parked().count(), c.desk.due(now), c.note)),
+                            );
                         }
                         Ask::Target(tx) => {
                             let v = view.read(cx);
@@ -778,14 +805,19 @@ mod run {
     /// one for real: it commits. That turn is the sample; the next ones,
     /// each one call fewer, aren't. Every call must answer `ok`, and
     /// exactly one turn after the release must have judged [`PARKED`]
-    /// calls, or the run is an error.
+    /// calls, or the run is an error. The calls park on the press alone
+    /// (6b-3): the watch knows every button, left held, and the window
+    /// notes none held for buttons not known; after the release, every
+    /// one known and released. Checked.
     fn parked(relay: &mut Relay, ask: &async_channel::Sender<Ask>, o: &Opts, fixture: &str, target: &str) -> Result<Vec<f64>, String> {
         let mut us = Vec::new();
         for round in 0..=o.parked {
             let what = format!("{fixture} parked, round {round}");
             std::thread::sleep(PARKED_GAP);
-            if !window(ask, |tx| Ask::Press(true, tx))? {
-                return Err(format!("{what}: the press never reached the window's watch"));
+            let pressed = window(ask, |tx| Ask::Press(true, tx))?;
+            if pressed != (Known { held: Buttons::LEFT, unknown: Buttons::NONE }) {
+                let _ = window(ask, |tx| Ask::Press(false, tx));
+                return Err(format!("{what}: the watch after the press knows {pressed:?}, not left held and every button known"));
             }
             let mut frames = Vec::new();
             for k in 0..PARKED {
@@ -798,7 +830,11 @@ mod run {
                 let by = Instant::now() + Duration::from_secs(10);
                 loop {
                     std::thread::sleep(GAP);
-                    let (n, due) = window(ask, Ask::Parked)?;
+                    let (n, due, noted) = window(ask, Ask::Parked)?;
+                    if noted {
+                        let _ = window(ask, |tx| Ask::Press(false, tx));
+                        return Err(format!("{what}: call {k} is held for buttons not known (the window's note), not for the press"));
+                    }
                     if n == k + 1 && !due {
                         break;
                     }
@@ -810,8 +846,9 @@ mod run {
                 }
             }
             let _ = window(ask, Ask::Take)?;
-            if window(ask, |tx| Ask::Press(false, tx))? {
-                return Err(format!("{what}: the release never reached the window's watch"));
+            let released = window(ask, |tx| Ask::Press(false, tx))?;
+            if released != RELEASED {
+                return Err(format!("{what}: the watch after the release knows {released:?}, not every button known and released"));
             }
             for (k, v) in relay.replies(&frames)?.iter().enumerate() {
                 if outcome(v) != "ok" {

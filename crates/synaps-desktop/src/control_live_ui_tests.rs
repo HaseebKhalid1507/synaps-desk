@@ -183,7 +183,7 @@ fn a_call_held_on_the_blind_start_runs_at_the_first_sight_of_the_pointer(cx: &mu
         n
     };
     looks(cx);
-    let held = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.lane.blind, v.ctl.as_ref().expect("Any's state").kept.len()));
+    let held = |cx: &mut TestAppContext| view.read_with(cx, |v, _| (v.lane.blind(), v.ctl.as_ref().expect("Any's state").kept.len()));
     assert_eq!((held(cx), panes(cx, &view)), ((true, 0), 1), "blind: held, nothing run");
     let nudged = Arc::new(AtomicUsize::new(0));
     let k = nudged.clone();
@@ -197,7 +197,7 @@ fn a_call_held_on_the_blind_start_runs_at_the_first_sight_of_the_pointer(cx: &mu
     // The watch's first sight: a move outside every region, no button.
     let was = nudged.load(Ordering::SeqCst);
     hover(cx, w, point(px(-8.), px(-8.)));
-    assert!(!view.read_with(cx, |v, _| v.lane.blind), "seen");
+    assert!(!view.read_with(cx, |v, _| v.lane.blind()), "seen");
     assert!(nudged.load(Ordering::SeqCst) > was, "the first sight nudged the pump");
     assert!(looks(cx) > 0, "the next look runs it");
     let r = view.update(cx, |v, _| v.ctl.as_mut().expect("Any's state").kept.pop());

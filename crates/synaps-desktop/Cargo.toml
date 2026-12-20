@@ -148,6 +148,10 @@ libc = "0.2"
 yeslogic-fontconfig-sys = { version = "=6.0.1", optional = true }
 zbus = { version = "6.2", default-features = false, features = ["proxy", "default-rt"] }
 futures-lite = "2.6"
+# X11's pointer buttons, asked once as app-control's lane starts watching
+# (D2's 6b-3, `src/buttons.rs`): the version GPUI already pins, already
+# in the lock with this feature (gpui-pre-linux's); no unsafe of ours.
+x11rb = { version = "=0.13.2", default-features = false, features = ["xinput"] }
 
 [target.'cfg(windows)'.dependencies]
 # The card-choices file, this user's only (`src/recall_win.rs`): its DACL

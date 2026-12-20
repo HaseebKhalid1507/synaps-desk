@@ -82,6 +82,10 @@ pub(crate) enum Why {
     /// G4: a press, a drag, a grab, an IME composition, a menu, the
     /// palette, a naming row, a flight.
     Gesture,
+    /// G4: no press known, but a button whose state isn't known (6b-3):
+    /// the wire's `gesture` (a button held, as far as anyone can tell);
+    /// the window's own note says which it is.
+    InputUnknown,
     /// G4: the user's own attach on its way in a pane the plan shows
     /// into.
     Attaching,
@@ -123,7 +127,7 @@ impl Why {
             Why::FocusedPane => "focused_pane",
             Why::NeedsYou => "needs_you",
             Why::UnsentText => "unsent_text",
-            Why::Gesture => "gesture",
+            Why::Gesture | Why::InputUnknown => "gesture",
             Why::Attaching => "attaching",
             Why::Restoring => "restoring",
             Why::Pointer => "pointer",
@@ -169,7 +173,10 @@ pub(crate) const FOLD: Refusal = Refusal::new(Code::Busy, Why::Fold);
 
 /// What G4 waits for (§4.4).
 pub(crate) const GESTURE: Why = Why::Gesture;
+pub(crate) const UNKNOWN: Why = Why::InputUnknown;
 pub(crate) const RESTORING: Why = Why::Restoring;
+/// G4 for the buttons not known alone: the wire's `busy: gesture`.
+pub(crate) const UNKNOWN_INPUT: Refusal = Refusal::new(Code::Busy, Why::InputUnknown);
 /// G4's one plan-specific case: a SHOW into a pane where the user's own
 /// attach, resume or open by name is on its way, unless the show keeps it.
 pub(crate) const ATTACHING: Refusal = Refusal::new(Code::Busy, Why::Attaching);
@@ -199,6 +206,10 @@ pub(crate) struct World {
     pub attaching: Vec<PaneId>,
     /// Where the pointer holds the lease, in the window (G5).
     pub lease: Option<(f32, f32)>,
+    /// G5 wherever the plan changes anything: the pointer's place isn't
+    /// known, and it may have moved less than LEASE ago (6b-3: X11's
+    /// answer said the buttons, not where the pointer was).
+    pub lease_all: bool,
     /// The window's width and height, and the top bar's: where the sides
     /// are drawn.
     pub window: (f32, f32, f32),
@@ -347,10 +358,11 @@ pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
         return Err(ATTACHING);
     }
     // G5.
-    if let Some(at) = w.lease
-        && regions(w, p, &d).iter().any(|r| contains(r, at))
-    {
-        return Err(LEASE);
+    if w.lease.is_some() || w.lease_all {
+        let regions = regions(w, p, &d);
+        if (w.lease_all && !regions.is_empty()) || w.lease.is_some_and(|at| regions.iter().any(|r| contains(r, at))) {
+            return Err(LEASE);
+        }
     }
     Ok(())
 }
