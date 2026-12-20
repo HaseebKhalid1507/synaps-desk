@@ -194,7 +194,13 @@ impl Ctl {
         if let Some(l) = &self.lane {
             match state {
                 Some(s) => {
-                    l.reply_later(r, s.weight(), Box::new(move || s.value()));
+                    let weight = s.weight();
+                    // The budget's telemetry: each made there, timed.
+                    #[cfg(feature = "control-budget")]
+                    let later: synaps_client::control::lane::Later = Box::new(move || crate::control_budget::made(move || s.value()));
+                    #[cfg(not(feature = "control-budget"))]
+                    let later: synaps_client::control::lane::Later = Box::new(move || s.value());
+                    l.reply_later(r, weight, later);
                 }
                 None => l.reply(r),
             }
@@ -462,6 +468,9 @@ impl AppView {
         // Tests: the synthetic transport has no `Welcome`.
         #[cfg(test)]
         let found = found.or_else(|| test_daemon::DAEMON.with(|d| d.borrow().clone()));
+        // The turn budget's harness: its own, with no daemon.
+        #[cfg(all(feature = "control-budget", unix))]
+        let found = found.or_else(crate::control_budget::identity);
         found
     }
 
@@ -683,8 +692,15 @@ impl AppView {
                     c.found = Found::Up;
                     c._pump = Some(cx.spawn_in(window, async move |this, cx| {
                         while woken.recv().await.is_ok() {
-                            // One message a turn; the next after a yield.
-                            while let Ok(true) = this.update_in(cx, |v, window, cx| v.control_turn(window, cx)) {
+                            // One message a turn; the next after a yield. The
+                            // turn budget's harness times each turn whole.
+                            loop {
+                                #[cfg(feature = "control-budget")]
+                                let t = crate::control_budget::start();
+                                let took = this.update_in(cx, |v, window, cx| v.control_turn(window, cx));
+                                #[cfg(feature = "control-budget")]
+                                crate::control_budget::end(t, &took);
+                                let Ok(true) = took else { break };
                                 cx.background_executor().timer(Duration::ZERO).await;
                             }
                         }
@@ -721,6 +737,8 @@ impl AppView {
             }
         }
         let msg = c.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        #[cfg(all(feature = "control-budget", unix))]
+        crate::control_budget::message(msg.as_ref(), if c.desk.waiting() { c.judged.len() } else { 0 });
         if msg.is_none() && !c.desk.due(now) {
             self.ctl = Some(c);
             return false;
