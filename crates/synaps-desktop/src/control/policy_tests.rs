@@ -37,6 +37,7 @@ fn world() -> World {
         focus_in: [false; 2],
         unsent: vec![],
         under_way: None,
+        attaching: vec![],
         lease: None,
         window: WINDOW,
     }
@@ -57,6 +58,7 @@ fn the_codes_are_the_wires() {
         Why::NeedsYou,
         Why::UnsentText,
         Why::Gesture,
+        Why::Attaching,
         Why::Restoring,
         Why::Pointer,
         Why::Fold,
@@ -78,6 +80,7 @@ fn the_codes_are_the_wires() {
         "needs_you",
         "unsent_text",
         "gesture",
+        "attaching",
         "restoring",
         "pointer",
         "fold",
@@ -98,6 +101,7 @@ fn the_codes_are_the_wires() {
     let off = crate::control::SPLIT_OFF;
     assert_eq!((off.code.wire(), off.why), ("unsupported", Why::SplitOff));
     assert_eq!(LEASE.why, Why::Pointer, "G5 is the wire's `busy: pointer`");
+    assert_eq!((ATTACHING.code.wire(), ATTACHING.why.wire()), ("busy", "attaching"), "G4's attach on its way");
 }
 
 /// LAYOUT(Δ): a side closing (asked or yielding) and changing width, a
@@ -220,6 +224,28 @@ fn each_gate_refuses_its_own_case_and_only_it() {
     assert_eq!(admit(&World { unsent: vec![P2], ..world() }, &p), Ok(()));
     // G4.
     assert_eq!(admit(&World { under_way: Some(GESTURE), ..world() }, &plan()), Err(Refusal::new(Code::Busy, GESTURE)), "G4");
+    // G4's attaching: a SHOW into a pane with the user's attach on its
+    // way; a SHOW elsewhere, or anything but a SHOW there, is fine.
+    let attaching = World { attaching: vec![P1], ..world() };
+    let mut shows = plan();
+    shows.show.push(P1);
+    assert_eq!(admit(&attaching, &shows), Err(ATTACHING), "G4: shows into P1, attaching");
+    assert_eq!(admit(&World { attaching: vec![P2], ..world() }, &shows), Ok(()), "G4: another pane attaching");
+    assert_eq!(admit(&world(), &shows), Ok(()), "G4: nothing attaching");
+    // A show that keeps P1's attach (its store has the chat) joins it;
+    // keeping another pane's doesn't.
+    assert_eq!(admit(&attaching, &Plan { keeps: vec![P1], ..shows.clone() }), Ok(()), "G4: the show keeps P1's attach");
+    assert_eq!(admit(&attaching, &Plan { keeps: vec![P2], ..shows.clone() }), Err(ATTACHING), "G4: it keeps P2's, not P1's");
+    for (name, f) in [
+        ("add", (|p: &mut Plan| p.add.push(P1)) as fn(&mut Plan)),
+        ("remove", |p: &mut Plan| p.remove.push(P1)),
+        ("scroll", |p: &mut Plan| p.scroll.push(P1)),
+        ("move", |p: &mut Plan| p.after.panes[1].rect.x += 1.),
+    ] {
+        let mut p = plan();
+        f(&mut p);
+        assert_eq!(admit(&attaching, &p), Ok(()), "G4: a {name} of P1 doesn't show into it");
+    }
     // G7: the fold, a pane's drawn flag.
     let mut p = plan();
     p.after.folded = true;
@@ -293,14 +319,22 @@ fn the_lease_holds_the_regions_a_plan_changes() {
 }
 
 /// The order: a refusal no retry changes (G1) before what may clear, and
-/// those as §4.4 lists them (G7, G2, G3, G4, G5).
+/// those as §4.4 lists them (G7, G2, G3, G4, G5); in G4, what's under way
+/// in the window before an attach on its way in a pane.
 #[test]
 fn the_gates_are_judged_in_order() {
     let mut p = plan();
     p.remove.push(P0);
+    p.show.push(P1);
     p.after.folded = true;
-    let all =
-        World { frozen: vec![P0], unsent: vec![P0], under_way: Some(GESTURE), lease: Some((crate::chrome::MARK + 250., 100.)), ..world() };
+    let all = World {
+        frozen: vec![P0],
+        unsent: vec![P0],
+        under_way: Some(GESTURE),
+        attaching: vec![P1],
+        lease: Some((crate::chrome::MARK + 250., 100.)),
+        ..world()
+    };
     assert_eq!(admit(&all, &p), Err(FOCUSED_PANE));
     let all = World { focused: P2, ..all };
     assert_eq!(admit(&all, &p), Err(FOLD));
@@ -311,6 +345,8 @@ fn the_gates_are_judged_in_order() {
     let all = World { unsent: vec![], ..all };
     assert_eq!(admit(&all, &p), Err(Refusal::new(Code::Busy, GESTURE)));
     let all = World { under_way: None, ..all };
+    assert_eq!(admit(&all, &p), Err(ATTACHING));
+    let all = World { attaching: vec![], ..all };
     assert_eq!(admit(&all, &p), Err(LEASE));
     assert_eq!(admit(&World { lease: None, ..all }, &p), Ok(()));
 }

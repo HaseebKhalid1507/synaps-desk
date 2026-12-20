@@ -288,6 +288,7 @@ pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
         Why::Gesture => {
             (Some(WireWhy::Gesture), "the user is in the middle of something (a press, a drag, a menu, the palette, a flight)".into())
         }
+        Why::Attaching => (Some(WireWhy::Attaching), format!("the user's own attach is on its way in {at}: wait for it to land")),
         Why::Restoring => (Some(WireWhy::Restoring), "the window is still restoring its tabs".into()),
         Why::Pointer => (Some(WireWhy::Pointer), "the user's pointer is over what it would change".into()),
         Why::Fold => (Some(WireWhy::Fold), "it would fold or unfold the split, or change which panes are drawn".into()),

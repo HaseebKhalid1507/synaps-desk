@@ -44,6 +44,10 @@ pub struct Live {
     /// `wanted`, the client keeps it) until the next attach replaces it or
     /// the last tab's close detaches it ([`Live::release`], Shady #32 H1).
     pub(crate) held: Option<u64>,
+    /// The attachment asked for last whose answer (`Attached`, or
+    /// `Detached`: it failed) hasn't come yet: an attach, a resume or a
+    /// create on its way ([`Live::landing`]).
+    pub(crate) unanswered: Option<u64>,
     /// The session it asked for (`None`: a create or a resume, whose id
     /// comes with `Attached`).
     pub(crate) wanted_session: Option<String>,
@@ -81,6 +85,7 @@ impl Default for Live {
             active: None,
             wanted: None,
             held: None,
+            unanswered: None,
             wanted_session: None,
             wanted_fact: None,
             answered: HashSet::new(),
@@ -274,6 +279,13 @@ impl Live {
 
     pub(crate) fn current(&self, attach_seq: u64) -> bool {
         self.wanted == Some(attach_seq)
+    }
+
+    /// The attach this store asked for last, on its way: sent, still
+    /// wanted, and neither landed nor failed yet (app-control §4.4 G4's
+    /// `attaching`).
+    pub(crate) fn landing(&self) -> Option<u64> {
+        self.unanswered.filter(|s| self.wanted == Some(*s))
     }
 
     /// An agent card's answer `text` went to the daemon (synaps-cards
