@@ -22,15 +22,17 @@
 //! Verbs (D2a-3): [`Reads::run`] hands each one the table lets run to
 //! [`AppView::control_run`] (`crate::control_route`), in the same turn.
 //!
-//! **Waits** (§3.5, §4.4 G4 and G5, §5.3): a verb refused `busy` by
-//! something under way (G4: `gesture`, `restoring`, `attaching`) or by the
-//! pointer's lease (G5: `pointer`) is [`Ran::Wait`]: the desk holds it and
-//! runs it again until its `--wait` is up. Nothing loops and nothing
-//! blocks: the window's one timer is armed for the desk's next wake (a
-//! waiter's time, the lease's end), and events nudge the pump
-//! ([`AppView::control_nudge`]: any update of the window, the pointer's
-//! moves and release, a landing). The pump runs a waiting call again only
-//! if G4's or G5's inputs changed since it last looked, or its time came.
+//! **Waits** (§3.5, §4.4 G2, G4 and G5, §5.3): a verb refused `busy` by
+//! a pane or a side that needs the user (G2: `needs_you`), by something
+//! under way (G4: `gesture`, `restoring`; `attaching` once a gate gives
+//! it) or by the pointer's lease (G5: `pointer`) is [`Ran::Wait`]: the
+//! desk holds it and runs it again until its `--wait` is up. Nothing
+//! loops and nothing blocks: the window's one timer is armed for the
+//! desk's next wake (a waiter's time, the lease's end), and events nudge
+//! the pump ([`AppView::control_nudge`]: any update of the window, the
+//! pointer's moves and release, a landing). The pump runs a waiting call
+//! again only if G2's, G4's or G5's inputs changed since it last looked,
+//! or its time came.
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use std::path::PathBuf;
@@ -61,18 +63,19 @@ pub(crate) const AUDIT_FILE: &str = "control-audit.jsonl";
 pub(crate) const AUDIT_FILE_MAX: u64 = 1 << 20;
 /// Lines waiting for the audit file's thread; past it a line is dropped.
 const AUDIT_QUEUE: usize = 512;
-/// The refusals a call waits out (§4.4): G4's and G5's, which clear by
-/// themselves. Every other refusal answers at once.
-pub(crate) const WAITS: [WireWhy; 4] = [WireWhy::Gesture, WireWhy::Restoring, WireWhy::Attaching, WireWhy::Pointer];
+/// The refusals a call waits out (§3.5, §4.4): G2's, which clears as the
+/// user answers, and G4's and G5's, which clear by themselves. Every other
+/// refusal answers at once.
+pub(crate) const WAITS: [WireWhy; 5] = [WireWhy::NeedsYou, WireWhy::Gesture, WireWhy::Restoring, WireWhy::Attaching, WireWhy::Pointer];
 
 /// A refusal a call waits out: `busy` for one of [`WAITS`].
 pub(crate) fn waits(f: &Failure) -> bool {
     f.fault.code() == Code::Busy && f.fault.why().is_some_and(|w| WAITS.contains(&w))
 }
 
-/// What a waiting call waits on, as it was last looked at: G4's under way
-/// and G5's lease.
-type Looked = (Option<crate::control::policy::Why>, Option<(f32, f32)>);
+/// What a waiting call waits on, as it was last looked at: G2's frozen
+/// panes and sides that hold attention, G4's under way and G5's lease.
+type Looked = (Vec<crate::pane::PaneId>, [bool; 2], Option<crate::control::policy::Why>, Option<(f32, f32)>);
 
 /// Why a window can't switch Any on here.
 pub(crate) const NO_LANE_OS: &str = "no control lane on this OS yet";
@@ -635,15 +638,15 @@ impl AppView {
 
     /// One message from the lane, or else the desk's waits, in this UI turn
     /// (§5.3): whether there was anything to do. The waits run when their
-    /// time came, or when what they wait on (G4's under way, G5's lease)
-    /// changed since the last look; a call that still can't run changes
-    /// nothing.
+    /// time came, or when what they wait on (G2's frozen panes and sides,
+    /// G4's under way, G5's lease) changed since the last look; a call that
+    /// still can't run changes nothing.
     pub(crate) fn control_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut c) = self.ctl.take() else { return false };
         let now = cx.background_executor().now();
         if c.desk.waiting() {
             let w = self.world(window, cx);
-            let looked = Some((w.under_way, w.lease));
+            let looked = Some((w.frozen, w.attention, w.under_way, w.lease));
             if c.looked != looked {
                 c.looked = looked;
                 c.desk.poke();

@@ -8,7 +8,10 @@
 //!   once. All three go out within the handshake's one deadline (2 s), the
 //!   relay's from accept to that first summary.
 //! - **Serve:** `desk.call`, `desk.cancel` and `desk.seen` go to the UI, one
-//!   message a turn, over a bounded queue; replies come back in any order
+//!   message a turn, over a bounded queue ([`super::queue`]) in the order
+//!   they came. A full queue answers a call `overloaded` and a `desk.seen`
+//!   not at all; a cancel has room past the calls', and one past that ends
+//!   the connection, so none is ever lost. Replies come back in any order
 //!   and are written as they come. A read's reply keeps its seal in the
 //!   output until its first byte is written, and is checked against the
 //!   fences immediately before the write that would begin it (§4.5).
@@ -231,6 +234,8 @@ fn run(sh: &Shared, cfg: &Config, fences: &Fences, tx: &Tx, wake: &UnixStream) {
                 set_status(sh, Status::Ready(welcome.relay_boot));
                 let mut live = Live { conn, s: stream, got, out: Out::default(), relay_boot: welcome.relay_boot };
                 let why = serve(sh, cfg, fences, tx, wake, &mut live, &mut b);
+                // Closed now: the UI is told when its queue has room.
+                drop(live);
                 if tx.send(ToDesk::Closed { conn }).is_err() {
                     break;
                 }
@@ -648,7 +653,10 @@ fn handle(line: &[u8], cfg: &Config, tx: &Tx, c: &mut Live, b: &mut Buckets) -> 
             if let Ok(cancel) = frame::params::<DeskCancel>(&params) {
                 match tx.try_send(ToDesk::Cancel { conn: c.conn, cancel }) {
                     Ok(()) => (cfg.notify)(),
-                    Err(TrySendError::Full(_)) => {}
+                    // Lost, a withdrawn waiter could still run: the
+                    // connection ends instead, and the UI, told, cancels
+                    // every call still waiting (Shady #240 B2).
+                    Err(TrySendError::Full(_)) => return Err("more cancels than the desk's queue has room for".into()),
                     Err(TrySendError::Disconnected(_)) => return Err(gone()),
                 }
             }

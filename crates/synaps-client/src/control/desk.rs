@@ -11,15 +11,15 @@
 //! refuses `unsupported: phase`, so an id sent now is judged afresh once
 //! the verb exists, under the same rules.
 //!
-//! **Waits (§3.5, §4.4 G4 and G5, §5.3).** A call the app refuses for now,
-//! by something that clears by itself ([`Ran::Wait`]), is held: its entry
-//! stays Waiting, it has not run, and it runs again when the app wakes the
-//! desk ([`Desk::wake`]) until its `--wait` is up. The same id meanwhile
-//! joins it, and one outcome answers every waiter. A committed
-//! `session.open` whose attach is on its way holds its reply the same way,
-//! until the attach lands. No thread, loop or period here: the app's one
-//! timer ([`Desk::next_wake`]) and its events ([`Desk::poke`], a landing)
-//! wake it, and [`Desk::wake`] runs one call a turn.
+//! **Waits (§3.5, §4.4 G2, G4 and G5, §5.3).** A call the app refuses for
+//! now, by something that clears without the agent ([`Ran::Wait`]), is
+//! held: its entry stays Waiting, it has not run, and it runs again when
+//! the app wakes the desk ([`Desk::wake`]) until its `--wait` is up. The
+//! same id meanwhile joins it, and one outcome answers every waiter. A
+//! committed `session.open` whose attach is on its way holds its reply the
+//! same way, until the attach lands. No thread, loop or period here: the
+//! app's one timer ([`Desk::next_wake`]) and its events ([`Desk::poke`], a
+//! landing) wake it, and [`Desk::wake`] runs one call a turn.
 //!
 //! Nothing here allocates until it is used: a desk whose windows were never
 //! switched on holds an empty table and an empty ring (§1.7).
@@ -85,9 +85,10 @@ pub enum Ran {
     /// Refused after reservation (a gate, `stale`, `not_found`, …):
     /// nothing changed, and a retry is judged afresh.
     Refused(Failure),
-    /// Not admitted for now, by something that clears by itself (G4: a
-    /// gesture, a restore; G5: the pointer's lease): nothing changed. The
-    /// desk holds the call and runs it again until its `--wait` is up,
+    /// Not admitted for now, by something that clears without the agent
+    /// (G2: a pane or a side that needs the user; G4: a gesture, a
+    /// restore; G5: the pointer's lease): nothing changed. The desk holds
+    /// the call and runs it again until its `--wait` is up,
     /// then answers `failure` (§3.5). `again`: when it clears at the
     /// latest, if the app knows (the lease's end); else an event wakes it
     /// ([`Desk::poke`]).
