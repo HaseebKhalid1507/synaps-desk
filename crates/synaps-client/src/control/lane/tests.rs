@@ -493,9 +493,12 @@ fn overloaded(p: &mut Peer, id: u64) {
 
 /// §5.3: the queue the lane starts with, its calls' places full, takes a
 /// cancel for every call the relay may have in flight, on every CLI
-/// connection, each withdrawn once: none is lost. One more is past any
-/// relay that keeps the limits, and finds no room: the queue's memory is
-/// bounded. All of it reaches the UI in the order it came.
+/// connection, each withdrawn once: none is lost. One more finds no room,
+/// so the queue's memory is bounded. That bounds what is queued at once,
+/// not what a relay sends: one that keeps every limit can get here under
+/// overload (a deadline frees its place as it sends the cancel), and the
+/// connection's end is then the fallback. All of it reaches the UI in the
+/// order it came.
 #[test]
 fn a_full_queue_takes_a_cancel_for_every_call_in_flight_and_no_more() {
     let (tx, rx) = queue::to_desk();
@@ -582,8 +585,9 @@ fn cancels_reach_the_desk_through_a_full_queue() {
 }
 
 /// Past its room a cancel would be lost, so the connection ends instead
-/// (fail-closed): the UI is told, behind what's queued, and every call
-/// still waiting is cancelled; nothing of it runs. The calls' places are
+/// (fail-closed, overload's fallback; the relay may have kept every limit):
+/// the UI is told, behind what's queued, and every call still waiting is
+/// cancelled; nothing of it runs. The calls' places are
 /// free again on the next connection.
 #[test]
 fn a_cancel_past_its_room_ends_the_connection_and_every_waiting_call() {

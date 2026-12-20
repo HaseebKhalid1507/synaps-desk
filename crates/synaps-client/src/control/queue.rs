@@ -6,9 +6,13 @@
 //! answers a call `overloaded` and a `desk.seen` not at all, at the thread.
 //! Past those places there is room for [`CANCEL_ROOM`] cancels, so a full
 //! queue never loses one: a waiter withdrawn while the UI is behind is
-//! withdrawn when the UI gets there. A relay that sends more cancels than
-//! that has its connection ended (the lane's fail-closed), and the UI told:
-//! every call still waiting is then cancelled.
+//! withdrawn when the UI gets there. That room bounds the cancels queued
+//! at once, not those a connection sends over its life: a relay that keeps
+//! every limit can still fill it under overload (a deadline frees the
+//! relay's place as it sends the cancel, before the UI takes it). Past it
+//! the connection ends (the lane's fail-closed, a fallback for overload,
+//! not a sign of a bad peer), and the UI, told, cancels every call still
+//! waiting.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,8 +25,9 @@ use super::desk::ToDesk;
 
 /// Calls and `desk.seen`s waiting for the UI's turns.
 pub const TO_DESK_MAX: usize = 64;
-/// Cancels past them: one for each call a relay may have in flight, every
-/// CLI connection's (§5.3), each withdrawn once.
+/// Cancels past them: room to withdraw, at once, every call a relay may
+/// have in flight on every CLI connection (§5.3), each once. A bound on
+/// the cancels queued at a time, not on how many a connection sends.
 pub const CANCEL_ROOM: usize = CLI_CONNS_MAX * IN_FLIGHT_MAX;
 
 /// The queue: its two ends.
