@@ -41,6 +41,20 @@ use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
+/// The desk built with its lane compiled out (`lane-less`, tests only):
+/// the build `control_alloc_tests` measures the never-enabled desk
+/// against (DESIGN v4.1 §1.7, D2's 6b). What it leaves out, each at its
+/// site: every event by the user's path alone (`AppView::apply_event`),
+/// the landings' recovery, the agent's navigation path, the frame's
+/// cuts, marks and re-aim, the pointer's watch, the chip, and the
+/// summary's observer, the tripwire on effects, a detach's remembering,
+/// the human's selection's bookkeeping (I4) and a key's clearing re-aim's
+/// note. What stays is the door the user sees with the lane Off: the
+/// palette's rows, the Settings row and STOP's key; and reads of the
+/// lane's state as a desk starts with it (flags and empty lists).
+#[cfg(all(feature = "lane-less", not(debug_assertions)))]
+compile_error!("lane-less is the never-enabled test's debug build only");
+
 use gpui_kit::{App, Context, ListOffset, Window, px};
 use synaps_client::Event;
 
@@ -518,10 +532,13 @@ impl AppView {
         if let Some(c) = &self.client {
             let _ = c.on(seq).detach();
         }
-        self.lane.released(seq);
-        match self.lane.take_sent(seq) {
-            Some(_) => self.agent_landed(seq, Landing::Superseded),
-            None => self.control_landed(seq, &Landing::Superseded),
+        #[cfg(not(feature = "lane-less"))]
+        {
+            self.lane.released(seq);
+            match self.lane.take_sent(seq) {
+                Some(_) => self.agent_landed(seq, Landing::Superseded),
+                None => self.control_landed(seq, &Landing::Superseded),
+            }
         }
     }
 

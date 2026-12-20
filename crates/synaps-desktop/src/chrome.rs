@@ -882,7 +882,7 @@ impl AppView {
             conn: conn.chars().count(),
             badge: if subagents > 9 { subagents.ilog10() as usize + 1 } else { 1 },
             clock: crate::clock_view::mode(cx).chars(),
-            chip: self.control_on(),
+            chip: !cfg!(feature = "lane-less") && self.control_on(),
         };
         let fit = self.top_words.map(|w| crate::fit::fit_top(&w, &input)).unwrap_or(crate::fit::TopFit {
             brand: input.brand,
@@ -977,9 +977,12 @@ impl AppView {
             )
             // App control's chip, in the slot layout never gives away
             // (§4.5): before anything else of the bar's, after the brand.
-            .when_some(self.render_chip(p, self.top_words.is_some_and(|w| fit.chip < w.chip_full()), cx), |d, chip| {
-                d.child(chip.ml(px(crate::fit::CHIP_SPACE)))
-            })
+            .when_some(
+                (!cfg!(feature = "lane-less"))
+                    .then(|| self.render_chip(p, self.top_words.is_some_and(|w| fit.chip < w.chip_full()), cx))
+                    .flatten(),
+                |d, chip| d.child(chip.ml(px(crate::fit::CHIP_SPACE))),
+            )
             .child(div().flex_1().min_w(px(16.)))
             .child(ticker)
             .child(div().flex_1().min_w(px(16.)))
