@@ -218,14 +218,19 @@ impl Lane {
     }
 
     /// Write `r` when its turn comes, its answer's `result` made by `later`
-    /// on this thread as it is taken, off the UI's turn (§5.3); dropped,
-    /// `later` never run, if its connection is gone. `weight`: the heap
-    /// `later` holds, bytes.
+    /// on this thread as it is taken, off the UI's turn (§5.3). Dropped,
+    /// `later` never run, if the thread already knows its connection is
+    /// gone (retired, or another's). A close it hasn't seen yet doesn't
+    /// stop it: made, it goes with that connection, never written to the
+    /// next. `weight`: the heap `later` holds, bytes.
     ///
     /// Never blocks: past the allowance ([`LATER_MAX`] pending, or
-    /// [`LATER_BYTES`] of weight), `later` is dropped now, unmade, and `r`
-    /// is answered `overloaded` in its place, for its id (false). A read is
-    /// never reserved: the same id sent again is read afresh.
+    /// [`LATER_BYTES`] of weight), `later` is dropped now, unmade, and an
+    /// `overloaded` answer for `r`'s id is queued in its place (false): the
+    /// refusal is chosen at once, and written in its turn, behind the
+    /// replies queued before it. It carries nothing of the window, so it
+    /// has no seal. A read is never reserved: the same id sent again is
+    /// read afresh.
     pub fn reply_later(&self, r: Reply, weight: usize, later: Later) -> bool {
         match self.sh.later.admit(weight) {
             Some(place) => {

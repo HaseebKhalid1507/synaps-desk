@@ -1484,7 +1484,11 @@ fn the_windows_control_going_ends_its_grant_first(cx: &mut TestAppContext) {
 /// the room.
 #[gpui_kit::test]
 fn state_off_the_windows_thread_fails_as_it_did_and_is_never_replayed(cx: &mut TestAppContext) {
-    let (w, view) = window(cx);
+    // A window with nothing in it, as the route tests' (no demo): the
+    // demo's chats ask, which raises the window's attention and freezes
+    // their pane, so G2 holds every verb there (`busy: needs_you`; CI
+    // 50633634522: `attention: [true, true]`, the pane frozen).
+    let (w, view) = super::control_route_ui_tests::window(cx);
     // Split panes on, and Any: the verb first, as Any's first call
     // (`a_replay_answers_the_first_receipt_and_runs_nothing`'s order).
     view.update(cx, |v, cx| {

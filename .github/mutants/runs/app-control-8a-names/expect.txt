@@ -49,7 +49,8 @@ crates/synaps-desktop/src/control_lane.rs:760:55: replace == with != in AppView:
 # Round 5 (Shady #254 R3-1, R3-2): a state read's weight, as the lane's
 # allowance counts it, and the window's control going ends its grant
 # first. Each must be caught (control_state::tests::
-# the_heaviest_state_read_weighs_what_it_holds_and_two_fit_the_allowance,
+# a_large_state_read_weighs_what_it_holds_and_two_of_it_fit_the_allowance,
+# the_weight_is_every_strings_and_vectors_room_at_every_depth,
 # control_lane_ui_tests::the_windows_control_going_ends_its_grant_first,
 # control_route_ui_tests::
 # state_over_the_lane_is_states_and_closing_the_window_ends_its_grant).

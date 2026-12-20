@@ -23,3 +23,11 @@ crates/synaps-client/src/control/lane.rs: replace Lane::reply_later -> bool with
 crates/synaps-client/src/control/lane.rs: replace Lane::reply_later -> bool with false
 # ... and the owner's teardown ends every grant in the fences.
 crates/synaps-client/src/control/desk.rs: replace Desk::teardown with ()
+# Round 6 (Shady #254 R4, the strict run 50633635725's three survivors):
+# the allowance's 4 MiB as the design says it (control::lane::tests::
+# results_made_here_are_bounded_and_past_the_bound_overloaded, by a
+# literal), and an overloaded read's answer unsealed, written as it is
+# after its grant ended (an_overloaded_reads_answer_has_no_seal_and_is_written_as_it_is).
+crates/synaps-client/src/control/lane.rs:71:34: replace * with +
+crates/synaps-client/src/control/lane.rs:71:41: replace * with +
+crates/synaps-client/src/control/lane.rs:244:53: delete field seal from struct Reply expression in Lane::reply_later

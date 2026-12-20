@@ -460,19 +460,55 @@ fn results_made_here_are_bounded_and_past_the_bound_overloaded() {
     until("every place given back", || t.lane.later() == (0, 0));
     assert_eq!(Arc::strong_count(&token), 1, "every snapshot gone");
 
-    // By weight: to the allowance exactly, and no further.
+    // By weight: to the allowance exactly, 4 MiB (§5.3), and no further.
+    const MIB4: usize = 4 * 1024 * 1024;
     let (m, later) = Making::new(json!({ "n": 201 }), token.clone());
-    assert!(t.lane.reply_later(answer(1, 201, None), LATER_BYTES - 5, later));
+    assert!(t.lane.reply_later(answer(1, 201, None), MIB4 - 5, later));
     m.begun();
     assert!(!t.lane.reply_later(answer(1, 202, None), 6, quick(202, &token)), "past the weight");
     assert!(t.lane.reply_later(answer(1, 203, None), 5, quick(203, &token)), "to the weight exactly");
-    assert_eq!(t.lane.later(), (2, LATER_BYTES));
+    assert_eq!(t.lane.later(), (2, MIB4));
     m.go();
     assert_eq!(p.read()["id"], json!(201));
     assert_eq!(p.read()["error"]["code"], json!("overloaded"));
     assert_eq!(p.read(), json!({ "id": 203, "result": { "request_id": "r1", "result": { "n": 203 } } }));
     until("every place given back", || t.lane.later() == (0, 0));
     assert_eq!(Arc::strong_count(&token), 1, "every snapshot gone");
+}
+
+/// Shady #254 R4: a read past the allowance is answered `overloaded`, an
+/// error that carries nothing of the window: it has no seal, so it is
+/// written as it is, whatever the fences say by its write. The read it
+/// stood for had one: a grant ended meanwhile doesn't turn its answer into
+/// `not_allowed`, and the caller is told to resend, which the grant's end
+/// then refuses where reads are admitted.
+#[test]
+fn an_overloaded_reads_answer_has_no_seal_and_is_written_as_it_is() {
+    let t = start();
+    let mut p = t.connected();
+    let w1 = WindowId::new(1).unwrap();
+    t.fences.set(w1, Some(5));
+    let seal = Seal { window: w1, grant: 5, epoch: t.fences.epoch() };
+    // The allowance's weight taken by one held as it is made.
+    let (m, later) = Making::new(json!({ "n": 1 }), Arc::new(()));
+    assert!(t.lane.reply_later(answer(1, 1, None), LATER_BYTES, later));
+    m.begun();
+    let token = Arc::new(());
+    let held = token.clone();
+    let never: Later = Box::new(move || {
+        drop(held);
+        json!({ "panes": "SENTINEL" })
+    });
+    assert!(!t.lane.reply_later(answer(1, 2, Some(seal)), 1, never), "past the weight");
+    assert_eq!(Arc::strong_count(&token), 1, "its snapshot dropped at once");
+    // Its answer waits behind the one being made; the grant ends first.
+    assert_eq!(revoke(&t.fences, w1, false), Why::GrantEnded);
+    m.go();
+    assert_eq!(p.read(), json!({ "id": 1, "result": { "request_id": "r1", "result": { "n": 1 } } }), "unsealed: written");
+    let r = p.read();
+    assert_eq!((&r["id"], &r["error"]["code"], r["error"].get("why")), (&json!(2), &json!("overloaded"), None), "{r}");
+    assert!(!r.to_string().contains("SENTINEL"), "never made: {r}");
+    until("every place given back", || t.lane.later() == (0, 0));
 }
 
 /// Shady #254 R3-4: STOP or Off while a read's result is being made: made,

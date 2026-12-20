@@ -1017,17 +1017,21 @@ mod tests {
 
     /// The chat page goes first, halved from its end only as far as it
     /// must; the cursor then names the first chat cut, and no tab is cut.
-    /// Shady #254 R3-1: the heaviest `state` read, weighed as the lane's
+    /// Shady #254 R3-1: a large `state` read, weighed as the lane's
     /// allowance counts it ([`StateRead::weight`]): every tab its room's
     /// cap lets it build ([`ROOM`] / [`TAB_MIN`] of them, or each pane's
     /// first and current past that), on [`PANES_MAX`](crate::pane::PANES_MAX)
-    /// panes, each of its strings at its cap; a whole `--sessions` page,
-    /// each chat's strings at their caps; a split. Its weight is the heap
-    /// it holds, every vector's room and every string's, and two such fit
-    /// the allowance at once.
+    /// panes, the label, worker and path at their caps; a whole
+    /// `--sessions` page, each chat's name, title and cwd at their caps; a
+    /// split. An accounting fixture, not the largest read (Shady #254 R4):
+    /// its chat ids are the 20-byte example where 128 are allowed, its
+    /// theme is 4 bytes of 64, and its split is one of two panes. No
+    /// maximum is claimed or needed: each read is weighed and admitted or
+    /// refused by what it holds. Its weight is that heap, every vector's
+    /// room and every string's, and two of this one fit the allowance.
     #[cfg(unix)]
     #[test]
-    fn the_heaviest_state_read_weighs_what_it_holds_and_two_fit_the_allowance() {
+    fn a_large_state_read_weighs_what_it_holds_and_two_of_it_fit_the_allowance() {
         use super::{ChatOut, StateRead};
         use crate::pane::PANES_MAX;
         const CHAT: usize = "20261101-000000-0000".len();
@@ -1069,7 +1073,57 @@ mod tests {
             + SESSIONS_PAGE * (CHAT + 2 * LABEL_MAX + PATH_MAX);
         let read = StateRead { out: e, cap: Cap { most: per, at: per } };
         assert_eq!(read.weight(), held, "the heap it holds");
-        assert!(2 * held <= synaps_client::control::lane::LATER_BYTES, "{held} bytes: two of the heaviest at once");
+        assert!(2 * held <= synaps_client::control::lane::LATER_BYTES, "{held} bytes: two of this fixture at once");
+    }
+
+    /// Shady #254 R4: the weight is each string's and vector's room, not
+    /// its length (spare room counted), and every split's, at every depth.
+    #[cfg(unix)]
+    #[test]
+    fn the_weight_is_every_strings_and_vectors_room_at_every_depth() {
+        use super::{FindOut, StateRead};
+        /// `len` bytes, with room for `room`.
+        fn roomy(len: usize, room: usize) -> Text {
+            let mut s = String::with_capacity(room);
+            s.push_str(&"x".repeat(len));
+            assert_eq!(s.capacity(), room);
+            Text::unchecked(s)
+        }
+        /// `items`, with room for `room`.
+        fn roomy_vec<T>(room: usize, items: impl IntoIterator<Item = T>) -> Vec<T> {
+            let mut v = Vec::with_capacity(room);
+            v.extend(items);
+            assert_eq!(v.capacity(), room);
+            v
+        }
+        /// Two panes of a tab each, changed by `f`, weighed.
+        fn weigh(f: impl FnOnce(&mut Export)) -> usize {
+            let mut e = export(2, 1, 0, 0);
+            f(&mut e);
+            StateRead { out: e, cap: Cap { most: 9, at: 9 } }.weight()
+        }
+        // A string's spare room: the theme's, a label's, a chat's, a query's.
+        assert_eq!(weigh(|e| e.window.theme = roomy(4, 64)) - weigh(|e| e.window.theme = roomy(4, 4)), 60, "the theme's room");
+        assert_eq!(
+            weigh(|e| e.panes[1].tabs[0].label = roomy(3, 120)) - weigh(|e| e.panes[1].tabs[0].label = roomy(3, 3)),
+            117,
+            "a label's"
+        );
+        assert_eq!(weigh(|e| e.panes[1].tabs[0].chat = Some(roomy(20, 128))) - weigh(|e| e.panes[1].tabs[0].chat = None), 128, "a chat's");
+        let find = |q| move |e: &mut Export| e.panes[1].find = Some(FindOut { query: q, by: "agent" });
+        assert_eq!(weigh(find(Some(roomy(1, 33)))) - weigh(find(None)), 33, "a query's");
+        // A vector's spare room: the panes', a pane's tabs'.
+        let panes = |room| move |e: &mut Export| e.panes = roomy_vec(room, std::mem::take(&mut e.panes));
+        assert_eq!(weigh(panes(5)) - weigh(panes(2)), 3 * size_of::<PaneOut>(), "the panes' room");
+        let tabs = |room| move |e: &mut Export| e.panes[0].tabs = roomy_vec(room, std::mem::take(&mut e.panes[0].tabs));
+        assert_eq!(weigh(tabs(6)) - weigh(tabs(1)), 5 * size_of::<TabOut>(), "a pane's tabs' room");
+        // Splits, nested: a row of a pane and a column of two, each with
+        // spare room for its shares and its kids.
+        let leaf = || SplitOut::Leaf { pane: None };
+        let column = SplitOut::Split { split: "column", shares: roomy_vec(3, [50, 50]), kids: roomy_vec(2, [leaf(), leaf()]) };
+        let row = SplitOut::Split { split: "row", shares: roomy_vec(4, [50, 50]), kids: roomy_vec(3, [leaf(), column]) };
+        let split = (4 + 3) * size_of::<u32>() + (3 + 2) * size_of::<SplitOut>();
+        assert_eq!(weigh(|e| e.window.split = row) - weigh(|e| e.window.split = leaf()), split, "every split's, at every depth");
     }
 
     #[test]
