@@ -1129,3 +1129,7 @@ mod trace_tests;
 #[cfg(all(test, unix))]
 #[path = "control_route_nav_tests.rs"]
 mod route_nav_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_anchor_tests.rs"]
+mod anchor_tests;
