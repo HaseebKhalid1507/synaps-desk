@@ -79,7 +79,7 @@ pub(crate) enum Found {
 pub(crate) struct Ctl {
     pub(crate) desk: Desk,
     me: DeskId,
-    daemon: DaemonLife,
+    pub(crate) daemon: DaemonLife,
     /// The daemon's host, as the row and the chip name it.
     pub(crate) host: SharedString,
     pub(crate) found: Found,
@@ -576,7 +576,12 @@ impl AppView {
         };
         self.control_names();
         let grant = c.desk.grant(w1());
+        self.ctl_landed = Some(Vec::new());
         let reply = c.desk.turn(now, msg, &mut Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx });
+        // What landed meanwhile, in the table before any replay reads it.
+        for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
+            c.desk.landed(seq, attach);
+        }
         match read {
             Some(true) => c.read = Some(now),
             Some(false) => c.lit = Some(now),

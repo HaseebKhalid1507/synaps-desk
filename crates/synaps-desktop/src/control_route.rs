@@ -11,13 +11,22 @@
 //! - **`--if-rev`** (§2.2) is compared with the window's `rev`, computed in
 //!   the turn before admission: `stale`, with the `rev` it is at.
 //! - **Names** are resolved in the admission's turn (§2.3): `p3` is the
-//!   pane the window's names give it, or `not_found`. A pane verb with no
-//!   `--pane` acts on the focused pane, as the user's key would: `pane.split`
-//!   splits it, and `scroll.to` is refused `not_allowed: focused_pane`.
+//!   pane the window's names give it, `t7` the tab, or `not_found`. A pane
+//!   verb with no `--pane` acts on the focused pane, as the user's key
+//!   would: `pane.split` splits it, and the others are refused
+//!   `not_allowed: focused_pane`. A tab given relatively (`--nth N`,
+//!   `--next`, `--prev`, `--last`, or `--tab next`…) is the pane's tab that
+//!   many from its visible one, wrapping as Ctrl+Tab does; the receipt
+//!   names the tab it was.
 //! - **A commit** is [`Ran::Committed`]: its `rev` the view's, right after
-//!   the commit ([`AppView::agent`]'s); its target the pane acted on, as
-//!   named before it; a split's new pane, named in the same turn. The table
-//!   keeps it whole, so a replay answers the same.
+//!   the commit ([`AppView::agent`]'s); its target the pane (and tab) acted
+//!   on, as named before it; what it made or used, named in the same turn:
+//!   a split's new pane, `session.open`'s pane and tab, `view.open`'s.
+//!   `already_open` when the chat or view was open already and nothing
+//!   changed; `session.open`'s `attach` is `pending` until its attach lands
+//!   (`landed`, `failed: <why>`). The table keeps the receipt, its attach
+//!   told when it lands ([`AppView::control_landed`]), so a replay answers
+//!   it as it is now.
 //! - **A refusal** keeps the desk's code. Its reason goes on the wire where
 //!   that code takes one (`unsupported: split_off`, `busy: no_room`, …);
 //!   the desk's own detail (`pane`, `item`, `panes`, `rail_or_right`,
@@ -29,33 +38,43 @@
 //! anything here reads it (Shady #229 B1). Tests turn it on.
 //!
 //! The navigation path's verbs (`session.open`, `tab.show`, `tab.close`,
-//! `view.open`) are D2b-2's: until their [`Verb`]s land, each is refused
-//! `unsupported: phase` even when verbs are live.
+//! `view.open`) are D2b-2's [`Verb`]s; `session.open --split` is one
+//! [`Verb::SessionSplit`], planned and committed whole.
 //!
 //! [`Ran::Committed`]: synaps_client::control::Ran::Committed
 #![cfg_attr(not(unix), allow(dead_code, reason = "no control lane on Windows before D6: nothing there takes a turn"))]
 
 use cards_spec::control::frame::{DeskCall, Failure};
-use cards_spec::control::{Code as Wire, Fault, PaneId as Pid, Why as WireWhy};
+use cards_spec::control::target::{Chat, TabSel};
+use cards_spec::control::{Code as Wire, Fault, PaneId as Pid, TabId as Tid, Why as WireWhy};
 use gpui_kit::{Context, Window};
 use serde_json::{Map, Value};
-use synaps_client::control::table::{Ids, Receipt};
+use synaps_client::control::table::{Attach, Failed, Ids, Receipt};
 
 use crate::app::AppView;
 use crate::commands::{SPECS, Spec};
 use crate::control::policy::{Code, Refusal, Why};
-use crate::control::{To, Verb};
-use crate::pane::PaneId;
+use crate::control::{Landing, MOVED, To, Verb};
+use crate::pane::{Pane, PaneId};
 use crate::split::Side;
+use crate::tabs::Kind;
 
 /// `pane.split --side`'s words.
 pub(crate) const SIDES: [(&str, Side); 2] = [("right", Side::Right), ("down", Side::Down)];
 /// `panel.set --rail` and `--right`'s words (`true`: open).
 pub(crate) const OPEN: [(&str, bool); 2] = [("open", true), ("closed", false)];
+/// `view.open`'s words.
+pub(crate) const VIEWS: [(&str, Kind); 2] = [("settings", Kind::Settings), ("usage", Kind::Usage)];
+/// `tab.show --nth`'s most, as its Spec takes it (Ctrl+1–8).
+pub(crate) const NTH_MAX: u32 = 8;
 
 /// A verb call as its Spec reads it, its wire names not yet resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
+    SessionOpen { chat: String, pane: Option<Pid>, split: Option<Side> },
+    TabShow { pane: Option<Pid>, tab: TabSel },
+    TabClose { tab: Tid },
+    ViewOpen { view: Kind, pane: Option<Pid> },
     PaneSplit { pane: Option<Pid>, side: Option<Side> },
     PaneClose { pane: Pid },
     PanelSet { rail: Option<bool>, right: Option<bool> },
@@ -106,8 +125,15 @@ impl Args {
             }
             got.insert("pane".into(), p);
         }
-        if target.tab.is_some() && !takes("tab") {
-            return Err(bad(format!("{id} takes no --tab")));
+        if let Some(t) = target.tab {
+            if !takes("tab") {
+                return Err(bad(format!("{id} takes no --tab")));
+            }
+            let t = Value::String(t.to_string());
+            if got.get("tab").is_some_and(|v| *v != t) {
+                return Err(bad("tab: given twice, as two tabs"));
+            }
+            got.insert("tab".into(), t);
         }
         if let Some(a) = spec.args.iter().find(|a| a.required && !got.contains_key(a.name)) {
             return Err(bad(format!("{id} takes <{}>", a.name)));
@@ -139,6 +165,66 @@ impl Args {
         }
     }
 
+    /// Flag `name`: absent is false; `true` (the CLI's `--next`) or `false`,
+    /// typed or as text.
+    fn flag(&self, name: &str) -> Result<bool, Failure> {
+        match self.got.get(name) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(Value::String(s)) if s == "true" => Ok(true),
+            Some(Value::String(s)) if s == "false" => Ok(false),
+            Some(_) => Err(bad(format!("{name}: a flag, true or false"))),
+        }
+    }
+
+    /// `--nth`, from 1 to [`NTH_MAX`], typed or as the CLI's text.
+    fn nth(&self) -> Result<Option<u32>, Failure> {
+        let n = match self.got.get("nth") {
+            None => return Ok(None),
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+            Some(_) => None,
+        };
+        match n.and_then(|n| u32::try_from(n).ok()) {
+            Some(n @ 1..=NTH_MAX) => Ok(Some(n)),
+            _ => Err(bad(format!("nth: a whole number from 1 to {NTH_MAX}"))),
+        }
+    }
+
+    /// `tab.show`'s tab: one of `<tab>` (or `--tab`), `--nth`, `--next`,
+    /// `--prev` and `--last`.
+    fn tab_sel(&self) -> Result<TabSel, Failure> {
+        let mut given = Vec::new();
+        if let Some(s) = self.text("tab")? {
+            given.push(TabSel::parse(s).ok_or_else(|| bad(format!("tab: {s:?} isn't a tab (t<n>, next, prev, last or nth:<n>)")))?);
+        }
+        if let Some(n) = self.nth()? {
+            given.push(TabSel::Nth(n));
+        }
+        for (name, sel) in [("next", TabSel::Next), ("prev", TabSel::Prev), ("last", TabSel::Last)] {
+            if self.flag(name)? {
+                given.push(sel);
+            }
+        }
+        match given[..] {
+            [one] => Ok(one),
+            [] => Err(bad("tab.show takes <tab>, --nth, --next, --prev or --last")),
+            _ => Err(bad("tab.show takes one of <tab>, --nth, --next, --prev and --last")),
+        }
+    }
+
+    /// `tab.close`'s tab, by its name: `t<n>`.
+    fn tab_id(&self) -> Result<Tid, Failure> {
+        let s = self.text("tab")?.ok_or_else(|| bad("tab.close takes <tab>"))?;
+        Tid::parse(s).ok_or_else(|| bad(format!("tab: {s:?} isn't a tab's name (t<n>: state names them)")))
+    }
+
+    /// `session.open`'s chat: a session's id or a chat's name.
+    fn chat(&self) -> Result<String, Failure> {
+        let s = self.text("chat")?.ok_or_else(|| bad("session.open takes <chat>"))?;
+        Chat::parse(s).map(|c| c.as_str().to_string()).ok_or_else(|| bad(format!("chat: {s:?} isn't a chat's id or name")))
+    }
+
     /// `scroll.to`'s `<to>`: `top`, `bottom` or `item:<id>`.
     fn to(&self) -> Result<To, Failure> {
         let wrong = || bad("to: top, bottom or item:<id>");
@@ -162,6 +248,10 @@ pub(crate) fn asked(call: &DeskCall) -> Result<Asked, Failure> {
     };
     let a = Args::read(spec, call)?;
     Ok(match cmd {
+        "session.open" => Asked::SessionOpen { chat: a.chat()?, pane: a.pane()?, split: a.pick("split", &SIDES)? },
+        "tab.show" => Asked::TabShow { pane: a.pane()?, tab: a.tab_sel()? },
+        "tab.close" => Asked::TabClose { tab: a.tab_id()? },
+        "view.open" => Asked::ViewOpen { view: a.pick("view", &VIEWS)?.ok_or_else(|| bad("view.open takes <view>"))?, pane: a.pane()? },
         "pane.split" => Asked::PaneSplit { pane: a.pane()?, side: a.pick("side", &SIDES)? },
         "pane.close" => Asked::PaneClose { pane: a.pane()?.ok_or_else(|| bad("pane.close takes <pane>"))? },
         "panel.set" => Asked::PanelSet { rail: a.pick("rail", &OPEN)?, right: a.pick("right", &OPEN)? },
@@ -244,41 +334,175 @@ impl AppView {
                 return Err(f);
             }
         }
-        let (verb, target) = self.control_verb(asked)?;
-        let r = self.agent(verb, window, cx).map_err(|r| refused(r, target))?;
+        let aimed = self.control_verb(asked)?;
+        let r = self.agent(aimed.verb.clone(), window, cx).map_err(|r| refused(r, aimed.pane))?;
         self.control_names();
-        let made = r.pane.and_then(|p| self.panes.get(p)).and_then(|p| self.ctl_names.pane(p));
-        Ok(Receipt { rev: r.rev, target: Ids::new(target, None), ids: Ids::new(made, None) })
+        let v: &AppView = self;
+        let name = |p: PaneId| v.panes.get(p).and_then(|p| v.ctl_names.pane(p));
+        let tab_name = |p: PaneId, t: Option<u64>| name(p).zip(t).and_then(|(n, t)| v.ctl_names.tab(n, t));
+        let mut kept = Receipt { rev: r.rev, target: Ids::new(aimed.pane, aimed.tab), already_open: r.already_open, ..Receipt::default() };
+        match &aimed.verb {
+            Verb::PaneSplit { .. } => kept.ids = Ids::new(r.pane.and_then(name), None),
+            Verb::SessionOpen { session, pane } | Verb::SessionSplit { session, pane, .. } => {
+                // Open already: its pane. A split: the new one.
+                let at = r.pane.unwrap_or(*pane);
+                kept.ids = Ids::new(name(at), tab_name(at, r.tab));
+                if !r.already_open {
+                    kept.attach = v.attach_of(at, r.tab, session);
+                }
+            }
+            Verb::TabShow { .. } => kept.ids = kept.target,
+            Verb::ViewOpen { kind, pane } => {
+                let at = r.pane.unwrap_or(*pane);
+                let tab = v.panes.get(at).and_then(|p| v.tabs_of(p).iter().find(|t| t.kind == *kind).map(|t| t.id));
+                kept.ids = Ids::new(name(at), tab_name(at, tab));
+            }
+            _ => {}
+        }
+        Ok(kept)
     }
 
-    /// `asked`'s names resolved now: the verb, and the pane it acts on as
-    /// the wire names it (none: the window's sides).
-    fn control_verb(&self, asked: Asked) -> Result<(Verb, Option<Pid>), Failure> {
-        // Named: open now, or `not_found`. Not named: the focused pane.
-        let pane = |named: Option<Pid>| -> Result<(PaneId, Pid), Failure> {
-            let p = match named {
-                Some(n) => self.ctl_names.pane_named(self, n).ok_or_else(|| refused(crate::control::NOT_FOUND, Some(n)))?,
-                None => self.panes.get(self.panes.focused).ok_or_else(|| refused(crate::control::NOT_FOUND, None))?,
-            };
-            let n = self.ctl_names.pane(p).ok_or_else(|| Failure::new(Fault::plain(Wire::Internal), "a pane with no name"))?;
-            Ok((p.id, n))
+    /// `session.open`'s attach into pane `pane`'s tab `tab`, as its receipt
+    /// says it now (§3.5): the one this turn sent, pending; none sent and
+    /// the pane's store has the chat, landed; the store's own on its way,
+    /// pending (told as the store takes its answer:
+    /// [`AppView::agent_landing`]).
+    fn attach_of(&self, pane: PaneId, tab: Option<u64>, session: &str) -> Attach {
+        if let Some((seq, ..)) = self.lane.sent.iter().rev().find(|(_, p, t)| (*p, *t) == (pane, tab)) {
+            return Attach::Pending(*seq);
+        }
+        let Some(p) = self.panes.get(pane) else { return Attach::None };
+        let l = &self.model.lives[p.live];
+        match l.wanted {
+            _ if l.is_active(session) => Attach::Landed,
+            Some(seq) if l.is_wanted(session) => Attach::Pending(seq),
+            _ => Attach::None,
+        }
+    }
+
+    /// Attach `seq` landed as `how`: the lane's receipts waiting on it say
+    /// so from now on (§3.5), first answer or replay.
+    pub(crate) fn control_landed(&mut self, seq: u64, how: &Landing) {
+        let attach = match how {
+            Landing::Landed => Attach::Landed,
+            Landing::Superseded => Attach::Failed(Failed::Superseded),
+            Landing::Failed(why) if why == MOVED => Attach::Failed(Failed::Moved),
+            Landing::Failed(_) => Attach::Failed(Failed::Detached),
         };
+        match (self.ctl.as_mut(), self.ctl_landed.as_mut()) {
+            (Some(c), _) => {
+                c.desk.landed(seq, attach);
+            }
+            // A lane turn holds the state: it hands this on.
+            (None, Some(held)) => held.push((seq, attach)),
+            (None, None) => {}
+        }
+    }
+
+    /// `asked`'s names resolved now: the verb, and the pane and tab it acts
+    /// on as the wire names them (none: the window's sides).
+    fn control_verb(&self, asked: Asked) -> Result<Aimed, Failure> {
+        let pane = |named: Option<Pid>| self.control_pane(named);
+        let aimed = |verb: Verb, pane: Option<Pid>| Aimed { verb, pane, tab: None };
         Ok(match asked {
+            Asked::SessionOpen { chat, pane: p, split } => {
+                let (at, n) = pane(p)?;
+                // A chat's name, as `state --sessions` lists it: its id.
+                let session = self
+                    .model
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == chat || s.name.as_deref() == Some(chat.as_str()))
+                    .map_or(chat, |s| s.id.clone());
+                match split {
+                    Some(side) => aimed(Verb::SessionSplit { session, pane: at.id, side: Some(side) }, Some(n)),
+                    None => aimed(Verb::SessionOpen { session, pane: at.id }, Some(n)),
+                }
+            }
+            Asked::TabShow { pane: p, tab } => {
+                let (at, n, id) = match tab {
+                    TabSel::Id(t) => {
+                        // Given with its pane too: that pane's, or none.
+                        let given = p.map(|_| self.control_pane(p)).transpose()?;
+                        match (self.ctl_names.tab_named(self, t), given) {
+                            (Some((at, id)), None) => (at, self.ctl_names.pane(at).ok_or_else(no_name)?, id),
+                            (Some((at, id)), Some((g, n))) if at.id == g.id => (at, n, id),
+                            (_, given) => return Err(refused(crate::control::NO_TAB, given.map(|g| g.1))),
+                        }
+                    }
+                    rel => {
+                        let (at, n) = pane(p)?;
+                        let id = relative(self.tabs_of(at), rel).ok_or_else(|| refused(crate::control::NO_TAB, Some(n)))?;
+                        (at, n, id)
+                    }
+                };
+                Aimed { verb: Verb::TabShow { pane: at.id, tab: id }, pane: Some(n), tab: self.ctl_names.tab(n, id) }
+            }
+            Asked::TabClose { tab } => {
+                let (at, id) = self.ctl_names.tab_named(self, tab).ok_or_else(|| refused(crate::control::NO_TAB, None))?;
+                let n = self.ctl_names.pane(at).ok_or_else(no_name)?;
+                Aimed { verb: Verb::TabClose { pane: at.id, tab: id }, pane: Some(n), tab: Some(tab) }
+            }
+            Asked::ViewOpen { view, pane: p } => {
+                let (at, n) = pane(p)?;
+                aimed(Verb::ViewOpen { kind: view, pane: at.id }, Some(n))
+            }
             Asked::PaneSplit { pane: p, side } => {
-                let (id, n) = pane(p)?;
-                (Verb::PaneSplit { pane: id, side }, Some(n))
+                let (at, n) = pane(p)?;
+                aimed(Verb::PaneSplit { pane: at.id, side }, Some(n))
             }
             Asked::PaneClose { pane: p } => {
-                let (id, n) = pane(Some(p))?;
-                (Verb::PaneClose { pane: id }, Some(n))
+                let (at, n) = pane(Some(p))?;
+                aimed(Verb::PaneClose { pane: at.id }, Some(n))
             }
-            Asked::PanelSet { rail, right } => (Verb::PanelSet { rail, right }, None),
+            Asked::PanelSet { rail, right } => aimed(Verb::PanelSet { rail, right }, None),
             Asked::ScrollTo { pane: p, to } => {
-                let (id, n) = pane(p)?;
-                (Verb::ScrollTo { pane: id, to }, Some(n))
+                let (at, n) = pane(p)?;
+                aimed(Verb::ScrollTo { pane: at.id, to }, Some(n))
             }
         })
     }
+}
+
+impl AppView {
+    /// The pane `named` names (none: the focused pane) and its name: open
+    /// now, or `not_found`.
+    fn control_pane(&self, named: Option<Pid>) -> Result<(&Pane, Pid), Failure> {
+        let p = match named {
+            Some(n) => self.ctl_names.pane_named(self, n).ok_or_else(|| refused(crate::control::NOT_FOUND, Some(n)))?,
+            None => self.panes.get(self.panes.focused).ok_or_else(|| refused(crate::control::NOT_FOUND, None))?,
+        };
+        Ok((p, self.ctl_names.pane(p).ok_or_else(no_name)?))
+    }
+}
+
+/// A call's verb, resolved, and what it acts on as the wire names it.
+struct Aimed {
+    verb: Verb,
+    pane: Option<Pid>,
+    tab: Option<Tid>,
+}
+
+fn no_name() -> Failure {
+    Failure::new(Fault::plain(Wire::Internal), "a pane with no name")
+}
+
+/// The tab `rel` names among `tabs`, from the visible one (none visible:
+/// from before the first), wrapping as Ctrl+Tab does: its id.
+fn relative(tabs: &crate::tabs::Tabs, rel: TabSel) -> Option<u64> {
+    let n = tabs.len();
+    if n == 0 {
+        return None;
+    }
+    let ix = match (rel, tabs.active()) {
+        (TabSel::Next, Some(a)) => (a + 1) % n,
+        (TabSel::Next, None) => 0,
+        (TabSel::Prev, Some(a)) => (a + n - 1) % n,
+        (TabSel::Prev, None) | (TabSel::Last, _) => n - 1,
+        (TabSel::Nth(k), _) => usize::try_from(k).ok()?.checked_sub(1)?,
+        (TabSel::Id(_), _) => return None,
+    };
+    tabs.iter().nth(ix).map(|t| t.id)
 }
 
 #[cfg(test)]

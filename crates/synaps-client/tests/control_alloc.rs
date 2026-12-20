@@ -1,8 +1,9 @@
 //! App control's resources on the desk (§1.7, §6 family 5), as the
 //! allocator counts them (bytes requested): the control state of a desk
 //! never switched on holds nothing; the replay table at its cap of 2,112
-//! entries fits its 640 KiB; and expiry gives all of it back. Counted per
-//! thread, so the harness's own allocations never count.
+//! entries fits its 640 KiB, each holding the largest receipt (D2a-4's:
+//! ids, `already_open` and an attach pending); and expiry gives all of it
+//! back. Counted per thread, so the harness's own allocations never count.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -10,10 +11,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cards_spec::control::frame::DaemonLife;
-use cards_spec::control::{BootTag, Clock, Code, DeskId, ENTRIES_MAX, ENTRY_MS, Fault, GrantId, Op, RequestId, Target, Why, WindowId};
+use cards_spec::control::{BootTag, Clock, DeskId, ENTRIES_MAX, ENTRY_MS, GrantId, Op, PaneId, RequestId, TabId, Target, WindowId};
 use serde_json::Map;
 use synaps_client::control::audit::Audit;
-use synaps_client::control::table::{Arrival, Is, Table};
+use synaps_client::control::table::{Arrival, Attach, Ids, Is, Receipt, Table};
 use synaps_client::control::{Desk, Fences};
 
 thread_local! {
@@ -72,7 +73,8 @@ fn live() -> usize {
 }
 
 /// The table filled to its cap with entries as the door makes them, each
-/// Refused, then expired: what it held at the cap.
+/// Committed with the largest receipt, then expired: what it held at the
+/// cap.
 fn cycle(before: usize) -> usize {
     let w1 = WindowId::new(1).unwrap();
     let g = GrantId::mint([1; 8]);
@@ -80,7 +82,9 @@ fn cycle(before: usize) -> usize {
     let id = RequestId::mint(Clock { boot: BootTag::parse("9c41d2e0").unwrap(), ms: 5_000 }, [0xff; 16]);
     let mut t = Table::new();
     assert_eq!(t.arrive(0, &id, op, w1, g, Some(g), 5_000), Arrival::Run);
-    t.settle(&id, Is::Refused(Fault::with(Code::Busy, Why::NeedsYou)));
+    let both = Ids::new(PaneId::new(u64::MAX), TabId::new(u64::MAX));
+    let r = Receipt { rev: u64::MAX, target: both, ids: both, already_open: true, attach: Attach::Pending(u64::MAX) };
+    t.settle(&id, Is::Committed(r));
     let e = *t.get(&id).unwrap();
     t.fill(ENTRIES_MAX - 1, e);
     assert_eq!(t.len(), ENTRIES_MAX);

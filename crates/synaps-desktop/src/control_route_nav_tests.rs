@@ -1,0 +1,614 @@
+//! app-control D2a-4: the navigation path's verbs from the lane, end to
+//! end, one case each: a relay on a real socket (`lane_up`) and the daemon
+//! on another (`split_motion_tests`' harness, as `control_nav_tests`). A in
+//! the focused P0, B in P1; C and D live in the list. Each verb's call
+//! commits once, answers its receipt with the view's `rev` and the ids it
+//! used, and its replay answers the same receipt (`session.open`'s attach
+//! as it is now) and runs nothing. Then Shady #237's receipt lifecycle: a
+//! command that releases an earlier attach tells that receipt in its own
+//! turn (B1); a receipt on a store's own seq says `landed` only when the
+//! store takes the chat asked for, and a failure stays (B2).
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use cards_spec::control::GrantId;
+use cards_spec::control::frame::DeskCall;
+use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use serde_json::{Value, json};
+use synaps_client::Event;
+use synaps_client::protocol::SessionMeta;
+
+use super::ui_tests::{Harness, P0, P1, a_and_b_with, agent, poll, user};
+use super::*;
+use crate::split_motion_tests::{A, B, Conn, attached, frame};
+use crate::test_kit::control_route_ui_tests::{Relay, desk_call, lane_up};
+use crate::test_waits;
+
+const C: &str = "20261121-020000-cccc";
+const D: &str = "20261121-020000-dddd";
+
+/// [`a_and_b_with`], C and D live too, verbs live, and the lane up: the
+/// harness, the daemon's later attaches, the relay and Any's grant.
+fn up(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>, Relay, GrantId) {
+    let (h, attaches) = a_and_b_with(cx, name, attached(B, None), (1600., 900.));
+    poll(cx, &h.1, &[(A, 4, 0), (B, 1, 0), (C, 2, 0), (D, 3, 0)]);
+    h.1.update(cx, |v, _| v.verbs_live = true);
+    let (relay, g) = lane_up(cx, h.0, &h.1, name);
+    (h, attaches, relay, g)
+}
+
+/// Frame `n`, `call`: its answer, or the error the desk gave (`Err`).
+fn ask(
+    relay: &mut Relay,
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    n: u64,
+    call: &DeskCall,
+) -> Result<Value, Value> {
+    relay.send(json!({ "id": n, "method": "desk.call", "params": call }));
+    let r = relay.reply(cx, w, view, n);
+    match r.get("result") {
+        Some(v) => Ok(v.clone()),
+        None => Err(r["error"].clone()),
+    }
+}
+
+/// An error's code and reason, as the wire says them.
+fn said(e: &Value) -> (&str, Option<&str>) {
+    (e["code"].as_str().expect("a code"), e["why"].as_str())
+}
+
+/// The window's names settled now, as a turn settles them: pane `p`'s.
+fn pane_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> String {
+    view.update(cx, |v, _| {
+        v.control_names();
+        v.panes.get(p).and_then(|p| v.ctl_names.pane(p)).expect("named").to_string()
+    })
+}
+
+/// The wire's name of pane `p`'s tab `which` finds.
+fn tab_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId, which: impl Fn(&crate::tabs::Tab) -> bool) -> String {
+    view.update(cx, |v, _| {
+        v.control_names();
+        let pane = v.panes.get(p).expect("the pane");
+        let n = v.ctl_names.pane(pane).expect("named");
+        let t = v.tabs_of(pane).iter().find(|t| which(t)).expect("its tab").id;
+        v.ctl_names.tab(n, t).expect("named").to_string()
+    })
+}
+
+fn of(session: &'static str) -> impl Fn(&crate::tabs::Tab) -> bool {
+    move |t| t.session.as_deref() == Some(session)
+}
+
+/// Pane `p`'s visible tab: its session and kind.
+fn showing(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> (Option<String>, crate::tabs::Kind) {
+    view.read_with(cx, |v, _| {
+        let t = v.tabs_of(v.panes.get(p).expect("the pane")).visible().expect("a tab");
+        (t.session.clone(), t.kind)
+    })
+}
+
+fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+    view.read_with(cx, |v, _| v.rev())
+}
+
+/// The user's pane and tab: never moved.
+fn the_users(cx: &mut TestAppContext, view: &Entity<AppView>) -> (PaneId, Option<String>) {
+    view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.current_session().map(String::from)))
+}
+
+/// `session.open C --pane P1`: a new tab, its attach sent in the turn and
+/// `pending`; the same id again, pending still, then `landed` once it has,
+/// and no second run. Another id for C: open already, its tab, nothing
+/// changed. `--split down`: P1 split, D a new tab in the new pane.
+#[gpui_kit::test]
+fn session_open_over_the_lane_answers_its_attach_as_it_is_now(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "d2a4-session-open");
+    let p = pane_name(cx, &view, P1);
+    let open_c = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &open_c).expect("committed");
+    let t = tab_name(cx, &view, P1, of(C));
+    assert_eq!(
+        (&first["result"], &first["target"]["pane"], first.get("replayed")),
+        (&json!({ "pane": p, "tab": t, "attach": "pending" }), &json!(p), None),
+        "{first}"
+    );
+    assert_eq!(first["rev"], json!(rev(cx, &view)), "with the view's rev");
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach at the daemon, in the turn");
+    let mut want = first.clone();
+    want["replayed"] = json!(true);
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &open_c), Ok(want.clone()), "not landed yet: pending");
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    want["result"]["attach"] = json!("landed");
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(want), "the receipt as it is now");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no second attach");
+    let tabs_of_c = view.read_with(cx, |v, _| v.panes.iter().map(|p| v.tabs_of(p).iter().filter(|t| of(C)(t)).count()).sum::<usize>());
+    assert_eq!(tabs_of_c, 1, "one tab of C: no second run");
+    // Another id: open already, its tab; nothing changes.
+    let r0 = rev(cx, &view);
+    let again =
+        ask(&mut relay, cx, w, &view, 4, &desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 4)).expect("answered");
+    assert_eq!((&again["result"], &again["rev"]), (&json!({ "pane": p, "tab": t, "already_open": true }), &json!(r0)), "{again}");
+    // `--split down`: P1 split, D a new tab in the new pane.
+    let split = desk_call("session.open", json!({ "_": [D], "split": "down" }), json!({ "pane": p }), g, 5);
+    let s = ask(&mut relay, cx, w, &view, 5, &split).expect("committed");
+    let new = view.read_with(cx, |v, _| v.panes.iter().map(|p| p.id).find(|id| ![P0, P1].contains(id)).expect("the new pane"));
+    let (q, d) = (pane_name(cx, &view, new), tab_name(cx, &view, new, of(D)));
+    assert_eq!((&s["result"], &s["target"]["pane"]), (&json!({ "pane": q, "tab": d, "attach": "pending" }), &json!(p)), "{s}");
+    assert_eq!((showing(cx, &view, new).0.as_deref(), view.read_with(cx, |v, _| v.panes.iter().count())), (Some(D), 3));
+    let _d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach at the daemon, in the turn");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())), "the focus and P0's tab stay");
+}
+
+/// `tab.show --prev --pane P1`: the tab before the visible one, named in
+/// the receipt; the same id again answers that tab, though another is
+/// visible now, and runs nothing. By name, alone or with its own pane, its
+/// pane's tab shows; with another pane it is `not_found`; a relative tab
+/// with no pane is the focused pane's, the user's.
+#[gpui_kit::test]
+fn tab_show_over_the_lane_names_the_tab_it_found(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-tab-show");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C));
+    let (p, b) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, of(B)));
+    let prev = desk_call("tab.show", json!({ "prev": true }), json!({ "pane": p }), g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &prev).expect("committed");
+    assert_eq!(
+        (&first["result"], &first["target"]["pane"], &first["target"]["tab"]),
+        (&json!({ "pane": p, "tab": b }), &json!(p), &json!(b)),
+        "{first}"
+    );
+    assert_eq!(first["rev"], json!(rev(cx, &view)));
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(B));
+    // C again, by the agent's own path; the same id answers B, and runs
+    // nothing.
+    let c_tab = view.read_with(cx, |v, _| v.tabs_of(v.panes.get(P1).unwrap()).iter().find(|t| of(C)(t)).unwrap().id);
+    agent(cx, w, &view, &Verb::TabShow { pane: P1, tab: c_tab }).expect("admitted");
+    let mut want = first.clone();
+    want["replayed"] = json!(true);
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &prev), Ok(want), "the first resolution");
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C), "nothing ran again");
+    let by_name = ask(&mut relay, cx, w, &view, 3, &desk_call("tab.show", json!({ "_": [b] }), Value::Null, g, 3)).expect("committed");
+    assert_eq!(by_name["result"], json!({ "pane": p, "tab": b }));
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(B));
+    // By name with its own pane: that pane's tab.
+    let c = tab_name(cx, &view, P1, of(C));
+    let own = ask(&mut relay, cx, w, &view, 6, &desk_call("tab.show", json!({ "_": [c] }), json!({ "pane": p }), g, 6)).expect("committed");
+    assert_eq!(own["result"], json!({ "pane": p, "tab": c }), "{own}");
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(C));
+    let a = tab_name(cx, &view, P0, of(A));
+    let e = ask(&mut relay, cx, w, &view, 4, &desk_call("tab.show", json!({ "_": [a] }), json!({ "pane": p }), g, 4)).expect_err("refused");
+    assert_eq!(said(&e), ("not_found", None), "{e}");
+    let e = ask(&mut relay, cx, w, &view, 5, &desk_call("tab.show", json!({ "next": true }), Value::Null, g, 5)).expect_err("refused");
+    assert_eq!(said(&e), ("not_allowed", Some("focused_pane")), "{e}");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// `tab.close <tab>` of P1's tab not shown: it goes, its pane named in
+/// the receipt; the same id again answers the same and closes nothing
+/// more; another id for it is `not_found`; the focused pane's tab is the
+/// user's.
+#[gpui_kit::test]
+fn tab_close_over_the_lane_closes_once(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-tab-close");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    let (p, b) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, of(B)));
+    let close = desk_call("tab.close", json!({ "_": [b] }), Value::Null, g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &close).expect("committed");
+    assert_eq!((&first["result"], &first["target"]["pane"], &first["target"]["tab"]), (&json!({}), &json!(p), &json!(b)), "{first}");
+    assert_eq!(first["rev"], json!(rev(cx, &view)));
+    let left = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| v.tabs_of(v.panes.get(P1).expect("P1")).iter().map(|t| t.session.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(left(cx), [Some(C.to_string())]);
+    let mut want = first.clone();
+    want["replayed"] = json!(true);
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &close), Ok(want));
+    assert_eq!(left(cx), [Some(C.to_string())], "nothing more closed");
+    let e = ask(&mut relay, cx, w, &view, 3, &desk_call("tab.close", json!({ "_": [b] }), Value::Null, g, 3)).expect_err("refused");
+    assert_eq!(said(&e), ("not_found", None), "gone: {e}");
+    let a = tab_name(cx, &view, P0, of(A));
+    let e = ask(&mut relay, cx, w, &view, 4, &desk_call("tab.close", json!({ "_": [a] }), Value::Null, g, 4)).expect_err("refused");
+    assert_eq!(said(&e), ("not_allowed", Some("focused_pane")), "{e}");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// `view.open usage --pane P1`: Usage up in P1, its pane and tab in the
+/// receipt; the same id again, the same, and no second tab; another id,
+/// even for the focused pane, is open already: that pane and tab, nothing
+/// changed. Settings for the focused pane is the user's.
+#[gpui_kit::test]
+fn view_open_over_the_lane_opens_once_then_answers_open_already(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), _attaches, mut relay, g) = up(cx, "d2a4-view-open");
+    let p = pane_name(cx, &view, P1);
+    let usage = desk_call("view.open", json!({ "_": ["usage"] }), json!({ "pane": p }), g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &usage).expect("committed");
+    let u = tab_name(cx, &view, P1, |t| t.kind == crate::tabs::Kind::Usage);
+    assert_eq!((&first["result"], &first["target"]["pane"]), (&json!({ "pane": p, "tab": u }), &json!(p)), "{first}");
+    assert_eq!(first["rev"], json!(rev(cx, &view)));
+    assert_eq!(showing(cx, &view, P1).1, crate::tabs::Kind::Usage);
+    let mut want = first.clone();
+    want["replayed"] = json!(true);
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &usage), Ok(want));
+    let views = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.panes.iter().map(|p| v.tabs_of(p).iter().filter(|t| t.kind == crate::tabs::Kind::Usage).count()).sum::<usize>()
+        })
+    };
+    assert_eq!(views(cx), 1, "no second run");
+    let r0 = rev(cx, &view);
+    let open = ask(&mut relay, cx, w, &view, 3, &desk_call("view.open", json!({ "_": ["usage"] }), Value::Null, g, 3)).expect("answered");
+    assert_eq!((&open["result"], &open["rev"]), (&json!({ "pane": p, "tab": u, "already_open": true }), &json!(r0)), "{open}");
+    assert_eq!(views(cx), 1);
+    let e =
+        ask(&mut relay, cx, w, &view, 4, &desk_call("view.open", json!({ "_": ["settings"] }), Value::Null, g, 4)).expect_err("refused");
+    assert_eq!(said(&e), ("not_allowed", Some("focused_pane")), "{e}");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// Pane `pane`'s store's wanted seq: the attach it waits on.
+fn wanted(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Option<u64> {
+    view.read_with(cx, |v, _| v.panes.get(pane).and_then(|p| v.model.lives[p.live].wanted))
+}
+
+/// The daemon's later word on attach `seq`, handled as the client hands
+/// it over: `chat` attached, or (`None`) the attachment ended.
+fn later(cx: &mut TestAppContext, view: &Entity<AppView>, seq: u64, chat: Option<&str>) {
+    use synaps_client::protocol::{DaemonFrame, decode_frame};
+    let ev = match chat {
+        Some(chat) => {
+            let Ok(DaemonFrame::Attached(a)) = decode_frame(&attached(chat, None).to_string()) else { panic!("an Attached") };
+            Event::Attached { attach_seq: seq, attached: a, mode: synaps_client::AttachMode::Mirror, reconnect: false }
+        }
+        None => Event::Detached { attach_seq: seq, session_id: None, reason: "the session ended".into() },
+    };
+    view.update(cx, |v, cx| v.apply_batch(vec![ev], cx));
+}
+
+/// Of C's tabs, in every pane: one, or something ran twice.
+fn tabs_of_c(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+    view.read_with(cx, |v, _| v.panes.iter().map(|p| v.tabs_of(p).iter().filter(|t| of(C)(t)).count()).sum::<usize>())
+}
+
+/// Shady #237 B1: a command that releases an earlier receipt's pending
+/// attach tells that receipt in its own turn, while the turn holds the
+/// control state. C's `session.open`, pending; `tab.show --prev` brings B
+/// back to P1 and supersedes it. C's replay says `failed: superseded` at
+/// once, and still after C's answer and its end come: the same ids and
+/// rev, nothing run again.
+#[gpui_kit::test]
+fn a_command_that_supersedes_an_attach_tells_its_receipt_in_its_turn(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-superseded");
+    let p = pane_name(cx, &view, P1);
+    let open_c = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &open_c).expect("committed");
+    assert_eq!(first["result"]["attach"], json!("pending"), "{first}");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let _c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    ask(&mut relay, cx, w, &view, 2, &desk_call("tab.show", json!({ "prev": true }), json!({ "pane": p }), g, 2)).expect("committed");
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(B));
+    let mut want = first.clone();
+    want["replayed"] = json!(true);
+    want["result"]["attach"] = json!("failed: superseded");
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(want.clone()), "told in tab.show's turn");
+    later(cx, &view, c_seq, Some(C));
+    later(cx, &view, c_seq, None);
+    assert_eq!(ask(&mut relay, cx, w, &view, 4, &open_c), Ok(want), "C's answer and its end change nothing");
+    let _b = attaches.recv_timeout(Duration::from_secs(5)).expect("B's attach, tab.show's");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "nothing run again");
+    assert_eq!(tabs_of_c(cx, &view), 1);
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
+}
+
+/// Shady #237 B2: a receipt waiting on a store's own seq, not the
+/// agent's: C's `session.open` in P1 over the lane, then its seq taken as
+/// one the user's path sent (the agent's record dropped). Its receipt,
+/// its seq and the daemon's end of it.
+fn on_the_stores_seq(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    relay: &mut Relay,
+    attaches: &mpsc::Receiver<Conn>,
+    g: GrantId,
+) -> (DeskCall, Value, u64, Conn) {
+    let p = pane_name(cx, view, P1);
+    let open_c = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    let first = ask(relay, cx, w, view, 1, &open_c).expect("committed");
+    assert_eq!(first["result"]["attach"], json!("pending"), "{first}");
+    let seq = wanted(cx, view, P1).expect("P1 waits on C");
+    let c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    view.update(cx, |v, _| v.lane.take_sent(seq)).expect("the agent's record");
+    (open_c, first, seq, c)
+}
+
+/// `first` as its replay answers it: replayed, its attach `attach`.
+fn replayed(first: &Value, attach: &str) -> Value {
+    let mut want = first.clone();
+    want["replayed"] = json!(true);
+    want["result"]["attach"] = json!(attach);
+    want
+}
+
+/// The store's seq brings the chat asked for, and the store takes it: the
+/// one case that is `landed`. Its end later changes nothing.
+#[gpui_kit::test]
+fn a_stores_seq_lands_only_with_the_chat_asked_for(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "d2a4-store-lands");
+    let (open_c, first, seq, mut c) = on_the_stores_seq(cx, w, &view, &mut relay, &attaches, g);
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &open_c), Ok(replayed(&first, "pending")), "pending");
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(replayed(&first, "landed")), "landed");
+    later(cx, &view, seq, None);
+    assert_eq!(ask(&mut relay, cx, w, &view, 4, &open_c), Ok(replayed(&first, "landed")), "landed");
+}
+
+/// The store's seq brings another chat: the store takes it, as the
+/// user's attach always has, and the receipt says `failed: moved`, never
+/// `landed`; C's own answer later changes nothing.
+#[gpui_kit::test]
+fn a_stores_seq_with_another_chat_is_moved(cx: &mut TestAppContext) {
+    const X: &str = "20261121-020000-eeee";
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "d2a4-store-moved");
+    let (open_c, first, seq, mut c) = on_the_stores_seq(cx, w, &view, &mut relay, &attaches, g);
+    c.send(attached(X, None));
+    test_waits::feed(cx, w, &view, &events, "X in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(X)));
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &open_c), Ok(replayed(&first, "failed: moved")), "failed: moved");
+    later(cx, &view, seq, Some(C));
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(replayed(&first, "failed: moved")), "failed: moved");
+}
+
+/// The user brings B back to P1 before the store's seq is answered: the
+/// store waits on it no more. Its answer, when it comes, is ignored, and
+/// the receipt says `failed: superseded`, never `landed`; its end after
+/// changes nothing.
+#[gpui_kit::test]
+fn a_stores_seq_replaced_before_its_answer_is_superseded(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-store-replaced");
+    let (open_c, first, seq, _c) = on_the_stores_seq(cx, w, &view, &mut relay, &attaches, g);
+    view.update(cx, |v, cx| {
+        v.in_pane(P1, |v| {
+            let ix = v.model.tabs.find(B).expect("B's tab");
+            v.model.tabs.focus(ix);
+            v.reconcile(None);
+        });
+        cx.notify();
+    });
+    assert_ne!(wanted(cx, &view, P1), Some(seq), "the store waits on it no more");
+    later(cx, &view, seq, Some(C));
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &open_c), Ok(replayed(&first, "failed: superseded")), "its answer came late");
+    later(cx, &view, seq, None);
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(replayed(&first, "failed: superseded")), "its end changes nothing");
+    view.read_with(cx, |v, _| assert!(!v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)), "C filled nothing"));
+}
+
+/// The store's seq ends before it is answered: `failed: detached`, and
+/// C's answer after it changes nothing.
+#[gpui_kit::test]
+fn a_stores_seq_that_ends_first_is_detached(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-store-detached");
+    let (open_c, first, seq, _c) = on_the_stores_seq(cx, w, &view, &mut relay, &attaches, g);
+    later(cx, &view, seq, None);
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &open_c), Ok(replayed(&first, "failed: detached")), "failed: detached");
+    later(cx, &view, seq, Some(C));
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(replayed(&first, "failed: detached")), "failed: detached");
+}
+
+/// Shady #237: `session.open --split` is planned whole (the split, the
+/// show, the attach) and refused whole: split panes off, no room, a chat
+/// that isn't live, the attachment cap. Each refusal leaves the panes,
+/// their tabs, the rev and the daemon as they were. With no `--pane` the
+/// focused pane is split, as the user's key would: D in the new pane, and
+/// the focus, P0's tab and the chats' read state stay.
+#[gpui_kit::test]
+fn session_split_is_refused_whole_and_leaves_the_users_focus(cx: &mut TestAppContext) {
+    use crate::split::{Refused, Side};
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-session-split");
+    // A pane under P1, the agent's: then P1 has room on one side only.
+    let under = agent(cx, w, &view, &Verb::PaneSplit { pane: P1, side: Some(Side::Down) }).expect("admitted").pane.expect("a pane");
+    frame(cx, w);
+    let refused = |cx: &mut TestAppContext, side| view.read_with(cx, |v, _| v.split_tree(P1, Some(side)).err());
+    let (tight, roomy) = match (refused(cx, Side::Right), refused(cx, Side::Down)) {
+        (Some(Refused::Room), None) => ("right", "down"),
+        (None, Some(Refused::Room)) => ("down", "right"),
+        other => panic!("P1 has room on one side only: {other:?}"),
+    };
+    let p = pane_name(cx, &view, P1);
+    let laid = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let panes = v.panes.iter().map(|p| (p.id, v.tabs_of(p).iter().map(|t| t.session.clone()).collect::<Vec<_>>()));
+            (panes.collect::<Vec<_>>(), v.rev())
+        })
+    };
+    let before = laid(cx);
+    let split = |chat: &str, side: &str, pane: Value, n: u8| desk_call("session.open", json!({ "_": [chat], "split": side }), pane, g, n);
+    let at_p1 = || json!({ "pane": p });
+    // Each refused whole: right after it, nothing has changed.
+    let mut refused = |cx: &mut TestAppContext, n: u8, call: DeskCall, want: (&'static str, Option<&'static str>)| {
+        let e = ask(&mut relay, cx, w, &view, u64::from(n), &call).expect_err("refused");
+        assert_eq!(said(&e), want, "{e}");
+        assert_eq!(laid(cx), before, "{want:?}: nothing changed");
+    };
+    view.update(cx, |v, _| v.app_settings.split = false);
+    refused(cx, 1, split(D, roomy, at_p1(), 1), ("unsupported", Some("split_off")));
+    view.update(cx, |v, _| v.app_settings.split = true);
+    refused(cx, 2, split(D, tight, at_p1(), 2), ("busy", Some("no_room")));
+    refused(cx, 3, split("20261121-020000-ffff", roomy, at_p1(), 3), ("unsupported", Some("not_live")));
+    view.update(cx, |v, _| v.lane.seqs = (0..SEQS_MAX as u64).map(|s| s + 1000).collect());
+    refused(cx, 4, split(D, roomy, at_p1(), 4), ("full", Some("attachments")));
+    view.update(cx, |v, _| v.lane.seqs.clear());
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "nothing sent to the daemon");
+    // The focused pane, split as the user's key would.
+    let read = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let r = &v.model.read;
+            [A, D].map(|s| (r.is_unread(s), r.seen_of(s), r.is_agent_shown(s)))
+        })
+    };
+    let (read0, p0) = (read(cx), pane_name(cx, &view, P0));
+    let s = ask(&mut relay, cx, w, &view, 5, &split(D, "down", Value::Null, 5)).expect("committed");
+    let new = view.read_with(cx, |v, _| v.panes.iter().map(|p| p.id).find(|id| ![P0, P1, under].contains(id)).expect("the new pane"));
+    let (q, d) = (pane_name(cx, &view, new), tab_name(cx, &view, new, of(D)));
+    assert_eq!((&s["result"], &s["target"]["pane"]), (&json!({ "pane": q, "tab": d, "attach": "pending" }), &json!(p0)), "{s}");
+    assert_eq!(showing(cx, &view, new).0.as_deref(), Some(D));
+    let _d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+    assert_eq!(the_users(cx, &view), (P0, Some(A.into())), "the focus and P0's tab stay");
+    assert_eq!(read(cx), read0, "the read state stays");
+}
+
+/// `session.open <name>`: a chat's name, as `state --sessions` lists it,
+/// opens that chat, and the receipt names its tab.
+#[gpui_kit::test]
+fn session_open_finds_a_chat_by_its_name(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "d2a4-open-by-name");
+    let list: Vec<SessionMeta> = [(A, None), (B, None), (C, None), (D, Some("deploy-notes"))]
+        .into_iter()
+        .map(|(id, name)| serde_json::from_value(json!({ "id": id, "lifecycle": "live", "messages": 1, "name": name })).expect("a session"))
+        .collect();
+    view.update(cx, |v, cx| v.apply_batch(vec![Event::Sessions(list)], cx));
+    let p = pane_name(cx, &view, P1);
+    let by_name = desk_call("session.open", json!({ "_": ["deploy-notes"] }), json!({ "pane": p }), g, 1);
+    let r = ask(&mut relay, cx, w, &view, 1, &by_name).expect("committed");
+    assert_eq!(showing(cx, &view, P1).0.as_deref(), Some(D), "D, by its name");
+    let d = tab_name(cx, &view, P1, of(D));
+    assert_eq!(r["result"], json!({ "pane": p, "tab": d, "attach": "pending" }), "{r}");
+    let _d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+}
+
+/// Chat `session`'s session tab (not a worker's).
+fn session_tab(session: &'static str) -> impl Fn(&crate::tabs::Tab) -> bool {
+    move |t| t.kind == crate::tabs::Kind::Session && t.session.as_deref() == Some(session)
+}
+
+/// The user's worker tab of C in P1, as opening a worker from the
+/// transcript would: P1's store asks for C by the user's path, and no tab
+/// of C is a session tab. C's attach at the daemon, and its seq.
+fn workers_tab_of_c(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, attaches: &mpsc::Receiver<Conn>) -> (u64, Conn) {
+    view.update(cx, |v, cx| {
+        v.in_pane(P1, |v| {
+            assert!(v.model.tabs.open_worker(C, "sa_1", "scout", "c"), "a new tab");
+            v.model.rail_gen += 1;
+            v.reconcile(None);
+        });
+        cx.notify();
+    });
+    let c = test_waits::next_attach(cx, w, attaches, "C's attach, the user's");
+    let seq = wanted(cx, view, P1).expect("P1 waits on C");
+    view.read_with(cx, |v, _| assert!(v.lane.sent.is_empty(), "not the agent's"));
+    (seq, c)
+}
+
+/// A chat P1's store asked for by the user's path, in a worker tab only:
+/// `session.open C --pane P1` opens C's session tab there and sends no
+/// attach. Its receipt waits on the store's: `pending` while C is on its
+/// way, `landed` once the store takes it.
+#[gpui_kit::test]
+fn session_open_of_a_chat_on_its_way_to_the_store_waits_on_the_stores_attach(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "d2a4-store-wants-it");
+    let (_seq, mut c) = workers_tab_of_c(cx, w, &view, &attaches);
+    let p = pane_name(cx, &view, P1);
+    let open_c = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &open_c).expect("committed");
+    let t = tab_name(cx, &view, P1, session_tab(C));
+    assert_eq!(first["result"], json!({ "pane": p, "tab": t, "attach": "pending" }), "{first}");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "no attach of the agent's");
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    assert_eq!(ask(&mut relay, cx, w, &view, 2, &open_c), Ok(replayed(&first, "landed")), "the store took it");
+}
+
+/// The same, C landed in P1's store first: the receipt is `landed` at once.
+#[gpui_kit::test]
+fn session_open_of_a_chat_the_store_holds_is_landed_at_once(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "d2a4-store-holds-it");
+    let (_seq, mut c) = workers_tab_of_c(cx, w, &view, &attaches);
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    let p = pane_name(cx, &view, P1);
+    let first =
+        ask(&mut relay, cx, w, &view, 1, &desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1)).expect("committed");
+    let t = tab_name(cx, &view, P1, session_tab(C));
+    assert_eq!(first["result"], json!({ "pane": p, "tab": t, "attach": "landed" }), "{first}");
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "nothing sent");
+}
+
+/// `session.open --split` of a chat P1's store has (the user's worker tab
+/// of C, its attach on its way): the new pane is on that store and
+/// attaches nothing, so it is admitted with the seqs full, and plans the
+/// split and the show alone.
+#[gpui_kit::test]
+fn session_split_of_a_chat_on_the_panes_store_attaches_nothing(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches) = a_and_b_with(cx, "d2a4-split-on-store", attached(B, None), (1600., 900.));
+    poll(cx, &view, &[(A, 4, 0), (B, 1, 0), (C, 2, 0), (D, 3, 0)]);
+    let (_seq, _c) = workers_tab_of_c(cx, w, &view, &attaches);
+    view.update(cx, |v, _| v.lane.seqs = (0..SEQS_MAX as u64).map(|s| s + 1000).collect());
+    let verb = Verb::SessionSplit { session: C.into(), pane: P1, side: Some(crate::split::Side::Down) };
+    let r = agent(cx, w, &view, &verb).expect("admitted: it attaches nothing");
+    assert_eq!(r.effects, Effects::LAYOUT.and(Effects::ADD).and(Effects::PERSIST).and(Effects::SHOW), "{:?}", r.effects.names());
+    let new = r.pane.expect("the new pane");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.panes.get(new).map(|p| p.live), v.panes.get(P1).map(|p| p.live), "on P1's store");
+        assert_eq!(v.tabs_of(v.panes.get(new).expect("the new pane")).visible().and_then(|t| t.session.as_deref()), Some(C));
+    });
+    assert!(attaches.recv_timeout(Duration::from_millis(300)).is_err(), "nothing sent");
+}
+
+/// `session.open --split`'s plan and cut (§4.4) are `pane.split`'s and
+/// the new pane's show. A window where the right panel yields to the
+/// split: the plan adds the new pane and shows D in it, with D's attach;
+/// the commit cuts the layout, the right panel and the new pane's strip.
+#[gpui_kit::test]
+fn session_split_plans_and_cuts_the_split_and_the_new_panes_show(cx: &mut TestAppContext) {
+    use crate::cut::Cut;
+    use crate::split::Side;
+    let (w, view, _client, _a, attaches, _events) = crate::split_motion_tests::on_a_listing(cx, "d2a4-split-cut", (1400., 900.), false);
+    poll(cx, &view, &[(A, 4, 0), (D, 3, 0)]);
+    view.update(cx, |v, cx| {
+        (v.panels.rail_collapsed, v.panels.right_collapsed) = (false, false);
+        cx.notify();
+    });
+    frame(cx, w);
+    let verb = Verb::SessionSplit { session: D.into(), pane: P0, side: Some(Side::Right) };
+    let split = Verb::PaneSplit { pane: P0, side: Some(Side::Right) };
+    let (plan, as_split) = user(cx, w, &view, |v, window, _| (v.plan(&verb, window.scale_factor()), v.plan(&split, window.scale_factor())));
+    let (plan, as_split) = (plan.expect("planned"), as_split.expect("planned"));
+    let new = *as_split.add.first().expect("the new pane");
+    let effects = as_split.effects.and(Effects::SHOW).and(Effects::ATTACH);
+    assert_eq!(plan, crate::control::policy::Plan { show: vec![new], effects, ..as_split }, "the split's, D shown in it, and D's attach");
+    let (r, cut) = user(cx, w, &view, |v, window, cx| (v.agent(verb, window, cx), v.cuts.armed().clone()));
+    let r = r.expect("admitted");
+    assert_eq!((r.pane, r.effects), (Some(new), effects));
+    assert_eq!(cut, Cut { layout: true, panels: [false, true], tabs: vec![new], ..Cut::default() }, "the split's cut, and the new strip");
+    let _d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+}
+
+/// Two of the agent's attaches on their way, each its own receipt's: C's
+/// `session.open` in P1, then D's `--split` from P1. C's landing lands
+/// C's receipt alone; D's stays `pending` until D's lands.
+#[gpui_kit::test]
+fn each_receipt_waits_on_its_own_attach(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "d2a4-own-attach");
+    let p = pane_name(cx, &view, P1);
+    let open_c = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    let c_first = ask(&mut relay, cx, w, &view, 1, &open_c).expect("committed");
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    let split_d = desk_call("session.open", json!({ "_": [D], "split": "down" }), json!({ "pane": p }), g, 2);
+    let d_first = ask(&mut relay, cx, w, &view, 2, &split_d).expect("committed");
+    let mut d = attaches.recv_timeout(Duration::from_secs(5)).expect("D's attach");
+    assert_eq!((&c_first["result"]["attach"], &d_first["result"]["attach"]), (&json!("pending"), &json!("pending")));
+    let new = view.read_with(cx, |v, _| v.panes.iter().map(|p| p.id).find(|id| ![P0, P1].contains(id)).expect("the new pane"));
+    c.send(attached(C, None));
+    test_waits::feed(cx, w, &view, &events, "C landed in P1", |v| v.panes.get(P1).is_some_and(|p| v.model.lives[p.live].is_active(C)));
+    assert_eq!(ask(&mut relay, cx, w, &view, 3, &open_c), Ok(replayed(&c_first, "landed")), "C's");
+    assert_eq!(ask(&mut relay, cx, w, &view, 4, &split_d), Ok(replayed(&d_first, "pending")), "not D's");
+    d.send(attached(D, None));
+    test_waits::feed(cx, w, &view, &events, "D landed", |v| v.panes.get(new).is_some_and(|p| v.model.lives[p.live].is_active(D)));
+    assert_eq!(ask(&mut relay, cx, w, &view, 5, &split_d), Ok(replayed(&d_first, "landed")), "D's own");
+}

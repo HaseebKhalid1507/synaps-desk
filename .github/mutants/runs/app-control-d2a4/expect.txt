@@ -1,0 +1,20 @@
+# Strict targeted mutants for desk #237 (app-control D2a-4, the navigation
+# verbs routed): the survivors of run 50555722315, each killed since by a
+# test of its own (the PR body names them). Each must be caught.
+crates/synaps-desktop/src/control.rs:835:47: replace || with && in AppView::plan
+crates/synaps-desktop/src/control.rs:835:76: replace && with || in AppView::plan
+crates/synaps-desktop/src/control.rs:844:27: delete field show from struct Plan expression in AppView::plan
+crates/synaps-desktop/src/control.rs:844:44: delete field effects from struct Plan expression in AppView::plan
+crates/synaps-desktop/src/control.rs:971:32: delete field layout from struct Cut expression in AppView::commit
+crates/synaps-desktop/src/control.rs:971:46: delete field panels from struct Cut expression in AppView::commit
+crates/synaps-desktop/src/control.rs:971:54: delete field tabs from struct Cut expression in AppView::commit
+crates/synaps-desktop/src/control_route.rs:175:39: replace match guard s == "false" with false in Args::flag
+crates/synaps-desktop/src/control_route.rs:185:39: replace match guard !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) with true in Args::nth
+crates/synaps-desktop/src/control_route.rs:185:53: replace && with || in Args::nth
+crates/synaps-desktop/src/control_route.rs:371:88: replace == with != in AppView::attach_of
+crates/synaps-desktop/src/control_route.rs:377:18: replace match guard l.is_active(session) with false in AppView::attach_of
+crates/synaps-desktop/src/control_route.rs:377:18: replace match guard l.is_active(session) with true in AppView::attach_of
+crates/synaps-desktop/src/control_route.rs:378:26: replace match guard l.is_wanted(session) with false in AppView::attach_of
+crates/synaps-desktop/src/control_route.rs:378:26: replace match guard l.is_wanted(session) with true in AppView::attach_of
+crates/synaps-desktop/src/control_route.rs:415:44: replace || with && in AppView::control_verb
+crates/synaps-desktop/src/control_route.rs:429:63: replace match guard at.id == g.id with false in AppView::control_verb

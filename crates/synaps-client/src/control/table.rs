@@ -78,9 +78,60 @@ impl Ids {
     }
 }
 
-/// What a commit left (§3.6's receipt), kept whole in its entry so a
-/// replay answers what the first answer did, from the same record.
+/// Why `session.open`'s attach failed (§3.5, §5.5), as its receipt says
+/// it: `failed: <why>`. A fixed word, so the receipt stays a fixed record;
+/// the daemon's own reason is the desk's log's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// The daemon handed back another chat (a new id).
+    Moved,
+    /// Its tab moved on before it landed (another tab current, the pane
+    /// gone): it was released, and fills nothing.
+    Superseded,
+    /// The attachment ended before it landed.
+    Detached,
+}
+
+impl Failed {
+    pub fn word(self) -> &'static str {
+        match self {
+            Failed::Moved => "moved",
+            Failed::Superseded => "superseded",
+            Failed::Detached => "detached",
+        }
+    }
+}
+
+/// What became of `session.open`'s attach (§3.5): `pending` until it
+/// lands, then `landed` or `failed: <why>`. A replay answers it as it is
+/// now: the table's entry is told when it lands ([`Table::landed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Attach {
+    /// Not `session.open`'s, or the chat was open already: none to say.
+    #[default]
+    None,
+    /// Sent as attach seq `.0`; not landed yet.
+    Pending(u64),
+    Landed,
+    Failed(Failed),
+}
+
+impl Attach {
+    /// As the receipt's `attach` says it; none for [`Attach::None`].
+    pub fn word(self) -> Option<String> {
+        match self {
+            Attach::None => None,
+            Attach::Pending(_) => Some("pending".into()),
+            Attach::Landed => Some("landed".into()),
+            Attach::Failed(f) => Some(format!("failed: {}", f.word())),
+        }
+    }
+}
+
+/// What a commit left (§3.6's receipt), kept whole in its entry so a
+/// replay answers what the first answer did, from the same record (its
+/// attach as it is now).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Receipt {
     /// The window's `rev` right after the commit: the view's layout
     /// signature (§2.2), the calculation [`Reads::rev`] makes, taken in the
@@ -90,8 +141,13 @@ pub struct Receipt {
     pub rev: u64,
     /// The target as the commit resolved it (the answer's `target`).
     pub target: Ids,
-    /// The ids the result names, created or used (`pane.split`'s new pane).
+    /// The ids the result names, created or used (`pane.split`'s new pane,
+    /// `session.open`'s pane and tab).
     pub ids: Ids,
+    /// `session.open` and `view.open`: open already, and nothing changed.
+    pub already_open: bool,
+    /// `session.open`'s attach.
+    pub attach: Attach,
 }
 
 impl Receipt {
@@ -103,6 +159,12 @@ impl Receipt {
         }
         if let Some(t) = self.ids.tab() {
             m.insert("tab".into(), json!(t));
+        }
+        if self.already_open {
+            m.insert("already_open".into(), json!(true));
+        }
+        if let Some(a) = self.attach.word() {
+            m.insert("attach".into(), json!(a));
         }
         Value::Object(m)
     }
@@ -378,6 +440,22 @@ impl Table {
             // An emptied map keeps its root node: let it go too.
             self.entries = BTreeMap::new();
         }
+    }
+
+    /// Attach seq `seq` landed as `attach`: every committed receipt still
+    /// waiting on it says so from now on, first answer or replay. How many
+    /// did.
+    pub fn landed(&mut self, seq: u64, attach: Attach) -> usize {
+        let mut n = 0;
+        for e in self.entries.values_mut() {
+            if let Is::Committed(r) = &mut e.is
+                && r.attach == Attach::Pending(seq)
+            {
+                r.attach = attach;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// When the next entry expires, if any is held: the UI's one expiry
