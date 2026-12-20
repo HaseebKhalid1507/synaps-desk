@@ -127,6 +127,10 @@ pub(crate) struct Ctl {
     /// Audit lines handed to the file so far, and its thread's queue.
     written: u64,
     file: Option<SyncSender<String>>,
+    /// The window's summary given the lane again on any change while
+    /// this state lives (§1.6): observed from Any's first switch on, never
+    /// before (§1.7: a desk that never enables watches nothing).
+    publish: Option<Subscription>,
     /// Tests: replies with no lane to take them.
     #[cfg(test)]
     pub(crate) kept: Vec<Reply>,
@@ -157,6 +161,7 @@ impl Ctl {
             summary: None,
             written: 0,
             file: None,
+            publish: None,
             #[cfg(test)]
             kept: Vec::new(),
             #[cfg(test)]
@@ -437,7 +442,12 @@ impl AppView {
             self.ctl = None;
         }
         let now = cx.background_executor().now();
+        // G5's pointer and re-aim's, watched from now on.
+        self.lane.watching = true;
         let ctl = self.ctl.get_or_insert_with(|| Box::new(Ctl::new(me, daemon, now)));
+        if ctl.publish.is_none() {
+            ctl.publish = Some(cx.observe_self(|v, _| v.control_publish()));
+        }
         let g = ctl.desk.enable(w1(), random8()).ok_or(NO_DAEMON)?;
         ctl.host = daemon_host();
         self.control_dial(window, cx);

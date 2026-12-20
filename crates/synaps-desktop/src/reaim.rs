@@ -155,8 +155,10 @@ pub(crate) struct Aims {
     /// The window's last generation.
     generation: u64,
     unpointed: Vec<Aim>,
-    /// Written by the frames' paint, read by the pointer's events.
-    drawn: Rc<RefCell<Vec<Drawn>>>,
+    /// Written by the frames' paint, read by the pointer's events: made
+    /// at its first use, never with the window (§1.7: a desk that never
+    /// enables allocates nothing for the lane).
+    drawn: std::cell::OnceCell<Rc<RefCell<Vec<Drawn>>>>,
     /// The press refused last, where, until the next input.
     pub(crate) note: Option<(f32, f32)>,
     /// A press refused: its release is refused with it.
@@ -168,6 +170,12 @@ pub(crate) struct Aims {
     /// all the same (§4.4 "checked by observation"); the oracle's.
     #[cfg_attr(not(test), allow(dead_code, reason = "the oracle's: the tests read it"))]
     pub(crate) unplanned: Vec<Region>,
+}
+
+/// An [`Aims`]' record of where the frames drew each region, made the
+/// first time it's asked for (a borrow of that field alone).
+fn record_of(d: &std::cell::OnceCell<Rc<RefCell<Vec<Drawn>>>>) -> &Rc<RefCell<Vec<Drawn>>> {
+    d.get_or_init(Rc::default)
 }
 
 impl Aims {
@@ -185,7 +193,7 @@ impl Aims {
             }
         }
         self.unpointed.push(Aim { region: r, generation: self.generation, rects, aimed: None });
-        let mut drawn = self.drawn.borrow_mut();
+        let mut drawn = record_of(&self.drawn).borrow_mut();
         drawn.retain(|d| d.region != r);
         drawn.reserve(self.unpointed.len());
     }
@@ -235,7 +243,7 @@ impl Aims {
     pub(crate) fn frame(&mut self, now: Instant, seen: impl Fn(Region) -> Seen) -> Shown {
         let mut shown: Shown = [None; MOST];
         let mut slots = shown.iter_mut();
-        let drawn = self.drawn.borrow();
+        let drawn = record_of(&self.drawn).borrow();
         self.unpointed.retain_mut(|a| {
             let is = seen(a.region);
             if pointed_again(&drawn, a, now, is) {
@@ -257,20 +265,20 @@ impl Aims {
         });
         drop(drawn);
         let left = &self.unpointed;
-        self.drawn.borrow_mut().retain(|d| left.iter().any(|a| a.region == d.region));
+        record_of(&self.drawn).borrow_mut().retain(|d| left.iter().any(|a| a.region == d.region));
         shown
     }
 
     /// The record the frames' paint writes.
     pub(crate) fn recorder(&self) -> Rc<RefCell<Vec<Drawn>>> {
-        self.drawn.clone()
+        record_of(&self.drawn).clone()
     }
 
     /// The pointer moved to `p`: the unpointed region under it re-aims if
     /// a frame showed it at its generation with nothing moving.
     pub(crate) fn moved(&mut self, p: (f32, f32)) {
         self.note = None;
-        let drawn = self.drawn.borrow();
+        let drawn = record_of(&self.drawn).borrow();
         for a in &mut self.unpointed {
             // Re-aimed at a still frame stays so; a frame since that drew
             // it elsewhere is another still frame to re-aim at.
@@ -284,7 +292,7 @@ impl Aims {
     /// next input) in a region not re-aimed, or re-aimed less than
     /// [`JUST_MOVED`] after its frame.
     pub(crate) fn refuses(&mut self, p: (f32, f32), now: Instant) -> bool {
-        let drawn = self.drawn.borrow();
+        let drawn = record_of(&self.drawn).borrow();
         let mut refused = false;
         self.unpointed.retain(|a| {
             let at = a.rects.iter().any(|r| inside(r, p)) || drawn.iter().any(|d| d.region == a.region && inside(&d.rect, p));
