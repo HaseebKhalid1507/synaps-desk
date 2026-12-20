@@ -53,6 +53,12 @@ pdf = ["dep:hayro", "dep:read-fonts", "dep:yeslogic-fontconfig-sys"]
 # only (a release build with it fails to compile), never in a shipped one:
 # `cargo build -p synaps-desktop --features control-smoke`.
 control-smoke = []
+# Tests only (app-control D2's 6b, DESIGN v4.1 §1.7): the desk with its
+# control lane compiled out, the build `control_alloc_tests` measures the
+# never-enabled desk against. A debug build only (a release build with it
+# fails to compile): `cargo test -p synaps-desktop --features lane-less --
+# control_alloc_tests::`. Every other test is the default build's.
+lane-less = []
 
 [dependencies]
 synaps-client.workspace = true

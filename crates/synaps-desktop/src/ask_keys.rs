@@ -361,6 +361,7 @@ impl AppView {
                     // A key is input: re-aim's note goes ([`crate::reaim`]),
                     // whatever takes the key after (an action consumes
                     // one before any element's key listener).
+                    #[cfg(not(feature = "lane-less"))]
                     v.aim_key(cx);
                 });
             }
