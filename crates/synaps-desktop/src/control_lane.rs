@@ -743,6 +743,8 @@ impl AppView {
             self.ctl = Some(c);
             return false;
         }
+        // RED (throwaway): every turn that does something, 1.5 ms slower.
+        std::thread::sleep(Duration::from_micros(1500));
         let read = match &msg {
             Some(ToDesk::Call { call, .. }) => Some(call.cmd.is_read()),
             _ => None,
