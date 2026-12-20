@@ -18,6 +18,7 @@
 
 use cards_spec::control::frame::Failure;
 use cards_spec::control::{Code, Fault, GrantId, PaneId as Pid, STATE_MAX, TabId as Tid};
+use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -116,23 +117,85 @@ impl Names {
 }
 
 impl AppView {
-    /// The kind of element that has the keys, never its content.
+    /// The kind of element that has the keys (§3.4), by what has the
+    /// focus, never its content, never inferred from what a pane shows
+    /// (D2 checklist 12, Shady #245 B3.4). In order:
+    /// - `none`: nothing in the window has it;
+    /// - `palette`: the palette's field;
+    /// - in any pane: `composer`, its composer; `find`, its Find field;
+    ///   `card`, its card's keys (its secret field, its Allow all box, an
+    ///   entered card's keys and fields, a draft's keys and open field);
+    ///   `list`, its walk (the keys on its transcript's blocks);
+    /// - `find`: the rail's find;
+    /// - `view`: a view's own field (Settings' find and value, Usage's
+    ///   limit), the op log's keys;
+    /// - the window's root: `other` while a menu has the keys there;
+    ///   `view` if the focused pane shows a view (the root is its
+    ///   surface); `card` if its card is up (the root has a card's keys);
+    ///   `list` otherwise (its keys scroll the focused pane's transcript);
+    /// - anything else: `view` if the focused pane shows one (its own
+    ///   stops), else `other` (the naming row's field).
     fn focus_kind(&self, window: &Window, cx: &App) -> &'static str {
-        if self.palette.is_some() {
+        let Some(f) = window.focused(cx) else { return "none" };
+        let is = |i: &Entity<InputState>| i.read(cx).focus_handle(cx) == f;
+        if is(&self.palette_input) {
             return "palette";
         }
-        let p = &self.panes.cur;
-        if p.search.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)) {
+        for p in self.panes.iter() {
+            if p.composer.read(cx).focus_handle(cx) == f {
+                return "composer";
+            }
+            if p.search.input.as_ref().is_some_and(is) {
+                return "find";
+            }
+            // Its card's keys, each where it holds them.
+            let (line, long) = p.edit.inputs();
+            let card = [
+                Some(p.secret_input.read(cx).focus_handle(cx)),
+                Some(p.allow_all_focus.clone()),
+                p.ask.focus.clone(),
+                p.edit.focus.clone(),
+                line.map(|i| i.read(cx).focus_handle(cx)),
+                long.map(|l| l.read(cx).focus_handle(cx)),
+            ];
+            if card.contains(&Some(f.clone())) {
+                return "card";
+            }
+            if p.walk.focus.as_ref() == Some(&f) {
+                return "list";
+            }
+        }
+        // The entered card's fields: the pane acted on's (the focused one).
+        if self.ask_holds_keys(window, cx) {
+            return "card";
+        }
+        if is(&self.find_input) {
             return "find";
         }
-        if p.composer.read(cx).focus_handle(cx).is_focused(window) {
-            return "composer";
+        // A view's own keys: its fields, the op log's.
+        let views = [
+            Some(self.settings_find.read(cx).focus_handle(cx)),
+            Some(self.settings_input.read(cx).focus_handle(cx)),
+            Some(self.limit_input.read(cx).focus_handle(cx)),
+            self.oplog.as_ref().map(|o| o.focus.clone()),
+        ];
+        if views.contains(&Some(f.clone())) {
+            return "view";
         }
-        match self.model.tabs.visible().map(|t| t.kind) {
-            Some(crate::tabs::Kind::Settings | crate::tabs::Kind::Usage) => "view",
-            _ if self.card_up() => "card",
-            _ => "list",
+        let view = self.model.tabs.view().is_some();
+        if f == self.focus {
+            let menu = self.gear_menu || self.menu.is_some() || self.smenu.is_some() || self.wmenu.is_some() || self.choice.menu.is_some();
+            return if menu {
+                "other"
+            } else if view {
+                "view"
+            } else if self.card_up() {
+                "card"
+            } else {
+                "list"
+            };
         }
+        if view { "view" } else { "other" }
     }
 
     /// `state` (§3.4), built now, in this turn.
@@ -205,7 +268,11 @@ impl AppView {
                 focused: p.id == self.panes.focused,
                 frozen: self.frozen(p),
                 find: p.search.open.then_some(FindOut { query: None, by: "user" }),
-                scroll: ScrollOut { top: p.list.logical_scroll_top().item_ix },
+                scroll: ScrollOut {
+                    top: p.list.logical_scroll_top().item_ix,
+                    at_bottom: at_bottom(p),
+                    following: p.list.is_following_tail(),
+                },
                 tabs: list,
             });
         }
@@ -341,10 +408,35 @@ struct FindOut {
     by: &'static str,
 }
 
+/// A pane's scroll (§3.4): its anchor as I4 has it (following its tail,
+/// or its top row), and whether its end is in view. Its chat's list, also
+/// under a view the pane shows.
 #[derive(Serialize)]
 struct ScrollOut {
-    /// The list's row at the top.
+    /// The list's row at the top (I4's `Top(n)`, when not following).
     top: usize,
+    /// Its end in view ([`at_bottom`]).
+    at_bottom: bool,
+    /// It follows its tail: rows that come scroll it (I4's `Tail`).
+    following: bool,
+}
+
+/// Pane `p`'s list at its end, as its last layout drew it (§3.4 "at
+/// bottom"): no rows, or its last row measured with its bottom at most
+/// [`crate::app::END_SLOP`] under the view's end (the box's bottom less
+/// the list's bottom padding: where the end rests, followed; the same rule
+/// as the desk's own). Not following (I4): a list that fits its pane is at
+/// its top and its bottom at once, and a view an agent's layout change grew
+/// past the end, the user's anchor kept ([`crate::app::keep_anchor`]: a
+/// room under the end), shows the end and follows nothing. A last row not
+/// measured since it came (or since a re-wrap) isn't drawn: not at the
+/// bottom.
+fn at_bottom(p: &Pane) -> bool {
+    let l = &p.list;
+    let Some(last) = l.item_count().checked_sub(1) else { return true };
+    let pad = p.metrics_last.get().map_or(0., |m| crate::app::list_pad_b(&m));
+    let end = f32::from(l.viewport_bounds().bottom()) - pad;
+    l.bounds_for_item(last).is_some_and(|b| f32::from(b.bottom()) <= end + crate::app::END_SLOP)
 }
 
 #[derive(Serialize)]
@@ -522,7 +614,7 @@ mod tests {
                     focused: false,
                     frozen: false,
                     find: None,
-                    scroll: ScrollOut { top: 0 },
+                    scroll: ScrollOut { top: 0, at_bottom: true, following: true },
                     tabs: (1..=tabs).map(|t| tab(p * 1000 + t, t == tabs, path)).collect(),
                 })
                 .collect(),

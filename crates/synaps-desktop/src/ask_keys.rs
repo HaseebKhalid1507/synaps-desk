@@ -690,7 +690,7 @@ impl AppView {
 
     /// The pane's keys are the entered card's: on its card focus, or in
     /// one of its fields.
-    fn ask_holds_keys(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn ask_holds_keys(&self, window: &Window, cx: &App) -> bool {
         let Some(e) = self.panes.cur.ask.entry.as_ref() else { return false };
         self.panes.cur.ask.focus.as_ref().is_some_and(|f| f.is_focused(window)) || self.ask_field_focused(e, window, cx).is_some()
     }
