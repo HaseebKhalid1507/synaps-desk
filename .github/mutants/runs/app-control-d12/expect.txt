@@ -1,0 +1,25 @@
+# Strict targeted mutants for D2 checklist 12 (state's §3.4: each pane's
+# scroll, the window's focus kind), each pinned by a test of its own (the
+# PR body names them). Each must be caught.
+# The scroll: its end in view by the desk's own rule, the list's bottom
+# padding no part of it (the scroll test: at its end, ten px up, kept).
+crates/synaps-desktop/src/control_state.rs: replace at_bottom -> bool with true
+crates/synaps-desktop/src/control_state.rs: replace at_bottom -> bool with false
+crates/synaps-desktop/src/control_state.rs: replace <= with > in at_bottom
+crates/synaps-desktop/src/control_state.rs: replace - with + in at_bottom
+# The focus kind, read from what has the focus (the kind tests).
+crates/synaps-desktop/src/control_state.rs: replace AppView::focus_kind -> &'static str with ""
+crates/synaps-desktop/src/control_state.rs: replace AppView::focus_kind -> &'static str with "xyzzy"
+# The window's root: its kind is what its keys serve; any other holder
+# is other (the unknown-focus test).
+crates/synaps-desktop/src/control_state.rs:192:14: replace == with != in AppView::focus_kind
+# ... other while a menu has them (the gear's menu).
+crates/synaps-desktop/src/control_state.rs:193:39: replace || with && in AppView::focus_kind
+# A view's own keys: its fields, or Usage's stops (Shady #244 R3 B: by who
+# owns them, never by what is shown).
+crates/synaps-desktop/src/control_state.rs:186:45: replace || with && in AppView::focus_kind
+crates/synaps-desktop/src/usage_view.rs: replace Stops::holds -> bool with true
+crates/synaps-desktop/src/usage_view.rs: replace Stops::holds -> bool with false
+# A card's own fields, wherever it is shown (the keys tests).
+crates/synaps-desktop/src/answer.rs: replace Draft::holds -> bool with true
+crates/synaps-desktop/src/answer.rs: replace Draft::holds -> bool with false

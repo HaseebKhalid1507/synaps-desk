@@ -77,6 +77,14 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    /// `f` is one of its card's fields: its note, a text or a long field
+    /// (§3.4's `card`).
+    pub(crate) fn holds(&self, f: &FocusHandle, cx: &App) -> bool {
+        let note = self.note.iter().map(|i| i.read(cx).focus_handle(cx));
+        let lines = self.lines.values().map(|i| i.read(cx).focus_handle(cx));
+        note.chain(lines).chain(self.longs.values().map(|l| l.read(cx).focus_handle(cx))).any(|h| h == *f)
+    }
+
     /// A fresh draft of `doc`: a form's options on the agent's default
     /// (one click sends a prefilled, valid form, F4); a quick card's on
     /// nothing (a click is the answer).

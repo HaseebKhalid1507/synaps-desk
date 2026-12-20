@@ -336,6 +336,11 @@ impl Stops {
         &self.chips[HOST_CHIPS + Range::ALL.iter().position(|x| *x == r).unwrap_or(0)]
     }
 
+    /// `f` is one of Usage's own: a stop or a chip (§3.4's `view`).
+    pub fn holds(&self, f: &FocusHandle) -> bool {
+        self.focus.iter().chain(&self.chips).any(|h| h == f)
+    }
+
     /// The stop in the scroll that has keyboard focus.
     #[cfg(test)]
     pub fn focused(&self, window: &Window) -> Option<Stop> {
