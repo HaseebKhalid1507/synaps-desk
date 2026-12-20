@@ -177,7 +177,8 @@ jobs:
   # binary, locked down; a scripted misbehaving helper; the lockdown
   # probes), then G1 on Linux: the release desk, re-executed as its own
   # helper under the shipped limits, through the hostile set and a few
-  # ordinary documents (scripts/pdf-survival.py, its table in the summary).
+  # ordinary documents (scripts/pdf-survival.py, its table in the summary);
+  # then G6 on Linux, the same desk through the compatibility set.
   pdf:
     name: PDF helper (ubuntu)
     runs-on: ubuntu-latest
@@ -196,7 +197,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
+            fonts-noto-cjk
       - name: Clippy (the desktop with the PDF helper, -D warnings)
         run: cargo clippy -p synaps-desktop --all-targets --locked --features pdf -- -D warnings
       # Run even when clippy failed: a lint never hides a test result.
@@ -209,6 +211,7 @@ jobs:
           # A filter that matched nothing would pass: some ran, none failed.
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' pdf-tests.log
       - name: Build release (with the PDF helper)
+        id: release
         run: cargo build --release --locked -p synaps-desktop --features pdf
       - name: PDF survival (G1 on Linux, the re-executed desk)
         run: python3 scripts/pdf-survival.py target/release/synaps-desktop --out=pdf-survival.jsonl
@@ -226,6 +229,31 @@ jobs:
           path: target/release/synaps-desktop
           retention-days: 7
           if-no-files-found: error
+      # G6 on Linux (p3-pdf-spike.md §7, with §6.3's CJK row): the
+      # compatibility set through the same release desk, each document
+      # against its written expectation (scripts/pdf-compat.py, its table in
+      # the summary). Made here, nothing binary in the tree: pypdf for the
+      # encrypted and W-4 documents, hash-pinned; the two real files fetched
+      # once, pinned by sha256, and cached.
+      - uses: actions/cache@v4
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        with:
+          path: ~/.cache/pdf-compat
+          key: pdf-compat-${{ hashFiles('scripts/pdf_compat.py') }}
+      - name: PDF compatibility set (G6 on Linux, the re-executed desk)
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/compat"
+          "$RUNNER_TEMP/compat/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps -r scripts/pdf-compat-requirements.txt
+          "$RUNNER_TEMP/compat/bin/python" scripts/pdf-compat.py target/release/synaps-desktop \
+            --cache="$HOME/.cache/pdf-compat" --out=pdf-compat.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdf-compat
+          path: pdf-compat.jsonl
+          if-no-files-found: ignore
 
   # Text drawn with this platform's real text system and its fallback
   # fonts (`--features stills` links the real platform; no GPU is used):

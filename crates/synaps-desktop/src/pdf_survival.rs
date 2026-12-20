@@ -5,20 +5,63 @@
 //! and, after a failure, its exit as the reaper saw it. One JSON line per
 //! file, then the parent's own peak: the parent must survive all of it.
 //!
+//! G6 on Linux (`scripts/pdf-compat.py`) reads the same lines: each page's
+//! size, its raster's sides and flags, and what the viewer shows for them
+//! ([`shown`]); with `--dump DIR`, each raster too, as a PAM image
+//! ([`pam`]), `DIR/STEM.pN.pam` (the file's stem, the page from 0).
+//!
 //! ```text
-//! synaps-desktop --pdf-survival [--pages N] [--box PX] [--scale S] [--fresh] FILE...
+//! synaps-desktop --pdf-survival [--pages N] [--box PX] [--scale S] [--fresh] [--dump DIR] FILE...
 //! ```
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::pdf_host::{self, Config, DocBytes, Failure, Job, PdfError, Phase, Reaper, Service, Status};
+use crate::pdf_draw::{card_words, note_words, page_line};
+use crate::pdf_host::{self, Config, DocBytes, DocInfo, Failure, Job, PdfError, Phase, Reaper, Service, Status};
+use crate::pdf_view::Column;
+use crate::pdf_window::{Card, DOC_WIDE};
 
 fn usage() -> i32 {
-    eprintln!("usage: synaps-desktop --pdf-survival [--pages N] [--box PX] [--scale S] [--fresh] FILE...");
+    eprintln!("usage: synaps-desktop --pdf-survival [--pages N] [--box PX] [--scale S] [--fresh] [--dump DIR] FILE...");
     2
+}
+
+/// What the viewer shows for a document whose Open gave `open` and whose
+/// pages' rasters said `pages` (`None`: no raster), composed as its view
+/// composes it (`pdf_window`, `pdf_draw`): a card if it draws no pages;
+/// else its banners, and each page's line, its own flags with the
+/// document-wide ones any page said.
+pub(crate) fn shown(open: &Result<DocInfo, PdfError>, pages: &[Option<u32>]) -> serde_json::Value {
+    return json!({}); // RED
+    match open {
+        Err(e) => json!({ "card": card_words(&Card::Failed(e.clone())).0 }),
+        Ok(info) if Column::new(&info.sizes).is_none() => json!({ "card": card_words(&Card::Refused).0 }),
+        Ok(info) => {
+            let wide = pages.iter().flatten().fold(0, |all, f| all | (f & DOC_WIDE));
+            let lines: Vec<_> = pages.iter().map(|f| f.and_then(|f| page_line(f | wide))).collect();
+            json!({ "banners": note_words(info.flags, 0), "pages": lines })
+        }
+    }
+}
+
+/// A raster `w` × `h`, `rgba`, as a PAM image (Netpbm's, `RGB_ALPHA`).
+pub(crate) fn pam(w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
+    return Vec::new(); // RED
+    let mut out = format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").into_bytes();
+    out.extend_from_slice(rgba);
+    out
+}
+
+/// Where `--dump` writes page `page` of `file`: `dir/STEM.pPAGE.pam`.
+pub(crate) fn dump_path(dir: &Path, file: &str, page: u32) -> PathBuf {
+    return dir.join("page.pam"); // RED
+    let stem = Path::new(file).file_stem().unwrap_or_default().to_string_lossy();
+    dir.join(format!("{stem}.p{page}.pam"))
 }
 
 pub(crate) fn error_name(e: &PdfError) -> String {
@@ -55,7 +98,13 @@ fn status(svc: &Service) -> Option<Status> {
 }
 
 pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
+    run(Config::linux(), args, &mut std::io::stdout().lock())
+}
+
+/// [`main`] with its helper's settings `cfg`, its lines to `out`.
+pub(crate) fn run(cfg: Config, args: impl Iterator<Item = String>, out: &mut dyn Write) -> i32 {
     let (mut pages, mut box_px, mut scale, mut fresh) = (4u32, 1024u16, 2.0f32, false);
+    let mut dump = None;
     let mut files = Vec::new();
     let mut args = args;
     while let Some(a) = args.next() {
@@ -74,6 +123,10 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 _ => return usage(),
             },
             "--fresh" => fresh = true,
+            "--dump" => match args.next() {
+                Some(d) => dump = Some(PathBuf::from(d)),
+                None => return usage(),
+            },
             f if !f.starts_with("--") => files.push(f.to_string()),
             _ => return usage(),
         }
@@ -82,7 +135,7 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
         return usage();
     }
     let (helpers, rasters) = pdf_host::budgets();
-    let svc = match Service::start(Config::linux(), Duration::from_secs(20), Reaper::global(), helpers, rasters) {
+    let svc = match Service::start(cfg, Duration::from_secs(20), Reaper::global(), helpers, rasters) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("pdf-survival: {e}");
@@ -94,7 +147,7 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
         let bytes: Arc<[u8]> = match std::fs::read(f) {
             Ok(b) => b.into(),
             Err(e) => {
-                println!("{}", json!({ "file": f, "read": e.to_string() }));
+                let _ = writeln!(out, "{}", json!({ "file": f, "read": e.to_string() }));
                 worst = worst.max(1);
                 continue;
             }
@@ -118,6 +171,8 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
         let open_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut row = json!({ "file": f, "bytes": bytes.len(), "open_ms": (open_ms * 10.0).round() / 10.0 });
         let mut failed = open.as_ref().err().is_some_and(|e| matches!(e, PdfError::Helper { .. }));
+        // Each page's flags (`None`: no raster), for what the viewer shows.
+        let mut each = Vec::new();
         match &open {
             Err(e) => row["open"] = json!(error_name(e)),
             Ok(info) => {
@@ -125,12 +180,15 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 row["pages"] = json!(info.sizes.len());
                 row["doc_flags"] = json!(info.flags);
                 let (mut ok, mut errors, mut max_ms, mut flags, mut largest) = (0, Vec::new(), 0f64, 0u32, (0u16, 0u16));
+                let mut rasters = Vec::new();
                 for page in 0..pages.min(info.sizes.len() as u32) {
                     let t = Instant::now();
                     let (tx, rx) = mpsc::channel();
                     svc.send(Job::Render { doc: job(), page, scale, box_w: box_px, box_h: box_px, reply: tx, charge: None });
                     let Ok(r) = rx.recv() else { return 1 };
                     max_ms = max_ms.max(t.elapsed().as_secs_f64() * 1e3);
+                    each.push(r.as_ref().ok().map(|px| px.flags));
+                    rasters.push(r.as_ref().ok().map(|px| [px.w, px.h]));
                     match r {
                         Ok(px) => {
                             // The raster is what its reservation says, and no more.
@@ -142,6 +200,11 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                             ok += 1;
                             flags |= px.flags;
                             largest = largest.max((px.w, px.h));
+                            if let Some(dir) = &dump
+                                && let Err(e) = std::fs::write(dump_path(dir, f, page), pam(px.w, px.h, &px.rgba))
+                            {
+                                errors.push(json!([page, format!("dump: {e}")]));
+                            }
                         }
                         Err(e) => {
                             failed |= matches!(e, PdfError::Helper { .. });
@@ -154,6 +217,12 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 row["render_ms_max"] = json!((max_ms * 10.0).round() / 10.0);
                 row["pixel_flags"] = json!(flags);
                 row["largest_raster"] = json!([largest.0, largest.1]);
+                row["sizes"] = json!(info.sizes);
+                row["page_flags"] = json!(each);
+                row["rasters"] = json!(rasters);
+                row["sizes"] = json!(null); // RED
+                row["page_flags"] = json!(null); // RED
+                row["rasters"] = json!(null); // RED
             }
         }
         if let Some(st) = status(&svc) {
@@ -179,11 +248,16 @@ pub(crate) fn main(args: impl Iterator<Item = String>) -> i32 {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+        row["shown"] = shown(&open, &each);
         reach.close();
-        println!("{row}");
+        let _ = writeln!(out, "{row}");
     }
     drop(svc);
     let me = pdf_host::proc_status(std::process::id()).unwrap_or_default();
-    println!("{}", json!({ "parent": { "vm_hwm_kb": me.vm_hwm_kb, "vm_peak_kb": me.vm_peak_kb, "threads": me.threads } }));
+    let _ = writeln!(out, "{}", json!({ "parent": { "vm_hwm_kb": me.vm_hwm_kb, "vm_peak_kb": me.vm_peak_kb, "threads": me.threads } }));
     worst
 }
+
+#[cfg(test)]
+#[path = "pdf_survival_tests.rs"]
+mod tests;
