@@ -1,0 +1,9 @@
+manifest: hayro is {'version': '=0.10.0', 'optional': True}, recorded {'version': '=0.10.0', 'default-features': False, 'features': ['embed-cmaps', 'embed-fonts'], 'optional': True}
+metadata: hayro 0.10.0 features ['default', 'embed-cmaps', 'embed-fonts'], recorded ['embed-cmaps', 'embed-fonts']
+NOTICE: no 'Adobe (the Core 14 AFM files):' (notice 'adobe-afm')
+NOTICE: no 'This file and the 14 PostScript(R) AFM files it accompanies may be' (notice 'adobe-afm')
+NOTICE: no 'Adobe (the Adobe Glyph List and the ITC Zapf Dingbats glyph list):' (notice 'agl')
+NOTICE: no 'Copyright 2002-2019 Adobe (http://www.adobe.com/).' (notice 'agl')
+NOTICE: no 'ProPhoto-v2-micro' (notice 'icc-prophoto')
+NOTICE: no 'Apache PDFBox (its encodings and additional glyph names):' (notice 'pdfbox')
+NOTICE: no 'Copyright 2014 The Apache Software Foundation' (notice 'pdfbox')

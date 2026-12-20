@@ -1,0 +1,142 @@
+# Throwaway (branch check/p3b-g7-red only, never merged): #243's red. The
+# branch is main (HEAD~3), the PR's red commit (HEAD~2), its green (HEAD~1,
+# the PR's head) and this file with its lists (HEAD). A build or runner
+# failure is no red.
+# - tree: HEAD adds only this file and its lists; the green is the red
+#   commit with its `// RED` and `# RED` lines removed, nothing else.
+# - tests: the red tree's pdf_host and pdf_survival tests: exactly the 3
+#   new ones fail. The red checker's own tests: exactly the 25 in
+#   .github/redg7/py-red.txt fail, the other 12 pass.
+# - desk: the red tree's release desk. The green checker's pins against
+#   main's Cargo.toml and NOTICE (main's manifest in place for cargo
+#   metadata, this build's dep-info): exactly the misses in
+#   .github/redg7/pins-red.txt. The green checker's cost with the red desk
+#   as both builds: every miss is a helper start not reported, 51 warm and
+#   10 cold, and nothing else.
+name: Red (P3b G7, #243)
+on:
+  push:
+    branches: ["check/p3b-g7-red"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  tree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+      - run: |
+          set -euo pipefail
+          git log --oneline -4
+          git diff --exit-code HEAD~1 HEAD -- . ':!.github/workflows/red-p3b-g7.yml' ':!.github/redg7'
+          bad=$(git diff -U0 HEAD~2 HEAD~1 | grep -E '^[-+]' | grep -vE '^(---|\+\+\+) ' | grep -vE '^-.*(// RED|# RED)$' || true)
+          [ -z "$bad" ] || { echo "not only RED lines removed:"; echo "$bad"; exit 1; }
+          git diff --stat HEAD~2 HEAD~1
+  red:
+    name: red (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, desk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+      - name: The red tree; the green scripts, main's manifest and NOTICE, the lists aside
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/green" "$RUNNER_TEMP/main"
+          git archive HEAD~1 scripts | tar -x -C "$RUNNER_TEMP/green"
+          git show HEAD~3:crates/synaps-desktop/Cargo.toml > "$RUNNER_TEMP/main/Cargo.toml"
+          git show HEAD~3:NOTICE > "$RUNNER_TEMP/main/NOTICE"
+          cp .github/redg7/*.txt "$RUNNER_TEMP/"
+          git checkout -q HEAD~2
+          git log --oneline -1
+          grep -rn -- "// RED\|# RED" crates/ scripts/
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pdf
+          save-if: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev fonts-noto-cjk
+      - name: Tests (the red tree's start tests; the red checker's own tests)
+        if: matrix.part == 'tests'
+        run: |
+          rc=0
+          (cargo test -p synaps-desktop --locked --features pdf --no-fail-fast -- pdf_host::tests:: pdf_survival::tests:: > test.log 2>&1) || rc=$?
+          echo "cargo test exit $rc"
+          grep -E "^test .* (FAILED|ok)$|^test result" test.log | tail -80
+          py=0
+          python3 scripts/pdf_packaging_test.py -v > py.log 2>&1 || py=$?
+          echo "checker tests exit $py"
+          python3 - test.log "$rc" py.log "$py" "$RUNNER_TEMP/py-red.txt" <<'PY'
+          import re, sys
+          log, rc, pylog, py, pywant = open(sys.argv[1]).read(), sys.argv[2], open(sys.argv[3]).read(), sys.argv[4], sys.argv[5]
+          want = {"pdf_host::tests::a_helpers_start_is_timed_from_its_spawn_to_hello_accepted",
+                  "pdf_host::tests::a_quick_helpers_start_is_its_own",
+                  "pdf_survival::tests::pdf_survival_reports_each_helpers_start"}
+          failed = set(re.findall(r"^test (\S+) \.\.\. FAILED$", log, re.M))
+          passed = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
+          res = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", log, re.M)
+          print(f"rust: exit {rc}; results {res}; failed {sorted(failed)}; {len(passed)} passed")
+          rust_ok = rc != "0" and failed == want and len(res) == 1 and res[0][1] == "3" and int(res[0][0]) == len(passed) > 0
+          pw = set(open(pywant).read().split("\n")) - {""}
+          got = {f"{c}.{t} {r}" for t, c, r in re.findall(r"^(test_\w+) \(__main__\.(\w+)\.\w+\) \.\.\. (FAIL|ERROR)$", pylog, re.M)}
+          ok_py = re.findall(r"^(test_\w+) \(__main__\.(\w+)\.\w+\) \.\.\. ok$", pylog, re.M)
+          ran = re.findall(r"^Ran (\d+) tests", pylog, re.M)
+          print(f"checker: exit {py}; ran {ran}; expected {len(pw)} failing, got {len(got)}; {len(ok_py)} passed")
+          for t in sorted(pw - got):
+              print("EXPECTED, DIDN'T FAIL SO", t)
+          for t in sorted(got - pw):
+              print("FAILED, NOT EXPECTED", t)
+          py_ok = py == "1" and got == pw and len(ran) == 1 and int(ran[0]) == len(pw) + len(ok_py) and len(ok_py) == 12
+          ok = rust_ok and py_ok
+          print("RED AS EXPECTED" if ok else f"NOT THE EXPECTED RED (rust {rust_ok}, checker {py_ok})")
+          sys.exit(0 if ok else 1)
+          PY
+      - name: The red desk through the green checker (pins on main's state; cost)
+        if: matrix.part == 'desk'
+        run: |
+          cargo build --release --locked -p synaps-desktop --features pdf
+          cp "$RUNNER_TEMP"/green/scripts/pdf-packaging.py "$RUNNER_TEMP"/green/scripts/pdf-engine.json scripts/
+          cp target/release/synaps-desktop "$RUNNER_TEMP/red-desk"
+          # Main's manifest in place (cargo metadata reads it; nothing is built after).
+          cp "$RUNNER_TEMP/main/Cargo.toml" crates/synaps-desktop/Cargo.toml
+          pins=0
+          python3 scripts/pdf-packaging.py pins --notice="$RUNNER_TEMP/main/NOTICE" > pins.md || pins=$?
+          git checkout -q -- crates/synaps-desktop/Cargo.toml
+          cat pins.md | sed -n '/^\*\*Misses/,$p'
+          cost=0
+          python3 scripts/pdf-packaging.py cost --off="$RUNNER_TEMP/red-desk" --on="$RUNNER_TEMP/red-desk" --out=red-cost.json > cost.md || cost=$?
+          cat cost.md
+          python3 - pins.md "$pins" "$RUNNER_TEMP/pins-red.txt" red-cost.json "$cost" <<'PY'
+          import json, re, sys
+          pins, prc, want, cost, crc = open(sys.argv[1]).read(), sys.argv[2], sys.argv[3], json.load(open(sys.argv[4])), sys.argv[5]
+          got = [l[2:] for l in pins.split("**Misses", 1)[-1].splitlines() if l.startswith("- ")]
+          w = [l for l in open(want).read().split("\n") if l]
+          print(f"pins: exit {prc}; {len(got)} misses, {len(w)} expected")
+          for x in sorted(set(w) - set(got)):
+              print("EXPECTED, NOT MISSED:", x)
+          for x in sorted(set(got) - set(w)):
+              print("MISSED, NOT EXPECTED:", x)
+          pins_ok = prc == "1" and sorted(got) == sorted(w)
+          m = cost["misses"]
+          warm = [x for x in m if re.fullmatch(r"helper start: file \d+ reports no start", x)]
+          cold = [x for x in m if re.fullmatch(r"cold helper start \d+: file 0 reports no start", x)]
+          other = [x for x in m if x not in warm and x not in cold]
+          print(f"cost: exit {crc}; {len(warm)} warm and {len(cold)} cold starts not reported; other misses: {other}")
+          cost_ok = crc == "1" and len(warm) == 51 and len(cold) == 10 and not other
+          ok = pins_ok and cost_ok
+          print("RED AS EXPECTED" if ok else f"NOT THE EXPECTED RED (pins {pins_ok}, cost {cost_ok})")
+          sys.exit(0 if ok else 1)
+          PY
