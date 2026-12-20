@@ -1456,6 +1456,25 @@ fn a_state_turn_fits_and_makes_its_json_off_the_windows_thread(cx: &mut TestAppC
     assert!(sized < 8 * 1024, "{sized} bytes sized on the window's thread: more than the export bare");
 }
 
+/// D2's 8a, round 5 (Shady #254 R3-2): however the window's control goes,
+/// its grant ends in the fences first, where the lane's thread checks every
+/// read before writing it: at the app's quit (`control_teardown`, the
+/// window's close too), and when the control state is dropped as it is.
+#[gpui_kit::test]
+fn the_windows_control_going_ends_its_grant_first(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    any(cx, w, &view);
+    let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").desk.fences().clone());
+    assert!(fences.grant(w1()).is_some(), "Any on");
+    view.update(cx, |v, _| v.control_teardown());
+    assert_eq!(fences.grant(w1()), None, "the app quits: its grant ended");
+    assert!(view.read_with(cx, |v, _| v.ctl.as_ref().is_some_and(|c| !c.desk.any())), "the state left to the window's own end");
+    any(cx, w, &view);
+    assert!(fences.grant(w1()).is_some(), "Any on again");
+    view.update(cx, |v, _| v.ctl = None);
+    assert_eq!(fences.grant(w1()), None, "dropped as it is: its grant ended");
+}
+
 /// D2's 8a, round 4: `state` read in its turn, and fitted and made JSON
 /// off the window's thread, fails as it did: in its turn, with the
 /// failure `state` read directly gives. It is never replayed (§3.6: a
@@ -1466,12 +1485,19 @@ fn a_state_turn_fits_and_makes_its_json_off_the_windows_thread(cx: &mut TestAppC
 #[gpui_kit::test]
 fn state_off_the_windows_thread_fails_as_it_did_and_is_never_replayed(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
+    // Split panes on, and Any: the verb first, as Any's first call
+    // (`a_replay_answers_the_first_receipt_and_runs_nothing`'s order).
     view.update(cx, |v, cx| {
         v.app_settings.split = true;
         cx.notify();
     });
-    settle(cx, w, 8);
     let g = any(cx, w, &view);
+    // A verb, committed: its receipt kept.
+    let split = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 10)).expect("an answer").outcome.unwrap_or_else(|f| {
+        let world = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| format!("{:?}", v.world(window, cx)))).unwrap();
+        panic!("split: {f:?}; the gates' inputs: {world}")
+    });
+    wait(cx, w, &view, 1_000);
     let direct = |cx: &mut TestAppContext, args: &Value| {
         cx.update_window(w, |_, window, cx| {
             view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), args.as_object().unwrap(), window, cx))
@@ -1485,9 +1511,6 @@ fn state_off_the_windows_thread_fails_as_it_did_and_is_never_replayed(cx: &mut T
         assert_eq!(got, direct(cx, args).expect_err("refused"), "{args}");
         assert_eq!(got.fault, Fault::plain(Code::BadParams), "{args}");
     }
-    // A verb, committed: its receipt kept.
-    let split = turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 10)).expect("an answer").outcome.expect("split");
-    wait(cx, w, &view, 1_000);
     // The same state id twice: each read afresh, whole, never replayed.
     let a = turn(cx, w, &view, call("state", json!({}), g, 11)).expect("an answer").outcome.expect("state");
     assert_eq!((a.get("replayed"), a["result"]["panes"].as_array().map(Vec::len)), (None, Some(2)), "{a}");

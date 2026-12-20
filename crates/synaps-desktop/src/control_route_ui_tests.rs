@@ -363,6 +363,46 @@ impl Relay {
     }
 }
 
+/// D2's 8a, round 5 (Shady #254 R3-2): `state` over the real lane, its
+/// answer made on the lane's thread, is what `state` read directly says,
+/// byte for byte. And the window's close ends its grant in the fences
+/// before its lane goes: a read made under it and not yet written is
+/// refused at its write, never written (the client's
+/// `the_desks_teardown_refuses_a_read_being_made_and_the_lane_ends`), and
+/// the relay sees the lane end.
+#[gpui_kit::test]
+fn state_over_the_lane_is_states_and_closing_the_window_ends_its_grant(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    let (mut relay, g) = lane_up(cx, w, &view, "state-close");
+    relay.send(json!({ "id": 5, "method": "desk.call", "params": desk_call("state", json!({}), Value::Null, g, 3) }));
+    let got = relay.reply(cx, w, &view, 5);
+    let direct = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| v.control_state(&v.ctl_names, Some(g), &serde_json::Map::new(), window, cx).expect("state"))
+        })
+        .unwrap();
+    assert!(direct["panes"].is_array(), "{direct}");
+    assert!(serde_json::to_vec(&got["result"]["result"]).unwrap() == serde_json::to_vec(&direct).unwrap(), "state's, byte for byte: {got}");
+    let fences = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").desk.fences().clone());
+    assert!(fences.grant(w1()).is_some(), "Any on");
+    let gone = view.downgrade();
+    cx.update_window(w, |_, window, _| window.remove_window()).expect("the window");
+    drop(view);
+    // Its release runs as the app's effects are flushed.
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert!(gone.upgrade().is_none(), "the window's view is gone");
+    assert_eq!(fences.grant(w1()), None, "the window closed: its grant ended in the fences");
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match relay.next(200) {
+            Ok(v) => assert_eq!(v["method"], "desk.summary", "{v}"),
+            Err(true) => break,
+            Err(false) => assert!(std::time::Instant::now() < by, "the lane never ended"),
+        }
+    }
+}
+
 /// End to end, over a relay on a real socket: Any; a verb call; its
 /// committed receipt with the view's `rev`; the same id again, the
 /// identical receipt and no second run; STOP, which closes the lane and

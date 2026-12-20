@@ -428,6 +428,11 @@ const _: fn() = || {
 };
 
 impl StateRead {
+    /// The heap it holds, bytes (red: not yet weighed).
+    pub(crate) fn weight(&self) -> usize {
+        0
+    }
+
     /// Fitted to its room ([`Export::fit_to`]) and made JSON: `state`'s
     /// result, byte for byte what it was made in its turn.
     pub(crate) fn value(mut self) -> Value {
@@ -973,6 +978,61 @@ mod tests {
 
     /// The chat page goes first, halved from its end only as far as it
     /// must; the cursor then names the first chat cut, and no tab is cut.
+    /// Shady #254 R3-1: the heaviest `state` read, weighed as the lane's
+    /// allowance counts it ([`StateRead::weight`]): every tab its room's
+    /// cap lets it build ([`ROOM`] / [`TAB_MIN`] of them, or each pane's
+    /// first and current past that), on [`PANES_MAX`](crate::pane::PANES_MAX)
+    /// panes, each of its strings at its cap; a whole `--sessions` page,
+    /// each chat's strings at their caps; a split. Its weight is the heap
+    /// it holds, every vector's room and every string's, and two such fit
+    /// the allowance at once.
+    #[cfg(unix)]
+    #[test]
+    fn the_heaviest_state_read_weighs_what_it_holds_and_two_fit_the_allowance() {
+        use super::{ChatOut, StateRead};
+        use crate::pane::PANES_MAX;
+        const CHAT: usize = "20261101-000000-0000".len();
+        let tabs = (ROOM / TAB_MIN).max(2 * PANES_MAX);
+        let per = tabs.div_ceil(PANES_MAX);
+        let mut e = export(PANES_MAX as u64, per as u64, PATH_MAX, 0);
+        for t in e.panes.iter_mut().flat_map(|p| &mut p.tabs) {
+            t.chat = Some(Text::unchecked("c".repeat(CHAT)));
+            t.worker = Some(Text::unchecked("w".repeat(LABEL_MAX)));
+        }
+        e.panes[0].find = Some(super::FindOut { query: Some(Text::unchecked("q".repeat(9))), by: "user" });
+        let all: Vec<synaps_client::SessionMeta> = (0..SESSIONS_PAGE + 3)
+            .map(|i| synaps_client::SessionMeta {
+                id: format!("20261101-000000-{i:04x}"),
+                name: Some("n".repeat(LABEL_MAX)),
+                title: Some("t".repeat(LABEL_MAX)),
+                cwd: Some("/".repeat(PATH_MAX)),
+                ..Default::default()
+            })
+            .collect();
+        e.sessions = Some(page(&all, 0));
+        // The page's room, as it was collected (filtered: grown, not sized).
+        let room = e.sessions.as_ref().map_or(0, |s| s.chats.capacity());
+        assert!(room >= SESSIONS_PAGE);
+        e.window.split = SplitOut::Split {
+            split: "row",
+            shares: vec![50, 50],
+            kids: vec![SplitOut::Leaf { pane: None }, SplitOut::Leaf { pane: None }],
+        };
+        let n = PANES_MAX * per;
+        let held = size_of::<StateRead>()
+            + "nord".len()
+            + 2 * size_of::<u32>()
+            + 2 * size_of::<SplitOut>()
+            + PANES_MAX * size_of::<PaneOut>()
+            + n * (size_of::<TabOut>() + CHAT + 2 * LABEL_MAX + PATH_MAX)
+            + 9
+            + room * size_of::<ChatOut>()
+            + SESSIONS_PAGE * (CHAT + 2 * LABEL_MAX + PATH_MAX);
+        let read = StateRead { out: e, cap: Cap { most: per, at: per } };
+        assert_eq!(read.weight(), held, "the heap it holds");
+        assert!(2 * held <= synaps_client::control::lane::LATER_BYTES, "{held} bytes: two of the heaviest at once");
+    }
+
     #[test]
     fn chats_are_cut_first_and_the_cursor_names_the_first_cut() {
         let mut e = export(4, 10, PATH_MAX, 100);
