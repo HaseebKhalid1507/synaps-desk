@@ -139,7 +139,7 @@ fn any_starts_the_watch_and_a_verb_waits_for_its_first_sight_of_the_pointer(cx: 
     split_on(cx, &view, true);
     let g = cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_any(window, cx))).unwrap().expect("Any");
     let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 1)));
-    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "before a frame drew the watch");
+    assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "the first call: nothing seen");
     settle(cx, w, 8);
     let f = err(turn(cx, w, &view, call("pane.split", json!({ "side": "right" }), g, 2)));
     assert_eq!(f.fault, Fault::with(Code::Busy, Why::Gesture), "the watch drawn, the pointer still");

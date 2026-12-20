@@ -175,6 +175,20 @@ pub(crate) fn frame(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.run_until_parked();
 }
 
+/// The user's part before an agent's first call (Shady #253 B1): the
+/// lane starts watching (as Any's switch or an agent's first turn starts
+/// it), a frame draws the watch, and the pointer moves once, outside the
+/// window: its button known released, and no lease on any region. Until
+/// the watch has seen the pointer, every admission is `busy: gesture`;
+/// the boundary's own tests (`control_ui_tests`, `control_live_ui_tests`)
+/// take that as it comes.
+pub(crate) fn pointer_seen(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<AppView>) {
+    view.update(cx, |v, cx| v.lane_watch(cx));
+    frame(cx, window);
+    VisualTestContext::from_window(window, cx).simulate_mouse_move(gpui_kit::point(px(-8.), px(-8.)), None, gpui_kit::Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.lane.watching && !v.lane.blind), "the pointer seen");
+}
+
 /// One 144 Hz frame on the test's clock, drawn (`test_kit`'s
 /// `fluid_frame`). Timer by timer, the clock at each one's deadline (#52:
 /// `ui_tests`' `fluid_frame`).

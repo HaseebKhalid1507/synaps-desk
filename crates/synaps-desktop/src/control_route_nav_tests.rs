@@ -577,6 +577,7 @@ fn session_split_plans_and_cuts_the_split_and_the_new_panes_show(cx: &mut TestAp
         cx.notify();
     });
     frame(cx, w);
+    crate::split_motion_tests::pointer_seen(cx, w, &view);
     let verb = Verb::SessionSplit { session: D.into(), pane: P0, side: Some(Side::Right) };
     let split = Verb::PaneSplit { pane: P0, side: Some(Side::Right) };
     let (plan, as_split) = user(cx, w, &view, |v, window, _| (v.plan(&verb, window.scale_factor()), v.plan(&split, window.scale_factor())));
