@@ -11,7 +11,7 @@
 //!   message a turn, over a bounded queue ([`super::queue`]) in the order
 //!   they came. A full queue answers a call `overloaded` and a `desk.seen`
 //!   not at all; a cancel has room past the calls', and one past that ends
-//!   the connection, so none is ever lost. Replies come back in any order
+//!   the connection (overload's fallback), so none is ever lost. Replies come back in any order
 //!   and are written as they come. A read's reply keeps its seal in the
 //!   output until its first byte is written, and is checked against the
 //!   fences immediately before the write that would begin it (§4.5).
