@@ -739,3 +739,6 @@ fn int(a: &Map<String, Value>, name: &str, lo: u64, hi: u64) -> Result<Option<u6
         _ => Err(bad(format!("{name}: a whole number from {lo} to {hi}"))),
     }
 }
+
+#[cfg(test)]
+mod tests;
