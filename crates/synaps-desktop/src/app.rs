@@ -1880,14 +1880,14 @@ pub(crate) fn keep_anchor(list: &ListState, kept: &Cell<Option<Kept>>, of: u64, 
 /// padding in its layout, a room taller than the box would push it past the
 /// pane's, over the composer, for that frame.
 pub(crate) struct Roomed {
-    list: List,
-    kept: Rc<Cell<Option<Kept>>>,
+    pub(crate) list: List,
+    pub(crate) kept: Rc<Cell<Option<Kept>>>,
     /// The list's number ([`Kept::list`]).
-    of: u64,
+    pub(crate) of: u64,
     /// Its padding, top and bottom together, and its bottom padding: the
     /// room left out.
-    pads: f32,
-    pad_b: f32,
+    pub(crate) pads: f32,
+    pub(crate) pad_b: f32,
 }
 
 impl Element for Roomed {
@@ -1926,6 +1926,8 @@ impl Element for Roomed {
             let room = k.room.min(f32::from(bounds.size.height) - self.pads - KEPT_ROWS).max(0.);
             self.kept.set(Some(Kept { room, ..k }));
             self.list.style().padding.bottom = Some(px(self.pad_b + room).into());
+            #[cfg(test)]
+            KEPT_HELD.with(|h| h.set(h.get().max(room)));
         }
         Element::prepaint(&mut self.list, id, inspector, bounds, layout, window, cx)
     }
@@ -1942,6 +1944,14 @@ impl Element for Roomed {
     ) {
         Element::paint(&mut self.list, id, inspector, bounds, layout, prepaint, window, cx)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the most room a [`Roomed`] held on this thread since a test
+    /// last set it (an agent's change arms it as tall as the pane: its
+    /// first frame holds the most).
+    pub(crate) static KEPT_HELD: Cell<f32> = const { Cell::new(0.) };
 }
 
 /// An answered card's room, laid out in the frame it landed in (the list

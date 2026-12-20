@@ -6,9 +6,14 @@
 //! rows that arrive after it don't move it, and the user's own scroll to
 //! the end follows again.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point};
+use gpui_kit::{
+    FollowMode, IntoElement as _, List, ListAlignment, ListOffset, ListState, ParentElement as _, Styled as _, canvas, div, list, px, size,
+};
 use serde_json::json;
 
 use super::oracle_tests::d;
@@ -151,16 +156,23 @@ fn close_keeps_the_anchor(cx: &mut TestAppContext, name: &str, motion: crate::mo
     assert!(!following && top > 0, "scrolled back, at row {top}");
     let before = d(cx, desk.w, &desk.view);
     let refills = refilled();
+    crate::app::KEPT_HELD.with(|h| h.set(0.));
     agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: P1 }).expect("admitted");
     assert_eq!(d(cx, desk.w, &desk.view), before, "the user's D, after the step");
     // Its first frame (the update drew it): the list's box is the pane's,
     // as at rest, never its padding's (a room taller than the box would
-    // push it past the pane, over the composer).
+    // push it past the pane, over the composer). The room it held, armed
+    // as tall as the pane, is as much as the box holds less KEPT_ROWS: it
+    // leaves the rows a part of the box (GPUI paints no row in one all
+    // padding, and the keys of a focused element in one go to the window:
+    // seed 1's step 62). Read as the frame held it ([`crate::app::KEPT_HELD`]):
+    // `keep_anchor` measures the room again after the frame.
     let first = box_h(cx, &desk);
-    let (room, pad) = (kept(cx, &desk).expect("kept").room, cx.update(|cx| crate::app::list_pad_b(&crate::theme::metrics(cx))));
-    assert!(
-        room + pad < first,
-        "the room leaves the rows a part of the box ({room} + {pad} of {first}): GPUI paints no row in one all padding"
+    let (held, pad) = (crate::app::KEPT_HELD.with(Cell::get), cx.update(|cx| crate::app::list_pad_b(&crate::theme::metrics(cx))));
+    assert_eq!(
+        held,
+        first - pad - crate::app::KEPT_ROWS,
+        "the room the close's first frame held: its box {first} less its padding {pad} and KEPT_ROWS"
     );
     frame(cx, desk.w);
     assert_eq!(d(cx, desk.w, &desk.view), before, "after its frame");
@@ -348,4 +360,255 @@ fn an_agents_scroll_to_of_a_kept_pane_is_its_anchor(cx: &mut TestAppContext) {
     let (following, _, end) = anchor(cx, &desk);
     assert!(following && end, "at the end, following");
     assert_eq!(kept(cx, &desk), None, "nothing kept");
+}
+
+/// P0's list's last row's bottom, less its view's (px: below the view if
+/// positive).
+fn end_below(cx: &mut TestAppContext, desk: &Desk) -> f32 {
+    desk.view.read_with(cx, |v, _| {
+        let l = &v.panes.get(P0).expect("P0").list;
+        let last = l.bounds_for_item(l.item_count() - 1).expect("the last row laid out");
+        f32::from(last.bottom() - l.viewport_bounds().bottom())
+    })
+}
+
+/// Three panes: P0 (the user's, scrolled back) on the left, P1 over P2 on
+/// the right. The agent's close of P2 grows P1 alone, and only a pane the
+/// change grows keeps an anchor: P1 (an empty pane, following its tail)
+/// would; P0 keeps none. Each pane is measured against its own rect
+/// before (P1 was half as tall as P0, P2 too). P0's end is 1.5 px short of
+/// its padding's in view (GPUI follows within 1), where `keep_anchor`
+/// reads a room to hold: a room armed there would outlive its first frame.
+#[gpui_kit::test]
+fn of_three_panes_only_the_one_an_agents_close_grows_keeps_an_anchor(cx: &mut TestAppContext) {
+    let desk = desk(cx, "i4-three", crate::motion::Level::Off, 12, Side::Right);
+    let p2 = agent(cx, desk.w, &desk.view, &Verb::PaneSplit { pane: P1, side: Some(Side::Down) }).expect("admitted").pane.expect("P2");
+    rest(cx, &desk);
+    scroll_back(cx, &desk, 6);
+    let pad = cx.update(|cx| crate::app::list_pad_b(&crate::theme::metrics(cx)));
+    let by = end_below(cx, &desk) - (1.5 - pad);
+    desk.view.update(cx, |v, cx| {
+        v.panes.get(P0).expect("P0").list.scroll_by(px(by));
+        cx.notify();
+    });
+    rest(cx, &desk);
+    let short = end_below(cx, &desk) + pad;
+    assert!((short - 1.5).abs() < 0.25, "P0's end with its padding {short} px below the view");
+    let (following, top, _) = anchor(cx, &desk);
+    assert!(!following && top > 0, "P0 scrolled back, at row {top}");
+    let rect = |cx: &mut TestAppContext, id| desk.view.read_with(cx, |v, _| v.panes.get(id).map(|p| p.rect.get()));
+    let (p0, p1) = (rect(cx, P0).expect("P0"), rect(cx, P1).expect("P1"));
+    let before = (d(cx, desk.w, &desk.view), offset(cx, &desk));
+    agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: p2 }).expect("admitted");
+    let kept_of = |cx: &mut TestAppContext, id| desk.view.read_with(cx, |v, _| v.panes.get(id).expect("a pane").kept.get());
+    assert_eq!(kept_of(cx, P0), None, "P0, not grown, keeps no anchor (its first frame drawn)");
+    assert_eq!(kept_of(cx, P1), None, "P1, grown, follows its tail");
+    rest(cx, &desk);
+    assert_eq!((rect(cx, P0), rect(cx, p2)), (Some(p0), None), "P0 as it was, P2 gone");
+    let grown = rect(cx, P1).expect("P1");
+    assert!(grown.h > p1.h + 100. && (grown.w - p1.w).abs() < 0.5, "P1 grew: {p1:?} → {grown:?}");
+    assert_eq!((d(cx, desk.w, &desk.view), offset(cx, &desk)), before, "P0 as the user left it");
+    assert_eq!(kept_of(cx, P0), None, "and keeps none at rest");
+}
+
+/// P0's top row (its index, the px into it, its height) put half way into
+/// the row above the one the user's scroll left at the top: away from the
+/// end, so it stays below the view, and far from either edge of the row.
+fn mid_row(cx: &mut TestAppContext, desk: &Desk) -> (usize, f32, f32) {
+    let ix = anchor(cx, desk).1.checked_sub(1).expect("scrolled back past the first row");
+    let to = |cx: &mut TestAppContext, off: f32| {
+        desk.view.update(cx, |v, cx| {
+            v.panes.get(P0).expect("P0").list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(off) });
+            cx.notify();
+        });
+        rest(cx, desk);
+    };
+    to(cx, 0.);
+    let h = row_h(cx, desk, ix);
+    to(cx, (h / 2.).round());
+    let top = desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top());
+    assert_eq!(top.item_ix, ix, "the row above at the top");
+    (ix, f32::from(top.offset_in_item), h)
+}
+
+/// P0's row `ix`'s height, as its list last laid it out.
+fn row_h(cx: &mut TestAppContext, desk: &Desk, ix: usize) -> f32 {
+    desk.view.read_with(cx, |v, _| f32::from(v.panes.get(P0).expect("P0").list.bounds_for_item(ix).expect("laid out").size.height))
+}
+
+/// The agent's close of the P1 beside P0 widens it: its rows re-wrap
+/// shorter, and the user's top row is held at the same part of itself
+/// (`ListState::remeasure`, in proportion). GPUI alone keeps the px into
+/// it, which the shorter row puts further down it.
+#[gpui_kit::test]
+fn an_agents_close_beside_keeps_the_users_top_row_in_proportion(cx: &mut TestAppContext) {
+    let desk = desk(cx, "i4-rewrap-top", crate::motion::Level::Off, 12, Side::Right);
+    scroll_back(cx, &desk, 6);
+    let (ix, at, h) = mid_row(cx, &desk);
+    let before = d(cx, desk.w, &desk.view);
+    agent(cx, desk.w, &desk.view, &Verb::PaneClose { pane: P1 }).expect("admitted");
+    rest(cx, &desk);
+    assert_eq!(d(cx, desk.w, &desk.view), before, "the user's D");
+    let top = desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top());
+    let shorter = row_h(cx, &desk, ix);
+    assert_eq!(top.item_ix, ix, "its top row");
+    assert!(shorter < h - 4., "the row re-wrapped shorter: {h} → {shorter}");
+    let want = at * shorter / h;
+    assert!(
+        (f32::from(top.offset_in_item) - want).abs() <= 1.,
+        "{at} px into a row {h} tall: {:?} into it at {shorter}, not {want}",
+        top.offset_in_item
+    );
+}
+
+// ── `keep_anchor` and `Roomed` on a bare list ─────────────────────────
+
+/// A bare list's rows: whole px, so its end lands where a test puts it,
+/// to the bit (Shady #242: a float boundary is reachable).
+const ROW: f32 = 20.;
+
+/// A bare list of `n` rows ([`ROW`] tall) that follows its tail as the
+/// desk's do, scrolled back by the user to `down` px from its top.
+fn bare(n: usize, down: f32) -> ListState {
+    let state = ListState::new(n, ListAlignment::Top, px(0.));
+    state.set_follow_mode(FollowMode::Tail);
+    let ix = (down / ROW).floor();
+    state.scroll_to(ListOffset { item_ix: ix as usize, offset_in_item: px(down - ix * ROW) });
+    state
+}
+
+/// Prepaints and paints of a bare list's rows.
+type Drawn = Rc<Cell<(usize, usize)>>;
+
+/// `state`'s list in a box `h` px tall and 200 wide, padded `(top,
+/// bottom)`; each row counts its prepaints and paints in `drawn`.
+fn bare_list(state: &ListState, h: f32, (t, b): (f32, f32), drawn: &Drawn) -> List {
+    let drawn = drawn.clone();
+    list(state.clone(), move |_, _, _| {
+        let (p, q) = (drawn.clone(), drawn.clone());
+        let row = canvas(move |_, _, _| p.set((p.get().0 + 1, p.get().1)), move |_, (), _, _| q.set((q.get().0, q.get().1 + 1)));
+        div().h(px(ROW)).child(row.size_full()).into_any_element()
+    })
+    .w(px(200.))
+    .h(px(h))
+    .pt(px(t))
+    .pb(px(b))
+}
+
+/// A kept anchor (list 1, the user's top row) with `room`.
+fn kept_at(state: &ListState, room: f32) -> crate::app::Kept {
+    crate::app::Kept { list: 1, top: state.logical_scroll_top(), room, theirs: false }
+}
+
+/// [`crate::app::keep_anchor`] at a real layout (no row pending): with the
+/// list's end nearer below the view than [`crate::app::KEPT_SHORT`], it
+/// keeps a room as far as it is short of it; at KEPT_SHORT or more, the
+/// anchor goes (GPUI's state is the user's). Exactly at it, it goes.
+#[gpui_kit::test]
+fn a_kept_anchor_goes_with_its_end_kept_short_below_the_view(cx: &mut TestAppContext) {
+    let vcx = cx.add_empty_window();
+    let drawn = Drawn::default();
+    // Ten rows in a 100-px box: `down` px from its top, the end is
+    // 100 − `down` below the view.
+    for (down, want) in [(98.5, Some(1.)), (98., None), (97., None)] {
+        let state = bare(10, down);
+        vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| bare_list(&state, 100., (0., 0.), &drawn));
+        let below = f32::from(state.bounds_for_item(9).expect("the last row laid out").bottom() - state.viewport_bounds().bottom());
+        assert_eq!(below, 100. - down, "the end below the view, as put");
+        assert!(!state.is_following_tail(), "scrolled back");
+        let kept = Cell::new(Some(kept_at(&state, 10.)));
+        crate::app::keep_anchor(&state, &kept, 1, false, 0.);
+        assert_eq!(kept.get().map(|k| k.room), want, "the end {below} px below the view");
+    }
+}
+
+/// A provisional layout (a row's parse pending: what it measured may move
+/// yet) keeps the anchor whatever it finds, and never less room than it
+/// had.
+#[gpui_kit::test]
+fn a_provisional_layout_keeps_the_anchor_and_its_room(cx: &mut TestAppContext) {
+    let vcx = cx.add_empty_window();
+    let drawn = Drawn::default();
+    for down in [98.5, 98., 40.] {
+        let state = bare(10, down);
+        vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| bare_list(&state, 100., (0., 0.), &drawn));
+        let kept = Cell::new(Some(kept_at(&state, 10.)));
+        crate::app::keep_anchor(&state, &kept, 1, true, 0.);
+        assert_eq!(kept.get().map(|k| k.room), Some(10.), "{down} px down, a row pending");
+    }
+}
+
+/// A layout that fills a kept view from above anyway (its room short of
+/// how far the view reaches past the end) is undone: at the user's top
+/// row again, paused, and a room as tall as the view for the next frame
+/// to measure ([`crate::app::Roomed`] holds as much of it as the box does).
+#[gpui_kit::test]
+fn a_fill_past_a_short_room_is_undone(cx: &mut TestAppContext) {
+    let vcx = cx.add_empty_window();
+    let drawn = Drawn::default();
+    // 80 px of rows below the view's top: the 100-px view reaches 20 past
+    // the end, and the room is 10.
+    let state = bare(10, 120.);
+    let top = state.logical_scroll_top();
+    let kept = Rc::new(Cell::new(Some(kept_at(&state, 10.))));
+    let roomed = |state: &ListState| crate::app::Roomed {
+        list: bare_list(state, 100., (0., 0.), &drawn),
+        kept: kept.clone(),
+        of: 1,
+        pads: 0.,
+        pad_b: 0.,
+    };
+    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| roomed(&state));
+    assert_ne!(state.logical_scroll_top(), top, "GPUI filled the view from the rows above");
+    let n = refilled();
+    crate::app::keep_anchor(&state, &kept, 1, false, 0.);
+    assert_eq!(refilled(), n + 1, "the filled layout undone");
+    assert_eq!((state.logical_scroll_top(), state.is_following_tail()), (top, false), "at the user's row, paused");
+    assert_eq!(kept.get().map(|k| k.room), Some(100.), "a room as tall as the view");
+}
+
+/// A tiny pane: its list's box all padding (fit.rs: the transcript's list
+/// gives way first, to an authorization card's well), its rows none drawn,
+/// when the agent's change grows it. The room, armed as tall as the pane,
+/// goes in as much as the box holds less [`crate::app::KEPT_ROWS`]: the
+/// box is the pane's, its rows are drawn (GPUI draws none in a box all
+/// padding, and the keys of a focused element in one go to the window),
+/// the room it held is the one `keep_anchor` reads after it, and the
+/// user's top row holds, not following (GPUI's layout reads the tiny
+/// frame's padding, without the room, and would follow).
+#[gpui_kit::test]
+fn a_tiny_panes_room_takes_its_box_less_kept_rows_and_draws_its_rows(cx: &mut TestAppContext) {
+    let vcx = cx.add_empty_window();
+    let drawn = Drawn::default();
+    // 22 px of rows below the view's top.
+    let state = bare(10, 178.);
+    let top = state.logical_scroll_top();
+    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(10.)), |_, _| bare_list(&state, 10., (4., 6.), &drawn));
+    assert_eq!(drawn.get(), (0, 0), "a box all padding draws no row");
+    assert!(!state.is_following_tail(), "scrolled back");
+    // The agent's change grows it: a 100-px box in a 130-px pane.
+    let kept = Rc::new(Cell::new(Some(kept_at(&state, 130.))));
+    let roomed = |state: &ListState| crate::app::Roomed {
+        list: bare_list(state, 100., (4., 6.), &drawn),
+        kept: kept.clone(),
+        of: 1,
+        pads: 10.,
+        pad_b: 6.,
+    };
+    let refills = refilled();
+    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| roomed(&state));
+    assert_eq!(f32::from(state.viewport_bounds().size.height), 100., "the box, the pane's");
+    assert_eq!(
+        kept.get().map(|k| k.room),
+        Some(100. - 10. - crate::app::KEPT_ROWS),
+        "the room held: the box less its padding and KEPT_ROWS"
+    );
+    let (prepainted, painted) = drawn.get();
+    assert!(prepainted > 0 && painted > 0, "its rows drawn: {:?}", drawn.get());
+    crate::app::keep_anchor(&state, &kept, 1, false, 6.);
+    assert_eq!((state.logical_scroll_top(), state.is_following_tail()), (top, false), "the user's top row, not following");
+    vcx.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| roomed(&state));
+    crate::app::keep_anchor(&state, &kept, 1, false, 6.);
+    assert_eq!((state.logical_scroll_top(), state.is_following_tail()), (top, false), "and in the next frame");
+    assert_eq!(refilled(), refills, "no frame filled from above");
 }

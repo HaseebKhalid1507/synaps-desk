@@ -200,6 +200,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
             _ => {
                 let verb = view.read_with(cx, |v, _| verb(&mut d, v));
                 let (before, rev) = (users(cx, w, &view), view.read_with(cx, |v, _| v.rev()));
+                let refills = crate::app::KEPT_REFILLED.with(std::cell::Cell::get);
                 match agent(cx, w, &view, &verb) {
                     Ok(_) => {
                         admitted += 1;
@@ -220,6 +221,14 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, lands: bool) {
                         assert_eq!(users(cx, w, &view), before, "seed {seed} step {step}: {verb:?} refused, and the user's turn changed");
                     }
                 }
+                // No frame of the agent's step (its commit, its landing and
+                // their frames) drew a kept view filled from above: none
+                // needed `keep_anchor` to undo it (Shady #242).
+                assert_eq!(
+                    crate::app::KEPT_REFILLED.with(std::cell::Cell::get),
+                    refills,
+                    "seed {seed} step {step}: {verb:?}: a frame drew a kept view filled from above"
+                );
             }
         }
         cx.executor().advance_clock(Duration::from_millis(d.below(1200)));
