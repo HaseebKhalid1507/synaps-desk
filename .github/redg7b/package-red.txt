@@ -1,0 +1,78 @@
+package: no LICENSE
+package: no LICENSE-APACHE
+package: no NOTICE
+package: no licenses/README.txt
+package: no licenses/crates/ab_glyph_rasterizer-0.1.10/LICENSE
+package: no licenses/crates/alloc-no-stdlib-2.0.4/LICENSE
+package: no licenses/crates/alloc-stdlib-0.2.4/LICENSE
+package: no licenses/crates/brotli-8.0.4/LICENSE.BSD-3-Clause
+package: no licenses/crates/brotli-8.0.4/LICENSE.MIT
+package: no licenses/crates/brotli-decompressor-5.0.3/LICENSE
+package: no licenses/crates/color-0.3.3/LICENSE-APACHE
+package: no licenses/crates/color-0.3.3/LICENSE-MIT
+package: no licenses/crates/fearless_simd-1.3.0/LICENSE-APACHE
+package: no licenses/crates/fearless_simd-1.3.0/LICENSE-MIT
+package: no licenses/crates/fearless_simd_macros-0.1.0/LICENSE-APACHE
+package: no licenses/crates/fearless_simd_macros-0.1.0/LICENSE-MIT
+package: no licenses/crates/guillotiere-0.7.0/LICENSE-APACHE
+package: no licenses/crates/guillotiere-0.7.0/LICENSE-MIT
+package: no licenses/crates/hayro-0.10.0/LICENSE-APACHE
+package: no licenses/crates/hayro-0.10.0/LICENSE-MIT
+package: no licenses/crates/hayro-ccitt-0.6.0/LICENSE-APACHE
+package: no licenses/crates/hayro-ccitt-0.6.0/LICENSE-MIT
+package: no licenses/crates/hayro-cmap-0.1.2/LICENSE-APACHE
+package: no licenses/crates/hayro-cmap-0.1.2/LICENSE-MIT
+package: no licenses/crates/hayro-font-0.6.0/LICENSE-APACHE
+package: no licenses/crates/hayro-font-0.6.0/LICENSE-MIT
+package: no licenses/crates/hayro-interpret-0.10.0/LICENSE-APACHE
+package: no licenses/crates/hayro-interpret-0.10.0/LICENSE-MIT
+package: no licenses/crates/hayro-jbig2-0.5.0/LICENSE-APACHE
+package: no licenses/crates/hayro-jbig2-0.5.0/LICENSE-MIT
+package: no licenses/crates/hayro-jpeg2000-0.6.0/LICENSE-APACHE
+package: no licenses/crates/hayro-jpeg2000-0.6.0/LICENSE-MIT
+package: no licenses/crates/hayro-postscript-0.2.0/LICENSE-APACHE
+package: no licenses/crates/hayro-postscript-0.2.0/LICENSE-MIT
+package: no licenses/crates/hayro-syntax-0.10.0/LICENSE-APACHE
+package: no licenses/crates/hayro-syntax-0.10.0/LICENSE-MIT
+package: no licenses/crates/peniko-0.6.1/LICENSE-APACHE
+package: no licenses/crates/peniko-0.6.1/LICENSE-MIT
+package: no licenses/crates/pic-scale-0.7.17/LICENSE-APACHE.md
+package: no licenses/crates/pic-scale-0.7.17/LICENSE.md
+package: no licenses/crates/pxfm-0.2.2/LICENSE-APACHE.md
+package: no licenses/crates/pxfm-0.2.2/LICENSE.md
+package: no licenses/crates/read-fonts-0.47.0/LICENSE-APACHE
+package: no licenses/crates/read-fonts-0.47.0/LICENSE-MIT
+package: no licenses/crates/skrifa-0.50.0/LICENSE-APACHE
+package: no licenses/crates/skrifa-0.50.0/LICENSE-MIT
+package: no licenses/crates/vello_common-0.4.0/LICENSE-APACHE
+package: no licenses/crates/vello_common-0.4.0/LICENSE-MIT
+package: no licenses/crates/vello_cpu-0.4.0/LICENSE-APACHE
+package: no licenses/crates/vello_cpu-0.4.0/LICENSE-MIT
+package: no licenses/fonts/OFL-IBMPlexMono.txt
+package: no licenses/fonts/OFL-IBMPlexSans.txt
+package: no licenses/fonts/OFL-Rajdhani.txt
+package: ab_glyph_rasterizer 0.1.10 (Apache-2.0): no choice of its licences has every text whole among its files (whole: none)
+package: alloc-no-stdlib 2.0.4 (BSD-3-Clause): no choice of its licences has every text whole among its files (whole: none)
+package: alloc-stdlib 0.2.4 (BSD-3-Clause): no choice of its licences has every text whole among its files (whole: none)
+package: brotli 8.0.4 (BSD-3-Clause AND MIT): no choice of its licences has every text whole among its files (whole: none)
+package: brotli-decompressor 5.0.3 (BSD-3-Clause/MIT): no choice of its licences has every text whole among its files (whole: none)
+package: color 0.3.3 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: fearless_simd 1.3.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: fearless_simd_macros 0.1.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: guillotiere 0.7.0 (MIT/Apache-2.0): no choice of its licences has every text whole among its files (whole: none)
+package: hayro 0.10.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-ccitt 0.6.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-cmap 0.1.2 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-font 0.6.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-interpret 0.10.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-jbig2 0.5.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-jpeg2000 0.6.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-postscript 0.2.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: hayro-syntax 0.10.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: peniko 0.6.1 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: pic-scale 0.7.17 (BSD-3-Clause OR Apache-2.0): no choice of its licences has every text whole among its files (whole: none)
+package: pxfm 0.2.2 (BSD-3-Clause OR Apache-2.0): no choice of its licences has every text whole among its files (whole: none)
+package: read-fonts 0.47.0 (MIT OR Apache-2.0): no choice of its licences has every text whole among its files (whole: none)
+package: skrifa 0.50.0 (MIT OR Apache-2.0): no choice of its licences has every text whole among its files (whole: none)
+package: vello_common 0.4.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)
+package: vello_cpu 0.4.0 (Apache-2.0 OR MIT): no choice of its licences has every text whole among its files (whole: none)

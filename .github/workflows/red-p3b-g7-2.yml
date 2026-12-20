@@ -1,0 +1,177 @@
+# Throwaway (branch check/p3b-g7-red2 only, never merged): #243's red,
+# round 2. The branch is main (HEAD~5), round 1's red and green (HEAD~4,
+# HEAD~3), round 2's red (HEAD~2) and green (HEAD~1, the PR's head) and
+# this file with its lists (HEAD). A build, runner or checker crash is no
+# red.
+# - tree: HEAD adds only this file and its lists; round 2's green is its
+#   red with the `// RED` and `# RED` lines removed, nothing else.
+# - tests: the red checker's own tests: exactly those in
+#   .github/redg7b/py-red.txt fail, every other passes.
+# - desk: the red tree's release desk, its cargo messages kept. The green
+#   checker:
+#   - pins against main's Cargo.toml and NOTICE (main's manifest in place
+#     for cargo metadata; the red build's messages and dep-info): exactly
+#     the misses in pins-main-red.txt;
+#   - pins against round 1's NOTICE: exactly those in pins-r1-red.txt (the
+#     PDFBox attribution and the glyph lists' notices it left out);
+#   - package-check on what round 1 uploaded, the desk alone, tarred:
+#     exactly those in package-red.txt;
+#   - pins and package on the red build as it is: none (the build's
+#     evidence read where cargo put it);
+#   - cost, under Xvfb and lavapipe, with the red desk as both builds:
+#     every miss is a first-frame run reporting no frame (the red desk
+#     refuses --bench-first-frame), 15 off and 15 on, and nothing else.
+name: Red (P3b G7, #243, round 2)
+on:
+  push:
+    branches: ["check/p3b-g7-red2"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  tree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+      - run: |
+          set -euo pipefail
+          git log --oneline -6
+          git diff --exit-code HEAD~1 HEAD -- . ':!.github/workflows/red-p3b-g7-2.yml' ':!.github/redg7b'
+          bad=$(git diff -U0 HEAD~2 HEAD~1 | grep -E '^[-+]' | grep -vE '^(---|\+\+\+) ' | grep -vE '^-.*(// RED|# RED)$' || true)
+          [ -z "$bad" ] || { echo "not only RED lines removed:"; echo "$bad"; exit 1; }
+          git diff --stat HEAD~2 HEAD~1
+  red:
+    name: red (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, desk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+      - name: The red tree; the green scripts, main's manifest and NOTICE, round 1's NOTICE, the lists aside
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/green" "$RUNNER_TEMP/main" "$RUNNER_TEMP/r1"
+          git archive HEAD~1 scripts | tar -x -C "$RUNNER_TEMP/green"
+          git show HEAD~5:crates/synaps-desktop/Cargo.toml > "$RUNNER_TEMP/main/Cargo.toml"
+          git show HEAD~5:NOTICE > "$RUNNER_TEMP/main/NOTICE"
+          git show HEAD~3:NOTICE > "$RUNNER_TEMP/r1/NOTICE"
+          cp .github/redg7b/*.txt "$RUNNER_TEMP/"
+          git checkout -q HEAD~2
+          git log --oneline -1
+          grep -rn -- "// RED\|# RED" crates/ scripts/
+      - name: The red checker's own tests
+        if: matrix.part == 'tests'
+        run: |
+          py=0
+          python3 scripts/pdf_packaging_test.py -v > py.log 2>&1 || py=$?
+          echo "checker tests exit $py"
+          python3 - py.log "$py" "$RUNNER_TEMP/py-red.txt" <<'PY'
+          import re, sys
+          pylog, py, pywant = open(sys.argv[1]).read(), sys.argv[2], sys.argv[3]
+          pw = set(open(pywant).read().split("\n")) - {""}
+          got = {f"{c}.{t} {r}" for t, c, r in re.findall(r"^(test_\w+) \(__main__\.(\w+)\.\w+\) \.\.\. (FAIL|ERROR)$", pylog, re.M)}
+          ok_py = re.findall(r"^(test_\w+) \(__main__\.(\w+)\.\w+\) \.\.\. ok$", pylog, re.M)
+          ran = re.findall(r"^Ran (\d+) tests", pylog, re.M)
+          print(f"checker: exit {py}; ran {ran}; expected {len(pw)} failing, got {len(got)}; {len(ok_py)} passed")
+          for t in sorted(pw - got):
+              print("EXPECTED, DIDN'T FAIL SO", t)
+          for t in sorted(got - pw):
+              print("FAILED, NOT EXPECTED", t)
+          ok = py == "1" and got == pw and len(ran) == 1 and int(ran[0]) == len(pw) + len(ok_py) and len(ok_py) > 0
+          print("RED AS EXPECTED" if ok else "NOT THE EXPECTED RED")
+          sys.exit(0 if ok else 1)
+          PY
+      - run: rustup show active-toolchain || rustup toolchain install
+        if: matrix.part == 'desk'
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.part == 'desk'
+        with:
+          shared-key: pdf
+          save-if: false
+      - if: matrix.part == 'desk'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev fonts-noto-cjk \
+            xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri
+      - name: The red desk through the green checker
+        if: matrix.part == 'desk'
+        env:
+          G7_DISPLAY: Xvfb 1600x1000x24, lavapipe
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p synaps-desktop --features pdf \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/red-build.jsonl"
+          cp "$RUNNER_TEMP"/green/scripts/pdf-packaging.py "$RUNNER_TEMP"/green/scripts/pdf-engine.json scripts/
+          B="--build-json=$RUNNER_TEMP/red-build.jsonl"
+          exe=$(python3 -c "import json,sys; print([m['executable'] for m in map(json.loads, open(sys.argv[1])) if m.get('reason') == 'compiler-artifact' and m.get('executable')][-1])" "$RUNNER_TEMP/red-build.jsonl")
+          echo "the red build's desk: $exe"
+          cp "$exe" "$RUNNER_TEMP/red-desk"
+          set +e
+          # As it is: the build's evidence read where cargo put it.
+          python3 scripts/pdf-packaging.py pins "$B" > pins-as-is.md; pins_as_is=$?
+          python3 scripts/pdf-packaging.py package "$B" --out=red-package.tar.gz > package-as-is.md; package_as_is=$?
+          # Round 1's NOTICE.
+          python3 scripts/pdf-packaging.py pins "$B" --notice="$RUNNER_TEMP/r1/NOTICE" > pins-r1.md; pins_r1=$?
+          # Main's state (its manifest in place for cargo metadata; nothing is built after).
+          cp "$RUNNER_TEMP/main/Cargo.toml" crates/synaps-desktop/Cargo.toml
+          python3 scripts/pdf-packaging.py pins "$B" --notice="$RUNNER_TEMP/main/NOTICE" > pins-main.md; pins_main=$?
+          git checkout -q -- crates/synaps-desktop/Cargo.toml
+          # What round 1 uploaded: the desk alone.
+          mkdir -p r1pkg/synaps-desktop-pdf-linux-x86_64
+          cp "$RUNNER_TEMP/red-desk" r1pkg/synaps-desktop-pdf-linux-x86_64/synaps-desktop
+          tar -czf r1pkg.tar.gz -C r1pkg synaps-desktop-pdf-linux-x86_64
+          python3 scripts/pdf-packaging.py package-check r1pkg.tar.gz > package-r1.md; package_r1=$?
+          xvfb-run -a -s "-screen 0 1600x1000x24" python3 scripts/pdf-packaging.py cost \
+            --off="$RUNNER_TEMP/red-desk" --on="$RUNNER_TEMP/red-desk" --out=red-cost.json > cost.md; cost=$?
+          set -e
+          for f in pins-as-is pins-r1 pins-main package-as-is package-r1 cost; do echo "== $f"; sed -n '/^\*\*Misses/,$p;/^ok:/p' $f.md | head -40; done
+          cat cost.md
+          python3 - "$RUNNER_TEMP" "$pins_as_is" "$package_as_is" "$pins_r1" "$pins_main" "$package_r1" "$cost" <<'PY'
+          import json, re, sys
+          tmp, rc = sys.argv[1], dict(zip(["pins-as-is", "package-as-is", "pins-r1", "pins-main", "package-r1", "cost"], sys.argv[2:]))
+          def misses(f):
+              text = open(f + ".md").read()
+              return [l[2:] for l in text.split("**Misses", 1)[1].splitlines() if l.startswith("- ")] if "**Misses" in text else []
+          def want(f):
+              return [l for l in open(f"{tmp}/{f}").read().split("\n") if l]
+          if "Traceback" in "".join(open(f + ".md").read() for f in rc):
+              print("A CHECKER CRASHED"); sys.exit(1)
+          ok = True
+          for f, w, code in [("pins-as-is", [], "0"), ("package-as-is", [], "0"), ("pins-r1", want("pins-r1-red.txt"), "1"),
+                             ("pins-main", want("pins-main-red.txt"), "1"), ("package-r1", want("package-red.txt"), "1")]:
+              got = misses(f)
+              good = rc[f] == code and sorted(got) == sorted(w)
+              print(f"{f}: exit {rc[f]}; {len(got)} misses, {len(w)} expected: {'as expected' if good else 'NOT AS EXPECTED'}")
+              for x in sorted(set(w) - set(got)):
+                  print("  EXPECTED, NOT MISSED:", x)
+              for x in sorted(set(got) - set(w)):
+                  print("  MISSED, NOT EXPECTED:", x)
+              ok &= good
+          m = json.load(open("red-cost.json"))["misses"]
+          frames = [x for x in m if re.fullmatch(r"first frame, the feature (off|on): run \d+ reported no first frame \(exit 2\)", x)]
+          other = [x for x in m if x not in frames]
+          cost_ok = rc["cost"] == "1" and len(frames) == 30 and not other
+          print(f"cost: exit {rc['cost']}; {len(frames)} first-frame runs with no frame; other misses: {other}")
+          ok &= cost_ok
+          print("RED AS EXPECTED" if ok else "NOT THE EXPECTED RED")
+          sys.exit(0 if ok else 1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.part == 'desk'
+        with:
+          name: red-desk-evidence
+          path: |
+            *.md
+            red-cost.json
+          if-no-files-found: ignore

@@ -1,0 +1,7 @@
+NOTICE: notice 'agl' lacks 'Adobe (the Adobe Glyph List and the ITC Zapf Dingbats Glyph List; read-f…'
+NOTICE: notice 'agl-pdfbox' lacks 'Adobe (the Adobe Glyph List and the ITC Zapf Dingbats Glyph List, as Apa…'
+NOTICE: notice 'agl-pdfbox' lacks 'Copyright 1997, 1998, 2002, 2007, 2010 Adobe Systems Incorporated. All r…'
+NOTICE: notice 'agl-pdfbox' lacks 'Copyright 2002, 2010 Adobe Systems Incorporated. All rights reserved.'
+NOTICE: notice 'agl-pdfbox' lacks 'Redistribution and use in source and binary forms, with or without modif…'
+NOTICE: notice 'pdfbox' lacks 'Apache PDFBox (its encodings and additional glyph names; its NOTICE.txt …'
+NOTICE: notice 'pdfbox' lacks 'Apache PDFBox Copyright 2014 The Apache Software Foundation This product…'
