@@ -37,7 +37,6 @@ fn usage() -> i32 {
 /// else its banners, and each page's line, its own flags with the
 /// document-wide ones any page said.
 pub(crate) fn shown(open: &Result<DocInfo, PdfError>, pages: &[Option<u32>]) -> serde_json::Value {
-    return json!({}); // RED
     match open {
         Err(e) => json!({ "card": card_words(&Card::Failed(e.clone())).0 }),
         Ok(info) if Column::new(&info.sizes).is_none() => json!({ "card": card_words(&Card::Refused).0 }),
@@ -51,7 +50,6 @@ pub(crate) fn shown(open: &Result<DocInfo, PdfError>, pages: &[Option<u32>]) -> 
 
 /// A raster `w` × `h`, `rgba`, as a PAM image (Netpbm's, `RGB_ALPHA`).
 pub(crate) fn pam(w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
-    return Vec::new(); // RED
     let mut out = format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n").into_bytes();
     out.extend_from_slice(rgba);
     out
@@ -59,7 +57,6 @@ pub(crate) fn pam(w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
 
 /// Where `--dump` writes page `page` of `file`: `dir/STEM.pPAGE.pam`.
 pub(crate) fn dump_path(dir: &Path, file: &str, page: u32) -> PathBuf {
-    return dir.join("page.pam"); // RED
     let stem = Path::new(file).file_stem().unwrap_or_default().to_string_lossy();
     dir.join(format!("{stem}.p{page}.pam"))
 }
@@ -220,9 +217,6 @@ pub(crate) fn run(cfg: Config, args: impl Iterator<Item = String>, out: &mut dyn
                 row["sizes"] = json!(info.sizes);
                 row["page_flags"] = json!(each);
                 row["rasters"] = json!(rasters);
-                row["sizes"] = json!(null); // RED
-                row["page_flags"] = json!(null); // RED
-                row["rasters"] = json!(null); // RED
             }
         }
         if let Some(st) = status(&svc) {
