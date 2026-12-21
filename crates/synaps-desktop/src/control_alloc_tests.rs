@@ -61,16 +61,26 @@
 //! phase by phase (each build writes its numbers before its own checks).
 //! Equal is what's expected of ordinary runs, the growths above set
 //! aside: everything else the run does is on this thread, from the demo's
-//! fixed events, the motion clock pinned, and the rail's minute held: its
-//! ages are written by the wall-clock minute, and a minute turning in the
-//! run would build it again in whichever phase it turned (+308 blocks,
-//! +67,494 B: diagnostic 50687388736; #257's CI 50689654721, an ordinary
-//! run's idle). So the run never starts in a minute's last 10 s (it waits
-//! for the next): about 10 s of runway at least, an ordinary run's 2.1 to
-//! 2.2 s; and it fails if one turned in it, never retried. Under stress
-//! (a loaded machine, a cold page cache) equal is not shown yet: CI's
-//! `never-enabled-stress` job, a diagnostic and not required, runs both
-//! builds so and reports how they differ.
+//! fixed events, the motion clock pinned, the test's home claimed before
+//! it measures, and the rail's minute held.
+//! - **The home:** claiming it (`theme::test_home`) reads every entry of
+//!   the temp folder, two blocks each, and what's there is the machine's
+//!   (#260's CI 50704917287: +2 blocks, +163 B in its first two default
+//!   runs, one entry of 81 characters by its bytes; diagnostic
+//!   50717932054: +2 blocks for each entry made between runs). The job
+//!   makes one more there before each run.
+//! - **The rail's minute:** its ages are written by the wall-clock minute,
+//!   and a minute turning in the run would build it again in whichever
+//!   phase it turned (+308 blocks, +67,494 B: diagnostic 50687388736;
+//!   #257's CI 50689654721, an ordinary run's idle). So the run never
+//!   starts in a minute's last 10 s (it waits for the next): about 10 s of
+//!   runway at least, an ordinary run's 2.1 to 2.2 s; and it fails if one
+//!   turned in it, never retried.
+//!
+//! Under stress (a loaded machine, a cold page cache) equal is not shown
+//! yet: CI's `never-enabled-stress` job, a diagnostic and not required,
+//! runs both builds so and reports how they differ.
+//!
 //! In either build, the test itself requires the lane's state as a desk
 //! starts with it to allocate nothing, nothing of the lane's to exist
 //! after the run, and the run's events applied (the demo's list).
@@ -173,6 +183,11 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
     heap::mine();
     #[cfg(target_os = "linux")]
     heap::set_aside(frame_timings);
+    // The test's home (`theme::test_home`), claimed before measuring.
+    // Claiming it sweeps the temp folder of the homes other test processes
+    // left, reading every entry there (two blocks each, a name's length
+    // twice and one byte), and what's there is the machine's.
+    crate::theme::test_home::root();
     // The rail's clock: the minute its ages are written in. A run that
     // would start in a minute's last 10 s waits for the next, so it starts
     // 10 to 60 s before the next turns: about 10 s at least (the seconds

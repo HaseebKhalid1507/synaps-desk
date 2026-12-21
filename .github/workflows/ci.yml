@@ -281,7 +281,9 @@ jobs:
   # turned (the test now waits out a minute's last 10 s and fails if one
   # turns: about 10 s of runway, against loaded traced runs of up to
   # 8.83 s, so no comfortable margin here); and +5 blocks, +169 B in
-  # startup of a few stressed runs, not yet attributed, still counted.
+  # startup of a few stressed runs, not attributed, still counted (the
+  # temp folder's entries, read in startup until the test claimed its home
+  # before measuring, perhaps; not shown).
   # Each run is compared with the job's own ordinary runs and every difference
   # reported (a warning, in the summary and the artifact); none is dropped,
   # retried or tolerated, and none fails the run.
