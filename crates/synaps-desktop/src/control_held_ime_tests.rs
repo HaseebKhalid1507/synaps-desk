@@ -154,16 +154,16 @@ const DRAFT: &str = "a draft";
 /// not) where the keys are; the user's pane's card (its prompt and its
 /// Allow all box); the focused pane; the palette.
 #[derive(Clone, Debug, PartialEq)]
-struct Here {
-    keys: String,
-    composer: String,
-    find: Option<String>,
-    secret: String,
-    marked: Option<Range<usize>>,
-    selected: Option<(Range<usize>, bool)>,
-    card: Option<(u64, bool)>,
-    focused: PaneId,
-    palette: bool,
+pub(super) struct Here {
+    pub(super) keys: String,
+    pub(super) composer: String,
+    pub(super) find: Option<String>,
+    pub(super) secret: String,
+    pub(super) marked: Option<Range<usize>>,
+    pub(super) selected: Option<(Range<usize>, bool)>,
+    pub(super) card: Option<(u64, bool)>,
+    pub(super) focused: PaneId,
+    pub(super) palette: bool,
 }
 
 /// The text where the keys are: what is marked, and the selection.
@@ -180,7 +180,7 @@ fn keys_in<T: EntityInputHandler + Focusable>(e: &Entity<T>, window: &mut Window
     })
 }
 
-fn here(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Here {
+pub(super) fn here(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Here {
     cx.update_window(w, |_, window, cx| {
         let (fields, composer, find, secret, root, rail, card, focused, palette) = {
             let v = view.read(cx);
@@ -433,14 +433,14 @@ fn at_boundary(
 /// A frame that carries no user input: the connection's own (a ping, a
 /// list) or a read (`query`). Every other frame on another connection is
 /// the run's ([`Elsewhere`]).
-fn upkeep(f: &Value) -> bool {
+pub(super) fn upkeep(f: &Value) -> bool {
     matches!(f["type"].as_str(), Some("ping" | "sessions")) || (f["type"] == "cmd" && f["cmd"]["cmd"] == "query")
 }
 
 /// A frame of an attachment's life, by what it does: an attach of a
 /// session that exists (its session and mode), a detach (its session), a
 /// connection's goodbye. `None`: not one.
-fn life(f: &Value) -> Option<String> {
+pub(super) fn life(f: &Value) -> Option<String> {
     match (f["type"].as_str(), f["cmd"]["cmd"].as_str()) {
         (Some("attach"), _) if f["attach"] == "existing" => Some(format!("attach {} {}", f["session_id"].as_str()?, f["mode"].as_str()?)),
         (Some("cmd"), Some("detach")) => Some(format!("detach {}", f["session_id"].as_str()?)),

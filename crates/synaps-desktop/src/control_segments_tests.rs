@@ -203,7 +203,7 @@ pub(super) enum Card {
 impl Card {
     /// B's `Attached`, its prompt #7 waiting: the confirm with its scope
     /// (what Allow all would latch), or the secret.
-    fn attached(self) -> Value {
+    pub(super) fn attached(self) -> Value {
         let mut b = attached(B, Some(7));
         match self {
             Card::AllowAll => b["pending_prompts"][0]["confirm_scope"] = json!({"extensions": ["guard"], "tool": "edit"}),
@@ -284,7 +284,7 @@ const WHEN: [When; 5] = [
 const FRAME: Duration = Duration::from_millis(16);
 
 /// The secret the user types.
-const SECRET: &str = "hunter2";
+pub(super) const SECRET: &str = "hunter2";
 
 /// A card segment's one clock: the scheduler's, with the card's arm
 /// (`pin_arm_clock`) and the motion clock (`Motion::pin_clock`) pinned to
@@ -346,7 +346,7 @@ impl Timeline {
     /// `d` on, timer by timer: the scheduler walked to each timer due on
     /// the way, and the arm and the motion clock set to its instant before
     /// what fires there runs (`test_kit::clocks_to`'s order, #130).
-    fn walk(&self, cx: &mut TestAppContext, view: &Entity<AppView>, d: Duration) {
+    pub(super) fn walk(&self, cx: &mut TestAppContext, view: &Entity<AppView>, d: Duration) {
         let end = self.now(cx) + d;
         let _end = cx.executor().timer(d);
         loop {

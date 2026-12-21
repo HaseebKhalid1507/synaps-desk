@@ -35,24 +35,24 @@ const P2: PaneId = PaneId::nth(2);
 const D_: &str = "20261121-020000-dddd";
 
 /// xorshift64*: the trace's own dice, the same for a seed everywhere.
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
 /// The forms a trace draws its verbs from.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Forms {
+pub(super) enum Forms {
     /// The eight verbs as #238's seeds drew them, `session.open --pane`
     /// alone: those seeds' traces step for step, and what each found
     /// (seed 1's anchor at step 62) found again.
@@ -85,7 +85,7 @@ const STEPS: Must = Must { land: false, split: false };
 
 /// A verb at random, of the window as it is now: each of `forms` alike.
 /// [`Forms::Eight`] rolls the dice as #238 did, roll for roll.
-fn verb(d: &mut Dice, v: &AppView, forms: Forms) -> Verb {
+pub(super) fn verb(d: &mut Dice, v: &AppView, forms: Forms) -> Verb {
     let panes: Vec<PaneId> = v.panes.iter().map(|p| p.id).collect();
     let pane = panes[d.below(panes.len() as u64) as usize];
     let tabs: Vec<u64> = v.panes.get(pane).map(|p| v.tabs_of(p).iter().map(|t| t.id).collect()).unwrap_or_default();
@@ -118,18 +118,18 @@ fn users(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui_kit:
 /// its seq, and the chat it asked for (none: a create's, the user's, whose
 /// chat comes with its answer); an agent's (`Lane::sent`) its pane.
 #[derive(Clone, Debug, PartialEq)]
-struct Asked {
-    store: crate::live::LiveId,
-    seq: u64,
-    chat: Option<String>,
-    agent: Option<PaneId>,
+pub(super) struct Asked {
+    pub(super) store: crate::live::LiveId,
+    pub(super) seq: u64,
+    pub(super) chat: Option<String>,
+    pub(super) agent: Option<PaneId>,
 }
 
 /// Every attach that hasn't landed: each store whose last attach
 /// (`wanted`) isn't the one it holds, oldest store first. Every agent
 /// attach still at the daemon is one, for the chat its own tab is for:
 /// its record holds.
-fn asked(v: &AppView) -> Vec<Asked> {
+pub(super) fn asked(v: &AppView) -> Vec<Asked> {
     let all: Vec<Asked> = v
         .model
         .lives

@@ -1760,6 +1760,10 @@ mod segments_tests;
 mod held_ime_tests;
 
 #[cfg(all(test, unix))]
+#[path = "control_cut_segments_tests.rs"]
+mod cut_segments_tests;
+
+#[cfg(all(test, unix))]
 #[path = "control_trace_tests.rs"]
 mod trace_tests;
 
