@@ -232,7 +232,7 @@ fn each_refusal_is_the_wires() {
     use cards_spec::control::Code as C;
     use cards_spec::control::Why as W;
     let busy = |why| Refusal::new(policy::Code::Busy, why);
-    let cases: [(Refusal, Fault, &str); 18] = [
+    let cases: [(Refusal, Fault, &str); 19] = [
         (
             policy::FOCUSED_PANE,
             Fault::with(C::NotAllowed, W::FocusedPane),
@@ -244,6 +244,11 @@ fn each_refusal_is_the_wires() {
             busy(policy::GESTURE),
             Fault::with(C::Busy, W::Gesture),
             "the user is in the middle of something (a press, a drag, a menu, the palette, a flight)",
+        ),
+        (
+            policy::UNKNOWN_INPUT,
+            Fault::with(C::Busy, W::Gesture),
+            "whether the user holds a pointer button isn't known yet (control started since they last moved it): wait for the pointer",
         ),
         (busy(policy::RESTORING), Fault::with(C::Busy, W::Restoring), "the window is still restoring its tabs"),
         (policy::LEASE, Fault::with(C::Busy, W::Pointer), "the user's pointer is over what it would change"),

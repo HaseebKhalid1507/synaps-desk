@@ -11884,11 +11884,14 @@ impl Render for AppView {
         let card_tab = self.panes.cur.card_keys.get() == Some(false) && self.allow_all_offered();
         let drop_layer = self.render_drop_layer(&p, cx);
         let retired = crate::settings_editor::render_retired(&mut self.settings_retired);
-        // The lane's watch on the pointer (`crate::reaim::pointer_watch`).
+        // The lane's watch on the pointer (`crate::reaim::pointer_watch`),
+        // and whether this frame asks for readiness (6b-3).
         #[cfg(not(feature = "lane-less"))]
         let watch = self.lane.watching;
         #[cfg(feature = "lane-less")]
         let watch = false;
+        let ready = if watch { self.lane_draws() } else { None };
+        let note = self.control_note(&p);
         let root = h_flex()
             .id("root")
             .track_focus(&self.focus)
@@ -12334,7 +12337,7 @@ impl Render for AppView {
             // G5's pointer and re-aim's, by the window itself: first.
             // Only once the lane watches (§1.7: never enabled, nothing is
             // tracked on user actions, and nothing built for it a frame).
-            .when(watch, |d| d.child(Self::pointer_watch(cx)))
+            .when(watch, |d| d.child(Self::pointer_watch(ready, cx)))
             .child(
                 v_flex().flex_1().h_full().min_w_0().child(self.render_top(&p, rail, cx)).child(
                     self.probe(h_flex().flex_1().min_h_0(), "body")
@@ -12347,6 +12350,9 @@ impl Render for AppView {
             // layer is over it: deferred after a view's pane, drawn apart
             // ([`crate::views::Apart`]).
             .children(self.render_edge(true, rail, rail_w, &p, cx).map(crate::views::over_panes))
+            // The lane's note: a call held for the pointer's buttons not
+            // known (6b-3).
+            .children(note.map(crate::views::over_panes))
             .children(
                 (view.is_none() || self.panes.split())
                     .then(|| self.render_edge(false, right, right_w, &p, cx))

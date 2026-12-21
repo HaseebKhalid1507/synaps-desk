@@ -41,11 +41,12 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, DispatchPhase, InteractiveElement as _, IntoElement as _, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Styled, Window, canvas, div, px,
+    AnyElement, App, Bounds, Context, DispatchPhase, InteractiveElement as _, IntoElement as _, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled, Window, canvas, div, px,
 };
 
 use crate::app::AppView;
+use crate::buttons::Saw;
 use crate::fonts::TextPx as _;
 use crate::lease::JUST_MOVED;
 use crate::mark::{MOST, Region};
@@ -391,20 +392,29 @@ impl AppView {
     /// hovered (gpui-pre 0.3.15 `elements/div.rs:152`). So the window's,
     /// registered by the root's first child as it paints: their capture
     /// phase runs right after the root's own listeners, ahead of every
-    /// other element's. G4 and G5 (§4.4): where the pointer is and whether
-    /// a button is held, the first of them ending the lane's blind start
-    /// (`Lane::blind`; nothing drawn changes: no notify). Re-aim (I7): a
-    /// move re-aims a region a frame showed still; a press in one not
-    /// re-aimed reaches no target, nor does its release. Keys are never
-    /// refused (a key clears the note: `intercept_keys`).
-    pub(crate) fn pointer_watch(cx: &mut Context<Self>) -> AnyElement {
+    /// other element's. G4 and G5 (§4.4): where the pointer is and which
+    /// buttons are held, as each move, press, release and leave says
+    /// ([`crate::control::Lane::saw`], 6b-3; nothing drawn changes: no
+    /// notify). Re-aim (I7): a move re-aims a region a frame showed still;
+    /// a press in one not re-aimed reaches no target, nor does its
+    /// release. Keys are never refused (a key clears the note:
+    /// `intercept_keys`). `ready`: this frame asks for readiness, as its
+    /// update ends ([`AppView::lane_ready`]): its listeners are the
+    /// window's from then.
+    pub(crate) fn pointer_watch(ready: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.weak_entity();
-        let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        let paint = move |_: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
+            if let Some(generation) = ready {
+                let ready = me.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = ready.update(cx, |v, cx| v.lane_ready(generation, cx));
+                });
+            }
             let at = me.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                 if ours(phase) {
                     let _ = at.update(cx, |v, cx| {
-                        v.lane.pointer_at(ev.position, ev.pressed_button.is_some());
+                        v.lane.saw(ev.position, Saw::Move(ev.pressed_button));
                         v.aim_moved(ev.position, cx);
                         // G5's lease moved, and nothing notifies: a call
                         // waiting on it looks again.
@@ -416,8 +426,11 @@ impl AppView {
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                 if ours(phase) {
                     let _ = down.update(cx, |v, cx| {
-                        v.lane.pointer_at(ev.position, true);
+                        v.lane.saw(ev.position, Saw::Down(ev.button));
                         v.aim_press(ev.position, window, cx);
+                        // A press known: a call held for the buttons not
+                        // known is held for it now (the note goes).
+                        v.control_nudge();
                     });
                 }
             });
@@ -425,12 +438,21 @@ impl AppView {
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                 if ours(phase) {
                     let _ = up.update(cx, |v, cx| {
-                        v.lane.pointer_at(ev.position, false);
+                        v.lane.saw(ev.position, Saw::Up(ev.button));
                         // G4's press ended, and nothing notifies.
                         v.control_nudge();
                         if v.aims.refuses_up() {
                             cx.stop_propagation();
                         }
+                    });
+                }
+            });
+            let exit = me.clone();
+            window.on_mouse_event(move |ev: &MouseExitEvent, phase, _, cx| {
+                if ours(phase) {
+                    let _ = exit.update(cx, |v, _| {
+                        v.lane.saw(ev.position, Saw::Exit(ev.pressed_button));
+                        v.control_nudge();
                     });
                 }
             });

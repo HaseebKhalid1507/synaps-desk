@@ -76,6 +76,7 @@ mod blocks;
 mod board;
 mod broker_source;
 mod budget;
+mod buttons;
 mod cards;
 mod changes;
 mod chart;

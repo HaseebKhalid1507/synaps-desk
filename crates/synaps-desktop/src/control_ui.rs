@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{AppView, display, mono};
+use crate::buttons::Platform;
 use crate::control_lane::{LIT, w1};
 use crate::fit::{CHIP_DOT, CHIP_GAP, CHIP_MARK, CHIP_PAD, CHIP_SQUARE};
 use crate::fonts::TextPx as _;
@@ -62,6 +63,19 @@ pub(crate) fn disclosure(host: &str) -> (String, String) {
 /// What STOP stops (§4.2: the row says so).
 pub(crate) fn stop_scope() -> String {
     format!("STOP ({}) stops this window, not other desks.", stop_label(cfg!(target_os = "macos")))
+}
+
+/// The lane's note's words (6b-3), on `platform`: `asks`, X11's probe may
+/// still say the buttons.
+pub(crate) fn note_words(platform: Platform, asks: bool) -> &'static str {
+    match platform {
+        // Shady's words (plan-6b3 review): moves say nothing there, a
+        // leave says all.
+        Platform::Wayland => "Waiting for pointer state — release buttons, then move the pointer out of this window and back.",
+        Platform::X11 if asks => "Waiting for pointer state — release buttons and hold the pointer still a moment.",
+        Platform::X11 => "Waiting for pointer state — this window can't read the pointer's buttons. STOP ends control.",
+        Platform::Mac | Platform::Synthetic => "Waiting for pointer state — release buttons, then move the pointer.",
+    }
 }
 
 /// How far a lit label goes toward the ink, at its peak.
@@ -159,6 +173,34 @@ impl AppView {
                 this.open_control_door(window, cx);
             }));
         Some(div().flex_none().child(chip.child(any).child(stop)))
+    }
+
+    /// The lane's note (6b-3), while a call is held for the pointer's
+    /// buttons not known alone ([`crate::control_lane::Ctl::note`]): what it
+    /// waits for and what the user can do, the platform's way
+    /// ([`note_words`]). The window's own: the wire says `busy: gesture`, as
+    /// for a press. Under the top bar, over the panes; STOP stays in reach.
+    pub(crate) fn control_note(&self, p: &Palette) -> Option<AnyElement> {
+        self.ctl.as_ref().filter(|c| c.note)?;
+        let w = &self.lane.watch;
+        let words = note_words(w.platform, self.lane.may_ask());
+        let top = crate::chrome::top_h(self.top_short) + 6.;
+        Some(
+            div()
+                .absolute()
+                .left(px(CHIP_PAD))
+                .top(px(top))
+                .px(px(6.))
+                .py(px(2.))
+                .bg(p.raised)
+                .border_1()
+                .border_color(p.warn_mark_ch)
+                .text_color(p.ink)
+                .text_px(12.)
+                .debug_selector(|| "control-note".into())
+                .child(words)
+                .into_any_element(),
+        )
     }
 
     /// ANY CALLER's colour now: toward the ink while a call is lit, settling

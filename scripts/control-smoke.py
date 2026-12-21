@@ -10,13 +10,25 @@ CLI, both from synaps-cards at the desk's `cards-spec` pin.
   * `cards-ext`, this process's child, `initialize`d with `control` on;
   * the desk, its first window's Any preset (`SYNAPS_DESK_CONTROL_SMOKE=any`);
   * `synaps-desk state` until the relay routes it under the window's
-    grant; `pane split --side right --wait 0s` answered `busy: gesture`
-    (exit 6): Any started the window's watch on the pointer, which hasn't
-    seen it, so whether a button is held is unknown, and unknown is held
-    (Shady #253 B1); the pointer moved over the window through the X
-    server (XTEST, `xdotool mousemove`), as the user's hand does;
-    `pane split --side right`: a committed receipt with its `rev`;
-    `state`: two panes, at that `rev`;
+    grant;
+  * X11's probe (6b-3): Any started the window's watch on the pointer,
+    and the watch asked this X server for the buttons. Its verdict, from
+    the desk's log (`control_smoke::probed`): the server's answer, none
+    held, handed over in order and seeding the buttons, and when the
+    seed's lease ends (G5 holds every region a plan changes for LEASE
+    from the seed: where the pointer is isn't asked);
+  * before any pointer event, inside that lease: `pane split --side right
+    --wait 0s` answered `busy: pointer` (exit 6), not `busy: gesture`
+    (the buttons are known: none held);
+  * still no pointer event, as a keyboard user's desk: `pane split --side
+    right --wait 5s` waits the lease out and commits on its own (its
+    receipt, with its `rev`, answered after the lease ended); `state`:
+    two panes, at that `rev`;
+  * the pointer moved over the window through the X server (XTEST,
+    `xdotool mousemove`), as the user's hand does; `pane split --side
+    down` (down: the window's width has two panes' minimum, not
+    necessarily three): its receipt, and `state`: three panes, at its
+    `rev`;
   * STOP, as the user presses it: Ctrl+Alt+Q through the X server (XTEST,
     `xdotool`), to the focused window; then `state`, and the next verb,
     each answered exactly `no_desk` (exit 3) by the relay, which is still
@@ -59,6 +71,15 @@ STOP_KEY = "ctrl+alt+q"  # control_ui::stop_key(false), as X names it
 SMOKE_S = 180
 # One `synaps-desk` call, at most.
 CALL_S = 10
+# X11's probe's verdict, as the desk says it (`control_smoke::probed`):
+# any, and one that seeded the buttons (what the server said, and the
+# seed's lease's end in unix ms).
+PROBED = re.compile(r"^control-smoke: X11's probe: .*$", re.M)
+SEEDED = re.compile(r"control-smoke: X11's probe: (.*), ordered, seeded; the seed's lease ends at unix ms (\d+)")
+# The lease's end is the desk's reading of the wall clock, an answer's
+# arrival ours: one clock, read a moment apart. A commit before the end
+# by more than this is one the lease didn't hold.
+LEASE_SLACK_S = 0.05
 # STOP's answer on the wire, as the pinned CLI gives it.
 STOPPED = ("no_desk", 3)
 
@@ -256,6 +277,12 @@ def code_of(code, out):
     return ("ok", code) if out.get("ok") is True else (out.get("error", {}).get("code"), code)
 
 
+def log_text(home):
+    """The desk's output so far (its stdout and stderr)."""
+    p = home.dir / "desk.log"
+    return p.read_text(errors="replace") if p.exists() else ""
+
+
 def x(args, by):
     """An `xdotool` command, done by `by`."""
     left = min(10, by - time.monotonic())
@@ -323,12 +350,52 @@ def main():
         assert st["result"]["window"]["grant"] == grant, st
         assert len(st["result"]["panes"]) == 1, st
 
-        # The watch Any started hasn't seen the pointer: a verb is held as
-        # a press would hold it, on the real platform (B1).
+        # X11's probe (6b-3): the watch Any started asked this server for
+        # the buttons. Its verdict, as the desk said it: the server's
+        # answer, none held (no hand on this display), seeding the
+        # buttons, and when the seed's lease ends (wall clock, the desk's
+        # and ours).
+        def probed(by):
+            m = PROBED.search(log_text(home))
+            return m.group(0) if m else None
+        verdict = within(20, "X11's probe's verdict in the desk's log", probed)
+        print(f"control-smoke: the desk said: {verdict.removeprefix('control-smoke: ')}")
+        m = SEEDED.fullmatch(verdict)
+        if not m or m.group(1) != "Known(Buttons(0))":
+            fail(f"X11's probe: not the server's answer with none held, seeding the buttons: {verdict}")
+        lease_end = int(m.group(2)) / 1000
+
+        # Before any pointer event, inside the seed's lease: a verb is
+        # held for the pointer (G5 everywhere), not as a gesture: the
+        # buttons are known, none held.
         code, out = cli("pane", "split", "--side", "right", "--wait", "0s")
-        if (code, said(out)) != (6, "busy: gesture"):
-            fail(f"before the pointer moved: split answered {said(out)} (exit {code}), not busy: gesture (exit 6): {out}")
-        print("control-smoke: before the pointer moved, a verb is busy: gesture (exit 6)")
+        at = time.time()
+        if (code, said(out)) != (6, "busy: pointer"):
+            fail(
+                f"before any pointer event: split answered {said(out)} (exit {code}), not busy: pointer (exit 6), "
+                f"{at - lease_end:+.2f} s from the seed's lease's end: {out}"
+            )
+        print(f"control-smoke: before any pointer event, {lease_end - at:.2f} s before the seed's lease ends, a verb is busy: pointer (exit 6)")
+
+        # Still no pointer event, as a keyboard user's desk: the call waits
+        # the lease out, and commits on its own once it ends (6b-3: no hand
+        # on the mouse needed).
+        code, out = cli("pane", "split", "--side", "right", "--wait", "5s")
+        at = time.time()
+        assert (code, said(out)) == (0, "ok"), out
+        if at < lease_end - LEASE_SLACK_S:
+            fail(f"with no pointer event, the split committed {lease_end - at:.2f} s before the seed's lease ended: {out}")
+        assert out["result"] == {"pane": "p2"}, out
+        assert out["rev"] == r0 + 1, f"rev {out['rev']} after {r0}"
+        assert out.get("replayed") is None, out
+        rev = out["rev"]
+        print(f"control-smoke: with no pointer event at all, the waiting split committed {at - lease_end:.2f} s after the seed's lease ended")
+        _, st = cli("state")
+        assert said(st) == "ok", st
+        panes = [p["id"] for p in st["result"]["panes"]]
+        assert panes == ["p1", "p2"], st
+        assert st["result"]["window"]["rev"] == rev, st
+
         # The user's hand: two moves over the window, so at least one is a
         # move wherever the pointer was.
         by = by_in(20)
@@ -337,17 +404,17 @@ def main():
             if r.returncode != 0:
                 fail(f"xdotool {' '.join(keys)}: exit {r.returncode}: {r.stderr.strip()}")
 
-        # A verb: its committed receipt, with the view's rev.
-        code, out = cli("pane", "split", "--side", "right")
+        # A verb after it: its committed receipt, with the view's rev.
+        code, out = cli("pane", "split", "--side", "down")
         assert (code, said(out)) == (0, "ok"), out
-        assert out["result"] == {"pane": "p2"}, out
-        assert out["rev"] == r0 + 1, f"rev {out['rev']} after {r0}"
+        assert out["result"] == {"pane": "p3"}, out
+        assert out["rev"] == rev + 1, f"rev {out['rev']} after {rev}"
         assert out.get("replayed") is None, out
         rev = out["rev"]
         _, st = cli("state")
         assert said(st) == "ok", st
         panes = [p["id"] for p in st["result"]["panes"]]
-        assert panes == ["p1", "p2"], st
+        assert sorted(panes) == ["p1", "p2", "p3"], st
         assert st["result"]["window"]["rev"] == rev, st
 
         if a.self_test == "relay-gone":
@@ -388,7 +455,7 @@ def main():
                 desk.kill()
         if ext is not None:
             ext.stop()
-        text = (home.dir / "desk.log").read_text(errors="replace") if (home.dir / "desk.log").exists() else ""
+        text = log_text(home)
         print("---- the desk's output (tail) ----")
         print("\n".join(text.splitlines()[-60:]))
         assert "control-smoke: Any on, grant" in text or not ok, "the preset said nothing"

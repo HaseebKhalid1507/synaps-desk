@@ -532,7 +532,7 @@ fn pump_child() {
             let _ = window.dispatch_event(gpui_kit::PlatformInput::MouseMove(moved), cx);
         })
         .expect("the window");
-        assert!(view.read(cx).lane.watching && !view.read(cx).lane.blind, "the pointer seen");
+        assert!(view.read(cx).lane.watching && !view.read(cx).lane.blind(), "the pointer seen");
         println!("pump: any");
         cx.spawn(async move |cx| {
             let mut grant = None;

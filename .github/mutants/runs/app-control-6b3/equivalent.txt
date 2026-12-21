@@ -1,0 +1,8 @@
+# Strict targeted mutants for D2's 6b-3 (#256): the survivors of run
+# 50649929975 that no test can tell apart, each with why. Both are in one
+# constant's initializer, `Buttons::LMR = Buttons(Self::LEFT.0 |
+# Self::MIDDLE.0 | Self::RIGHT.0)` (buttons.rs:53), whose operands are the
+# constants 1, 4 and 2 (buttons.rs:45-47): disjoint bits, for which a | b
+# and a ^ b are the same number.
+crates/synaps-desktop/src/buttons.rs:53:58: replace | with ^  # LEFT.0 and MIDDLE.0 are 1 and 4 (disjoint bits): (1 ^ 4) | 2 == 7 == (1 | 4) | 2, so LMR is the same constant, compiled to the same value, and no state, verdict or test can differ.
+crates/synaps-desktop/src/buttons.rs:53:75: replace | with ^  # (LEFT.0 | MIDDLE.0) is 5 and RIGHT.0 is 2 (disjoint bits): 5 ^ 2 == 7 == 5 | 2, so LMR is the same constant, compiled to the same value, and no state, verdict or test can differ.
