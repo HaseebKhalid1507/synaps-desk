@@ -40,3 +40,12 @@ success-output = "final"
 [[profile.ci.overrides]]
 filter = 'test(/^control::trace_tests::/)'
 success-output = "final"
+
+# And the segments cut from each of the user's selections (d2-remaining
+# 3d): each says where its trace was cut, how many agent steps it keyed
+# and compared, and which Tab stops it normalized. Each replays its trace
+# a run per step and delay, so they start early in their slice.
+[[profile.ci.overrides]]
+filter = 'test(/^control::cut_segments_tests::/)'
+success-output = "final"
+priority = 40
