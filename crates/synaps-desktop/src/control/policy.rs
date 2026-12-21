@@ -234,7 +234,10 @@ pub(crate) struct World {
     /// The focus holder is in the message list of the pane that has the
     /// keys ([`World::keys`]): anything drawn in its rows, a text view's
     /// selection or a field (G1's rows rule, I4). The list is drawn in its
-    /// pane, so the two are read together, by the same frame.
+    /// pane, so the two are read together, by the same frame. Read only
+    /// with [`Holder::Pane`]: with no pane there are no rows, and an
+    /// unknown holder's call is held ([`KEYS_UNKNOWN`]), so it's false
+    /// for both.
     pub in_rows: bool,
     /// Panes holding unsent text of any kind (G3).
     pub unsent: Vec<PaneId>,
