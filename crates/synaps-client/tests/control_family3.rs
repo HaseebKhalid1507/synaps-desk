@@ -325,13 +325,18 @@ mod unix {
                     answered(c).is(held_answer(i), "the held call's own attempt");
                     assert_eq!(entry(&ui, &x), Some((held_entry(i), 0)), "{gate:?}: its entry");
                     assert!(!ui.desk.waiting(), "{gate:?}: nothing held");
-                    // What held it clears, and G5's lease runs out: nothing
-                    // runs it.
-                    ui.win.wait = false;
+                    // What held it clears, as the app's event says it
+                    // (`Ui::clear`: the desk poked), and G5's lease runs
+                    // out: nothing judges it again, nothing runs it.
+                    let judged = ui.win.ran.len();
+                    ui.clear();
                     std::thread::sleep(LEASE + Duration::from_millis(50));
                     ui.waits();
-                    assert_eq!((ui.win.rev, commits(&ui, &x)), (rev, 0), "{gate:?}: nothing committed, the user's state as it was");
-                    let judged = ui.win.ran.len();
+                    assert_eq!(
+                        (ui.win.ran.len(), ui.win.rev, commits(&ui, &x)),
+                        (judged, rev, 0),
+                        "{gate:?}: not judged again, nothing committed, the user's state as it was"
+                    );
                     resume(i, &mut ui, r);
                     let a = r.cli.attempt(&mut ui, &split(&["--request-id", &x]));
                     if i.ends_grant() {
