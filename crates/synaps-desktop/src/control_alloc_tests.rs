@@ -26,9 +26,14 @@
 //! Linux debug test build's `std::backtrace` writes them, pinned to those
 //! two versions: a measurement for this test, not a stack format anyone
 //! promises. Any other allocation is counted, the profiler's other
-//! histograms' too. Frames missing or renamed (a new version, a build
-//! without debug info) name nothing: the growths are counted again, and
-//! the startup check (two set aside at least) fails. Off Linux nothing is
+//! histograms' too. Frames missing or renamed (a new version) name
+//! nothing: the growths are counted again, and the startup check (two set
+//! aside at least) fails. A build that says nowhere where its frames are
+//! (no debug info, as cargo-mutants' strict runs build it:
+//! `CARGO_PROFILE_DEV_DEBUG=0`) writes them from its symbols, inlined ones
+//! not at all, so nothing is set aside there either: the check is waived,
+//! and says so, unless the run's numbers are for comparing, which then
+//! fails ([`canary`], [`stacks_located`]). Off Linux nothing is
 //! set aside: the frames are written otherwise there, and no job compares
 //! the numbers.
 //!
@@ -353,8 +358,11 @@ enum Canary {
 /// The startup check, by whether the build says where its frames are
 /// ([`stacks_located`]) and whether its numbers are compared.
 fn canary(located: bool, compared: bool) -> Canary {
-    let _ = (located, compared);
-    Canary::Required
+    match (located, compared) {
+        (true, _) => Canary::Required,
+        (false, true) => Canary::Refused,
+        (false, false) => Canary::Waived,
+    }
 }
 
 /// Whether this build says where its frames are: its own frame here, as
@@ -367,8 +375,13 @@ fn stacks_located() -> bool {
 /// Whether `trace` (`std::backtrace`'s) says where its frame `name` is: the
 /// frame's numbered line, then `at` a path holding `file`.
 fn located(trace: &str, name: &str, file: &str) -> bool {
-    let _ = (trace, name, file);
-    true
+    let mut lines = trace.lines().map(str::trim_start);
+    while let Some(l) = lines.next() {
+        if l.split_once(": ").is_some_and(|(n, f)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && f == name) {
+            return lines.next().and_then(|at| at.strip_prefix("at ")).is_some_and(|at| at.contains(file));
+        }
+    }
+    false
 }
 
 /// A frame of this test's as `std::backtrace` writes it, in the form of
