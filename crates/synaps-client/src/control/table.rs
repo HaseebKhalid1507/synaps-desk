@@ -430,7 +430,11 @@ impl Table {
 
     /// `desk.seen`'s answer: the entry's state, window and grant.
     pub fn held(&self, id: &RequestId) -> Option<Held> {
-        self.get(id).map(|e| Held { is: e.is.state(), window: e.window, grant: e.grant })
+        self.get(id).filter(|e| e.is != Is::Cancelled(Why::Disconnected)).map(|e| Held {
+            is: e.is.state(),
+            window: e.window,
+            grant: e.grant,
+        })
     }
 
     /// Entries whose time is up at `now_ms` go.
