@@ -1058,6 +1058,38 @@ fn ctrl_shift_j_leaves_a_composition_to_the_ime(cx: &mut TestAppContext) {
     assert_eq!(landed(cx, &view), Some((ASKS.into(), "toolu_a8".into())));
 }
 
+/// Shady #83's guard in the pane's find bar too, one of the window's text
+/// fields (`AppView::text_fields`): Ctrl+Shift+J while it composes moves
+/// nothing, lands nothing, and the composition stays. Committed, it jumps
+/// to the card.
+#[gpui_kit::test]
+fn ctrl_shift_j_leaves_a_find_bar_composition_to_the_ime(cx: &mut TestAppContext) {
+    let (w, view) = asks_behind(cx);
+    open_tab(cx, w, &view, crate::demo::IDLE_CPU);
+    key(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
+    let f = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the find bar's field");
+    let marked =
+        |cx: &mut TestAppContext| cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.marked_text_range(window, cx))).unwrap();
+    cx.update_window(w, |_, window, cx| {
+        assert!(f.read(cx).focus_handle(cx).is_focused(window), "the find bar has the keys");
+        f.update(cx, |s, cx| EntityInputHandler::replace_and_mark_text_in_range(s, None, "か", None, window, cx));
+    })
+    .expect("the window");
+    settle(cx, w, 8);
+    assert!(marked(cx).is_some(), "the find bar composes");
+    key(cx, w, "ctrl-shift-j");
+    play(cx, w, &view);
+    assert_eq!(shown(cx, &view).as_deref(), Some(crate::demo::IDLE_CPU), "composing: nothing moves");
+    assert!(view.read_with(cx, |v, _| v.lookout.land.is_none()), "nothing lands");
+    assert!(marked(cx).is_some(), "the composition stays");
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| EntityInputHandler::unmark_text(s, window, cx))).expect("the window");
+    settle(cx, w, 8);
+    key(cx, w, "ctrl-shift-j");
+    play(cx, w, &view);
+    assert_eq!(shown(cx, &view).as_deref(), Some(ASKS), "committed: the card");
+    assert_eq!(landed(cx, &view), Some((ASKS.into(), "toolu_a8".into())));
+}
+
 /// Where everything is: the focused pane, then each pane's session, tab
 /// and scroll (following the tail, or its top: a list that follows moves
 /// with what comes); a landing on its way, and the last one.
