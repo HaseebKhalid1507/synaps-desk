@@ -416,20 +416,34 @@ fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_3(cx: &mut TestAppConte
     trace(cx, 0x8ff3_4785_799e_5cbd, 60, COVERS, Forms::Nine);
 }
 
-/// Found by 3e's search (k = 22), not fixed here: G1's side rule never
-/// holds. At step 15 the agent opens the right panel; at step 17 the
-/// user's drag in it gives the keys to a text view there; at step 21
-/// the agent's `session.open --split` of P0 (down) makes the panel yield
-/// to the split, the focused view leaves the tree, and the window's
-/// focus lost (`AppView`'s `on_focus_lost`) hands the keys to the root:
-/// the user's `D.keys` changed in an agent's step (I4). The world reads
-/// `focus_in: [false; 2]` ("no element of either side takes the keys
-/// today"), so G1 never refuses a plan that closes the side holding them.
-/// `pane.split` yields the panel the same way.
+/// Found by 3e's search (k = 22), not fixed here: an allowed resize of
+/// the focused pane (G1) drops the keys held in its transcript (I4). At
+/// step 17 the user's drag, from P0's list out to the right panel, gives
+/// the keys to the text view of P0's transcript row 2. At step 21 the
+/// agent's `session.open --split` of P0 (down) halves P0's height (675 to
+/// 265 px), its list follows its tail (top item 1 to item 3), row 2 is
+/// no longer drawn, and the window's focus lost (`AppView`'s
+/// `on_focus_lost`) hands the keys to the root: the user's `D.keys`
+/// changed in an agent's step. The row's view is still kept (not made
+/// again); no side holds the keys (`focus_in` read from the drawn tree
+/// says `[false, false]`), so G1's side rule doesn't apply. A split
+/// right, which keeps P0's height, keeps them. Main's own plain
+/// `pane.split` does the same ([`an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript`]).
 #[gpui_kit::test]
-#[ignore = "app-control G1/I4 finding (3e): a split that makes the right panel yield moves the keys held there; World::focus_in is [false; 2]"]
-fn an_agents_split_that_makes_the_right_panel_yield_keeps_the_keys_held_there(cx: &mut TestAppContext) {
+#[ignore = "app-control I4 finding (3e, k = 22): a split that shrinks the focused pane leaves the transcript row holding the keys undrawn; they fall to the root"]
+fn an_agents_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript(cx: &mut TestAppContext) {
     trace(cx, 0x98c4_75f0_f066_a9ce, 60, STEPS, Forms::Nine);
+}
+
+/// The same finding by main's own dice, before `session.open --split`
+/// (the eight forms; #258's red): at step 15 a drag from P0's list gives
+/// the keys to P0's transcript row 3; at step 17 the agent's plain
+/// `pane.split` of P0 (down) shrinks P0, the row goes undrawn, and the
+/// keys fall to the root.
+#[gpui_kit::test]
+#[ignore = "app-control I4 finding (3e, main's seed): a plain pane.split that shrinks the focused pane leaves the transcript row holding the keys undrawn"]
+fn an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript(cx: &mut TestAppContext) {
+    trace(cx, 0xec48_ca03_6b70_0e61, 60, STEPS, Forms::Eight);
 }
 
 /// Found by 3e's search (k = 17), the harness's own limit: two of the

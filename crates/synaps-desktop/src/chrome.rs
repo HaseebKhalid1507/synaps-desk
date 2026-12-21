@@ -1353,6 +1353,13 @@ impl AppView {
     /// Its strip comes and goes with it ([`strip_strength`]): whole on the
     /// last frame that moves, unchanged once it has landed (#35).
     pub(crate) fn render_side(&self, rail: bool, side: Side, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        // Its owner's, open or a strip, landed or in flight: G1 reads
+        // whether the keys are in it (`AppView::world`).
+        crate::views::owned(&self.side_focus[usize::from(!rail)], self.side_drawn(rail, side, p, cx))
+    }
+
+    /// [`Self::render_side`]'s content.
+    fn side_drawn(&self, rail: bool, side: Side, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let f = self.panel_fx.sides[usize::from(!rail)];
         let content = |w: f32| -> AnyElement {
             if rail {
@@ -1598,6 +1605,7 @@ impl AppView {
             );
         }
         let find = h_flex()
+            .debug_selector(|| "rail-find".into())
             .mx(px(22.))
             .mt(px(16.))
             .h(px(27.))

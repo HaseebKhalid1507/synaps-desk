@@ -1249,6 +1249,10 @@ mod segments_tests;
 mod trace_tests;
 
 #[cfg(all(test, unix))]
+#[path = "control_side_focus_tests.rs"]
+mod side_focus_tests;
+
+#[cfg(all(test, unix))]
 #[path = "control_route_nav_tests.rs"]
 mod route_nav_tests;
 
