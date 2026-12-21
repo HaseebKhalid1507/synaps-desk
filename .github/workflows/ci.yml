@@ -65,10 +65,11 @@ jobs:
             env $2 "$bin" --exact "$t" --nocapture --test-threads 1 > "$GITHUB_WORKSPACE/diag/$1.log" 2>&1
             echo "$1: exit $?" >> "$GITHUB_WORKSPACE/diag/exits.txt"
           }
-          run slow-1 SYNAPS_DIAG_SITES=1 & run slow-close-1 "SYNAPS_DIAG_SITES=1 SYNAPS_DIAG_CLOSE=1" & wait
-          for i in 1 2 3 4; do run fast-$i "" & run fast-close-$i SYNAPS_DIAG_CLOSE=1 & done; wait
+          run slow-1 SYNAPS_DIAG_SITES=1 & run slow-2 SYNAPS_DIAG_SITES=1 & wait
+          for i in 1 2 3 4; do run fast-$i "" & done; wait
           pids=(); for i in $(seq 1 $((2*n))); do yes > /dev/null & pids+=($!); done
-          rs=(); for i in 1 2 3 4; do run load-$i "" & rs+=($!); run load-close-$i SYNAPS_DIAG_CLOSE=1 & rs+=($!); done; wait "${rs[@]}"
+          for b in 1 2; do rs=(); for i in 1 2 3 4 5 6 7 8; do run load-$b-$i "" & rs+=($!); done; wait "${rs[@]}"; done
+          rs=(); run load-keep-1 SYNAPS_DIAG_KEEP=1 & rs+=($!); run load-keep-2 SYNAPS_DIAG_KEEP=1 & rs+=($!); wait "${rs[@]}"
           for p in "${pids[@]}"; do kill $p 2>/dev/null; done
           cd "$GITHUB_WORKSPACE"
           cat diag/exits.txt
