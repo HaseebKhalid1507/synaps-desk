@@ -411,7 +411,7 @@ impl Table {
     /// `cancelled: disconnected`, retryable.
     pub fn disconnected(&mut self) {
         for e in self.entries.values_mut().filter(|e| e.is == Is::Waiting) {
-            e.is = Is::Cancelled(Why::Disconnected);
+            e.is = Is::Dead(Why::Disconnected, None);
             e.waiters = 0;
         }
     }
