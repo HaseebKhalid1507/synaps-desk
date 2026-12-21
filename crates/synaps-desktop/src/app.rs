@@ -2678,11 +2678,6 @@ pub struct AppView {
     /// The running dot's step, and the 2 Hz timer while a turn runs.
     pub(crate) rail: crate::chrome::RailCache,
     pub(crate) focus: FocusHandle,
-    /// The two sides' owners, rail then right panel: each owns its side's
-    /// subtree as drawn ([`crate::views::owned`], `render_side`), so G1
-    /// reads whether the keys are in a side ([`AppView::world`]). Never
-    /// focused themselves.
-    pub(crate) side_focus: [FocusHandle; 2],
     /// Each tab's composer draft by session (kept when its tab is left,
     /// put back when it is shown again), and the tab whose draft the
     /// composer holds.
@@ -3532,7 +3527,6 @@ impl AppView {
             usage_pane,
             usage_stops,
             focus,
-            side_focus: [cx.focus_handle(), cx.focus_handle()],
             allow_all_focus,
             visible: window.is_visible(),
         };
@@ -3560,6 +3554,12 @@ impl AppView {
             }
             (None, None) => Self::blank(inputs, None, ConnState::Off("offline".into()), subs),
         };
+        // Red (#261 R2): G1's owners made with every window, as R1 had
+        // them; the build without the lane makes none.
+        #[cfg(not(feature = "lane-less"))]
+        {
+            v.lane.owners = Some(crate::control::Owners::new(cx));
+        }
         // A card's notification clicked: this window, that card (D3).
         crate::presence::listen(&mut v, window, cx);
         // A Markdown image asked for: a frame, which hands it to the store.
@@ -3644,7 +3644,6 @@ impl AppView {
             preview: None,
             rail: Default::default(),
             focus: i.focus,
-            side_focus: i.side_focus,
             drafts: Default::default(),
             bench: None,
             plain_rows: false,
@@ -10161,7 +10160,6 @@ struct Inputs {
     usage_pane: Entity<crate::views::ViewPane>,
     usage_stops: crate::usage_view::Stops,
     focus: FocusHandle,
-    side_focus: [FocusHandle; 2],
     allow_all_focus: FocusHandle,
     visible: bool,
     executor: BackgroundExecutor,
