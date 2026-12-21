@@ -34,6 +34,7 @@ fn world() -> World {
         focused: P0,
         frozen: vec![],
         attention: [false; 2],
+        keys: Holder::None,
         focus_in: [false; 2],
         in_rows: false,
         unsent: vec![],
@@ -61,6 +62,7 @@ fn the_codes_are_the_wires() {
         Why::UnsentText,
         Why::Gesture,
         Why::InputUnknown,
+        Why::KeysUnknown,
         Why::Attaching,
         Why::Restoring,
         Why::Pointer,
@@ -82,6 +84,7 @@ fn the_codes_are_the_wires() {
         "focused_pane",
         "needs_you",
         "unsent_text",
+        "gesture",
         "gesture",
         "gesture",
         "attaching",
@@ -278,11 +281,11 @@ fn each_gate_refuses_its_own_case_and_only_it() {
 /// shrunk, on either axis, whatever the plan names (a side closing or
 /// opening, another pane's removal); one that moves it with its size
 /// kept, leaves it be, or resizes another pane is not. The keys anywhere
-/// else, none is. Only the focused pane's rows count, and G2 still reads
-/// every pane moved, resized or not.
+/// else, none is. Only the rows of the pane with the keys count, and G2
+/// still reads every pane moved, resized or not.
 #[test]
 fn g1_refuses_resizing_the_focused_pane_while_its_rows_have_the_keys() {
-    let rows = World { in_rows: true, ..world() };
+    let rows = World { keys: Holder::Pane(P0), in_rows: true, ..world() };
     let of_p0 = |f: fn(&mut Rect)| {
         let mut p = plan();
         f(&mut p.after.panes[0].rect);
@@ -322,9 +325,9 @@ fn g1_refuses_resizing_the_focused_pane_while_its_rows_have_the_keys() {
         assert_eq!(admit(&rows, p), Err(FOCUSED_PANE), "{name} resizes the focused pane, its rows holding the keys");
         assert_eq!(admit(&world(), p), Ok(()), "{name}, the keys elsewhere");
     }
-    // The focused pane is the one read: P1 focused, P0 resized is fine,
-    // P1 resized is not.
-    let p1 = World { focused: P1, ..rows.clone() };
+    // The pane with the keys is the one read: P1's rows holding them, P0
+    // resized is fine, P1 resized is not.
+    let p1 = World { focused: P1, keys: Holder::Pane(P1), ..rows.clone() };
     assert_eq!(admit(&p1, &of_p0(|r| r.w += 50.)), Ok(()), "P0 resized, P1's rows holding the keys");
     let mut p = plan();
     p.after.panes[1].rect.h -= 50.;
@@ -333,6 +336,88 @@ fn g1_refuses_resizing_the_focused_pane_while_its_rows_have_the_keys() {
     for (name, p) in [("resized", of_p0(|r| r.w += 50.)), ("moved only", of_p0(|r| r.x += 50.))] {
         assert_eq!(admit(&World { focused: P1, frozen: vec![P0], ..world() }, &p), Err(NEEDS_YOU), "G2: P0 frozen, {name}");
     }
+}
+
+/// A SHOW, an ADD, a REMOVE and a SCROLL of pane `id`, the layout kept.
+fn touching(id: PaneId) -> [(&'static str, Plan); 4] {
+    let (mut show, mut add, mut remove, mut scroll) = (plan(), plan(), plan(), plan());
+    show.show.push(id);
+    add.add.push(id);
+    remove.remove.push(id);
+    scroll.scroll.push(id);
+    [("show", show), ("add", add), ("remove", remove), ("scroll", scroll)]
+}
+
+/// G1 at admission (Shady's ruling on #268, "G1 ruling" (b)): the pane
+/// with the keys is protected as well as the selected one, while the
+/// model hasn't followed them. A SHOW, ADD, REMOVE or SCROLL of either is
+/// refused, a third pane's admitted. The keys in no pane: the selected
+/// pane alone.
+#[test]
+fn g1_protects_the_pane_with_the_keys_and_the_selected_one() {
+    let mismatch = World { focused: P0, keys: Holder::Pane(P1), ..world() };
+    for (name, p) in touching(P1) {
+        assert_eq!(admit(&mismatch, &p), Err(FOCUSED_PANE), "{name} P1, the keys in it");
+        assert_eq!(admit(&world(), &p), Ok(()), "{name} P1, the keys in no pane");
+    }
+    for (name, p) in touching(P0) {
+        assert_eq!(admit(&mismatch, &p), Err(FOCUSED_PANE), "{name} P0, still selected");
+        assert_eq!(admit(&world(), &p), Err(FOCUSED_PANE), "{name} P0, selected, the keys in no pane");
+    }
+    for (name, p) in touching(P2) {
+        assert_eq!(admit(&mismatch, &p), Ok(()), "{name} P2, no one's");
+    }
+}
+
+/// G1's rows rule reads the rows of the pane with the keys, selected or
+/// not (Shady's ruling on #268: the pane and its rows read together).
+/// P1's rows holding them while P0 is selected: P1 resized on one axis
+/// alone is refused; P1 moved with its size kept, or P0 resized, is not.
+/// The keys in P1 but not its rows (its composer): every one admitted.
+#[test]
+fn g1s_rows_rule_reads_the_pane_with_the_keys() {
+    let rows = World { focused: P0, keys: Holder::Pane(P1), in_rows: true, ..world() };
+    let of = |i: usize, f: fn(&mut Rect)| {
+        let mut p = plan();
+        f(&mut p.after.panes[i].rect);
+        p
+    };
+    for (name, p, refused) in [
+        ("P1 wider", of(1, |r| r.w += 50.), true),
+        ("P1 shorter", of(1, |r| r.h -= 50.), true),
+        ("P1 moved, its size kept", of(1, |r| r.x += 50.), false),
+        ("P0 wider", of(0, |r| r.w += 50.), false),
+    ] {
+        let want = if refused { Err(FOCUSED_PANE) } else { Ok(()) };
+        assert_eq!(admit(&rows, &p), want, "{name}, P1's rows holding the keys");
+        assert_eq!(admit(&World { in_rows: false, ..rows.clone() }, &p), Ok(()), "{name}, P1's composer holding them");
+    }
+}
+
+/// Where the keys are not known (no owner made, or a holder the frame
+/// last drawn didn't draw): a plan that names or resizes any pane is held,
+/// `busy: gesture`, after G1's refusal of the selected pane; one that
+/// names none and resizes none (a pane only moved, or nothing) is not.
+#[test]
+fn a_holder_not_known_holds_a_plan_on_any_pane() {
+    let unknown = World { keys: Holder::Unknown, ..world() };
+    assert_eq!((KEYS_UNKNOWN.code.wire(), KEYS_UNKNOWN.why.wire()), ("busy", "gesture"));
+    for (name, p) in touching(P2) {
+        assert_eq!(admit(&unknown, &p), Err(KEYS_UNKNOWN), "{name} P2");
+    }
+    for (name, p) in touching(P0) {
+        assert_eq!(admit(&unknown, &p), Err(FOCUSED_PANE), "{name} P0: G1's, the selected pane");
+    }
+    let mut wider = plan();
+    wider.after.panes[2].rect.w += 50.;
+    assert_eq!(admit(&unknown, &wider), Err(KEYS_UNKNOWN), "P2 wider");
+    let mut taller = plan();
+    taller.after.panes[2].rect.h += 50.;
+    assert_eq!(admit(&unknown, &taller), Err(KEYS_UNKNOWN), "P2 taller");
+    let mut moved = plan();
+    moved.after.panes[2].rect.x += 50.;
+    assert_eq!(admit(&unknown, &moved), Ok(()), "P2 moved only");
+    assert_eq!(admit(&unknown, &plan()), Ok(()), "nothing named or resized");
 }
 
 fn id_ix(id: PaneId) -> usize {
