@@ -298,7 +298,7 @@ pub(crate) fn delta(before: &Layout, after: &Layout) -> Delta {
             if q.rect != p.rect {
                 d.moved.push(p.id);
             }
-            if (q.rect.w, q.rect.h) != (p.rect.w, p.rect.h) {
+            if q.rect.w != p.rect.w {
                 d.resized.push(p.id);
             }
             d.fold |= q.drawn != p.drawn;
