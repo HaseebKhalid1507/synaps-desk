@@ -42,6 +42,9 @@ pub struct Line {
     pub outcome: Option<Fault>,
     pub replayed: bool,
     pub rev: Option<u64>,
+    /// Not a call's line: the landing of `request_id`'s attach, committed
+    /// before a STOP, after it (§4.5). Its outcome says so.
+    pub landed_after_stop: bool,
 }
 
 impl Line {
@@ -60,7 +63,11 @@ impl Line {
             "caller": caller,
             "cmd": self.cmd,
             "args": self.args,
-            "outcome": self.outcome.map_or_else(|| "ok".to_string(), |f| f.to_string()),
+            "outcome": if self.landed_after_stop {
+                "landed_after_stop".to_string()
+            } else {
+                self.outcome.map_or_else(|| "ok".to_string(), |f| f.to_string())
+            },
         });
         if self.replayed {
             o["replayed"] = json!(true);
