@@ -397,8 +397,8 @@ fn a_seeded_trace_keeps_the_users_anchor_when_an_agents_close_brings_its_end_int
 /// step's checks, both ways, and the wheel after; no landing or split
 /// required). Author-reported, one local run: 28 passed; k = 1 never ran
 /// (it is seed 1's own 60 steps, whose socket name the old test holds);
-/// k = 22, 17 and 28 failed, kept below, ignored, each with what it
-/// found. Of the 28, these three are k = 25, 29 and 9, chosen as landing
+/// k = 22, 17 and 28 failed, kept below, each with what it found (k = 17
+/// and 28 ignored; k = 22 closed by G1's rows rule). Of the 28, these three are k = 25, 29 and 9, chosen as landing
 /// and admitting and refusing the split (admitted/refused: `--split` 3/1
 /// with 2 landed, 2/1 with 2 landed, 2/2 with 1 landed).
 #[gpui_kit::test]
@@ -416,21 +416,19 @@ fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_3(cx: &mut TestAppConte
     trace(cx, 0x8ff3_4785_799e_5cbd, 60, COVERS, Forms::Nine);
 }
 
-/// Found by 3e's search (k = 22), not fixed here: an allowed resize of
-/// the focused pane (G1) drops the keys held in its transcript (I4). At
-/// step 17 the user's drag, from P0's list out to the right panel, gives
-/// the keys to the text view of P0's transcript row 2. At step 21 the
-/// agent's `session.open --split` of P0 (down) halves P0's height (675 to
-/// 265 px), its list follows its tail (top item 1 to item 3), row 2 is
-/// no longer drawn, and the window's focus lost (`AppView`'s
-/// `on_focus_lost`) hands the keys to the root: the user's `D.keys`
-/// changed in an agent's step. The row's view is still kept (not made
-/// again); no side holds the keys (`focus_in` read from the drawn tree
-/// says `[false, false]`), so G1's side rule doesn't apply. A split
-/// right, which keeps P0's height, keeps them. Main's own plain
-/// `pane.split` does the same ([`an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript`]).
+/// Found by 3e's search (k = 22), closed by G1's rows rule (I4): at step
+/// 17 the user's drag, from P0's list out to the right panel, gives the
+/// keys to the text view of P0's transcript row 2. At step 21 the agent's
+/// `session.open --split` of P0 (down) would halve P0's height (675 to
+/// 265 px); its list follows its tail (top item 1 to item 3), so row 2
+/// would no longer be drawn, and the window's focus lost (`AppView`'s
+/// `on_focus_lost`) would hand the keys to the root. No side holds them
+/// (`focus_in` read from the drawn tree says `[false, false]`), so G1's
+/// side rule doesn't apply; the rows rule does: the keys are in P0's
+/// list, and the plan resizes P0, so it is refused `not_allowed:
+/// focused_pane`, D as it was. Main's own plain `pane.split` did the
+/// same ([`an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript`]).
 #[gpui_kit::test]
-#[ignore = "app-control I4 finding (3e, k = 22): a split that shrinks the focused pane leaves the transcript row holding the keys undrawn; they fall to the root"]
 fn an_agents_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript(cx: &mut TestAppContext) {
     trace(cx, 0x98c4_75f0_f066_a9ce, 60, STEPS, Forms::Nine);
 }
@@ -438,10 +436,9 @@ fn an_agents_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcrip
 /// The same finding by main's own dice, before `session.open --split`
 /// (the eight forms; #258's red): at step 15 a drag from P0's list gives
 /// the keys to P0's transcript row 3; at step 17 the agent's plain
-/// `pane.split` of P0 (down) shrinks P0, the row goes undrawn, and the
-/// keys fall to the root.
+/// `pane.split` of P0 (down) would shrink P0 and leave the row undrawn;
+/// G1's rows rule refuses it.
 #[gpui_kit::test]
-#[ignore = "app-control I4 finding (3e, main's seed): a plain pane.split that shrinks the focused pane leaves the transcript row holding the keys undrawn"]
 fn an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript(cx: &mut TestAppContext) {
     trace(cx, 0xec48_ca03_6b70_0e61, 60, STEPS, Forms::Eight);
 }

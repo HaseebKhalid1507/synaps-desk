@@ -367,11 +367,17 @@ pub(crate) struct Lane {
 pub(crate) struct Owners {
     /// The two sides', rail then right panel (`AppView::render_side`).
     pub(crate) sides: [gpui_kit::FocusHandle; 2],
+    /// Each pane's message list, by its id (`AppView::pane_main`): the
+    /// list as drawn, its rows and whatever they draw, never its pane's
+    /// composer, tab strip, find bar or scrollbar. A pane's id is its for
+    /// its life; one handed out again draws only once the one before has
+    /// gone (a closing pane's flight holds every admission meanwhile, G4).
+    pub(crate) lists: [gpui_kit::FocusHandle; crate::pane::PANES_MAX],
 }
 
 impl Owners {
     pub(crate) fn new(cx: &App) -> Owners {
-        Owners { sides: [cx.focus_handle(), cx.focus_handle()] }
+        Owners { sides: [cx.focus_handle(), cx.focus_handle()], lists: std::array::from_fn(|_| cx.focus_handle()) }
     }
 }
 
@@ -769,12 +775,12 @@ impl AppView {
     /// for the lane a frame (§1.7).
     pub(crate) fn lane_owned(
         &self,
-        pick: impl FnOnce(&Owners) -> &gpui_kit::FocusHandle,
+        pick: impl FnOnce(&Owners) -> Option<&gpui_kit::FocusHandle>,
         child: gpui_kit::AnyElement,
     ) -> gpui_kit::AnyElement {
         #[cfg(not(feature = "lane-less"))]
-        if let Some(o) = &self.lane.owners {
-            return crate::views::owned(pick(o), child);
+        if let Some(h) = self.lane.owners.as_ref().and_then(pick) {
+            return crate::views::owned(h, child);
         }
         #[cfg(feature = "lane-less")]
         let _ = pick;
@@ -1221,6 +1227,14 @@ impl AppView {
             // (read outside a turn, which starts the watch first): not
             // known, so held.
             focus_in: self.lane.owners.as_ref().map_or([true; 2], |o| o.sides.each_ref().map(|h| h.contains_focused(window, cx))),
+            // The focused pane's rows hold the keys if what has them is
+            // drawn in its list: that pane's owner, by its id, whichever
+            // pane the frame drew last (I4: a resize could drop the row).
+            in_rows: self
+                .lane
+                .owners
+                .as_ref()
+                .is_none_or(|o| o.lists.get(self.panes.focused.index()).is_some_and(|h| h.contains_focused(window, cx))),
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
             attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
