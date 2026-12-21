@@ -279,7 +279,17 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
     // twofold.
     if cfg!(target_os = "linux") {
         let found = (aside[1].0 - aside[0].0, aside[1].1 - aside[0].1);
-        assert!(found.0 >= 2, "gpui's draw durations, set aside in startup: {found:?}");
+        match canary(stacks_located(), std::env::var_os("SYNAPS_NEVER_ENABLED_OUT").is_some()) {
+            Canary::Required => assert!(found.0 >= 2, "gpui's draw durations, set aside in startup: {found:?}"),
+            Canary::Refused => panic!(
+                "this build says nowhere where its frames are (no debug info): gpui's draw durations can't be named, and are counted in \
+                 the numbers it was asked to write for comparing (startup: {found:?} set aside)"
+            ),
+            Canary::Waived => eprintln!(
+                "never enabled: gpui's draw durations not looked for (startup: {found:?} set aside). This build says nowhere where its \
+                 frames are (no debug info: cargo-mutants' strict runs), and nothing compares its numbers"
+            ),
+        }
         assert!(aside[PHASES.len()].0 <= 16, "gpui's draw durations, set aside: {:?}", aside[PHASES.len()]);
     }
 
@@ -322,6 +332,93 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         assert!(v.model.sessions_listed, "the demo's list applied");
         assert!(listed(crate::demo::SID) && listed(crate::demo::IDLE_CPU), "both sessions of the run listed");
     });
+}
+
+/// What the startup check (gpui's draw durations found, at least two set
+/// aside: [`frame_timings`]) is in a run.
+#[derive(Debug, PartialEq, Eq)]
+enum Canary {
+    /// Checked: the build names its frames as the gate's does.
+    Required,
+    /// The run fails: its numbers are written for comparing
+    /// (`$SYNAPS_NEVER_ENABLED_OUT`: CI's `never-enabled` gate and its stress
+    /// job), and its build can't name gpui's growths, so they're counted in
+    /// them.
+    Refused,
+    /// Not looked for, and said so: the build can't name gpui's growths, and
+    /// nothing compares its numbers.
+    Waived,
+}
+
+/// The startup check, by whether the build says where its frames are
+/// ([`stacks_located`]) and whether its numbers are compared.
+fn canary(located: bool, compared: bool) -> Canary {
+    let _ = (located, compared);
+    Canary::Required
+}
+
+/// Whether this build says where its frames are: its own frame here, as
+/// `std::backtrace` writes it, followed by its file and line.
+#[inline(never)]
+fn stacks_located() -> bool {
+    located(&std::backtrace::Backtrace::force_capture().to_string(), concat!(module_path!(), "::stacks_located"), "control_alloc_tests.rs:")
+}
+
+/// Whether `trace` (`std::backtrace`'s) says where its frame `name` is: the
+/// frame's numbered line, then `at` a path holding `file`.
+fn located(trace: &str, name: &str, file: &str) -> bool {
+    let _ = (trace, name, file);
+    true
+}
+
+/// A frame of this test's as `std::backtrace` writes it, in the form of
+/// the frames captured in `fixtures/frame_timings/` (a debug test build
+/// run from the package: `at` its file and line, `./src/…`), and without
+/// debug info (cargo-mutants' strict runs, `CARGO_PROFILE_DEV_DEBUG=0`:
+/// no `at`).
+const LOCATED: &str = "   0: std::backtrace::Backtrace::create
+             at /rustc/e8c9e1f2a/library/std/src/backtrace.rs:331:13
+   1: synaps_desktop::control_alloc_tests::stacks_located
+             at ./src/control_alloc_tests.rs:361:15
+   2: synaps_desktop::control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does::{closure#0}
+             at ./src/control_alloc_tests.rs:282:22
+";
+const UNLOCATED: &str = "   0: std::backtrace::Backtrace::create
+   1: synaps_desktop::control_alloc_tests::stacks_located
+   2: synaps_desktop::control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does::{closure#0}
+";
+
+/// The startup check is required wherever the build says where its frames
+/// are, and in any run whose numbers are compared: one there whose build
+/// can't name gpui's growths fails. It is waived, and says so, only in a
+/// build that can't and a run nothing compares.
+#[test]
+fn the_draw_duration_check_is_waived_only_where_nothing_compares() {
+    assert_eq!(canary(true, true), Canary::Required, "located, compared");
+    assert_eq!(canary(true, false), Canary::Required, "located, not compared");
+    assert_eq!(canary(false, true), Canary::Refused, "unlocated, compared");
+    assert_eq!(canary(false, false), Canary::Waived, "unlocated, not compared");
+}
+
+/// [`located`]: the frame's own numbered line, then `at` its file; not a
+/// frame without one, nor another frame's, nor another file.
+#[test]
+fn a_frame_is_located_only_where_its_build_says_where() {
+    const ME: &str = "synaps_desktop::control_alloc_tests::stacks_located";
+    const FILE: &str = "control_alloc_tests.rs:";
+    assert!(located(LOCATED, ME, FILE), "the debug build's");
+    assert!(!located(UNLOCATED, ME, FILE), "no debug info");
+    assert!(!located("", ME, FILE), "no stack");
+    assert!(!located(LOCATED, "synaps_desktop::control_alloc_tests::elsewhere", FILE), "not this frame");
+    assert!(!located(LOCATED, "synaps_desktop::control_alloc_tests::stacks", FILE), "a name it begins with");
+    assert!(!located(LOCATED, ME, "settings_editor_tests.rs:"), "at another file");
+    // Its line, then the next frame's: the next frame's place isn't its.
+    let next_only = LOCATED.replace("             at ./src/control_alloc_tests.rs:361:15\n", "");
+    assert!(!located(&next_only, ME, FILE), "the next frame's place");
+    // A frame's name in a place's line isn't a frame.
+    let in_place =
+        format!("   0: std::backtrace::Backtrace::create\n             at {ME}\n             at ./x/control_alloc_tests.rs:1:1\n");
+    assert!(!located(&in_place, ME, FILE), "a name where a place is");
 }
 
 /// `heap::set_aside` takes a reallocation its predicate names, from

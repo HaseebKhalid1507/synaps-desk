@@ -185,7 +185,9 @@ jobs:
   # no other lane makes) twice, ordinary runs. All must be equal, phase by
   # phase: startup, idle frames, events, keys, panes, pointer. gpui's
   # draw-duration histograms grow with the wall clock: the test sets their
-  # growth aside, by its frames, and reports it (`frame_timings`).
+  # growth aside, by its frames, and reports it (`frame_timings`). Each run
+  # finds one more entry in the temp folder than the run before: what's
+  # there is the machine's, and nothing measured may read it.
   never-enabled:
     name: never enabled, against the lane-less build (ubuntu)
     runs-on: ubuntu-latest
@@ -213,8 +215,11 @@ jobs:
           t=control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does
           mkdir -p never-enabled
           failed=0
-          # A run: its name, the build's features.
+          # A run: its name, the build's features. Each finds one more
+          # entry in the temp folder than the run before (a runner's temp
+          # folder changes as it pleases: #260's CI 50704917287).
           run() {
+            mktemp -d -p "${TMPDIR:-/tmp}" "never-enabled-$1.XXXXXXXX" > /dev/null
             SYNAPS_NEVER_ENABLED_OUT="$PWD/never-enabled/$1.json" cargo test -p synaps-desktop --locked $2 -- --exact "$t" 2>&1 | tee "never-enabled/$1.log" || true
             # A filter that matched nothing would pass: it ran, and passed.
             grep -qE '^test result: ok\. 1 passed; 0 failed' "never-enabled/$1.log" || { echo "::error::$1: the test failed or didn't run"; failed=1; }
