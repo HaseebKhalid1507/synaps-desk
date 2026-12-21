@@ -1711,6 +1711,10 @@ mod trace_tests;
 mod side_focus_tests;
 
 #[cfg(all(test, unix))]
+#[path = "control_g1_keys_tests.rs"]
+mod g1_keys_tests;
+
+#[cfg(all(test, unix))]
 #[path = "control_route_nav_tests.rs"]
 mod route_nav_tests;
 
