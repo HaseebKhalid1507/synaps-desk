@@ -1032,15 +1032,28 @@ impl AppView {
     /// why), and released; no tab is renamed, merged or removed. A record
     /// that no longer holds is superseded: ignored, no store waits on it
     /// any more, and it is released. Neither of those is handled further
-    /// (false). Its `Detached` first fails it with the daemon's reason,
-    /// handled as ever: the tab stays, nothing resumes. Every other event,
-    /// and an answer with no record, is handled as ever (true).
+    /// (false). Its `Detached` fails it with the daemon's reason while its
+    /// record holds, handled as ever: the tab stays, nothing resumes. Once
+    /// the record no longer holds (its tab closed, another current, or
+    /// moved into another pane with the store), the failure is superseded
+    /// as an answer would be, and not handled further: no store waits on
+    /// it, and a pane whose store did brings its tab in by the user's path,
+    /// so no tab is left dead (4a). Every other event, and an answer with
+    /// no record, is handled as ever (true).
     pub(crate) fn agent_landing(&mut self, ev: &Event) -> bool {
         let (attach_seq, attached) = match ev {
             Event::Attached { attach_seq, attached, .. } => (*attach_seq, attached),
             Event::Detached { attach_seq, reason, .. } => {
                 match self.lane.take_sent(*attach_seq) {
-                    Some(_) => self.agent_landed(*attach_seq, Landing::Failed(reason.clone())),
+                    Some((seq, pane, tab)) if self.held_tab(seq, pane, tab).is_some() => {
+                        self.agent_landed(seq, Landing::Failed(reason.clone()));
+                    }
+                    // The attachment ended already: nothing to detach.
+                    Some((seq, ..)) => {
+                        self.agent_landed(seq, Landing::Superseded);
+                        self.unwant(seq, true);
+                        return false;
+                    }
                     // Not the agent's: a receipt that shows the chat from
                     // the store waiting on it is told too.
                     None => self.control_landed(*attach_seq, |_| Landing::Failed(reason.clone())),
@@ -1056,13 +1069,7 @@ impl AppView {
             self.control_landed(attach_seq, |v| v.store_landing(attach_seq, chat));
             return true;
         };
-        let own = self
-            .panes
-            .get(pane)
-            .filter(|p| self.model.lives[p.live].wanted == Some(seq))
-            .and_then(|p| self.tabs_of(p).current())
-            .filter(|t| Some(t.id) == tab)
-            .map(|t| t.session.as_deref() == Some(chat));
+        let own = self.held_tab(seq, pane, tab).map(|t| t.session.as_deref() == Some(chat));
         match own {
             Some(true) => {
                 if self.lane.seqs.contains(&seq) {
@@ -1083,6 +1090,26 @@ impl AppView {
             }
             None => self.agent_landed(seq, Landing::Superseded),
         }
+        self.unwant(seq, own.is_none());
+        self.detach_seq(seq);
+        false
+    }
+
+    /// The tab agent seq `seq`'s record (`pane`, `tab`) is for, while the
+    /// record holds (§5.5): the pane exists, the tab is its current one,
+    /// and its store still wants the seq.
+    fn held_tab(&self, seq: u64, pane: PaneId, tab: Option<u64>) -> Option<&crate::tabs::Tab> {
+        self.panes
+            .get(pane)
+            .filter(|p| self.model.lives[p.live].wanted == Some(seq))
+            .and_then(|p| self.tabs_of(p).current())
+            .filter(|t| Some(t.id) == tab)
+    }
+
+    /// No store waits on agent seq `seq` or holds it any more. `recover`:
+    /// it was superseded, so a pane showing a store that waited on it
+    /// brings its tab in by the user's path.
+    fn unwant(&mut self, seq: u64, recover: bool) {
         let mut unwanted = Vec::new();
         for id in self.model.lives.ids() {
             let l = &mut self.model.lives[id];
@@ -1099,13 +1126,12 @@ impl AppView {
         }
         // Superseded on a store a pane shows: that pane's tab is another
         // than the one it was for (the user's reconcile took the agent's
-        // attach as its own), and nothing brings it in now. Never after a
-        // moved or failed one: those keep their tab, and nothing resumes.
-        if own.is_none() {
+        // attach as its own, or the user moved the tab and its store), and
+        // nothing brings it in now. Never after a moved or failed one:
+        // those keep their tab, and nothing resumes.
+        if recover {
             self.lane.recover.extend(self.panes.iter().filter(|p| unwanted.contains(&p.live)).map(|p| p.id));
         }
-        self.detach_seq(seq);
-        false
     }
 
     /// A store's own attach `seq` (none of the agent's) answered with
