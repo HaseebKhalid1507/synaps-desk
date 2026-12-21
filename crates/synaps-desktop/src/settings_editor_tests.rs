@@ -215,10 +215,27 @@ fn steady(cx: &mut TestAppContext, pg: &Page) {
 /// Field `f`'s undo history, in bytes: what the account holds less what it
 /// holds once a fresh input, built from its own text, is in its place
 /// ([`AppView::replace_field`]): all the old one held past a fresh one's.
+/// No window but Settings pages open beside it ([`beside`]).
 fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
+    beside(cx);
     let before = held(cx, pg);
     cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.replace_field(f, window, cx))).expect("the window");
     before - held(cx, pg)
+}
+
+/// Every window open shows Settings: no desk window showing its session is
+/// open while a history is measured. The test thread's account holds every
+/// window's allocations, and such a window draws on it at times the wall
+/// clock decides, its frame's turnover counted as the field's: one left
+/// open drew inside two of the fixed part's measurements on loaded runners,
+/// each +51,100 B (#256's Windows job 156395042036: the model's 555,096 B
+/// over the plan's 512,000; diagnostic 50736889441: every high measurement
+/// had it draw, none without; closed, none). A Settings page drew in none.
+fn beside(cx: &mut TestAppContext) {
+    for w in cx.update(|cx| cx.windows()) {
+        let shown = super::settings_continuity_tests::app_of(cx, w).read_with(cx, |v, _| v.model.tabs.view());
+        assert_eq!(shown, Some(crate::tabs::Kind::Settings), "{w:?}: open, showing its session, while a history is measured");
+    }
 }
 
 /// `n` dispatches of action `a` to the window's focus, in one update: each
@@ -528,6 +545,11 @@ fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
     }
     assert_eq!(composer.read_with(cx, |s, _| s.value().len()), 100, "the textarea: a depth of 1,000");
     view.update(cx, |v, _| v.client = None);
+    // Done with: the window closed and its view let go, so nothing of it
+    // draws in what is measured next ([`beside`]).
+    drop((composer, view, _events));
+    cx.update_window(w, |_, window, _| window.remove_window()).expect("the window");
+    cx.run_until_parked();
     // A select-all paste: one step; its undo reports its span, inverted.
     let pg = url_field(cx, "kit-paste", "abc");
     let i = input(cx, &pg, Field::Value);
