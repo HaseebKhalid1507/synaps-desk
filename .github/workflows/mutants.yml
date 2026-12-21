@@ -191,11 +191,14 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           curl -sSL "$CM" | tar -xz -C "$HOME/.cargo/bin"
+      # Before install-action: it runs an apt-get update of its own when
+      # it needs a package, and the script drops packages.microsoft.com
+      # first (.github/apt-update.sh).
+      - name: Linux system packages
+        run: sh .github/apt-update.sh && sudo apt-get install -y --no-install-recommends $APT
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.152
-      - name: Linux system packages
-        run: sh .github/apt-update.sh && sudo apt-get install -y --no-install-recommends $APT
       - name: This shard's share
         run: |
           . .github/mutants/select.sh
