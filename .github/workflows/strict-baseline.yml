@@ -1,0 +1,15 @@
+# Throwaway (mutants/never-enabled-startup only, never for merge): #263's
+# head under the strict build, its unmutated baseline the package's whole
+# suite; one stand-in mutant, whole function (base empty), since #263's
+# own code is all #[cfg(test)].
+name: strict baseline
+on: push
+permissions:
+  contents: read
+jobs:
+  strict:
+    uses: ./.github/workflows/mutants.yml
+    with:
+      files: crates/synaps-desktop/src/demo.rs
+      re: replace rfc3339 -> String with String::new
+      base: ""
