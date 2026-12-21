@@ -59,7 +59,7 @@ jobs:
           cd crates/synaps-desktop
           n=$(nproc 2>/dev/null || echo 4)
           echo "$n CPUs"
-          export SYNAPS_DIAG=1
+          export SYNAPS_DIAG=1 RUST_MIN_STACK=268435456
           for round in plain load load2; do
             pids=()
             if [ $round != plain ]; then
