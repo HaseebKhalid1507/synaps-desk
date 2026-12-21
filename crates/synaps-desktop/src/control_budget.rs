@@ -215,7 +215,12 @@ pub(crate) fn pair(sends: &[(u64, String)], turns: Vec<Turn>) -> Result<Paired, 
 }
 
 #[cfg(feature = "control-budget")]
-pub(crate) use run::{end, identity, made, main, message, start};
+pub(crate) use run::{end, identity, made, main, mark, message, start};
+
+/// DIAGNOSTIC: a span's end in the timed turn (no-op without the feature).
+#[cfg(not(feature = "control-budget"))]
+#[inline(always)]
+pub(crate) fn mark(_: &'static str) {}
 
 /// The harness itself: the `control-budget` feature's alone.
 #[cfg(feature = "control-budget")]
@@ -282,6 +287,13 @@ mod run {
         /// calls it judged again first.
         static LAST: RefCell<(Option<u64>, usize)> = const { RefCell::new((None, 0)) };
         static TURNS: RefCell<Vec<Turn>> = const { RefCell::new(Vec::new()) };
+        /// DIAGNOSTIC: the marks of the turn under way.
+        static MARKS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// DIAGNOSTIC: a span of the turn under way ends here.
+    pub(crate) fn mark(name: &'static str) {
+        MARKS.with(|m| m.borrow_mut().push((name, Instant::now())));
     }
 
     /// Who this desk is, while the harness runs (`AppView::control_identity`).
@@ -291,6 +303,7 @@ mod run {
 
     /// The pump, before a turn.
     pub(crate) fn start() -> Instant {
+        MARKS.with(|m| m.borrow_mut().clear());
         Instant::now()
     }
 
@@ -315,8 +328,19 @@ mod run {
         while t.elapsed() < slow {
             std::hint::spin_loop();
         }
+        let done = Instant::now();
         let us = t.elapsed().as_secs_f64() * 1e6;
         TURNS.with(|s| s.borrow_mut().push((id, judged, us)));
+        let marks = MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        if let Some(f) = id {
+            let mut at = t;
+            let mut line = format!("SPANS frame={f} total={us:.1}");
+            for (n, i) in marks.iter().chain(std::iter::once(&("effects", done))) {
+                line.push_str(&format!(" {n}={:.1}", i.saturating_duration_since(at).as_secs_f64() * 1e6));
+                at = *i;
+            }
+            eprintln!("{line}");
+        }
     }
 
     /// The lane's thread: `state`'s answer made by `make`, timed.

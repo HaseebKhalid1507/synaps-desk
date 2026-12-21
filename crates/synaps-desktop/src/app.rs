@@ -4821,6 +4821,7 @@ impl AppView {
         let me = self.panes.cur.id;
         let other = self.panes.iter().find(|p| p.id != me && p.live == live).map(|p| p.id);
         if let Some(other) = other {
+            crate::control_budget::mark("leave.shared");
             self.model.lives[live].in_flight.rehome(me, other);
             // Its rows from a store of its own, a copy of what they show
             // (Shady #42 r3-L1: the pane that stays can switch the shared
@@ -4847,17 +4848,23 @@ impl AppView {
             self.panes.cur.live = own;
             return;
         }
+        crate::control_budget::mark("leave.pre");
         // The rows first: the transcript may have run ahead of the last frame.
         self.sync_list();
+        crate::control_budget::mark("leave.sync_list");
         self.panes.cur.closing_key = self.model.lives[live].transcript.session_id().map(str::to_string);
         let (transcript, stats) = self.model.switch_out(live);
+        crate::control_budget::mark("leave.switch_out");
         self.board_out(live);
+        crate::control_budget::mark("leave.board_out");
         self.model.switch_in(live, transcript, stats);
+        crate::control_budget::mark("leave.switch_in");
         let l = &mut self.model.lives[live];
         l.board.settled(l.transcript.blocks_rev());
         if let Some(seq) = self.model.lives[live].release() {
             self.detach_seq(seq);
         }
+        crate::control_budget::mark("leave.release");
     }
 
     /// A closed pane's rows, kept to draw as it closed (finish gate #42

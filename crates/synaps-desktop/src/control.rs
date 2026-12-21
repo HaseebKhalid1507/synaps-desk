@@ -520,6 +520,7 @@ impl AppView {
         self.lane_watch(cx);
         self.lane.turn = true;
         self.bar(true);
+        crate::control_budget::mark("agent.pre");
         let answer = self.agent_step(verb, window, cx);
         // What the client dropped, and what the model's sink did.
         let tripped = self.bar(false) + std::mem::take(&mut self.lane.tripped);
@@ -784,6 +785,7 @@ impl AppView {
     fn agent_step(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
         // The user's changes since the last one computed are theirs (§2.2).
         self.rev();
+        crate::control_budget::mark("step.rev0");
         #[cfg(test)]
         if let Verb::Misbehave { input, resume } = verb {
             self.misbehave(input, resume);
@@ -794,6 +796,7 @@ impl AppView {
         if let Some((pane, tab)) = self.open_already(&verb) {
             return Ok(Receipt { cmd, effects: Effects::NONE, pane, tab, already_open: true, rev: self.rev() });
         }
+        crate::control_budget::mark("step.open_already");
         let plan = self.gated(&verb, window, cx)?;
         #[cfg(test)]
         let was: Vec<Strip> = {
@@ -803,6 +806,7 @@ impl AppView {
             self.panes.iter().map(|p| self.oracle_strip(p)).collect()
         };
         let (pane, tab) = self.commit(verb, &plan, window, cx);
+        crate::control_budget::mark("step.commit");
         #[cfg(test)]
         self.oracle(&plan, &was, window.scale_factor());
         // Each region it changed carries the change mark (D-C) and is
@@ -816,19 +820,27 @@ impl AppView {
                 self.agent_changed(region, &plan.before, &plan.after);
             }
         }
+        crate::control_budget::mark("step.changed");
         // And by observation: the next frame compares every region with
         // the last frame's (§4.4).
         let before = self.fences(&plan.before);
         self.aims.expect(before);
         cx.notify();
-        Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
+        crate::control_budget::mark("step.fences");
+        let rev = self.rev();
+        crate::control_budget::mark("step.rev1");
+        Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev })
     }
 
     /// `verb`'s plan, made now and admitted by the gates (§4.4), nothing
     /// changed: what [`AppView::agent`] commits.
     fn gated(&self, verb: &Verb, window: &mut Window, cx: &mut App) -> Result<Plan, Refusal> {
         let plan = self.plan(verb, window.scale_factor())?;
-        policy::admit(&self.world(window, cx), &plan)?;
+        crate::control_budget::mark("gate.plan");
+        let world = self.world(window, cx);
+        crate::control_budget::mark("gate.world");
+        policy::admit(&world, &plan)?;
+        crate::control_budget::mark("gate.admit");
         Ok(plan)
     }
 
@@ -1406,17 +1418,22 @@ impl AppView {
         let panels = d.changes;
         let pane = match verb {
             Verb::PaneSplit { pane, side } => {
+                crate::control_budget::mark("split.pre");
                 // An empty pane, nothing focused (Shady #216: never the
                 // user's handler unchanged).
                 let Ok(new) = self.split_into(pane, side, None, window, cx) else { return (None, None) };
+                crate::control_budget::mark("split.into");
                 // Its tabs and column too: an empty pane's are drawn as
                 // they'll be (Shady #216).
                 self.cut(Cut { layout: true, panels, tabs: vec![new], ..Cut::default() });
                 Some(new)
             }
             Verb::PaneClose { pane } => {
+                crate::control_budget::mark("commit.pre");
                 self.in_pane(pane, |v| v.close_pane());
+                crate::control_budget::mark("close.in_pane_back");
                 self.cut(Cut { layout: true, panels, ..Cut::default() });
+                crate::control_budget::mark("close.cut");
                 None
             }
             Verb::PanelSet { rail, right } => {

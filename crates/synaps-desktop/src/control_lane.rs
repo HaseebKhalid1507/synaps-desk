@@ -441,7 +441,10 @@ impl Reads for Here<'_, '_> {
     }
 
     fn run(&mut self, _: WindowId, _: GrantId, call: &DeskCall) -> Ran {
-        match self.v.control_run(call, self.window, self.cx) {
+        crate::control_budget::mark("desk.pre_run");
+        let ran = self.v.control_run(call, self.window, self.cx);
+        crate::control_budget::mark("run.receipt");
+        match ran {
             Ok(r) => Ran::Committed(r),
             Err(f) if waits(&f) => {
                 // G5 clears at the lease's end (a held button is G4's,
@@ -756,7 +759,9 @@ impl AppView {
                 c.desk.poke();
             }
         }
+        crate::control_budget::mark("turn.judge");
         let msg = c.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        crate::control_budget::mark("turn.recv");
         #[cfg(all(feature = "control-budget", unix))]
         crate::control_budget::message(msg.as_ref(), if c.desk.waiting() { c.judged.len() } else { 0 });
         if msg.is_none() && !c.desk.due(now) {
@@ -772,6 +777,7 @@ impl AppView {
             _ => None,
         };
         self.control_names();
+        crate::control_budget::mark("turn.names");
         let grant = c.desk.grant(w1());
         self.ctl_landed = Some(Vec::new());
         let mut here = Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx, state: std::cell::Cell::new(None) };
@@ -779,6 +785,7 @@ impl AppView {
             Some(msg) => c.desk.turn(now, msg, &mut here).into_iter().collect(),
             None => c.desk.wake(now, &mut here),
         };
+        crate::control_budget::mark("turn.desk");
         // `state`'s read, for its call's answer: a read never waits, so
         // only a call's turn reads it.
         let state = here.state.take();
@@ -802,9 +809,11 @@ impl AppView {
         // Those answered, cancelled or out of time wait no more.
         c.note = noted(&c.judged, &c.desk);
         self.ctl = Some(c);
+        crate::control_budget::mark("turn.answer");
         // A call that waits on notifies too: the nudge that follows finds
         // nothing changed, and runs nothing.
         self.control_settle(cx);
+        crate::control_budget::mark("turn.settle");
         true
     }
 

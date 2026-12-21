@@ -332,8 +332,11 @@ impl AppView {
     /// committed, as the table keeps it, or why not.
     pub(crate) fn control_run(&mut self, call: &DeskCall, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Failure> {
         let aimed = self.control_aim(call)?;
+        crate::control_budget::mark("run.aim");
         let r = self.agent(aimed.verb.clone(), window, cx).map_err(|r| refused(r, aimed.pane))?;
+        crate::control_budget::mark("run.agent");
         self.control_names();
+        crate::control_budget::mark("run.names");
         let v: &AppView = self;
         let name = |p: PaneId| v.panes.get(p).and_then(|p| v.ctl_names.pane(p));
         let tab_name = |p: PaneId, t: Option<u64>| name(p).zip(t).and_then(|(n, t)| v.ctl_names.tab(n, t));

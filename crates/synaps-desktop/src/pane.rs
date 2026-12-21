@@ -1723,22 +1723,27 @@ impl crate::app::AppView {
     /// and its store goes if no other pane shows it. The last pane never
     /// closes: it is today's empty pane.
     pub(crate) fn close_pane(&mut self) {
+        crate::control_budget::mark("close.enter");
         let id = self.panes.cur.id;
         let (Some(to), Some(tree)) = (self.panes.tree.neighbour(id), self.panes.tree.remove(id)) else { return };
+        crate::control_budget::mark("close.tree");
         // Its find's searches end here: nothing of them reaches the pane
         // its id is handed to next.
         self.find_closing();
+        crate::control_budget::mark("close.find");
         // It leaves its store at once (its session let go, its attachment
         // detached, as before), its rows kept to draw as its share closes
         // (finish gate #42 F2): laid out where it was, its share clipping
         // it, the split's grow reversed.
         self.leave_for_close();
+        crate::control_budget::mark("close.leave");
         self.panes.cur.closing = Some(self.panes.cur.land.get());
         // Its share springs to 0 on `sheet`, the panes beside it taking the
         // space (split.md §8, §10).
         // From where every pane is drawn (Shady #42 M1); a divider held
         // goes with the layout it was found in (M2).
         self.panes.fly_close(id);
+        crate::control_budget::mark("close.fly");
         self.panes.tree = tree;
         self.panes.grab = None;
         // Its id is free for the next pane (`free_id`): no restore that
@@ -1754,8 +1759,10 @@ impl crate::app::AppView {
             self.keys_rearm = true;
             self.ask_keys(KeysTo::Closed);
         }
+        crate::control_budget::mark("close.focus");
         let next = self.panes.focused;
         self.enter_pane(next);
+        crate::control_budget::mark("close.enter_next");
         if let Some(i) = self.panes.rest.iter().position(|p| p.id == id) {
             // What it closed (and any tab still in it) the pane that stays
             // reopens: Ctrl+Shift+T (Shady #44 M3).
@@ -1767,6 +1774,7 @@ impl crate::app::AppView {
         }
         self.model.rail_gen += 1;
         self.model.view_dirty = true;
+        crate::control_budget::mark("close.adopt");
     }
 
     /// The pane showing store `live` an event of it goes to: the focused
