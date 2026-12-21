@@ -110,6 +110,10 @@ fn gauge_color(ratio: Option<f64>, p: &Palette) -> Hsla {
 }
 
 pub(crate) fn now_secs() -> i64 {
+    #[cfg(test)]
+    if let Some(s) = WALL_STOPPED.with(std::cell::Cell::get) {
+        return s;
+    }
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     #[cfg(test)]
     let s = s + WALL_AHEAD.with(std::cell::Cell::get);
@@ -120,6 +124,17 @@ pub(crate) fn now_secs() -> i64 {
 thread_local! {
     /// Tests: the wall clock this far ahead (a new minute on demand).
     pub(crate) static WALL_AHEAD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// Tests: the wall clock stopped at this second ([`stop_wall`]).
+    static WALL_STOPPED: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: [`now_secs`] stopped where it is now, for the rest of this
+/// thread (a test's): the rail's ages never move on their own, nor with
+/// [`WALL_AHEAD`].
+#[cfg(test)]
+pub(crate) fn stop_wall() {
+    let s = now_secs();
+    WALL_STOPPED.with(|w| w.set(Some(s)));
 }
 
 /// The rail, built when the lists or the user's view of them change (or a

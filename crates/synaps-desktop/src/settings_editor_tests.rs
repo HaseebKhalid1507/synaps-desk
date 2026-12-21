@@ -21,13 +21,19 @@ use crate::settings_editor::{CLEARED, COMPOSED, EditGuard, FIND_BUDGET, FIND_CAP
 // ── the fixture ───────────────────────────────────────────────────────
 
 /// Settings open (`settings_continuity_tests`' `page`), the top bar's
-/// clock off. These cases read the test thread's heap account a second of
-/// the test clock apart, to the KiB, and hold it level: the clock's tick
-/// draws the window each second, its text new each time, and moves that
-/// account by a few KiB either way (no growth: on, the close cases'
-/// controls wander between -5 and +20 KiB and never climb). What they
+/// clock off and the wall clock stopped. These cases read the test
+/// thread's heap account a second of the test clock apart, to the KiB, and
+/// hold it level: the clock's tick draws the window each second, its text
+/// new each time, and moves that account by a few KiB either way (no
+/// growth: on, the close cases' controls wander between -5 and +20 KiB and
+/// never climb). And the rail's ages are written by the wall-clock minute
+/// ([`crate::chrome::now_secs`]): a minute turning mid-measurement rebuilt
+/// a window's rail at its next frame and moved the account by some 51 KB
+/// ([`a_minute_passing_rebuilds_no_rail`]), so the wall clock stands
+/// still from the first page on ([`crate::chrome::stop_wall`]). What they
 /// measure is the fields' histories.
 fn page(cx: &mut TestAppContext, name: &str, size: (f32, f32)) -> Page {
+    crate::chrome::stop_wall();
     cx.update(|cx| cx.set_global(crate::clock_view::Setting(crate::clock::Mode::Off)));
     super::settings_continuity_tests::page(cx, name, size)
 }
