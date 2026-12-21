@@ -423,7 +423,24 @@ fn diag_state(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui
             v.panes.flight.is_some(),
         )
     });
-    format!("{s} {}", lists.join(" "))
+    let tabs = view.read_with(cx, |v, _| {
+        v.panes
+            .iter()
+            .map(|p| {
+                let t = if p.id == v.panes.cur.id { &v.model.tabs } else { &p.parked.tabs };
+                format!(
+                    "{:?}: visible={:?} current={:?} view={:?} tabs={:?}",
+                    p.id,
+                    t.visible().map(|t| t.kind),
+                    t.current().map(|t| t.kind),
+                    t.view(),
+                    t.iter().map(|t| t.kind).collect::<Vec<_>>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    format!("{s} {} TABS[{tabs}]", lists.join(" "))
 }
 
 #[gpui_kit::test]
