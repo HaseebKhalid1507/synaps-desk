@@ -80,7 +80,8 @@
 //!
 //! The gate: every case's median (nearest rank) at most 1 ms, never one
 //! pooled across cases; `--max-us` (the manual acceptance's, 4 ms) gates
-//! every case's maximum too. p95, p99 and the maximum are said either way.
+//! every case's maximum too. p90, p95, p99 and the maximum are said either
+//! way.
 //! Exit 0 within the budget, 1 past it, naming the cases, 2 if the run
 //! itself went wrong. `--slow-turn-us` spins in each timed turn: the
 //! gate's own control, which must fail it.
@@ -98,6 +99,7 @@ pub(crate) type Turn = (Option<u64>, usize, f64);
 pub(crate) struct Stats {
     pub(crate) n: usize,
     pub(crate) p50: f64,
+    pub(crate) p90: f64,
     pub(crate) p95: f64,
     pub(crate) p99: f64,
     pub(crate) max: f64,
@@ -116,7 +118,7 @@ pub(crate) fn stats(samples: &[f64]) -> Option<Stats> {
     }
     let mut s = samples.to_vec();
     s.sort_by(f64::total_cmp);
-    Some(Stats { n: s.len(), p50: rank(&s, 50.), p95: rank(&s, 95.), p99: rank(&s, 99.), max: s[s.len() - 1] })
+    Some(Stats { n: s.len(), p50: rank(&s, 50.), p90: rank(&s, 90.), p95: rank(&s, 95.), p99: rank(&s, 99.), max: s[s.len() - 1] })
 }
 
 /// Why a case is past its budget: its median past [`P50_US`], or its
@@ -1100,21 +1102,22 @@ mod run {
         let mut over_any = Vec::new();
         let mut out = Vec::new();
         eprintln!(
-            "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11}",
-            "fixture", "case", "outcome", "ring", "n", "p50 µs", "p95 µs", "p99 µs", "max µs", "lane p50 µs", "lane max µs"
+            "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9} {:>11} {:>11}",
+            "fixture", "case", "outcome", "ring", "n", "p50 µs", "p90 µs", "p95 µs", "p99 µs", "max µs", "lane p50 µs", "lane max µs"
         );
         for c in &cases {
             let s = &c.stats;
             let past = over(s, o.max_us);
             let lane = |f: fn(&Stats) -> f64| c.lane.as_ref().map_or("-".to_string(), |l| format!("{:.1}", f(l)));
             eprintln!(
-                "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>11} {:>11}{}",
+                "{:<6} {:<8} {:<12} {:>5} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>11} {:>11}{}",
                 c.fixture,
                 c.name,
                 c.outcome,
                 c.ring,
                 s.n,
                 s.p50,
+                s.p90,
                 s.p95,
                 s.p99,
                 s.max,
@@ -1125,10 +1128,13 @@ mod run {
             if let Some(p) = &past {
                 over_any.push(format!("{} {} {}: {p}", c.fixture, c.name, c.outcome));
             }
-            let lane = c.lane.as_ref().map(|l| json!({ "n": l.n, "p50_us": l.p50, "p95_us": l.p95, "p99_us": l.p99, "max_us": l.max }));
+            let lane = c
+                .lane
+                .as_ref()
+                .map(|l| json!({ "n": l.n, "p50_us": l.p50, "p90_us": l.p90, "p95_us": l.p95, "p99_us": l.p99, "max_us": l.max }));
             out.push(json!({
                 "fixture": c.fixture, "case": c.name, "outcome": c.outcome, "ring": c.ring,
-                "n": s.n, "p50_us": s.p50, "p95_us": s.p95, "p99_us": s.p99, "max_us": s.max, "over": past,
+                "n": s.n, "p50_us": s.p50, "p90_us": s.p90, "p95_us": s.p95, "p99_us": s.p99, "max_us": s.max, "over": past,
                 "lane": lane,
             }));
         }
@@ -1179,12 +1185,12 @@ mod tests {
     fn stats_sort_and_say_every_sample() {
         assert_eq!(stats(&[]), None);
         let s = stats(&[3., 1., 2., 10.]).unwrap();
-        assert_eq!(s, Stats { n: 4, p50: 2., p95: 10., p99: 10., max: 10. });
+        assert_eq!(s, Stats { n: 4, p50: 2., p90: 10., p95: 10., p99: 10., max: 10. });
     }
 
     #[test]
     fn the_gate_is_the_median_and_the_maximum_if_asked() {
-        let s = |p50: f64, max: f64| Stats { n: 9, p50, p95: max, p99: max, max };
+        let s = |p50: f64, max: f64| Stats { n: 9, p50, p90: max, p95: max, p99: max, max };
         assert_eq!(over(&s(1_000., 9_000.), None), None, "at the budget, the tail not gated");
         assert!(over(&s(1_000.5, 1_001.), None).is_some_and(|w| w.starts_with("p50")));
         assert_eq!(over(&s(900., 4_000.), Some(4_000.)), None);
