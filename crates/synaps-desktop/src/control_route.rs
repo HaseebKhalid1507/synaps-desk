@@ -412,7 +412,7 @@ impl AppView {
     /// if someone listens: with no lane and no turn holding its state
     /// (never enabled, or its state gone), nothing is computed (§1.7).
     pub(crate) fn control_landed(&mut self, seq: u64, how: impl FnOnce(&Self) -> Landing) {
-        if self.ctl.is_none() && self.ctl_landed.is_none() {
+        if self.ctl.is_none() && self.ctl_landed.is_none() || self.ctl.as_ref().is_some_and(|c| !c.desk.any()) {
             return;
         }
         let attach = match how(&*self) {

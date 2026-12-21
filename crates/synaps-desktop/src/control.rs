@@ -1006,7 +1006,7 @@ impl AppView {
         {
             self.lane.released(seq);
             match self.lane.take_sent(seq) {
-                Some(_) => self.agent_landed(seq, Landing::Superseded),
+                Some(_) => self.agent_landed(seq, Landing::Failed("released".into())),
                 None => self.control_landed(seq, |_| Landing::Superseded),
             }
         }
@@ -1041,7 +1041,7 @@ impl AppView {
             _ => return true,
         };
         let chat = attached.meta.id.as_str();
-        let Some((seq, pane, tab)) = self.lane.take_sent(attach_seq) else {
+        let Some((seq, pane, _tab)) = self.lane.take_sent(attach_seq) else {
             // Not the agent's: handled as ever, and a receipt waiting on
             // it told as the store takes it.
             self.control_landed(attach_seq, |v| v.store_landing(attach_seq, chat));
@@ -1052,7 +1052,6 @@ impl AppView {
             .get(pane)
             .filter(|p| self.model.lives[p.live].wanted == Some(seq))
             .and_then(|p| self.tabs_of(p).current())
-            .filter(|t| Some(t.id) == tab)
             .map(|t| t.session.as_deref() == Some(chat));
         match own {
             Some(true) => {
@@ -1607,9 +1606,6 @@ impl AppView {
         if let Some(s) = target
             && self.model.lives.of_session(s, p.live).is_none()
         {
-            if !self.live(s) {
-                return Err(NOT_LIVE);
-            }
             fx = fx.and(Effects::ATTACH);
         }
         // What a release detaches is what the store holds (`Live::release`,

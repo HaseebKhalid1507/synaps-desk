@@ -81,9 +81,6 @@ impl ReadBook {
 
     /// Opened: read, the session and its journal. Held: nothing.
     pub(crate) fn opened(&mut self, id: &str, journal: &str) {
-        if self.held {
-            return;
-        }
         self.unread.remove(id);
         self.unread.remove(journal);
     }

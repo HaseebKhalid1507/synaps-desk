@@ -410,7 +410,7 @@ impl Table {
     /// The desk's connection to the relay ended: every Waiting entry is
     /// `cancelled: disconnected`, retryable.
     pub fn disconnected(&mut self) {
-        for e in self.entries.values_mut().filter(|e| e.is == Is::Waiting) {
+        for e in self.entries.values_mut().filter(|e| matches!(e.is, Is::Waiting | Is::Committed(_))) {
             e.is = Is::Cancelled(Why::Disconnected);
             e.waiters = 0;
         }
