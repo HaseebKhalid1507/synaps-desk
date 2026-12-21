@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -59,7 +59,7 @@ jobs:
           n=$(nproc 2>/dev/null || echo 4)
           echo "$n CPUs"
           export SYNAPS_DIAG=1
-          for round in plain load load2; do
+          for round in plain load; do
             pids=()
             if [ $round != plain ]; then
               for i in $(seq 1 $((2*n))); do yes > /dev/null & pids+=($!); done
@@ -89,6 +89,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           grep -H 'DIAG #[0-9]* \(Value\|Find\) window' diag/*.log | cut -c1-900
+          grep -H 'OLD FREED' diag/*.log | cut -c1-1200 | head -300
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -172,7 +172,8 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
     }
     let account = ACCOUNT.get();
     let strict = account != 0 && STRICT.get();
-    unsafe { (base as *mut usize).write(if strict { account | STRICT_BIT } else { account }) };
+    let stamp = if account != 0 { diag::EPOCH.load(Ordering::Relaxed) << 32 } else { 0 };
+    unsafe { (base as *mut usize).write(if strict { account | STRICT_BIT | stamp } else { account | stamp }) };
     if account != 0 {
         HELD[account].fetch_add(l.size() as isize, Ordering::Relaxed);
         diag::opened(account, l.size());
@@ -208,10 +209,11 @@ unsafe impl GlobalAlloc for Counting {
         let (o, room) = outer(l).expect("a block allocated");
         let base = unsafe { p.sub(room) };
         let word = unsafe { (base as *const usize).read() };
-        let account = word & !STRICT_BIT;
+        let account = word & 0xFFFF_FFFF;
         if account != 0 {
             HELD[account].fetch_sub(l.size() as isize, Ordering::Relaxed);
             diag::freed(account, l.size());
+            diag::old_freed(account, l.size(), (word & !STRICT_BIT) >> 32);
         }
         here_moves(-counted(l.size(), word & STRICT_BIT != 0));
         unsafe { System.dealloc(base, o) };
@@ -237,7 +239,7 @@ unsafe impl GlobalAlloc for Counting {
         };
         let base = unsafe { p.sub(room) };
         let word = unsafe { (base as *const usize).read() };
-        let account = word & !STRICT_BIT;
+        let account = word & 0xFFFF_FFFF;
         let q = unsafe { System.realloc(base, o, grown.size()) };
         if q.is_null() {
             return q;
@@ -405,6 +407,21 @@ pub mod diag {
             e.push(line);
         }
         ACCOUNT.set(account);
+    }
+    /// The measurement's epoch: a block of the watched account is stamped
+    /// with it when made; one freed while armed from an earlier epoch is
+    /// old, and reported to [`OLD_HOOK`].
+    pub static EPOCH: AtomicUsize = AtomicUsize::new(0);
+    pub static OLD_HOOK: Mutex<Option<fn(isize)>> = Mutex::new(None);
+    pub(super) fn old_freed(a: usize, size: usize, epoch: usize) {
+        if mine(a) && ARMED.load(Ordering::Relaxed) && epoch < EPOCH.load(Ordering::Relaxed) {
+            let account = ACCOUNT.replace(0);
+            let h = OLD_HOOK.try_lock().ok().and_then(|h| *h);
+            if let Some(h) = h {
+                h(-(size as isize));
+            }
+            ACCOUNT.set(account);
+        }
     }
     pub(super) fn opened(a: usize, size: usize) {
         if mine(a) {

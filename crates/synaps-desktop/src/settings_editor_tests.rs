@@ -230,6 +230,7 @@ fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
     let t0 = std::time::Instant::now();
     if diag {
         let _ = crate::heap::diag::take();
+        diag_old_reset();
         crate::heap::diag::ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.replace_field(f, window, cx))).expect("the window");
@@ -258,7 +259,7 @@ fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
         for e in ev {
             eprintln!("DIAG #{n}   {e}");
         }
-
+        diag_stacks_print(n);
     }
     before - after
 }
@@ -310,6 +311,15 @@ fn diag_stack(n: isize) {
     }
 }
 
+/// Old blocks freed while armed, by stack ([`diag_stack`]'s table).
+fn diag_old_reset() {
+    crate::heap::diag::EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *crate::heap::diag::OLD_HOOK.lock().unwrap() = Some(diag_stack);
+    let account = crate::heap::charging(0);
+    *STACKS.lock().unwrap() = Some(Default::default());
+    crate::heap::charging(account);
+}
+
 fn diag_stacks_reset() {
     *crate::heap::diag::HOOK.lock().unwrap() = Some(diag_stack);
     let account = crate::heap::charging(0);
@@ -336,15 +346,15 @@ fn diag_stacks_print(n: usize) {
                 }
             });
         }
-        names.truncate(14);
+        names.truncate(22);
         let e = by.entry(names.join(" < ")).or_insert((0, 0));
         e.0 += c;
         e.1 += b;
     }
-    let mut v: Vec<_> = by.into_iter().filter(|(_, (_, b))| b.abs() >= 2048).collect();
+    let mut v: Vec<_> = by.into_iter().filter(|(_, (_, b))| b.abs() >= 1024).collect();
     v.sort_by_key(|(_, (_, b))| -b.abs());
-    for (k, (c, b)) in v.iter().take(12) {
-        eprintln!("DIAG #{n}   STACK net {c} blocks, {b} B: {k}");
+    for (k, (c, b)) in v.iter().take(20) {
+        eprintln!("DIAG #{n}   OLD FREED {c} blocks, {b} B: {k}");
     }
     crate::heap::charging(account);
 }
