@@ -35,6 +35,7 @@ fn world() -> World {
         frozen: vec![],
         attention: [false; 2],
         focus_in: [false; 2],
+        in_rows: false,
         unsent: vec![],
         under_way: None,
         attaching: vec![],
@@ -111,9 +112,9 @@ fn the_codes_are_the_wires() {
 }
 
 /// LAYOUT(Δ): a side closing (asked or yielding) and changing width, a
-/// right panel no longer drawn, panes moved or not, the fold and a
-/// pane's drawn flag; a pane only in one layout is neither moved nor a
-/// fold.
+/// right panel no longer drawn, panes moved or not, resized or not (a
+/// pane resized is moved too), the fold and a pane's drawn flag; a pane
+/// only in one layout is neither moved nor a fold.
 #[test]
 fn the_delta_names_each_part() {
     let before = layout();
@@ -123,7 +124,17 @@ fn the_delta_names_each_part() {
     after.panes[0].rect.x -= 200.;
     after.panes[0].rect.w += 200.;
     let d = delta(&before, &after);
-    assert_eq!(d, Delta { closes: [true, false], changes: [true, false], moved: vec![P0], fold: false });
+    assert_eq!(d, Delta { closes: [true, false], changes: [true, false], moved: vec![P0], resized: vec![P0], fold: false });
+    // Moved, its size kept; resized each way, in place.
+    let mut after = before.clone();
+    (after.panes[1].rect.x, after.panes[1].rect.y) = (after.panes[1].rect.x + 10., 60.);
+    assert_eq!(delta(&before, &after), Delta { moved: vec![P1], ..Delta::default() }, "moved only");
+    for (axis, f) in [("width", (|r: &mut Rect| r.w -= 1.) as fn(&mut Rect)), ("height", |r: &mut Rect| r.h += 1.)] {
+        let mut after = before.clone();
+        f(&mut after.panes[2].rect);
+        assert_eq!(delta(&before, &after), Delta { moved: vec![P2], resized: vec![P2], ..Delta::default() }, "its {axis}");
+        assert_eq!(delta(&before, &after).resized, [P2], "its {axis}: resized");
+    }
     // Wider, not closed.
     let mut after = before.clone();
     after.right = Side::Open(400.);
@@ -185,7 +196,8 @@ fn each_gate_refuses_its_own_case_and_only_it() {
         let w = World { frozen: vec![P2], ..world() };
         assert_eq!(admit(&w, &p), Ok(()), "{name}: another pane is frozen");
     }
-    // G1: a layout change that moves and resizes the focused pane is fine.
+    // G1: a layout change that moves and resizes the focused pane is fine,
+    // its rows not holding the keys (`g1_refuses_resizing_the_focused_pane_while_its_rows_have_the_keys`).
     let mut p = plan();
     p.after.panes[0].rect.w += 50.;
     assert_eq!(admit(&world(), &p), Ok(()), "the focused pane resized");
@@ -259,6 +271,68 @@ fn each_gate_refuses_its_own_case_and_only_it() {
     let mut p = plan();
     p.before.panes[2].drawn = false;
     assert_eq!(admit(&world(), &p), Err(FOLD), "G7: a pane drawn again");
+}
+
+/// G1's rows rule (I4): with the keys in the focused pane's rows, any
+/// plan that changes that pane's width or height is refused, grown or
+/// shrunk, on either axis, whatever the plan names (a side closing or
+/// opening, another pane's removal); one that moves it with its size
+/// kept, leaves it be, or resizes another pane is not. The keys anywhere
+/// else, none is. Only the focused pane's rows count, and G2 still reads
+/// every pane moved, resized or not.
+#[test]
+fn g1_refuses_resizing_the_focused_pane_while_its_rows_have_the_keys() {
+    let rows = World { in_rows: true, ..world() };
+    let of_p0 = |f: fn(&mut Rect)| {
+        let mut p = plan();
+        f(&mut p.after.panes[0].rect);
+        p
+    };
+    for (name, p, refused) in [
+        ("wider", of_p0(|r| r.w += 50.), true),
+        ("narrower", of_p0(|r| r.w -= 50.), true),
+        ("taller", of_p0(|r| r.h += 50.), true),
+        ("shorter", of_p0(|r| r.h -= 50.), true),
+        ("moved and narrower", of_p0(|r| (r.x, r.w) = (r.x + 50., r.w - 50.)), true),
+        ("a hair wider", of_p0(|r| r.w += 0.25), true),
+        ("moved, its size kept", of_p0(|r| (r.x, r.y) = (r.x + 50., r.y + 20.)), false),
+        ("untouched", plan(), false),
+    ] {
+        let want = if refused { Err(FOCUSED_PANE) } else { Ok(()) };
+        assert_eq!(admit(&rows, &p), want, "{name}, its rows holding the keys");
+        assert_eq!(admit(&world(), &p), Ok(()), "{name}, the keys elsewhere");
+    }
+    // Another pane resized, the focused pane's size kept.
+    let mut p = plan();
+    p.after.panes[1].rect.w += 50.;
+    assert_eq!(admit(&rows, &p), Ok(()), "another pane resized");
+    // Indirect: a side closing or opening that resizes the focused pane,
+    // and another pane's removal that grows it.
+    let mut closes = plan();
+    closes.after.rail = Side::Strip;
+    (closes.after.panes[0].rect.x, closes.after.panes[0].rect.w) = (closes.after.panes[0].rect.x - 200., 500.);
+    let mut opens = plan();
+    opens.before.rail = Side::Strip;
+    (opens.before.panes[0].rect.x, opens.before.panes[0].rect.w) = (opens.before.panes[0].rect.x - 200., 500.);
+    let mut removes = plan();
+    removes.remove.push(P1);
+    removes.after.panes.remove(1);
+    removes.after.panes[0].rect.w = 600.;
+    for (name, p) in [("the rail closing", &closes), ("the rail opening", &opens), ("P1's removal", &removes)] {
+        assert_eq!(admit(&rows, p), Err(FOCUSED_PANE), "{name} resizes the focused pane, its rows holding the keys");
+        assert_eq!(admit(&world(), p), Ok(()), "{name}, the keys elsewhere");
+    }
+    // The focused pane is the one read: P1 focused, P0 resized is fine,
+    // P1 resized is not.
+    let p1 = World { focused: P1, ..rows.clone() };
+    assert_eq!(admit(&p1, &of_p0(|r| r.w += 50.)), Ok(()), "P0 resized, P1's rows holding the keys");
+    let mut p = plan();
+    p.after.panes[1].rect.h -= 50.;
+    assert_eq!(admit(&p1, &p), Err(FOCUSED_PANE), "P1 resized, its rows holding the keys");
+    // G2 still reads every pane moved, resized or only moved.
+    for (name, p) in [("resized", of_p0(|r| r.w += 50.)), ("moved only", of_p0(|r| r.x += 50.))] {
+        assert_eq!(admit(&World { focused: P1, frozen: vec![P0], ..world() }, &p), Err(NEEDS_YOU), "G2: P0 frozen, {name}");
+    }
 }
 
 fn id_ix(id: PaneId) -> usize {

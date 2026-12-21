@@ -10451,6 +10451,10 @@ impl AppView {
         // A room kept under its end ([`keep_anchor`]): the list's, not its
         // rows' (the bar and the scroller leave it out).
         let list = Roomed { list, kept: self.panes.cur.kept.clone(), of: self.panes.cur.list_gen, pads: pad_t + pad_b, pad_b };
+        // Its rows, owned by this pane's own owner once the lane watches:
+        // G1 reads whether the keys are in the focused pane's (I4: a
+        // resize could leave the row that has them undrawn).
+        let list = self.lane_owned(|o| o.lists.get(id.index()), list.into_any_element());
         self.panes.cur.texts.borrow_mut().frame(lay.column, &m);
         self.hint_rows(&m);
         self.hold_unfold();
