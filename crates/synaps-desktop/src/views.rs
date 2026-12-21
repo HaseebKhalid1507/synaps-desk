@@ -956,6 +956,75 @@ pub(crate) fn apart(child: impl IntoElement) -> Apart {
     Apart { child: Some(Masked { child: child.into_any_element(), mask: mask.clone() }.into_any_element()), mask }
 }
 
+/// `child`, a subtree owned by `handle` in GPUI's dispatch tree: the
+/// handle set on its own node at prepaint (`Window::set_focus_handle`,
+/// gpui-pre 0.3.15 `window.rs:5937–5943`, as `track_focus` does), without
+/// `track_focus`'s mouse-down that would give the handle the keys. Every
+/// element drawn in `child` is under that node, deferred ones included
+/// (a deferred draw goes back to the node it was deferred from,
+/// `window.rs:4968`, `:4351`), so `handle.contains_focused` says whether
+/// the keys are anywhere in it, in the frame last drawn, whatever took
+/// them: a field, a button, a text view's selection (app-control G1's
+/// side rule, [`crate::app::AppView::world`]). The handle itself is never
+/// focused.
+pub(crate) fn owned(handle: &FocusHandle, child: impl IntoElement) -> AnyElement {
+    Owned { handle: handle.clone(), child: child.into_any_element() }.into_any_element()
+}
+
+struct Owned {
+    handle: FocusHandle,
+    child: AnyElement,
+}
+
+impl Element for Owned {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.set_focus_handle(&self.handle, cx);
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 /// A deferred draw under the clip it was deferred from, in its prepaint as
 /// in its paint. GPUI restores a deferred draw's content mask only to paint
 /// it (gpui-pre 0.3.12 `window.rs:4184–4217`), not to prepaint it
