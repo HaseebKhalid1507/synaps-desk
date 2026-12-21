@@ -242,6 +242,19 @@ impl Ctl {
         }
     }
 
+    /// Attach `seq` landed as `attach` at `now`, told outside any turn (the
+    /// daemon's answer, a release): the receipts waiting on it say so, a
+    /// reply held for it is due (the pump, woken), and an audit line it
+    /// makes (a landing after STOP, §4.5) goes to the file's queue now, as
+    /// a turn's settle would hand it on: no turn may follow, STOP having
+    /// closed the lane (Shady #273 B1). The queue is the file's own,
+    /// bounded and never waited on.
+    pub(crate) fn landed(&mut self, now: Instant, seq: u64, attach: synaps_client::control::table::Attach) {
+        self.desk.landed(now, seq, attach);
+        self.audit_out();
+        self.nudge();
+    }
+
     /// The window's control goes (the window closes, the app quits, or this
     /// state is freed): every grant ends in the fences first, as Off ends
     /// one, so a read made under it and not yet begun is refused at its
@@ -784,7 +797,8 @@ impl AppView {
         let state = here.state.take();
         debug_assert!(state.is_none() || call.is_some(), "state read in a turn with no call");
         let mut state = state.zip(call);
-        // What landed meanwhile, in the table before any replay reads it.
+        // What landed meanwhile, in the table before any replay reads it;
+        // an audit line it makes goes to the file with this turn's settle.
         for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
             c.desk.landed(now, seq, attach);
         }
