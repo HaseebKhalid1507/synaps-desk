@@ -1323,7 +1323,15 @@ impl AppView {
                 )
                 .tooltip(move |window, cx| crate::overlay::tip(tip.clone(), window, cx))
                 .when(live && can, |d| {
-                    d.on_click(cx.listener(|this, _, window, cx| {
+                    d.on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                        // The pointer's click. GPUI's keyboard click (a
+                        // Space or Enter let go on the focused box) is not:
+                        // the box's keys are the root's, a new press once
+                        // armed, and a Space held past the toggle's re-arm
+                        // would toggle again at its key-up.
+                        if ev.is_keyboard() {
+                            return;
+                        }
                         window.focus(&this.panes.cur.allow_all_focus, cx);
                         this.toggle_allow_all(cx);
                     }))
