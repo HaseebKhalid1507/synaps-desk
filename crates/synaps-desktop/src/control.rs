@@ -1157,10 +1157,11 @@ impl AppView {
             focused: self.panes.focused,
             frozen: self.panes.iter().filter(|p| self.frozen(p)).map(|p| p.id).collect(),
             attention: [self.model.sessions.iter().any(|s| self.asks(&s.id)), right],
-            // No element of either side takes the keys today (the window's
-            // focus holders are the root's, the panes' and the views'): the
-            // side rule of G1 holds by construction until one does.
-            focus_in: [false; 2],
+            // Each side holds the keys if what has them is drawn in it: its
+            // owner's subtree, by GPUI's dispatch tree, whatever took them
+            // (the rail's find, a button, a text view's selection), never
+            // by what a side shows (`crate::views::owned`).
+            focus_in: self.side_focus.each_ref().map(|h| h.contains_focused(window, cx)),
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
             attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
