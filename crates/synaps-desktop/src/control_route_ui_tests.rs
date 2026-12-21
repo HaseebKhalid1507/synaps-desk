@@ -349,6 +349,61 @@ impl Relay {
         }
     }
 
+    /// The relay's connection ends, as a desk disconnect does or a relay
+    /// reload does: a listener at the same path for the lane's redial
+    /// first, then the connection shut. The lane sees its end at once
+    /// (`ToDesk::Closed`, queued behind anything it read before it) and
+    /// dials again on its own backoff (`REDIAL_MS`, 1 s first).
+    pub(crate) fn cut(&mut self) -> std::os::unix::net::UnixListener {
+        let path = self.dir.join("c.sock");
+        let _ = std::fs::remove_file(&path);
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let _ = self.w.shutdown(std::net::Shutdown::Both);
+        l
+    }
+
+    /// The lane's redial taken at `l` ([`Relay::cut`]'s), the window
+    /// taking its turns meanwhile (the lane's end among them), its hello
+    /// answered as the relay booted `boot` says (the same boot: the same
+    /// relay; another: a reload) and its `desk.hello`. 10 s at most.
+    pub(crate) fn accept(
+        &mut self,
+        cx: &mut TestAppContext,
+        w: AnyWindowHandle,
+        view: &Entity<AppView>,
+        l: std::os::unix::net::UnixListener,
+        boot: RelayBoot,
+    ) {
+        use std::time::{Duration, Instant};
+        let by = Instant::now() + Duration::from_secs(10);
+        let s = loop {
+            cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap();
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("never dialed again: {e}"),
+            }
+        };
+        s.set_nonblocking(false).unwrap();
+        (self.r, self.w, self.line, self.last) = (std::io::BufReader::new(s.try_clone().unwrap()), s, String::new(), String::new());
+        assert_eq!(self.next(5_000).unwrap()["method"], "hello");
+        let daemon = view.read_with(cx, |v, _| v.ctl.as_ref().expect("Any's state").daemon.clone());
+        self.send(json!({ "id": 0, "result": {
+            "relay_boot": boot, "features": [],
+            "daemon": { "pid": daemon.pid, "generation": daemon.generation, "boot_id": daemon.boot_id, "profile": null },
+        } }));
+        assert_eq!(self.next(5_000).unwrap()["method"], "desk.hello");
+        self.send(json!({ "id": 1, "result": {} }));
+    }
+
+    /// [`Relay::cut`], then [`Relay::accept`]: the connection ends and the
+    /// lane's redial is answered as `boot`'s relay.
+    pub(crate) fn redial(&mut self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, boot: RelayBoot) {
+        let l = self.cut();
+        self.accept(cx, w, view, l, boot);
+    }
+
     /// The reply to frame `id`, the window taking its turns meanwhile
     /// (summaries passed over); 5 s at most.
     pub(crate) fn reply(&mut self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: u64) -> Value {
