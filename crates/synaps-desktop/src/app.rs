@@ -11988,8 +11988,20 @@ impl Render for AppView {
                         })
                     });
                 }
-                this.panes.cur.esc_composing = this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
-                    && this.panes.cur.composer.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some();
+                // The focused pane's composer or find bar composing: this
+                // Esc is the composition's ([`Pane::esc_composing`]).
+                let find = this.panes.cur.search.input.clone();
+                this.panes.cur.esc_composing = (this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
+                    && this
+                        .panes
+                        .cur
+                        .composer
+                        .update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx))
+                        .is_some())
+                    || find.is_some_and(|f| {
+                        f.read(cx).focus_handle(cx).is_focused(window)
+                            && f.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some()
+                    });
             }))
             // Esc closes Settings' open menu, wherever the focus is; in find
             // it clears it and leaves it.
