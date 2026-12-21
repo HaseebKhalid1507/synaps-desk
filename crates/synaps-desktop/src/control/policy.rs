@@ -7,11 +7,13 @@
 //!
 //! - **G1, the focused pane is the user's:** no SHOW, ADD, REMOVE or
 //!   SCROLL of it, and no side closes while it holds the focus holder. A
-//!   layout change that moves or resizes it is allowed (G2 and I4 apply),
-//!   except that no plan changes its width or height while the focus
-//!   holder is in its message list: a row's view dropped from the list's
-//!   drawn rows takes the keys with it (I4; [`World::in_rows`]). A pane
-//!   moved, its size kept, is not that.
+//!   LAYOUT change that moves or resizes the focused pane is allowed
+//!   subject to G2 and I4, except that any plan changing that pane's
+//!   width or height is refused while the keyboard focus holder is in its
+//!   message-list subtree; movement without a size change remains subject
+//!   to the other gates (DESIGN §4.4 G1, as amended for I4's option B: a
+//!   row's view the resize leaves undrawn takes the keys with it;
+//!   [`World::in_rows`], [`Delta::resized`]).
 //! - **G2, freeze:** no part of a plan shows, adds to, removes from or
 //!   scrolls a frozen pane (one whose tab needs you), or changes its
 //!   rectangle; no side that holds attention closes.
@@ -349,8 +351,12 @@ pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
 /// then what may clear (G7, G2, G3, G4, G5).
 pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
     let d = delta(&p.before, &p.after);
-    // G1: what the plan names; a side it closes holding the keys.
-    if p.touched().any(|id| *id == w.focused) || (0..2).any(|s| d.closes[s] && w.focus_in[s]) {
+    // G1: what the plan names; a side it closes holding the keys; the
+    // focused pane resized, its rows holding them, whatever the plan names.
+    if p.touched().any(|id| *id == w.focused)
+        || (0..2).any(|s| d.closes[s] && w.focus_in[s])
+        || (w.in_rows && d.resized.contains(&w.focused))
+    {
         return Err(FOCUSED_PANE);
     }
     // G7.
