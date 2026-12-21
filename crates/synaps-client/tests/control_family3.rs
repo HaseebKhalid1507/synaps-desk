@@ -7,7 +7,10 @@
 //! - **queued:** the `desk.call` is in the lane's queue, not yet turned;
 //! - **a read built, not written:** its turn made the sealed reply, which
 //!   the control thread hasn't written;
-//! - **committed:** the verb committed, its id then resent.
+//! - **committed:** the verb committed, its id then resent;
+//! - **held:** the verb reserved and held by a gate that clears without
+//!   the agent (§4.4: G2 `needs_you`, G4 `attaching`, G5 `pointer`, whose
+//!   lease ends by itself), its CLI waiting (§3.5).
 //!
 //! Asserted, with each answer's exact code and exit: nothing is admitted
 //! after STOP or the grant's end (§4.5's linearization point), and a
@@ -15,12 +18,20 @@
 //! resend is its receipt again; Dead marks only work never admitted; a
 //! dropped read is never written. A disconnect or a reload ends no grant:
 //! a call queued across one may still run, once, and its resend says so.
+//! A held call is answered by STOP or Off in their turn, as its entry
+//! then stands (Dead, `stopped` or `grant_ended`, with no outcome before),
+//! and its resend says so again; a disconnect or a reload takes its
+//! waiter with the connection and leaves it `cancelled: disconnected`, so
+//! its resend is judged afresh and runs once. Either way it is never run
+//! while held, nor once what held it clears or its lease ends.
 //!
 //! The rest of §6's points are elsewhere or later. Reservation, admission
 //! and commit are one UI turn, so nothing lands between them (§4.5: every
 //! admission lies wholly before or after STOP). The first frame and a save
-//! finishing are the window's (`control_trace3_ui_tests`). Waiting comes
-//! with D2b's G4 waits, and the landing with D2b-2's `session.open`.
+//! finishing are the window's (`control_trace3_ui_tests`). The gates'
+//! own verdicts are the app's (`control_route_ui_tests`): here the app's
+//! handler stands in, holding as each case says. The landing is family
+//! 3's navigation matrix (4a).
 
 mod control_harness;
 
@@ -28,6 +39,7 @@ mod control_harness;
 mod unix {
     use super::control_harness::relay::*;
     use cards_spec::control::RequestId;
+    use synaps_client::control::table::Is;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Inject {
@@ -68,8 +80,7 @@ mod unix {
                 ui.hang_up();
             }
             Inject::Off => {
-                ui.desk.disable(w1());
-                ui.publish();
+                ui.off();
                 ui.hang_up();
             }
             Inject::Disconnect => {
@@ -136,6 +147,74 @@ mod unix {
         }
     }
 
+    /// A gate that holds a call (§4.4), as the app's handler says it.
+    #[derive(Clone, Copy, Debug)]
+    enum Gate {
+        /// G2: a pane or a side that needs the user.
+        NeedsYou,
+        /// G4: the user's own attach in flight.
+        Attaching,
+        /// G5: the pointer's lease, which ends by itself.
+        Pointer,
+    }
+
+    const GATES: [Gate; 3] = [Gate::NeedsYou, Gate::Attaching, Gate::Pointer];
+
+    /// G5's lease: the desk runs the call again when it ends.
+    const LEASE: Duration = Duration::from_millis(300);
+
+    impl Gate {
+        fn name(self) -> &'static str {
+            match self {
+                Gate::NeedsYou => "g2_needs_you",
+                Gate::Attaching => "g4_attaching",
+                Gate::Pointer => "g5_pointer",
+            }
+        }
+
+        /// Its `busy` reason, and when it clears at the latest if the app
+        /// knows: only G5's lease ends by itself.
+        fn holds(self) -> (Why, Option<Duration>) {
+            match self {
+                Gate::NeedsYou => (Why::NeedsYou, None),
+                Gate::Attaching => (Why::Attaching, None),
+                Gate::Pointer => (Why::Pointer, Some(LEASE)),
+            }
+        }
+    }
+
+    /// What a held call's own attempt is answered when `i` comes: STOP and
+    /// Off answer it in their turn, as its entry then stands (§4.5); a
+    /// disconnect or a reload takes its waiter with the connection.
+    fn held_answer(i: Inject) -> &'static str {
+        match i {
+            Inject::Stop => "cancelled: stopped",
+            Inject::Off => "cancelled: grant_ended",
+            Inject::Disconnect | Inject::Reload => cut_off(i),
+        }
+    }
+
+    /// A held call's entry once `i` came, with no waiter left: Dead, with
+    /// no outcome before (it never had one), or Cancelled and retryable
+    /// (§3.6's table and "Waiters").
+    fn held_entry(i: Inject) -> Is {
+        match i {
+            Inject::Stop => Is::Dead(Why::Stopped, None),
+            Inject::Off => Is::Dead(Why::GrantEnded, None),
+            Inject::Disconnect | Inject::Reload => Is::Cancelled(Why::Disconnected),
+        }
+    }
+
+    /// Id `x`'s entry at the desk: its state and its waiters.
+    fn entry(ui: &Ui, x: &str) -> Option<(Is, u8)> {
+        ui.desk.table().get(&RequestId::parse(x).unwrap()).map(|e| (e.is, e.waiters))
+    }
+
+    /// Id `x`'s commits.
+    fn commits(ui: &Ui, x: &str) -> usize {
+        ui.win.committed.iter().filter(|i| *i == x).count()
+    }
+
     pub(super) fn family3(ext_bin: &Path, cli_bin: &Path) -> Vec<String> {
         let home = Home::new();
         daemon(&home);
@@ -147,6 +226,9 @@ mod unix {
         let g = ui.any();
         run.cli.routed(&mut ui, g);
         let mut every = Vec::new();
+        // Held calls were judged (the handler said "for now"), never
+        // admitted: `ran` has them, `committed` must not while Dead.
+        let mut held = Vec::new();
 
         for i in ALL {
             run.case(&format!("queued_then_{}", i.name()), |r| {
@@ -224,6 +306,52 @@ mod unix {
                 assert_eq!(ui.win.ran.iter().filter(|y| **y == x).count(), 1, "run once");
                 every.push(x);
             });
+
+            for gate in GATES {
+                run.case(&format!("held_by_{}_then_{}", gate.name(), i.name()), |r| {
+                    let x = r.cli.mint();
+                    let (rev, ran) = (ui.win.rev, ui.win.ran.len());
+                    (ui.win.wait, ui.win.wait_on) = (true, Some(gate.holds()));
+                    let c = r.cli.spawn(&split(&["--request-id", &x, "--wait", "20s"]));
+                    let call = ui.next_call(Duration::from_secs(10));
+                    ui.turn(call);
+                    assert_eq!(entry(&ui, &x), Some((Is::Waiting, 1)), "{gate:?}: held, reserved, not run");
+                    assert_eq!((ui.win.ran.len(), commits(&ui, &x)), (ran + 1, 0), "{gate:?}: judged once, for now");
+                    // G5's wake is the lease's end; the others' the waiter's
+                    // time, unless an event clears them first.
+                    let wake = ui.desk.next_wake().expect("a wake").saturating_duration_since(Instant::now());
+                    assert_eq!(wake <= LEASE, gate.holds().1.is_some(), "{gate:?}: its wake in {wake:?}");
+                    inject(i, &mut ui, &mut ext, r);
+                    answered(c).is(held_answer(i), "the held call's own attempt");
+                    assert_eq!(entry(&ui, &x), Some((held_entry(i), 0)), "{gate:?}: its entry");
+                    assert!(!ui.desk.waiting(), "{gate:?}: nothing held");
+                    // What held it clears, as the app's event says it
+                    // (`Ui::clear`: the desk poked), and G5's lease runs
+                    // out: nothing judges it again, nothing runs it.
+                    let judged = ui.win.ran.len();
+                    ui.clear();
+                    std::thread::sleep(LEASE + Duration::from_millis(50));
+                    ui.waits();
+                    assert_eq!(
+                        (ui.win.ran.len(), ui.win.rev, commits(&ui, &x)),
+                        (judged, rev, 0),
+                        "{gate:?}: not judged again, nothing committed, the user's state as it was"
+                    );
+                    resume(i, &mut ui, r);
+                    let a = r.cli.attempt(&mut ui, &split(&["--request-id", &x]));
+                    if i.ends_grant() {
+                        a.is(held_answer(i), "resent: Dead, again with its why");
+                        assert!(a.out["error"]["detail"].is_null(), "no outcome before: {}", a.out);
+                        assert_eq!((ui.win.ran.len(), ui.win.rev, commits(&ui, &x)), (judged, rev, 0), "{gate:?}: never run");
+                    } else {
+                        a.is("ok", "resent: judged afresh");
+                        assert_eq!(a.out.get("replayed"), None, "run now: {}", a.out);
+                        assert_eq!((ui.win.rev, commits(&ui, &x)), (rev + 1, 1), "{gate:?}: run once");
+                    }
+                    ui.win.wait_on = None;
+                    held.push(x);
+                });
+            }
         }
 
         run.case("at_most_one_commit_and_dead_never_admitted", |_| {
@@ -237,6 +365,12 @@ mod unix {
                     && h.is == EntryState::Dead
                 {
                     assert!(!ui.win.ran.contains(x), "{x}: Dead, though it was admitted");
+                }
+            }
+            for x in &held {
+                let id = RequestId::parse(x).expect("an id");
+                if ui.desk.table().held(&id).is_some_and(|h| h.is == EntryState::Dead) {
+                    assert!(!ui.win.committed.contains(x), "{x}: Dead, though it committed");
                 }
             }
         });
