@@ -48,7 +48,8 @@ use std::time::Instant;
 // landings' recovery, the agent's navigation path, the frame's cuts,
 // marks and re-aim, the pointer's watch, the chip, the tripwire on
 // effects, a detach's remembering, the human's selection's bookkeeping
-// (I4) and a key's clearing re-aim's note. The summary's observer is made
+// (I4), a key's clearing re-aim's note and G1's owners (made and drawn:
+// `AppView::lane_watch`, `AppView::lane_owned`). The summary's observer is made
 // with the lane's state, when Any first goes on (`AppView::control_any`):
 // neither build has it never enabled. What stays is the door the user
 // sees with the lane Off (the palette's rows, the Settings row and STOP's
@@ -328,6 +329,20 @@ pub(crate) struct Lane {
     /// tracks nothing on user actions and builds nothing for it a frame
     /// (§1.7).
     pub(crate) watching: bool,
+    /// G1's owners ([`Owners`]): made in the call that starts the watch
+    /// ([`AppView::lane_watch`]), and so `blind` with it, kept for the rest
+    /// of the run, drawn from the frame that first draws the watch. Never
+    /// before (§1.7: a desk that never enables makes none and draws none a
+    /// frame), and never in the build without the lane (`lane-less`). No
+    /// gate reads one that no frame has drawn: while [`Lane::blind`] G4
+    /// holds every admission, and nothing clears it but what a frame drawn
+    /// with the watch says (the watch's events, heard by that frame's
+    /// listeners, and X11's probe, asked from that frame), which drew the
+    /// owners too (both by the window's render). STOP, Off and Any again
+    /// keep them, as they keep the watch, and so does the watch's end
+    /// (`lane_unwatch`: made once a run): nothing is focused, nothing moves
+    /// the keys.
+    pub(crate) owners: Option<Owners>,
     /// The window's `rev` (§2.2).
     pub(crate) rev: Rev,
     /// Tests: a turn whose tripwire goes off answers `internal` and
@@ -342,6 +357,22 @@ pub(crate) struct Lane {
     pub(crate) i4_expected: bool,
     #[cfg(test)]
     pub(crate) i4_seen: u64,
+}
+
+/// app-control's focus owners: handles that each own a subtree as drawn
+/// ([`crate::views::owned`]), so a gate reads from GPUI's dispatch tree
+/// whether the keys are anywhere in it, whatever took them
+/// ([`AppView::world`]). Never focused themselves, never tab stops.
+#[derive(Debug)]
+pub(crate) struct Owners {
+    /// The two sides', rail then right panel (`AppView::render_side`).
+    pub(crate) sides: [gpui_kit::FocusHandle; 2],
+}
+
+impl Owners {
+    pub(crate) fn new(cx: &App) -> Owners {
+        Owners { sides: [cx.focus_handle(), cx.focus_handle()] }
+    }
 }
 
 /// A window's `rev` (§2.2): one more each time the layout signature
@@ -510,11 +541,19 @@ impl AppView {
     /// ([`Lane::blind`]) until the watch, drawn from the next frame (this
     /// asks for it), hears what says (6b-3: [`crate::buttons`]). Its
     /// platform is read now; on X11 that frame asks the server
-    /// ([`AppView::lane_ready`]).
+    /// ([`AppView::lane_ready`]). G1's owners are made with it, drawn from
+    /// the same frame ([`Lane::owners`]).
     pub(crate) fn lane_watch(&mut self, cx: &mut Context<Self>) {
         if !self.lane.watching {
             self.lane.watching = true;
             self.lane.buttons = Known::START;
+            // G1's owners, made in the call that starts it blind, drawn
+            // from the frame that first draws it ([`Lane::owners`]): once a
+            // run, kept through the watch's end.
+            #[cfg(not(feature = "lane-less"))]
+            if self.lane.owners.is_none() {
+                self.lane.owners = Some(Owners::new(cx));
+            }
             let name = cx.compositor_name();
             let platform = Platform::of(name);
             // Tests: GPUI's test platform names none, as macOS's does; its
@@ -722,6 +761,24 @@ impl AppView {
             self.lane.watch.ready = Ready::Due;
             cx.notify();
         }
+    }
+
+    /// `child`, owned by the owner `pick` names ([`crate::views::owned`])
+    /// once the lane watches ([`Lane::owners`]). Before, and in the build
+    /// without the lane (`lane-less`), `child` itself: nothing is built
+    /// for the lane a frame (§1.7).
+    pub(crate) fn lane_owned(
+        &self,
+        pick: impl FnOnce(&Owners) -> &gpui_kit::FocusHandle,
+        child: gpui_kit::AnyElement,
+    ) -> gpui_kit::AnyElement {
+        #[cfg(not(feature = "lane-less"))]
+        if let Some(o) = &self.lane.owners {
+            return crate::views::owned(pick(o), child);
+        }
+        #[cfg(feature = "lane-less")]
+        let _ = pick;
+        child
     }
 
     fn agent_step(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
@@ -1157,10 +1214,13 @@ impl AppView {
             focused: self.panes.focused,
             frozen: self.panes.iter().filter(|p| self.frozen(p)).map(|p| p.id).collect(),
             attention: [self.model.sessions.iter().any(|s| self.asks(&s.id)), right],
-            // No element of either side takes the keys today (the window's
-            // focus holders are the root's, the panes' and the views'): the
-            // side rule of G1 holds by construction until one does.
-            focus_in: [false; 2],
+            // Each side holds the keys if what has them is drawn in it: its
+            // owner's subtree, by GPUI's dispatch tree, whatever took them
+            // (the rail's find, a button, a text view's selection), never
+            // by what a side shows (`crate::views::owned`). No owner made
+            // (read outside a turn, which starts the watch first): not
+            // known, so held.
+            focus_in: self.lane.owners.as_ref().map_or([true; 2], |o| o.sides.each_ref().map(|h| h.contains_focused(window, cx))),
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
             attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
@@ -1608,6 +1668,10 @@ mod segments_tests;
 #[cfg(all(test, unix))]
 #[path = "control_trace_tests.rs"]
 mod trace_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_side_focus_tests.rs"]
+mod side_focus_tests;
 
 #[cfg(all(test, unix))]
 #[path = "control_route_nav_tests.rs"]
