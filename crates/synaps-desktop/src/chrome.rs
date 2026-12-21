@@ -1355,7 +1355,7 @@ impl AppView {
     pub(crate) fn render_side(&self, rail: bool, side: Side, p: &Palette, cx: &Context<Self>) -> AnyElement {
         // Its owner's once the lane watches, open or a strip, landed or in
         // flight: G1 reads whether the keys are in it (`AppView::world`).
-        self.lane_owned(|o| &o.sides[usize::from(!rail)], self.side_drawn(rail, side, p, cx))
+        self.lane_owned(|o| o.sides.get(usize::from(!rail)), self.side_drawn(rail, side, p, cx))
     }
 
     /// [`Self::render_side`]'s content.
