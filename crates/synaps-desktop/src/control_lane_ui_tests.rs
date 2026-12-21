@@ -568,13 +568,81 @@ fn a_turn_reads_the_window(cx: &mut TestAppContext) {
     turn(cx, w, &view, call("pane.split", json!({ "side": "down" }), g, 2));
     let listing = turn(cx, w, &view, call("commands", json!({}), g, 3)).unwrap().outcome.expect("commands");
     assert_eq!(listing["rev"], json!(now), "a read's answer: the view's rev");
-    assert_eq!(listing["result"], crate::control_lane::commands(false));
-    assert!(!listing["result"].is_null(), "the registry's listing");
+    assert_eq!(bare(&listing), agents(), "the registry's listing");
+    // Off for this window (§3.1): split panes off in its settings, one pane.
+    assert_eq!(offs(&listing), want(&[("pane.split", "split panes are off"), ("pane.close", "one pane")]));
     turn(cx, w, &view, call("state", json!({ "nope": "abc" }), g, 4));
     let log = view.read_with(cx, |v, _| v.ctl.as_ref().unwrap().desk.audit().log(crate::control_lane::w1(), 10, None));
     let args: Vec<Value> = log["entries"].as_array().unwrap().iter().map(|l| l["args"].clone()).collect();
     assert_eq!(args[0], json!({ "side": "right" }), "an enum word, verbatim");
     assert_eq!(args[3], json!({ "nope": { "len": 3 } }), "anything else, its length");
+}
+
+/// A `commands` answer's Specs without their `off`.
+fn bare(listing: &Value) -> Vec<Value> {
+    let specs = listing["result"].as_array().expect("the Specs");
+    let bare = |mut s: Value| {
+        s.as_object_mut().expect("a Spec").remove("off");
+        s
+    };
+    specs.iter().cloned().map(bare).collect()
+}
+
+/// The registry's listing (`fixtures/commands.json`): the Specs an agent
+/// may run.
+fn agents() -> Vec<Value> {
+    crate::commands::listing().as_array().expect("the Specs").iter().filter(|s| !s["agent"].is_null()).cloned().collect()
+}
+
+/// Each Spec's `off` in a `commands` answer, by id (None: it gives none).
+fn offs(listing: &Value) -> Vec<(String, Option<Value>)> {
+    let specs = listing["result"].as_array().expect("the Specs");
+    specs.iter().map(|s| (s["id"].as_str().expect("its id").to_string(), s.get("off").cloned())).collect()
+}
+
+/// [`offs`] with every Spec an agent may run available (`off` null), but
+/// `unavailable`'s, each with its reason.
+fn want(unavailable: &[(&str, &str)]) -> Vec<(String, Option<Value>)> {
+    let why = |id: &str| unavailable.iter().find(|(u, _)| *u == id).map_or(Value::Null, |(_, why)| json!(why));
+    crate::commands::SPECS.iter().filter(|s| s.agent.is_some()).map(|s| (s.id.to_string(), Some(why(s.id)))).collect()
+}
+
+/// `commands` is the registry with `off` evaluated for the target window
+/// (§3.1), as it is when read: what can't run there now, for the user and
+/// an agent alike, and why; null for the rest. One pane can't close; nine
+/// can't split; with two or eight, everything is on. What an agent's call is
+/// refused for (a gate, the focused pane) or a call's args are never
+/// `off`.
+#[gpui_kit::test]
+fn commands_say_what_is_off_in_the_window_now(cx: &mut TestAppContext) {
+    let (w, view) = window(cx);
+    view.update(cx, |v, _| v.app_settings.split = true);
+    let g = any(cx, w, &view);
+    let read = |cx: &mut TestAppContext, n: u8| turn(cx, w, &view, call("commands", json!({}), g, n)).unwrap().outcome.expect("commands");
+    let one = read(cx, 1);
+    assert_eq!(offs(&one), want(&[("pane.close", "one pane")]), "one pane");
+    assert_eq!(bare(&one), agents());
+    let close_focused = |cx: &mut TestAppContext| {
+        let last = view.read_with(cx, |v, _| v.panes.focused);
+        view.update(cx, |v, _| {
+            v.in_pane(last, |v| v.close_pane());
+        });
+        wait(cx, w, &view, 1000);
+    };
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_pane(Some(crate::split::Side::Right), window, cx))).unwrap();
+    wait(cx, w, &view, 1000);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 2);
+    assert_eq!(offs(&read(cx, 2)), want(&[]), "two panes: everything on");
+    close_focused(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 1);
+    super::find_ui_tests::nine(cx, w, &view);
+    assert_eq!(offs(&read(cx, 3)), want(&[("pane.split", "9 panes is the most")]), "nine panes");
+    close_focused(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.len()), 8);
+    assert_eq!(offs(&read(cx, 4)), want(&[]), "eight panes: everything on");
+    // `--all`: the same Specs (each has an agent version), off the same.
+    let all = turn(cx, w, &view, call("commands", json!({ "all": true }), g, 5)).unwrap().outcome.expect("commands");
+    assert_eq!(offs(&all), want(&[]));
 }
 
 /// The audit file gets each call's line, with the desk and the time.
