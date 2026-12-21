@@ -1511,9 +1511,13 @@ impl AppView {
             if (p.rect.w > was.rect.w || p.rect.h > was.rect.h) && !pane.list.is_following_tail() {
                 // Another width re-wraps its rows: the top row is held at
                 // the same part of it (GPUI keeps the px into it, which a
-                // row half as tall no longer has).
+                // row half as tall no longer has), by the next frame's
+                // re-measure before its layout, where GPUI drops every
+                // row's height at the new width anyway: not here, where it
+                // would cost the turn a pass over every row
+                // ([`crate::pane::Pane::rewrap_kept`]).
                 if p.rect.w != was.rect.w {
-                    pane.list.remeasure();
+                    pane.rewrap_kept.set(true);
                 }
                 let top = pane.list.logical_scroll_top();
                 pane.kept.set(Some(crate::app::Kept { list: pane.list_gen, top, room: p.rect.h.ceil(), theirs: false }));

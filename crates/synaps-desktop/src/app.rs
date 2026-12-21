@@ -10280,6 +10280,13 @@ impl AppView {
         // reads it again as before; none is held there (`tail_slack`: not
         // fluid, none).
         let widens = lay.column > self.panes.cur.layout.column;
+        // An agent's change re-wrapped the rows while the user's anchor is
+        // kept: measured again before this layout, the top row held in
+        // proportion as it re-wraps (`ListState::remeasure`; one below too
+        // keeps that proportion).
+        if self.panes.cur.rewrap_kept.take() {
+            self.panes.cur.list.remeasure();
+        }
         if landed || lay.tight != self.panes.cur.layout.tight {
             self.panes.cur.list.remeasure();
             self.panes.cur.metrics_gen = self.panes.next_gen();

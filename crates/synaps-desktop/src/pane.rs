@@ -137,6 +137,11 @@ pub struct Pane {
     /// while the list was scrolled back (app-control I4,
     /// [`crate::app::keep_anchor`]).
     pub(crate) kept: Rc<Cell<Option<crate::app::Kept>>>,
+    /// An agent's layout change re-wraps the rows while the anchor is kept
+    /// ([`Pane::kept`]): the next frame measures them again before its
+    /// layout, the top row held in proportion (`AppView::pane_main`),
+    /// never the agent's turn.
+    pub(crate) rewrap_kept: Cell<bool>,
     /// The markdown rows' text views, and whose parse is pending ([`turns::TextRows`]).
     pub(crate) texts: Rc<RefCell<turns::Views>>,
     /// The markdown rows' links to files (file-viewer DESIGN §5), by item
@@ -536,6 +541,7 @@ impl Pane {
             scroll_carry: None,
             hold_back: Rc::new(Cell::new(false)),
             kept: Rc::new(Cell::new(None)),
+            rewrap_kept: Cell::new(false),
             texts,
             links: Default::default(),
             scroller: crate::scroll::Scroller::default(),
