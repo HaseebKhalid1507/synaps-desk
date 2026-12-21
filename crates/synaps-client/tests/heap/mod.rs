@@ -406,8 +406,8 @@ pub mod sites {
         }
         let mut st = ([0usize; DEPTH], 0usize);
         unsafe { _Unwind_Backtrace(step, &mut st as *mut _ as *mut c_void) };
-        let ips = st.0[..st.1].to_vec();
         with(|s| {
+            let ips = st.0[..st.1].to_vec();
             let id = match s.ids.get(&ips) {
                 Some(id) => *id,
                 None => {

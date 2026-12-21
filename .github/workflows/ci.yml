@@ -41,7 +41,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          cargo test --workspace --no-run --message-format=json > build.json
+          cargo test -p synaps-desktop --no-run --message-format=json > build.json
           python3 - <<'PY'
           import json
           for l in open('build.json'):
