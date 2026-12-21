@@ -3322,6 +3322,40 @@ fn a_click_on_allow_all_toggles_it(cx: &mut TestAppContext) {
     }
 }
 
+/// The box's click acts only on a card that can: inside the toggle's
+/// re-arm a click on it toggles nothing and leaves the keys where the
+/// card's press puts them (the card's), not on the box. Armed again, the
+/// same click toggles it and focuses it.
+#[gpui_kit::test]
+fn a_click_on_allow_all_inside_its_rearm_does_nothing(cx: &mut TestAppContext) {
+    let (w, view, _events) = open(cx);
+    allow_all_up(cx, w, &view);
+    let at = |cx: &mut TestAppContext| VisualTestContext::from_window(w, cx).debug_bounds("card-allow-all").expect("the box").center();
+    rearmed(cx, w, &view);
+    // The arm's clock held here: the toggle's re-arm doesn't end.
+    crate::app::pin_arm_clock(Some(std::time::Instant::now()));
+    let p = at(cx);
+    click_at(cx, w, p);
+    settle(cx, w, 4);
+    assert!(allow_all_checked(cx, &view) && box_focused(cx, w, &view), "armed: the click checks it and focuses it");
+    // The keys back on the card; a frame drawn inside the re-arm.
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| window.focus(&v.focus, cx))).expect("the window");
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 4);
+    assert!(!box_focused(cx, w, &view), "the card has the keys");
+    let p = at(cx);
+    click_at(cx, w, p);
+    settle(cx, w, 4);
+    assert!(allow_all_checked(cx, &view), "inside the re-arm: the click toggles nothing");
+    assert!(!box_focused(cx, w, &view), "inside the re-arm: the box takes no keys");
+    crate::app::pin_arm_clock(None);
+    rearmed(cx, w, &view);
+    let p = at(cx);
+    click_at(cx, w, p);
+    settle(cx, w, 4);
+    assert!(!allow_all_checked(cx, &view) && box_focused(cx, w, &view), "armed again: the click unchecks it and focuses it");
+}
+
 /// Enter on the focused box is no toggle: only Space is its key (Q2). An
 /// unmodified Enter's key-up is GPUI's keyboard click, not the pointer's.
 #[gpui_kit::test]
