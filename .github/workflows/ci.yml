@@ -1,292 +1,30 @@
+# DIAGNOSTIC ONLY (spike/diag-kit-sites, never for merge): what
+# kit_history_is_what_the_plan_assumes' high measurements free, by the
+# call stack that made it.
 name: CI
 on:
   push:
-    branches: [main, "spike/**"]
-    tags: ["*"]
-  pull_request:
-  workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+    branches: ["spike/diag-kit-sites"]
 
 permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
 
-# Every lane runs in parallel: lint, the release build and the three test
-# lanes (each built once, its tests in slices on runners of their own).
-# The `ci` job at the end checks the test lanes across their slices and is
-# the one result to wait on.
 jobs:
-  lint:
-    name: clippy + client alone (${{ matrix.os }})
+  diag:
+    name: kit history diag (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # Formatting (`rustfmt.toml`), first: it needs no build. Linux only,
-      # the same on every platform.
-      - name: Format (cargo fmt --check)
-        if: runner.os == 'Linux'
-        run: cargo fmt --all --check
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Linux system packages
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      # The house rules (`clippy.toml`'s disallowed methods, denied in the
-      # desktop's `[lints]`) and every other lint, as errors.
-      - name: Clippy (workspace, all targets, -D warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The measuring harness (tests only, `--features measure`): its code
-      # checked as the rest is. Linux only: it is the same on every platform.
-      - name: Clippy (the desktop with the measuring harness)
-        if: runner.os == 'Linux'
-        run: cargo clippy -p synaps-desktop --all-targets --locked --features measure -- -D warnings
-      # The turn budget's harness (`control-budget`, src/control_budget.rs),
-      # its tests included: the budget job lints its release binary alone.
-      # Debug, as above: a release test build drops cfg(debug_assertions)
-      # tests and leaves what only they use unused (Shady #251 R3).
-      - name: Clippy (the desktop with the turn budget's harness)
-        if: runner.os == 'Linux'
-        run: cargo clippy -p synaps-desktop --all-targets --locked --features control-budget -- -D warnings
-      # Provenance is a type (app-control DESIGN §4.6 "Tests", Shady #238
-      # B2): the probe (`src/control_state/probe.rs`) makes an export's
-      # string from a raw `String`, from desk surfaces through each of
-      # `text.rs`'s factories, from sources of its own, and by the string
-      # routes (gone, private or the tests' only), beside `state`'s own
-      # builder. The compiler must refuse each line that ends `// want
-      # <codes>` with an error of one of those codes, at that line, and
-      # nothing else: as many errors as wants. (E0423, a tuple struct's
-      # private field: "cannot initialize a tuple struct which contains
-      # private fields"; E0603 is accepted beside it, as some compilers
-      # say it.) Linux only: the same everywhere.
-      - name: Provenance probe (must not compile)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set +e
-          cargo clippy -p synaps-desktop --locked --features provenance-probe --message-format short --color never > probe.txt 2>&1
-          rc=$?
-          set -e
-          cat probe.txt
-          [ "$rc" -ne 0 ] || { echo "::error::the probe compiled: an export's string from no source"; exit 1; }
-          grep -E '^[^ ]+\.rs:[0-9]+:[0-9]+: error' probe.txt | sort -u > errors.txt || true
-          echo "--- errors"; cat errors.txt
-          # Plain text (`--color never`: CI's CARGO_TERM_COLOR is always),
-          # or no line would read as an error and every want would fail.
-          [ -s errors.txt ] || { echo "::error::no error lines read from the probe's output"; exit 1; }
-          probe=crates/synaps-desktop/src/control_state/probe.rs
-          grep -nE '// want E[0-9]{4}(\|E[0-9]{4})*$' "$probe" | sed -E 's#^([0-9]+):.*// want (.*)$#\1 \2#' > wants.txt
-          echo "--- wants"; cat wants.txt
-          [ "$(wc -l < wants.txt)" -ge 2 ] || { echo "::error::the probe names no wants"; exit 1; }
-          while read -r line codes; do
-            grep -qE "control_state/probe\.rs:$line:[0-9]+: error\[($codes)\]" errors.txt \
-              || { echo "::error file=$probe,line=$line::no $codes here: the compiler took it"; exit 1; }
-          done < wants.txt
-          [ "$(wc -l < errors.txt)" -eq "$(wc -l < wants.txt)" ] || { echo "::error::the probe failed for another reason too"; exit 1; }
-      # The client on its own, as a crate that uses it alone builds it:
-      # serde_json without `preserve_order` (its maps sort their keys).
-      - name: Test synaps-client on its own (fixtures, named-pipe derivation on Windows)
-        run: cargo test -p synaps-client --locked
-      # The vendored Markdown parser's own unit tests (vendor/markdown/
-      # PATCHES.md): its table-pipe decode against upstream's loop, and
-      # linear in time. Not a member, so its own workspace, its versions
-      # pinned by ours (the lockfile copied, then pruned); release, as it
-      # ships. Linux only: the same on every platform.
-      - name: Test the vendored Markdown parser on its own (release)
-        if: runner.os == 'Linux'
-        run: |
-          set -o pipefail
-          cp Cargo.lock vendor/markdown/Cargo.lock
-          cargo test --manifest-path vendor/markdown/Cargo.toml --release --lib -- --nocapture --test-threads=1 2>&1 | tee vendored.log
-          grep -E "^(TIME|test result)" vendored.log >> "$GITHUB_STEP_SUMMARY" || true
-
-  # The workspace as it ships, on both platforms (the client's fixtures in
-  # the desktop's build, #28), and the split-on-tests lane, Linux only: the
-  # layout is the same on every platform. See tests.yml.
-  tests-linux:
-    name: tests (workspace, ubuntu)
-    uses: ./.github/workflows/tests.yml
-    with:
-      os: ubuntu-latest
-      lane: workspace
-      slices: 6
-
-  tests-windows:
-    name: tests (workspace, windows)
-    uses: ./.github/workflows/tests.yml
-    with:
-      os: windows-latest
-      lane: workspace
-      slices: 5
-
-  tests-split-on:
-    name: tests (split-on, ubuntu)
-    uses: ./.github/workflows/tests.yml
-    with:
-      os: ubuntu-latest
-      lane: split-on
-      slices: 6
-
-  # The measuring harness (`--features measure`, src/measure.rs): its own
-  # tests, which no other lane builds (off, the root draws as it ships).
-  # One at a time: GPUI's trace of draws is the process's. Its timing
-  # drives are ignored: a timing run takes them (scripts/measure-run.py).
-  measure:
-    name: measuring harness (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The test lanes' cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests
-          save-if: false
-      - name: Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      - name: The harness's own tests
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p synaps-desktop --locked --features measure -- measure_tests:: --test-threads=1 2>&1 | tee measure.log
-          # A filter that matched nothing would pass: some ran, none failed.
-          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' measure.log
-
-  # App control never enabled costs no allocation (DESIGN v4.1 §1.7, §6
-  # family 5; D2's 6b): `control_alloc_tests`' scripted run, its UI
-  # thread's allocations counted, in the default build 24 times and in the
-  # desk with its lane compiled out (`--features lane-less`, a test build
-  # no other lane makes) twice, ordinary runs. All must be equal, phase by
-  # phase: startup, idle frames, events, keys, panes, pointer. gpui's
-  # draw-duration histograms grow with the wall clock: the test sets their
-  # growth aside, by its frames, and reports it (`frame_timings`).
-  never-enabled:
-    name: never enabled, against the lane-less build (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The test lanes' cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests
-          save-if: false
-      - name: Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      - name: The runs, in each build
-        shell: bash
-        run: |
-          set -o pipefail
-          t=control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does
-          mkdir -p never-enabled
-          failed=0
-          # A run: its name, the build's features.
-          run() {
-            SYNAPS_NEVER_ENABLED_OUT="$PWD/never-enabled/$1.json" cargo test -p synaps-desktop --locked $2 -- --exact "$t" 2>&1 | tee "never-enabled/$1.log" || true
-            # A filter that matched nothing would pass: it ran, and passed.
-            grep -qE '^test result: ok\. 1 passed; 0 failed' "never-enabled/$1.log" || { echo "::error::$1: the test failed or didn't run"; failed=1; }
-          }
-          for i in $(seq 24); do run "default-$i" ""; done
-          run lane-less-1 "--features lane-less"
-          run lane-less-2 "--features lane-less"
-          exit $failed
-      # Their numbers compared even when a run failed (each writes them
-      # before its own checks).
-      - name: Equal, phase by phase, run by run
-        if: always()
-        shell: python3 {0}
-        run: |
-          import json, os, sys
-          names = [f"default-{i}" for i in range(1, 25)] + ["lane-less-1", "lane-less-2"]
-          runs = {n: json.load(open(f"never-enabled/{n}.json")) for n in names}
-          bad = [f"{n}: built {r['build']}" for n, r in runs.items() if r["build"] != n.rsplit("-", 1)[0]]
-          d = [r for n, r in runs.items() if n.startswith("default-")]
-          ll = [r for n, r in runs.items() if n.startswith("lane-less-")]
-          n = lambda p: (p["blocks"], p["bytes"])
-          rows = ["| phase | default (blocks, bytes) | lane-less | delta | gpui's draw durations, set aside (blocks, bytes) |", "|---|---|---|---|---|"]
-          for k, ph in enumerate(ll[0]["phases"]):
-              name = ph["phase"]
-              if any(r["phases"][k]["phase"] != name for r in runs.values()):
-                  bad.append(f"phase {k}: not {name} in every run")
-                  continue
-              dv = sorted({n(r["phases"][k]) for r in d})
-              lv = sorted({n(r["phases"][k]) for r in ll})
-              if len(dv) > 1:
-                  bad.append(f"{name}: the default build's {len(d)} runs differ, {dv}")
-              if len(lv) > 1:
-                  bad.append(f"{name}: the lane-less build's {len(ll)} runs differ, {lv}")
-              if dv != lv:
-                  bad.append(f"{name}: never enabled {dv}, lane-less {lv}")
-              ft = sorted({tuple(r["phases"][k]["frame_timings"]) for r in runs.values()})
-              span = f"{ft[0]}" if len(ft) == 1 else f"{ft[0]} to {ft[-1]} ({len(ft)} kinds)"
-              delta = (dv[0][0] - lv[0][0], dv[0][1] - lv[0][1])
-              rows.append(f"| {name} | {', '.join(map(str, dv))} | {', '.join(map(str, lv))} | {delta} | {span} |")
-          table = "\n".join(rows)
-          print(table)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(f"### Never enabled against the lane-less build (UI thread: blocks, bytes; {len(d)} and {len(ll)} runs)\n\n" + table + "\n")
-          for b in bad:
-              print(f"::error::{b}")
-          sys.exit(1 if bad else 0)
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: never-enabled
-          path: never-enabled/
-          if-no-files-found: ignore
-
-  # A diagnostic, not required (`ci` doesn't need it): never enabled's run
-  # under stress, a loaded machine (twice as many busy loops as CPUs) and
-  # a cold page cache, where it is not yet shown equal. #257's diagnostics
-  # found, beside gpui's draw durations (set aside): +308 blocks, +67,494 B
-  # in one phase of a few runs, the rail built again as a wall-clock minute
-  # turned (the test now waits out a minute's last 10 s and fails if one
-  # turns: about 10 s of runway, against loaded traced runs of up to
-  # 8.83 s, so no comfortable margin here); and +5 blocks, +169 B in
-  # startup of a few stressed runs, not yet attributed, still counted.
-  # Each run is compared with the job's own ordinary runs and every difference
-  # reported (a warning, in the summary and the artifact); none is dropped,
-  # retried or tolerated, and none fails the run.
-  never-enabled-stress:
-    name: never enabled under stress (diagnostic, not required)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
+      - name: Toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -294,841 +32,153 @@ jobs:
           shared-key: tests
           save-if: false
       - name: Linux system packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
       - name: Build
-        run: |
-          cargo test -p synaps-desktop --locked --no-run
-          cargo test -p synaps-desktop --locked --features lane-less --no-run
-      - name: The runs, ordinary, loaded and cold, in each build
         shell: bash
         run: |
-          t=control_alloc_tests::never_enabled_allocates_what_the_laneless_build_does
-          mkdir -p stress
-          # A run: its name, ordinary, loaded or cold, the build's features.
-          run() {
-            if [ "$2" = cold ]; then sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null; fi
-            SYNAPS_NEVER_ENABLED_OUT="$PWD/stress/$1.json" cargo test -p synaps-desktop --locked $3 -- --exact "$t" > "stress/$1.log" 2>&1 \
-              || echo "::warning::$1: the test failed or didn't run"
-          }
-          for b in default lane-less; do
-            f=$([ $b = lane-less ] && echo "--features lane-less" || true)
-            for i in 1 2; do run "$b-ordinary-$i" ordinary "$f"; done
-            for i in $(seq 12); do run "$b-cold-$i" cold "$f"; done
-            for i in $(seq $((2 * $(nproc)))); do (yes > /dev/null &); done
-            for i in $(seq 12); do run "$b-loaded-$i" loaded "$f"; done
-            pkill yes || true
-            sleep 1
+          cargo test --workspace --no-run --message-format=json > build.json
+          python3 - <<'PY'
+          import json
+          for l in open('build.json'):
+              try: m = json.loads(l)
+              except Exception: continue
+              if m.get('reason') == 'compiler-artifact' and m['target']['name'] == 'synaps-desktop' and 'bin' in m['target']['kind'] and m['profile']['test'] and m.get('executable'):
+                  open('bin.txt', 'w').write(m['executable'])
+          PY
+          cat bin.txt
+      - name: Runs
+        shell: bash
+        run: |
+          bin=$(cat bin.txt)
+          mkdir -p diag
+          cd crates/synaps-desktop
+          n=$(nproc 2>/dev/null || echo 4)
+          echo "$n CPUs"
+          export SYNAPS_DIAG=1
+          for round in plain load load2; do
+            pids=()
+            if [ $round != plain ]; then
+              for i in $(seq 1 $((2*n))); do yes > /dev/null & pids+=($!); done
+            fi
+            run() { # name test reps
+              SYNAPS_DIAG_REPS=$3 "$bin" --exact "test_kit::settings_editor_tests::$2" --nocapture --test-threads 1 > "$GITHUB_WORKSPACE/diag/$round-$1.log" 2>&1
+              echo "$round-$1: exit $?" >> "$GITHUB_WORKSPACE/diag/exits.txt"
+            }
+            run kit-1 kit_history_is_what_the_plan_assumes 0 &
+            k1=$!
+            run kit-2 kit_history_is_what_the_plan_assumes 0 &
+            k2=$!
+            run kit-3 kit_history_is_what_the_plan_assumes 0 &
+            r1=$!
+            run kit-4 kit_history_is_what_the_plan_assumes 0 &
+            r2=$!
+            wait $k1 $k2 $r1 $r2
+            for p in "${pids[@]}"; do kill $p 2>/dev/null; done
+            wait 2>/dev/null || true
           done
-      - name: Each run against the ordinary ones
+          cd "$GITHUB_WORKSPACE"
+          cat diag/exits.txt
+          grep -h 'KIT-FIXED\|KIT-STACKS' diag/*.log | cut -c1-300
+      - name: Analysis
         if: always()
         shell: python3 {0}
         run: |
-          import collections, glob, json, os, re
-          runs = {os.path.basename(p)[:-5]: json.load(open(p)) for p in sorted(glob.glob("stress/*.json"))}
-          vec = lambda r: tuple((p["phase"], p["blocks"], p["bytes"]) for p in r["phases"])
+          import re, glob, os, collections, subprocess
+          exe = open('bin.txt').read().strip()
+          runs = {}
+          for f in sorted(glob.glob('diag/*.log')):
+              name = os.path.basename(f)[:-4]
+              maps = []; stacks = {}; hist = {}; tabs = collections.defaultdict(lambda: {'OLD': {}, 'NEW': {}}); drew = collections.defaultdict(list); tot = collections.defaultdict(dict)
+              for l in open(f, errors='replace'):
+                  if l.startswith('MAP '):
+                      p = l.split()
+                      a, b = (int(x, 16) for x in p[1].split('-'))
+                      maps.append((a, b, int(p[3], 16)))
+                  elif l.startswith('STACK s'):
+                      p = l.split()
+                      stacks[p[1]] = [int(x, 16) for x in p[2:]]
+                  else:
+                      m = re.match(r'SITES #(\d+) (\w+) window .*history (-?\d+) B; (\d+) ms', l)
+                      if m: hist[int(m.group(1))] = (int(m.group(3)), int(m.group(4)), m.group(2)); continue
+                      m = re.match(r'SITES #(\d+) DREW (.*)', l)
+                      if m: drew[int(m.group(1))].append(m.group(2)[:300]); continue
+                      m = re.match(r'SITES #(\d+) (OLD|NEW) total (.*)', l)
+                      if m: tot[int(m.group(1))][m.group(2)] = m.group(3); continue
+                      m = re.match(r'SITES #(\d+) (OLD|NEW) (-?\d+) (-?\d+) (s\d+)', l)
+                      if m: tabs[int(m.group(1))][m.group(2)][m.group(5)] = (int(m.group(3)), int(m.group(4)))
+              base = min(a - o for a, b, o in maps) if maps else 0
+              def key(sid):
+                  out = []
+                  for ip in stacks.get(sid, []):
+                      if any(a <= ip < b for a, b, o in maps): out.append(ip - 1 - base)
+                      else: out.append(-1)
+                  return tuple(out)
+              t2 = {}
+              for n, t in tabs.items():
+                  t2[n] = {}
+                  for kind in ('OLD', 'NEW'):
+                      d = t2[n].setdefault(kind, {})
+                      for sid, (c, b) in t[kind].items():
+                          e = d.setdefault(key(sid), [0, 0])
+                          e[0] += c; e[1] += b
+              runs[name] = (hist, t2, drew, tot)
           out = []
-          for b in ("default", "lane-less"):
-              base = sorted({vec(r) for n, r in runs.items() if n.startswith(f"{b}-ordinary-")})
-              out.append(f"#### {b}: ordinary {base or 'none'}")
-              if len(base) != 1:
-                  out.append(f"::warning::{b}: its ordinary runs differ, or none ran")
-                  continue
-              by = collections.defaultdict(list)
-              for n, r in runs.items():
-                  if re.fullmatch(rf"{b}-(cold|loaded)-\d+", n):
-                      d = [(a[0], a[1] - c[1], a[2] - c[2]) for a, c in zip(vec(r), base[0]) if a != c]
-                      by[str(d) if d else "equal"].append(n)
-              for d, ns in sorted(by.items(), key=lambda x: -len(x[1])):
-                  out.append(f"- {len(ns)} x {d}: {', '.join(ns)}")
-                  if d != "equal":
-                      out.append(f"::warning::{b}: {len(ns)} stressed runs differ from the ordinary, {d}")
-          print("\n".join(out))
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("### Never enabled under stress (diagnostic, not required; delta from the ordinary runs: phase, blocks, bytes)\n\n" + "\n".join(l for l in out if not l.startswith("::")) + "\n")
+          for name, (hist, _, drew, tot) in runs.items():
+              out.append(f"RUN {name}: " + ', '.join(f"#{n} {h[2]} {h[0]} B {h[1]} ms" for n, h in sorted(hist.items())))
+          ns = sorted({n for r in runs.values() for n in r[0]})
+          offs = set(); diffs = []
+          for n in ns:
+              vals = collections.Counter(r[0][n][0] for r in runs.values() if n in r[0])
+              mode = vals.most_common(1)[0][0]
+              out.append(f"MEASURE #{n}: {dict(vals)}")
+              ref = next(name for name, r in runs.items() if n in r[0] and r[0][n][0] == mode)
+              for name, r in runs.items():
+                  if n not in r[0] or r[0][n][0] == mode: continue
+                  out.append(f"DEVIANT #{n} {name}: {r[0][n][0]} B vs {mode} ({ref}); drew {r[2].get(n)} vs {runs[ref][2].get(n)}; totals {r[3].get(n)} vs {runs[ref][3].get(n)}")
+                  for kind in ('OLD', 'NEW'):
+                      a = r[1].get(n, {}).get(kind, {}); b = runs[ref][1].get(n, {}).get(kind, {})
+                      rows = []
+                      for k in set(a) | set(b):
+                          ea = a.get(k, [0, 0]); eb = b.get(k, [0, 0])
+                          dc = ea[0] - eb[0]; db = ea[1] - eb[1]
+                          if db: rows.append((db, dc, k))
+                      rows.sort(key=lambda x: -abs(x[0]))
+                      out.append(f"  {kind}: net diff {sum(x[0] for x in rows)} B, {sum(x[1] for x in rows)} blocks, {len(rows)} stacks")
+                      for db, dc, k in rows[:60]:
+                          offs.update(x for x in k if x >= 0)
+                          diffs.append(k)
+                          out.append(f"  {kind} {dc} blocks {db} B KEY{hash(k) & 0xffffffff:x}")
+                          out.append(f"    STACK {' '.join(format(x, 'x') if x >= 0 else '?' for x in k)}")
+          names = {}
+          if offs:
+              r = subprocess.run(['addr2line', '-e', exe, '-f', '-C', '-i', '-a'], input='\n'.join(format(x, '#x') for x in sorted(offs)), capture_output=True, text=True)
+              cur = None; ls = r.stdout.split('\n'); i = 0
+              while i < len(ls):
+                  if ls[i].startswith('0x'): cur = int(ls[i], 16); names[cur] = []; i += 1; continue
+                  if cur is not None and i + 1 < len(ls): names[cur].append(ls[i]); i += 2; continue
+                  i += 1
+          skip = ('synaps_desktop::heap', '_Unwind', 'alloc::', '<alloc::', 'core::', '<core::', 'std::', '<std::', '__rust', 'hashbrown', '<hashbrown', 'smallvec', '<smallvec')
+          final = []
+          for l in out:
+              if l.startswith('    STACK '):
+                  fr = []
+                  for x in l.split()[1:]:
+                      if x == '?': fr.append('?'); continue
+                      fr += [y for y in names.get(int(x, 16), [x]) if not y.startswith(skip)]
+                  final.append('    ' + ' < '.join(fr[:16]))
+              else:
+                  final.append(l)
+          txt = '\n'.join(final)
+          open('diag/analysis.txt', 'w').write(txt)
+          print(txt[:250000])
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: never-enabled-stress
-          path: stress/
+          name: diag-${{ runner.os }}
+          path: diag/
           if-no-files-found: ignore
-
-  # The PDF helper and its parent (`--features pdf`, file-viewer
-  # p3-pdf-spike.md P3a): off by default, so no other lane builds it.
-  # Its clippy and tests (the real helper's code re-executed from the test
-  # binary, locked down; a scripted misbehaving helper; the lockdown
-  # probes), then G1 on Linux: the release desk, re-executed as its own
-  # helper under the shipped limits, through the hostile set and a few
-  # ordinary documents (scripts/pdf-survival.py, its table in the summary);
-  # then G6 on Linux, the same desk through the compatibility set.
-  pdf:
-    name: PDF helper (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: pdf
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
-            fonts-noto-cjk
-      # G7's checker's own tests (scripts/pdf_packaging_test.py): no build.
-      - name: G7's checker's own tests
-        run: python3 -W error scripts/pdf_packaging_test.py -v
-      - name: Clippy (the desktop with the PDF helper, -D warnings)
-        if: ${{ !cancelled() }}
-        run: cargo clippy -p synaps-desktop --all-targets --locked --features pdf -- -D warnings
-      # Run even when clippy failed: a lint never hides a test result.
-      - name: The PDF helper's tests
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p synaps-desktop --locked --features pdf -- pdf_ 2>&1 | tee pdf-tests.log
-          # A filter that matched nothing would pass: some ran, none failed.
-          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' pdf-tests.log
-      # Built as the release lane builds the shipped desk (its commit named
-      # the same way), so G7 compares like with like. Cargo's messages are
-      # kept: G7's checks read what this build compiled from them, wherever
-      # its build directory is.
-      - name: Build release (with the PDF helper)
-        id: release
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo build --release --locked -p synaps-desktop --features pdf \
-            --message-format=json-render-diagnostics > "$RUNNER_TEMP/pdf-build.jsonl"
-        env:
-          SYNAPS_DESK_COMMIT: ${{ github.sha }}
-      - name: PDF survival (G1 on Linux, the re-executed desk)
-        run: python3 scripts/pdf-survival.py target/release/synaps-desktop --out=pdf-survival.jsonl
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pdf-survival
-          path: pdf-survival.jsonl
-          if-no-files-found: ignore
-      # G7: the release package with the helper, as delivered: the desk
-      # this build made, NOTICE, the licences NOTICE names and the licence
-      # files of every crate this build compiled (at any depth, and those
-      # the record pins), checked from the tarball against each crate's
-      # sources and this build's dep-info, with the audit of what each
-      # vendors or compiles in (scripts/pdf-packaging.py package; the
-      # record's `components`). For runs elsewhere (the full
-      # corpus on a test machine, the cost job), whatever G1 said. The
-      # build's messages go with it, for the cost job's check of the package
-      # as downloaded against what this build compiled.
-      - name: The release package with the PDF helper (G7)
-        id: package
-        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
-        run: python3 scripts/pdf-packaging.py package --build-json="$RUNNER_TEMP/pdf-build.jsonl" --out=synaps-desktop-pdf-linux-x86_64.tar.gz
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        with:
-          name: synaps-desktop-pdf-Linux
-          path: synaps-desktop-pdf-linux-x86_64.tar.gz
-          retention-days: 7
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
-        with:
-          name: pdf-build-json
-          path: ${{ runner.temp }}/pdf-build.jsonl
-          retention-days: 7
-          if-no-files-found: error
-      # G6 on Linux (p3-pdf-spike.md §7, with §6.3's CJK row): the
-      # compatibility set through the same release desk, each document
-      # against its written expectation (scripts/pdf-compat.py, its table in
-      # the summary). Made here, nothing binary in the tree: pypdf for the
-      # encrypted and W-4 documents, hash-pinned; the two real files fetched
-      # once, pinned by sha256, and cached.
-      - uses: actions/cache@v4
-        if: ${{ !cancelled() }}
-        with:
-          path: ~/.cache/pdf-compat
-          key: pdf-compat-${{ hashFiles('scripts/pdf_compat.py') }}
-      # The set made once; then the oracle's own tests (scripts/
-      # pdf_compat_test.py: the checker fails closed on incomplete or
-      # mismatched evidence, the probes miss on wrong renders), and G1's CJK
-      # check's. The runner's font packages are recorded: apt's Noto CJK is
-      # not pinned by content.
-      - name: PDF compatibility set, made; its oracle's own tests
-        id: compat-set
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          python3 -m venv "$RUNNER_TEMP/compat"
-          "$RUNNER_TEMP/compat/bin/pip" install --quiet --require-hashes --only-binary :all: --no-deps -r scripts/pdf-compat-requirements.txt
-          "$RUNNER_TEMP/compat/bin/python" scripts/pdf_compat.py "$RUNNER_TEMP/compat-set" --cache="$HOME/.cache/pdf-compat"
-          PDF_COMPAT_SET="$RUNNER_TEMP/compat-set" "$RUNNER_TEMP/compat/bin/python" scripts/pdf_compat_test.py -v 2>&1 | tee pdf-compat-tests.log
-          grep -E '^Ran [1-9][0-9]* tests' pdf-compat-tests.log
-          {
-            echo "Runner: ${ImageOS:-?} ${ImageVersion:-?}. Font packages:"
-            echo '```'
-            dpkg-query -W -f '${Package} ${Version}\n' fonts-noto-cjk fontconfig libfontconfig1
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: PDF compatibility set (G6 on Linux, the re-executed desk)
-        if: ${{ !cancelled() && steps.release.outcome == 'success' && steps.compat-set.outcome == 'success' }}
-        shell: bash
-        run: |
-          cp "$RUNNER_TEMP/compat-set/expect.json" pdf-compat-expect.json
-          "$RUNNER_TEMP/compat/bin/python" scripts/pdf-compat.py target/release/synaps-desktop "$RUNNER_TEMP/compat-set" \
-            --out=pdf-compat.jsonl --keep="$RUNNER_TEMP/compat-rasters"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pdf-compat
-          path: |
-            pdf-compat.jsonl
-            pdf-compat-expect.json
-            pdf-compat-tests.log
-          if-no-files-found: ignore
-      # Every page the desk drew for G6, as PNGs: the calibration's evidence.
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pdf-compat-rasters
-          path: ${{ runner.temp }}/compat-rasters
-          retention-days: 14
-          if-no-files-found: ignore
-      # G7 (p3-pdf-spike.md §8): hayro and the crates it brings pinned, each
-      # at its version, checksum and features; every file they build in
-      # recorded, with its notices whole in NOTICE (scripts/pdf-packaging.py
-      # pins, against scripts/pdf-engine.json and the dep-info of the units
-      # this build's messages name).
-      - name: The PDF engine pinned, its notices in NOTICE (G7)
-        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
-        run: python3 scripts/pdf-packaging.py pins --build-json="$RUNNER_TEMP/pdf-build.jsonl"
-
-  # G7 on Linux (p3-pdf-spike.md §8): what the PDF helper costs, on a
-  # runner of its own, nothing else running: the release desk with the
-  # feature off (the release lane's, the shipped build) and on (the PDF
-  # lane's package, checked as downloaded), both of this commit. Size; the
-  # desk's process start to exit (an early-exit proxy), warm; the helper's
-  # start, warm, a fresh process's first (21 processes) and 50 respawns,
-  # judged apart; the first frame, paired, under Xvfb and lavapipe (the
-  # control smoke's display; software rendering), reported; both starts
-  # cold, reported (scripts/pdf-packaging.py cost, its table in the
-  # summary).
-  pdf-cost:
-    name: PDF helper cost (G7, ubuntu)
-    needs: [pdf, release]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      # What the desk links, the CJK faces the PDF lane has, and the control
-      # smoke's X server and software Vulkan, for the first frame.
-      - name: Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
-            fonts-noto-cjk xvfb xauth mesa-vulkan-drivers libgl1-mesa-dri
-      - uses: actions/download-artifact@v4
-        with:
-          name: synaps-desktop-Linux
-          path: off
-      - uses: actions/download-artifact@v4
-        with:
-          name: synaps-desktop-pdf-Linux
-          path: on
-      - uses: actions/download-artifact@v4
-        with:
-          name: pdf-build-json
-          path: build
-      # The check reads each crate's licence files from its sources, here:
-      # cargo puts the registry's and git's where the build had them.
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: The crates' sources, for the package's check
-        run: cargo fetch --locked
-      - name: The package with the PDF helper, as downloaded (G7)
-        run: |
-          python3 scripts/pdf-packaging.py package-check on/synaps-desktop-pdf-linux-x86_64.tar.gz --build-json=build/pdf-build.jsonl
-          tar -xzf on/synaps-desktop-pdf-linux-x86_64.tar.gz -C on
-      - name: Size and start, the feature off and on (G7)
-        env:
-          G7_DISPLAY: Xvfb 1600x1000x24, lavapipe
-        run: |
-          chmod +x off/synaps-desktop
-          xvfb-run -a -s "-screen 0 1600x1000x24" python3 scripts/pdf-packaging.py cost \
-            --off=off/synaps-desktop --on=on/synaps-desktop-pdf-linux-x86_64/synaps-desktop --out=pdf-cost.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pdf-cost
-          path: pdf-cost.json
-          if-no-files-found: ignore
-
-  # Text drawn with this platform's real text system and its fallback
-  # fonts (`--features stills` links the real platform; no GPU is used):
-  # Noto CJK, Noto Color Emoji and DejaVu Sans (the fallback that draws
-  # these emoji) installed, the tests named `real_text_` (Shady #192
-  # R192-06: a match late in a line of them opens in view; round 3: a part
-  # of them drawn wider than the row the list measures).
-  real-text:
-    name: real text (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The test lanes' cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests
-          save-if: false
-      - name: Linux system packages and fonts
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
-            fonts-noto-cjk fonts-noto-color-emoji fonts-dejavu-core
-      - name: The real-text tests
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p synaps-desktop --locked --features stills -- real_text_ --test-threads=1 2>&1 | tee real-text.log
-          # A filter that matched nothing would pass: some ran, none failed.
-          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' real-text.log
-
-  # App control's platform smoke (scripts/control-smoke.py), the gate D2b-3's
-  # `verbs_live` flip cites: the real desk, a debug build with `--features
-  # control-smoke` (its first window's Any preset, src/control_smoke.rs), on
-  # Xvfb with Mesa's software Vulkan (lavapipe) and its own platform pump,
-  # driven over the real relay by the real CLI (`cards-ext` and `synaps-desk`
-  # built from the commit the `cards-spec` pin names): a split's committed
-  # receipt and `rev`, `state`'s two panes, STOP pressed through the X
-  # server, and the next verb refused.
-  control-smoke:
-    name: control smoke (ubuntu, Xvfb, lavapipe, the pinned relay)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The test lanes' cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests
-          save-if: false
-      - name: Linux system packages, X and software Vulkan
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
-            xvfb xauth xdotool mesa-vulkan-drivers libgl1-mesa-dri
-      - name: The pin
-        id: pin
-        shell: bash
-        run: |
-          rev=$(sed -n 's/^cards-spec = .*synaps-cards", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)
-          test -n "$rev" || { echo "::error::no cards-spec pin in Cargo.toml"; exit 1; }
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        id: cards
-        with:
-          path: ~/cards-pinned
-          key: cards-pinned-${{ runner.os }}-${{ steps.pin.outputs.rev }}
-      - name: The pinned relay and CLI
-        if: steps.cards.outputs.cache-hit != 'true'
-        run: |
-          cargo install --locked --git https://github.com/HaseebKhalid1507/synaps-cards \
-            --rev ${{ steps.pin.outputs.rev }} cards-ext --root ~/cards-pinned
-      - name: Clippy (the smoke's preset)
-        run: cargo clippy -p synaps-desktop --bin synaps-desktop --locked --features control-smoke -- -D warnings
-      - name: Build the desk with the smoke's preset (debug)
-        run: cargo build -p synaps-desktop --locked --features control-smoke
-      # The release job's check, shown to see the preset where it is built.
-      - name: The preset's variable is in this build
-        run: grep -aq SYNAPS_DESK_CONTROL_SMOKE target/debug/synaps-desktop
-      # Its own watchdog, apart from the build's budget; the driver bounds
-      # every step within it (scripts/control-smoke.py, SMOKE_S).
-      - name: The smoke
-        timeout-minutes: 6
-        run: |
-          xvfb-run -a -s "-screen 0 1600x1000x24" \
-            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin
-      # Its own control (Shady #235 B1): the relay killed just before STOP,
-      # the refusals after it are the relay's absence, not STOP's, and the
-      # smoke must fail on them, saying so.
-      - name: The smoke fails when the relay is gone at STOP
-        timeout-minutes: 6
-        shell: bash
-        run: |
-          set +e
-          xvfb-run -a -s "-screen 0 1600x1000x24" \
-            python3 scripts/control-smoke.py --desk target/debug/synaps-desktop --cards-bin ~/cards-pinned/bin \
-            --self-test relay-gone > relay-gone.log 2>&1
-          rc=$?
-          cat relay-gone.log
-          if [ $rc -eq 0 ]; then echo "::error::the smoke passed with its relay gone at STOP"; exit 1; fi
-          grep -q 'not no_desk (exit 3)' relay-gone.log || { echo "::error::the smoke failed, but not on the relay's refusal"; exit 1; }
-
-  # App control's turn budget (DESIGN §5.3; D2's 8a, as Lynx ruled on
-  # Shady #245 B2): the desk in a release build (the shipped profile, with
-  # the `control-budget` feature's harness, never shipped), on gpui's
-  # headless platform, a relay thread on a real socket, every turn taken
-  # by the window's own pump and timed whole. Each case's median must be at
-  # most 1 ms; p95, p99 and the maximum are telemetry here. The 4 ms
-  # maximum is the manual acceptance's (scripts/control-budget-manual.sh),
-  # never a shared runner's. Then the gate's own control: every turn
-  # slowed past the budget must fail it.
-  control-budget:
-    name: control turn budget (ubuntu, release)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The release job's cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          save-if: false
-      - name: Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      - name: Build the desk with the budget's harness (release)
-        run: cargo build --release --locked -p synaps-desktop --features control-budget
-      # This job's machine and build, kept with the numbers (Shady #251
-      # R251-04). A sentinel in the user's audit's place: the harness keeps
-      # its audit in its own directory and must leave this untouched
-      # (R251-03).
-      - name: The turn budget (each case's p50 at most 1 ms)
-        timeout-minutes: 15
-        shell: bash
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mkdir -p control-budget
-          bash scripts/bench-provenance.sh "synaps-desktop --control-budget (defaults)" "cargo build --release --locked -p synaps-desktop --features control-budget" | tee control-budget/provenance.txt
-          real="${XDG_CONFIG_HOME:-$HOME/.config}/synaps-desktop"
-          mkdir -p "$real"
-          echo '{"sentinel":"the user audit: the harness never writes here"}' > "$real/control-audit.jsonl"
-          before=$(sha256sum < "$real/control-audit.jsonl")
-          set +e
-          target/release/synaps-desktop --control-budget --json control-budget/control-budget.json 2>&1 | tee control-budget/control-budget.log
-          rc=${PIPESTATUS[0]}
-          set -e
-          echo "load after: $(cat /proc/loadavg)" | tee -a control-budget/provenance.txt
-          echo "exit: $rc" | tee -a control-budget/provenance.txt
-          if [ "$before" != "$(sha256sum < "$real/control-audit.jsonl")" ] || [ -e "$real/control-audit.jsonl.1" ]; then
-            echo "::error::the harness touched the user's audit ($real)"; rc=1
-          else
-            echo "the user's audit sentinel: untouched" | tee -a control-budget/provenance.txt
-          fi
-          { echo '### Control turn budget (release, shared runner: p50 gated, the rest telemetry)'; echo '```'; grep -v '^{' control-budget/control-budget.log; echo; cat control-budget/provenance.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit $rc
-      - name: The gate fails turns slowed past it
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          set +e
-          target/release/synaps-desktop --control-budget --samples 10 --warm 2 --parked 3 --slow-turn-us 1500 > control-budget/slowed.log 2>&1
-          rc=$?
-          set -e
-          cat control-budget/slowed.log
-          if [ $rc -ne 1 ]; then echo "::error::the gate gave $rc, not 1, with every turn slowed to 1.5 ms"; exit 1; fi
-          grep -q 'OVER .*p50' control-budget/slowed.log || { echo "::error::the gate failed, but not on a median"; exit 1; }
-          if grep -E '^(items|tabs) ' control-budget/slowed.log | grep -v OVER; then echo "::error::a case within the budget with every turn slowed"; exit 1; fi
-      - name: Clippy (the harness)
-        run: cargo clippy --release -p synaps-desktop --bin synaps-desktop --locked --features control-budget -- -D warnings
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: control-budget
-          path: control-budget/
-          if-no-files-found: ignore
-
-  # The turn budget's harness's own tests, built with its feature, which
-  # no test lane builds (Shady #251 R3): the seven in
-  # control_budget::tests, each by name, run and passed, and no others
-  # selected. A test added there is added here too.
-  control-budget-tests:
-    name: turn budget harness, its tests with the feature (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The test lanes' cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests
-          save-if: false
-      - name: Linux system packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      - name: The harness's own tests (all seven, by name)
-        shell: bash
-        run: |
-          set +e
-          cargo test -p synaps-desktop --bin synaps-desktop --locked --features control-budget -- control_budget::tests:: 2>&1 | tee control-budget-tests.log
-          rc=${PIPESTATUS[0]}
-          set -e
-          [ "$rc" -eq 0 ] || { echo "::error::cargo test exited $rc"; exit 1; }
-          failed=0
-          for t in nearest_rank stats_sort_and_say_every_sample the_gate_is_the_median_and_the_maximum_if_asked \
-              a_reply_says_its_outcome each_case_has_its_outcome a_run_says_exactly_its_cases samples_pair_with_their_frames; do
-            n=$(grep -cxF "test control_budget::tests::$t ... ok" control-budget-tests.log || true)
-            [ "$n" -eq 1 ] || { echo "::error::control_budget::tests::$t passed $n times, not once"; failed=1; }
-          done
-          # A filter that matched nothing, or more than these, fails here.
-          grep -qE '^test result: ok\. 7 passed; 0 failed' control-budget-tests.log || { echo "::error::not exactly seven run, all passed"; failed=1; }
-          exit $failed
-
-  # D2's trace families (app-control DESIGN §6) that need the real relay
-  # and CLI: `cards-ext` and `synaps-desk`, built from the commit the
-  # `cards-spec` pin names (one cache per pin), then families 1, 3 and 4
-  # against them.
-  # The test lanes list it skipped (no binaries there); here it must run.
-  control-traces:
-    name: control traces (ubuntu, the pinned relay)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      # The test lanes' cache, read only.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests
-          save-if: false
-      - name: The pin
-        id: pin
-        shell: bash
-        run: |
-          rev=$(sed -n 's/^cards-spec = .*synaps-cards", rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml)
-          test -n "$rev" || { echo "::error::no cards-spec pin in Cargo.toml"; exit 1; }
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
-        id: cards
-        with:
-          path: ~/cards-pinned
-          key: cards-pinned-${{ runner.os }}-${{ steps.pin.outputs.rev }}
-      - name: The pinned relay and CLI
-        if: steps.cards.outputs.cache-hit != 'true'
-        run: |
-          cargo install --locked --git https://github.com/HaseebKhalid1507/synaps-cards \
-            --rev ${{ steps.pin.outputs.rev }} cards-ext --root ~/cards-pinned
-      - name: Family 1, retry and routing
-        shell: bash
-        run: |
-          set -o pipefail
-          ls -l ~/cards-pinned/bin
-          DESK_PINNED_CARDS_BIN=~/cards-pinned/bin cargo test -p synaps-client --locked --test control_family1 -- family1 2>&1 | tee family1.log
-          # Run, not skipped: the family's own count.
-          grep -E '^control_family1: 1 passed, 0 skipped, 0 failed' family1.log
-      # Again, its boot clock 2 h on (a time namespace: CLOCK_BOOTTIME and
-      # CLOCK_MONOTONIC moved for everything in it, the relay, the CLI and
-      # the desk alike), so an id of this boot older than H can be minted:
-      # `DESK_TRACE_REQUIRE_EXPIRY` makes that case run, never skipped
-      # (Shady #233 B1). The family as the runner's own user, not root.
-      - name: Family 1, its boot clock 2 h on (same-boot expiry required)
-        shell: bash
-        timeout-minutes: 15
-        run: |
-          set -o pipefail
-          bin=$(cargo test -p synaps-client --locked --test control_family1 --no-run --message-format=json 2>/dev/null \
-            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "control_family1"][-1])')
-          test -x "$bin" || { echo "::error::no control_family1 binary"; exit 1; }
-          sudo unshare --time --fork --boottime 7500 --monotonic 7500 \
-            setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- \
-            env -i PATH="$PATH" HOME="$HOME" DESK_PINNED_CARDS_BIN="$HOME/cards-pinned/bin" DESK_TRACE_REQUIRE_EXPIRY=1 \
-            "$bin" family1 2>&1 | tee family1-expiry.log
-          grep -E '^control_family1: 1 passed, 0 skipped, 0 failed' family1-expiry.log
-          grep -E '^    older than H: checked' family1-expiry.log
-      - name: Family 3, lifecycle
-        shell: bash
-        run: |
-          set -o pipefail
-          DESK_PINNED_CARDS_BIN=~/cards-pinned/bin cargo test -p synaps-client --locked --test control_family3 -- family3 2>&1 | tee family3.log
-          grep -E '^control_family3: 1 passed, 0 skipped, 0 failed' family3.log
-      - name: Family 4, transport
-        shell: bash
-        run: |
-          set -o pipefail
-          DESK_PINNED_CARDS_BIN=~/cards-pinned/bin cargo test -p synaps-client --locked --test control_family4 -- family4 2>&1 | tee family4.log
-          grep -E '^control_family4: 1 passed, 0 skipped, 0 failed' family4.log
-
-  release:
-    name: release build (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Linux system packages
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
-      # The commit `--b5-desk`'s handshake names (src/b5_desk.rs): the one built.
-      - name: Build release
-        run: cargo build --release --locked -p synaps-desktop -p synaps-client
-        env:
-          SYNAPS_DESK_COMMIT: ${{ github.sha }}
-      # The platform smoke's preset (src/control_smoke.rs: Any on at launch)
-      # is never in a release build: its variable's name isn't in the binary.
-      - name: No control-smoke preset in the release build
-        shell: bash
-        run: |
-          bin=target/release/synaps-desktop
-          [ -f "$bin" ] || bin="$bin.exe"
-          # 1 is "not there"; 0 (found) and 2 (unread) both fail.
-          set +e
-          grep -aq SYNAPS_DESK_CONTROL_SMOKE "$bin"
-          rc=$?
-          set -e
-          if [ $rc -ne 1 ]; then
-            echo "::error::$bin holds the control smoke's preset, or couldn't be read (grep exit $rc)"; exit 1
-          fi
-      # Nor the turn budget's harness (src/control_budget.rs: Any on, verbs
-      # live): its flag isn't in the shipped binary.
-      - name: No control-budget harness in the release build
-        shell: bash
-        run: |
-          bin=target/release/synaps-desktop
-          [ -f "$bin" ] || bin="$bin.exe"
-          set +e
-          grep -aq -- --control-budget "$bin"
-          rc=$?
-          set -e
-          if [ $rc -ne 1 ]; then
-            echo "::error::$bin holds the turn budget's harness, or couldn't be read (grep exit $rc)"; exit 1
-          fi
-      # The cost of `rev`'s layout signature in the shipped build (app-control
-      # DESIGN §2.2; D2's 8b): `signature()` on 9 panes of exactly 125 to
-      # 1,000 tabs each, headless. The median at 9 x 500 at most 100 us, and
-      # the median's growth from 125 to 1,000 tabs a pane at most 16x: a
-      # growth regression check at the endpoints, not a proof of linearity.
-      # p95, p99 and the maximum are telemetry on a shared runner. The
-      # machine and the build are recorded here, by this job, and kept with
-      # the numbers and both logs, failed or not. Twenty minutes: a
-      # quadratic signature's run (its red) completes, all four sizes, to
-      # its verdict. Then the gate's own control: a slowed signature fails.
-      - name: The signature's cost (9 panes x 500 tabs, the median at most 100 us)
-        if: runner.os == 'Linux'
-        timeout-minutes: 20
-        shell: bash
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mkdir -p rev-budget
-          bash scripts/bench-provenance.sh "synaps-desktop --bench-rev (defaults)" "cargo build --release --locked -p synaps-desktop -p synaps-client" | tee rev-budget/provenance.txt
-          set +e
-          target/release/synaps-desktop --bench-rev --json rev-budget/rev-budget.json 2>&1 | tee rev-budget/rev-budget.log
-          rc=${PIPESTATUS[0]}
-          set -e
-          echo "load after: $(cat /proc/loadavg)" | tee -a rev-budget/provenance.txt
-          echo "exit: $rc" | tee -a rev-budget/provenance.txt
-          { echo '### The signature'"'"'s cost (release, shared runner: the median at 9 x 500 and the growth gated, the rest telemetry)'; echo '```'; grep -v '^{' rev-budget/rev-budget.log; echo; cat rev-budget/provenance.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit $rc
-      - name: The signature gate fails a slowed signature
-        if: runner.os == 'Linux'
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set +e
-          target/release/synaps-desktop --bench-rev --samples 200 --warm 20 --slow-us 150 > rev-budget/rev-slowed.log 2>&1
-          rc=$?
-          set -e
-          cat rev-budget/rev-slowed.log
-          if [ $rc -ne 1 ]; then echo "::error::the rev gate gave $rc, not 1, with every call slowed to 150 us"; exit 1; fi
-          grep -q 'OVER 9 × 500: p50' rev-budget/rev-slowed.log || { echo "::error::the rev gate failed, but not on the median at 9 x 500"; exit 1; }
-      - uses: actions/upload-artifact@v4
-        if: always() && runner.os == 'Linux'
-        with:
-          name: rev-budget
-          path: rev-budget/
-          if-no-files-found: ignore
-      # The B5 eval's desk seam end to end (scripts/b5-desk-e2e.py): synaps-cards'
-      # own harness code (B5a's eval/b5/desk.py, pinned) driving this build's
-      # `--b5-desk` over its pipes. No daemon, no provider.
-      - name: The B5 desk seam, end to end
-        if: runner.os == 'Linux'
-        env:
-          B5A: 044688f7133457caaecd1c566d3756aca016c5b8
-        run: |
-          cards="$RUNNER_TEMP/synaps-cards"
-          git init --quiet "$cards"
-          git -C "$cards" fetch --quiet --depth 1 https://github.com/HaseebKhalid1507/synaps-cards "$B5A"
-          git -C "$cards" checkout --quiet FETCH_HEAD
-          python3 scripts/b5-desk-e2e.py --cards "$cards" --desk "target/release/synaps-desktop --b5-desk" --commit "$GITHUB_SHA"
-      # Markdown parser survival as shipped (`panic = "abort"`, where the
-      # kit's catch_unwind does nothing; file-viewer DESIGN §7.2): the
-      # corpus (fuzz/markdown/corpus) through this build's own Markdown
-      # entry, each file in a child process, on the smallest stack a parse
-      # runs on (scripts/md-survival.py).
-      - name: Markdown survival (the corpus, release profile)
-        shell: bash
-        run: python3 scripts/md-survival.py target/release/synaps-desktop
-      # The HTML reader's counting tree as shipped (file-viewer DESIGN §7.2,
-      # option A): the corpus, the hostile shapes and Shady's #184
-      # reproducers through this build's own entry, each in a child
-      # process, at several piece sizes; the worst shapes under a wall-clock
-      # ceiling (scripts/html-survival.py).
-      - name: HTML counting tree survival and time (release profile)
-        shell: bash
-        run: python3 scripts/html-survival.py target/release/synaps-desktop
-      # Safe mode end to end: the desk built against the unpatched
-      # `markdown` 1.0.0 (no `[patch.crates-io]`) aborts on Shady's R2-01
-      # input and leaves the marker; the next launch, either build, draws
-      # Markdown as text. Linux only: the hook is the same everywhere.
-      - name: Markdown safe mode (the unpatched parser, release profile)
-        if: runner.os == 'Linux'
-        run: |
-          cp target/release/synaps-desktop "$RUNNER_TEMP/synaps-desktop-patched"
-          sed -i '/^markdown = { path = "vendor\/markdown" }$/d' Cargo.toml
-          cargo build --release -p synaps-desktop
-          cp target/release/synaps-desktop "$RUNNER_TEMP/synaps-desktop-unpatched"
-          git checkout -- Cargo.toml Cargo.lock
-          cp "$RUNNER_TEMP/synaps-desktop-patched" target/release/synaps-desktop
-          python3 scripts/md-survival.py target/release/synaps-desktop --safe-gate "$RUNNER_TEMP/synaps-desktop-unpatched"
-      - name: Binary size
-        shell: bash
-        run: ls -l target/release/synaps-desktop* target/release/synaps-probe*
-      - uses: actions/upload-artifact@v4
-        with:
-          name: synaps-desktop-${{ runner.os }}
-          path: |
-            target/release/synaps-desktop
-            target/release/synaps-desktop.exe
-            target/release/synaps-probe
-            target/release/synaps-probe.exe
-          if-no-files-found: error
-
-  # The one result: every job passed (macOS too where it runs), and across
-  # each lane's slices every test in its archive ran once and passed, UI
-  # tests among them, the client's fixtures in the workspace build, the
-  # split-on lane's own test in that lane (scripts/ci-tests.py; the counts
-  # are in the job summary).
-  #
-  # It always runs, even on a cancelled run: a skipped job would count as
-  # a passed check. Its last step passes only if every job it needs and
-  # its own test report succeeded; anything else (failed, cancelled,
-  # skipped, a step not run) fails it.
-  ci:
-    name: CI result
-    if: always()
-    needs: [lint, tests-linux, tests-windows, tests-split-on, measure, never-enabled, pdf, pdf-cost, real-text, control-smoke, control-traces, control-budget, control-budget-tests, release, macos]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: list-*
-          path: artifacts
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: junit-*
-          path: artifacts
-      - name: The report's own tests
-        run: python3 -W error scripts/ci-tests-test.py
-      # The measuring runner fails closed (fake test binaries, no build).
-      - name: The measuring runner's own tests
-        run: bash scripts/measure-run-test.sh
-      # Two launcher lifetimes on one host, each cleaned up on its own (app
-      # control §6 family 4): a fake ssh and desk, no build.
-      - name: The launcher's own tests
-        run: bash scripts/synaps-desktop-remote-test.sh
-      # The strict mutants judge and its selection (.github/mutants/, run
-      # by mutants.yml): no build, so here on every run.
-      - name: The mutants judge's and selection's own tests
-        run: |
-          python3 -W error .github/mutants/judge_test.py
-          bash .github/mutants/select_test.sh
-      - name: Every test of every lane ran once and passed
-        id: report
-        run: python3 scripts/ci-tests.py artifacts Linux-workspace Windows-workspace Linux-split-on
-      - name: Every job passed
-        if: always()
-        shell: python3 {0}
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          REPORT: ${{ steps.report.outcome }}
-          # macos' `if`, below: it runs on manual runs and tags only.
-          MACOS_RUNS: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
-        run: |
-          import json, os, sys
-          results = {job: need["result"] for job, need in json.loads(os.environ["NEEDS"]).items()}
-          results["the test report"] = os.environ["REPORT"] or "not run"
-          ok = {job: {"success"} for job in results}
-          if os.environ["MACOS_RUNS"] != "true":
-              ok["macos"] = {"success", "skipped"}
-          bad = [job for job, result in results.items() if result not in ok[job]]
-          for job, result in results.items():
-              print(f"{job}: {result}" + ("" if job not in bad else f", needs {' or '.join(sorted(ok[job]))}"))
-          for job in bad:
-              print(f"::error::{job}: {results[job]}")
-          sys.exit(1 if bad else 0)
-
-  # macOS minutes bill at 10x on a private repo: manual runs and tags only.
-  # (The `ci` job's MACOS_RUNS is this condition.)
-  macos:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p synaps-client --locked
-      - run: cargo build --release --locked -p synaps-desktop -p synaps-client
-      - run: ls -l target/release/synaps-desktop target/release/synaps-probe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: synaps-desktop-macOS
-          path: |
-            target/release/synaps-desktop
-            target/release/synaps-probe

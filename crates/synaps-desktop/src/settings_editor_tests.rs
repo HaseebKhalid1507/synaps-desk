@@ -217,8 +217,102 @@ fn steady(cx: &mut TestAppContext, pg: &Page) {
 /// ([`AppView::replace_field`]): all the old one held past a fresh one's.
 fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
     let before = held(cx, pg);
+    let diag = std::env::var_os("SYNAPS_DIAG").is_some();
+    let (logs0, t0) = (if diag { diag_logs(cx) } else { Vec::new() }, std::time::Instant::now());
+    if diag {
+        crate::heap::sites::EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = crate::heap::sites::take();
+        crate::heap::sites::MEASURING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.replace_field(f, window, cx))).expect("the window");
-    before - held(cx, pg)
+    let after = held(cx, pg);
+    crate::heap::sites::MEASURING.store(false, std::sync::atomic::Ordering::Relaxed);
+    if diag {
+        diag_print(cx, pg, f, before, after, t0, logs0);
+    }
+    before - after
+}
+
+// ── DIAGNOSTIC (never for merge) ──────────────────────────────────────
+
+thread_local! {
+    static DIAG_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIAG_SHOWN: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+
+/// Every window's chrome log: its id, the entries' names (the account off).
+fn diag_logs(cx: &mut TestAppContext) -> Vec<(String, Vec<&'static str>)> {
+    let account = crate::heap::charging(0);
+    let ws = cx.update(|cx| cx.windows());
+    let mut out = Vec::new();
+    for w in ws {
+        let Some(view) = cx
+            .update_window(w, |root, _, cx| {
+                let root = root.downcast::<gpui_kit::base::Root>().ok()?;
+                let shell = root.read(cx).view().clone().downcast::<crate::beat::Shell>().ok()?;
+                Some(shell.read(cx).app())
+            })
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let names: Vec<&'static str> = view.read_with(cx, |v, _| v.chrome_log.borrow().iter().map(|(n, _)| *n).collect());
+        out.push((format!("{:?}", w.window_id()), names));
+    }
+    crate::heap::charging(account);
+    out
+}
+
+fn diag_print(
+    cx: &mut TestAppContext,
+    pg: &Page,
+    f: Field,
+    before: isize,
+    after: isize,
+    t0: std::time::Instant,
+    logs0: Vec<(String, Vec<&'static str>)>,
+) {
+    let ms = t0.elapsed().as_millis();
+    let logs1 = diag_logs(cx);
+    let account = crate::heap::charging(0);
+    let n = DIAG_SEQ.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    eprintln!("SITES #{n} {f:?} window {:?}: before {before}, after {after}, history {} B; {ms} ms", pg.w.window_id(), before - after);
+    for (id, names) in &logs1 {
+        let was = logs0.iter().find(|(i, _)| i == id).map_or(0, |(_, v)| v.len());
+        if names.len() != was {
+            let mut by: std::collections::BTreeMap<&str, i64> = Default::default();
+            for nm in names.iter().skip(was) {
+                *by.entry(nm).or_default() += 1;
+            }
+            eprintln!("SITES #{n} DREW window {id}: {} chrome entries (from {was}): {by:?}", names.len() as i64 - was as i64);
+        }
+    }
+    let (old, new, stacks) = crate::heap::sites::take();
+    let mut shown = Vec::new();
+    for (kind, m) in [("OLD", &old), ("NEW", &new)] {
+        let tot = m.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        eprintln!("SITES #{n} {kind} total {} blocks {} B in {} stacks", tot.0, tot.1, m.len());
+        let mut v: Vec<_> = m.iter().filter(|(_, (_, b))| *b != 0).collect();
+        v.sort_by_key(|(_, (_, b))| -b.abs());
+        for (id, (c, b)) in v.iter().take(400) {
+            eprintln!("SITES #{n} {kind} {c} {b} s{id}");
+            shown.push(**id);
+        }
+    }
+    DIAG_SHOWN.with(|d| {
+        let mut d = d.borrow_mut();
+        for id in shown {
+            if d.insert(id) {
+                let ips: Vec<String> = stacks[id as usize].iter().map(|ip| format!("{ip:x}")).collect();
+                eprintln!("STACK s{id} {}", ips.join(" "));
+            }
+        }
+    });
+    crate::heap::charging(account);
 }
 
 /// `n` dispatches of action `a` to the window's focus, in one update: each
@@ -500,7 +594,16 @@ fn a_value_past_the_field_limit_does_not_open_the_field(cx: &mut TestAppContext)
 /// within the plan's 512,000 B.
 #[gpui_kit::test]
 fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
-    crate::heap::mine();
+    let me = crate::heap::mine();
+    if std::env::var_os("SYNAPS_DIAG").is_some() {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        for l in maps.lines().filter(|l| l.ends_with(&exe)) {
+            eprintln!("MAP {l}");
+        }
+        crate::heap::sites::WATCH.store(me, std::sync::atomic::Ordering::Relaxed);
+        crate::heap::sites::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // The depth: 1,100 steps, 1,100 undos, 100 left. On the value field,
     // its guard's budget lifted (so it never rebuilds), and on the
     // composer, in a window showing its session.

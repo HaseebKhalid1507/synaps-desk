@@ -179,6 +179,9 @@ unsafe fn opened(base: *mut u8, l: Layout, room: usize) -> *mut u8 {
         PEAK.set(PEAK.get().max(HERE.get()));
     }
     made_one(l.size());
+    if account != 0 {
+        sites::made(account, unsafe { base.add(room) } as usize, l.size());
+    }
     unsafe { base.add(room) }
 }
 
@@ -210,6 +213,7 @@ unsafe impl GlobalAlloc for Counting {
         let account = word & !STRICT_BIT;
         if account != 0 {
             HELD[account].fetch_sub(l.size() as isize, Ordering::Relaxed);
+            sites::freed(account, p as usize);
         }
         here_moves(-counted(l.size(), word & STRICT_BIT != 0));
         unsafe { System.dealloc(base, o) };
@@ -248,6 +252,8 @@ unsafe impl GlobalAlloc for Counting {
         // The block's account is the one it was allocated on, moved with it.
         if account != 0 {
             HELD[account].fetch_add(size as isize - l.size() as isize, Ordering::Relaxed);
+            sites::freed(account, p as usize);
+            sites::made(account, unsafe { q.add(room) } as usize, size);
         }
         if word & STRICT_BIT != 0 {
             // Strictly: copied, the new block before the old is freed.
@@ -336,4 +342,111 @@ pub fn held_by(a: usize) -> isize {
 /// [`mine`] gave): the account it charged before.
 pub fn charging(a: usize) -> usize {
     ACCOUNT.replace(a)
+}
+
+/// DIAGNOSTIC (never for merge): each block of the watched account, by the
+/// call stack that made it; per measurement, the old blocks freed and the
+/// new ones still held, by that stack.
+pub mod sites {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    pub static MEASURING: AtomicBool = AtomicBool::new(false);
+    pub static WATCH: AtomicUsize = AtomicUsize::new(0);
+    pub static EPOCH: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        static BUSY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(Default)]
+    pub struct State {
+        live: HashMap<usize, (u32, u32, usize)>,
+        ids: HashMap<Vec<usize>, u32>,
+        pub stacks: Vec<Vec<usize>>,
+        pub old_freed: HashMap<u32, (i64, i64)>,
+        pub new_net: HashMap<u32, (i64, i64)>,
+    }
+    pub static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    #[repr(C)]
+    struct Ctx {
+        _p: [u8; 0],
+    }
+    unsafe extern "C" {
+        fn _Unwind_Backtrace(f: extern "C" fn(*mut Ctx, *mut c_void) -> i32, a: *mut c_void) -> i32;
+        fn _Unwind_GetIP(c: *mut Ctx) -> usize;
+    }
+    const DEPTH: usize = 48;
+    extern "C" fn step(c: *mut Ctx, a: *mut c_void) -> i32 {
+        let st = unsafe { &mut *(a as *mut ([usize; DEPTH], usize)) };
+        st.0[st.1] = unsafe { _Unwind_GetIP(c) };
+        st.1 += 1;
+        if st.1 < DEPTH { 0 } else { 5 }
+    }
+
+    fn with(f: impl FnOnce(&mut State)) {
+        if BUSY.with(|b| b.replace(true)) {
+            return;
+        }
+        let account = super::ACCOUNT.replace(0);
+        if let Ok(mut g) = STATE.lock() {
+            f(g.get_or_insert_with(Default::default));
+        }
+        super::ACCOUNT.set(account);
+        BUSY.with(|b| b.set(false));
+    }
+
+    pub fn made(account: usize, p: usize, size: usize) {
+        if !ON.load(Ordering::Relaxed) || account != WATCH.load(Ordering::Relaxed) || BUSY.with(Cell::get) {
+            return;
+        }
+        let mut st = ([0usize; DEPTH], 0usize);
+        unsafe { _Unwind_Backtrace(step, &mut st as *mut _ as *mut c_void) };
+        let ips = st.0[..st.1].to_vec();
+        with(|s| {
+            let id = match s.ids.get(&ips) {
+                Some(id) => *id,
+                None => {
+                    let id = s.stacks.len() as u32;
+                    s.stacks.push(ips.clone());
+                    s.ids.insert(ips, id);
+                    id
+                }
+            };
+            let ep = EPOCH.load(Ordering::Relaxed);
+            s.live.insert(p, (id, ep, size));
+            if MEASURING.load(Ordering::Relaxed) {
+                let e = s.new_net.entry(id).or_default();
+                e.0 += 1;
+                e.1 += size as i64;
+            }
+        });
+    }
+
+    pub fn freed(account: usize, p: usize) {
+        if !ON.load(Ordering::Relaxed) || account != WATCH.load(Ordering::Relaxed) {
+            return;
+        }
+        with(|s| {
+            if let Some((id, ep, size)) = s.live.remove(&p)
+                && MEASURING.load(Ordering::Relaxed)
+            {
+                let (m, k) = if ep < EPOCH.load(Ordering::Relaxed) { (&mut s.old_freed, 1) } else { (&mut s.new_net, -1) };
+                let e = m.entry(id).or_default();
+                e.0 += k;
+                e.1 += k * size as i64;
+            }
+        });
+    }
+
+    /// The measurement's tables, taken (the account off while it runs).
+    pub fn take() -> (HashMap<u32, (i64, i64)>, HashMap<u32, (i64, i64)>, Vec<Vec<usize>>) {
+        let mut out = Default::default();
+        with(|s| out = (std::mem::take(&mut s.old_freed), std::mem::take(&mut s.new_net), s.stacks.clone()));
+        out
+    }
 }
