@@ -170,3 +170,4 @@ synaps-client = { workspace = true, features = ["test-support"] }
 # The tree the kit's HTML reader builds: the counting tree's differential
 # oracle (`html_tree_tests`), already in the tree through the kit.
 markup5ever_rcdom = "=0.3.0"
+backtrace = "0.3.77"

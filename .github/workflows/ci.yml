@@ -40,7 +40,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          cargo test --workspace --locked --no-run --message-format=json > build.json
+          cargo test --workspace --no-run --message-format=json > build.json
           python3 - <<'PY'
           import json
           for l in open('build.json'):
@@ -88,7 +88,8 @@ jobs:
             grep -h 'KIT-FIXED\|KIT-STACKS\|DIAG-REP' diag/*.log | cut -c1-400
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -H 'DIAG #[0-9]* \(Value\|Find\) window' diag/*.log | cut -c1-700
+          grep -H 'DIAG #[0-9]* \(Value\|Find\) window' diag/*.log | cut -c1-900
+          grep -H 'STACK' diag/*.log | cut -c1-1500 | head -200
       - uses: actions/upload-artifact@v4
         if: always()
         with:

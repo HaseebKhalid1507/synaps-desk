@@ -359,6 +359,21 @@ pub mod diag {
     /// thread charging another account: count, bytes.
     pub static FOREIGN: [AtomicIsize; 2] = [const { AtomicIsize::new(0) }; 2];
     pub static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Called, armed, for each event of the watched account (+size: made,
+    /// -size: freed), with the thread's account off.
+    pub static HOOK: Mutex<Option<fn(isize)>> = Mutex::new(None);
+
+    fn hook(n: isize) {
+        if !ARMED.load(Ordering::Relaxed) {
+            return;
+        }
+        let account = ACCOUNT.replace(0);
+        let h = HOOK.try_lock().ok().and_then(|h| *h);
+        if let Some(h) = h {
+            h(n);
+        }
+        ACCOUNT.set(account);
+    }
 
     fn class(n: usize) -> usize {
         (usize::BITS - n.leading_zeros()) as usize
@@ -396,6 +411,7 @@ pub mod diag {
             NET[class(size)].fetch_add(size as isize, Ordering::Relaxed);
             CNT[class(size)].fetch_add(1, Ordering::Relaxed);
             event("ALLOC", size, 0);
+            hook(size as isize);
         }
     }
     pub(super) fn freed(a: usize, size: usize) {
@@ -407,6 +423,7 @@ pub mod diag {
                 FOREIGN[1].fetch_add(size as isize, Ordering::Relaxed);
             }
             event("FREE", size, 0);
+            hook(-(size as isize));
         }
     }
     pub(super) fn moved(a: usize, old: usize, size: usize) {
@@ -420,6 +437,8 @@ pub mod diag {
                 FOREIGN[1].fetch_add(old as isize - size as isize, Ordering::Relaxed);
             }
             event("REALLOC", size, old);
+            hook(-(old as isize));
+            hook(size as isize);
         }
     }
     pub type Snap = ([isize; 48], [isize; 48], [isize; 2]);

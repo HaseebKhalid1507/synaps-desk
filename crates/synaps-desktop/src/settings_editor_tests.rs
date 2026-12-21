@@ -219,9 +219,12 @@ fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
     let diag = std::env::var_os("SYNAPS_DIAG").is_some();
     let before = held(cx, pg);
     let (p0, s0) = (diag_profilers(cx), crate::heap::diag::snap());
+    let m0 = diag_minutes(cx);
+    let w0 = diag_wall();
     let t0 = std::time::Instant::now();
     if diag {
         let _ = crate::heap::diag::take();
+        diag_stacks_reset();
         crate::heap::diag::ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     cx.update_window(pg.w, |_, window, cx| pg.view.update(cx, |v, cx| v.replace_field(f, window, cx))).expect("the window");
@@ -234,23 +237,111 @@ fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
             c.get()
         });
         let ev = crate::heap::diag::take();
+        let m1 = diag_minutes(cx);
+        let w1 = diag_wall();
+        let turned: Vec<usize> = m0.iter().zip(&m1).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
         eprintln!(
-            "DIAG #{n} {f:?} window {:?}: before {before}, after {after}, history {} B; {} ms; profilers {p0:?} -> {p1:?}; {}; {} events >= 8 KiB",
+            "DIAG #{n} {f:?} window {:?}: before {before}, after {after}, history {} B; {} ms; wall {w0} -> {w1}; rail minutes {:?} -> {:?}, changed in windows {turned:?}; profilers {p0:?} -> {p1:?}; {}; {} events >= 8 KiB",
             pg.w.window_id(),
             before - after,
             t0.elapsed().as_millis(),
+            m0.first(),
+            m1.first(),
             crate::heap::diag::diff(&s0, &s1),
             ev.len()
         );
         for e in ev {
             eprintln!("DIAG #{n}   {e}");
         }
+        diag_stacks_print(n);
     }
     before - after
 }
 
 thread_local! {
     static DIAG_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// DIAGNOSTIC: the wall clock, `secs.millis` since the epoch.
+fn diag_wall() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:03} (:{:02})", d.as_secs(), d.subsec_millis(), d.as_secs() % 60)
+}
+
+/// DIAGNOSTIC: each window's rail minute (`RailCache::minute`).
+fn diag_minutes(cx: &mut TestAppContext) -> Vec<i64> {
+    let mut out = Vec::new();
+    for w in cx.windows() {
+        let v = super::settings_continuity_tests::app_of(cx, w);
+        out.push(v.read_with(cx, |v, _| v.rail.minute()));
+    }
+    out
+}
+
+/// DIAGNOSTIC: the watched account's events of 17..=1024 B while armed,
+/// by their call stacks' return addresses (24 frames): count and bytes.
+type Stacks = std::collections::HashMap<Vec<usize>, (isize, isize)>;
+static STACKS: std::sync::Mutex<Option<Stacks>> = std::sync::Mutex::new(None);
+
+fn diag_stack(n: isize) {
+    let size = n.unsigned_abs();
+    if !(17..=1024).contains(&size) {
+        return;
+    }
+    let mut ips = Vec::with_capacity(40);
+    // SAFETY: this thread only, nothing else unwinding it.
+    unsafe {
+        backtrace::trace_unsynchronized(|f| {
+            ips.push(f.ip() as usize);
+            ips.len() < 40
+        })
+    };
+    // Past the allocator's own frames: from the 8th on.
+    let key: Vec<usize> = ips.into_iter().skip(6).take(30).collect();
+    if let Ok(mut g) = STACKS.try_lock() {
+        let e = g.get_or_insert_with(Default::default).entry(key).or_insert((0, 0));
+        e.0 += n.signum();
+        e.1 += n;
+    }
+}
+
+fn diag_stacks_reset() {
+    *crate::heap::diag::HOOK.lock().unwrap() = Some(diag_stack);
+    let account = crate::heap::charging(0);
+    *STACKS.lock().unwrap() = Some(Default::default());
+    crate::heap::charging(account);
+}
+
+/// The stacks whose net is 2 KiB or more either way, merged by their first
+/// 14 named frames past the allocator's, largest first.
+fn diag_stacks_print(n: usize) {
+    let account = crate::heap::charging(0);
+    let all = STACKS.lock().unwrap().take().unwrap_or_default();
+    let mut by: std::collections::HashMap<String, (isize, isize)> = Default::default();
+    for (ips, (c, b)) in all {
+        let mut names = Vec::new();
+        for ip in ips {
+            backtrace::resolve(ip as *mut std::ffi::c_void, |s| {
+                if let Some(nm) = s.name() {
+                    let nm = format!("{nm:#}");
+                    let skip = ["heap::", "alloc::alloc", "alloc::raw_vec", "__rust", "__rdl", "backtrace", "diag_stack"];
+                    if !skip.iter().any(|k| nm.contains(k)) {
+                        names.push(nm);
+                    }
+                }
+            });
+        }
+        names.truncate(14);
+        let e = by.entry(names.join(" < ")).or_insert((0, 0));
+        e.0 += c;
+        e.1 += b;
+    }
+    let mut v: Vec<_> = by.into_iter().filter(|(_, (_, b))| b.abs() >= 2048).collect();
+    v.sort_by_key(|(_, (_, b))| -b.abs());
+    for (k, (c, b)) in v.iter().take(12) {
+        eprintln!("DIAG #{n}   STACK net {c} blocks, {b} B: {k}");
+    }
+    crate::heap::charging(account);
 }
 
 /// DIAGNOSTIC: every window's profiler size, and how many windows.
