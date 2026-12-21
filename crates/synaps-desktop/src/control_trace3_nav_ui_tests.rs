@@ -38,7 +38,9 @@
 //! `attach_wait`: each trace asserts it after every agent commit.
 //!
 //! A landing after STOP is audited `landed_after_stop` (§4.5): the
-//! request whose attach it was, and its rev.
+//! request whose attach it was, and its rev. The audit is the ring and its
+//! file, and STOP closes the lane, so the line is asserted where the file
+//! takes it: at its queue (`control_audit_tap`), and in the file itself.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -300,9 +302,13 @@ fn waiting_on_the_users_attach_then_a_reload_cancels_the_call_and_its_resend_run
 /// - The resend on the next connection (after STOP or Off, the user's Any
 ///   on again: a new grant) is the commit's receipt, replayed, its rev,
 ///   and its attach as it is now: `landed`, or `failed: detached`.
+/// - The audit file's queue takes a `landed_after_stop` line as the
+///   landing comes, for STOP's landing alone (§4.5): none for Off's, a
+///   disconnect's or a reload's (the grant live), or for a failure.
 fn the_landing_after(cx: &mut TestAppContext, i: Inject, lands: bool) {
     let name = format!("4a-landing-{}-{}", i.name(), if lands { "lands" } else { "fails" });
     let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, &name);
+    let tap = view.update(cx, |v, _| v.control_audit_tap());
     let p = pane_name(cx, &view, P1);
     let open = waiting(desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1), 5_000);
     held(&mut relay, cx, w, &view, 1, &open);
@@ -323,6 +329,8 @@ fn the_landing_after(cx: &mut TestAppContext, i: Inject, lands: bool) {
         assert_eq!(grant(cx, &view), Some(g), "no grant ended");
     }
     answer_c(cx, w, &view, &events, &mut c, seq, lands);
+    let landed = landings(&tap);
+    assert_eq!(landed.len(), usize::from(i == Stop && lands), "landed_after_stop at the audit file's queue: {landed:?}");
     view.read_with(cx, |v, _| {
         let pane = v.panes.get(P1).expect("P1");
         assert_eq!(v.tabs_of(pane).current().map(|t| t.id), c_tab, "its own tab, current");
@@ -400,12 +408,91 @@ fn the_landing_after_a_reload_fails(cx: &mut TestAppContext) {
     the_landing_after(cx, Reload, false);
 }
 
-/// §4.5: a landing after STOP is "audited `landed_after_stop`": one line,
-/// the request whose attach it was (its command, `session.open`) and its
-/// receipt's rev, beside the call's own line.
+/// The audit lines handed to the file's queue since last asked, each as
+/// the file takes it.
+fn drain(tap: &mpsc::Receiver<String>) -> Vec<Value> {
+    tap.try_iter().map(|l| serde_json::from_str(&l).expect("a line of JSON")).collect()
+}
+
+/// Of those, the `landed_after_stop` lines.
+fn landings(tap: &mpsc::Receiver<String>) -> Vec<Value> {
+    drain(tap).into_iter().filter(|l| l["outcome"] == "landed_after_stop").collect()
+}
+
+/// §4.5: a landing after STOP is "audited `landed_after_stop`", and the
+/// audit is the ring and its file (Stopped keeps the file). STOP closed
+/// the lane: no pump, no wake, nothing waiting, so no turn follows the
+/// landing to settle it, and no other call, Any again, settle or expiry
+/// comes here. The landing hands its line to the file's queue itself
+/// (Shady #273 B1): one line, the request whose attach it was
+/// (`session.open`), its receipt's rev, the window, the epoch STOP moved
+/// to and no grant, the desk's; the call's own line as it was. The same
+/// landing told again adds nothing, and the line is queued before the
+/// window's control state goes.
 #[gpui_kit::test]
 fn a_landing_after_stop_is_audited_landed_after_stop(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "4a-landed-after-stop");
+    let tap = view.update(cx, |v, _| v.control_audit_tap());
+    let p = pane_name(cx, &view, P1);
+    let open = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    let first = ask(&mut relay, cx, w, &view, 1, &open).expect("committed");
+    let mut c = attach_of(&attaches, "C's attach", C);
+    let seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    view.update(cx, |v, cx| v.control_stop(cx));
+    let queued = drain(&tap);
+    let call: Vec<&Value> = queued.iter().filter(|l| l["request_id"] == json!(open.request_id)).collect();
+    assert_eq!(call.len(), 1, "the call's own line, queued in its turn: {queued:?}");
+    let call = call[0].clone();
+    assert_eq!(call["outcome"], "ok", "{call}");
+    assert!(view.read_with(cx, |v, _| v.control_lane_gone()), "STOP closed the lane: no pump, no wake, nothing waiting");
+    let ring_call = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let log = v.ctl.as_ref().expect("the desk's state").desk.audit().log(w1(), 50, None);
+            let entries = log["entries"].as_array().expect("entries").clone();
+            entries.into_iter().filter(|l| l["request_id"] == json!(open.request_id) && l["outcome"] == "ok").collect::<Vec<Value>>()
+        })
+    };
+    let before = ring_call(cx);
+    answer_c(cx, w, &view, &events, &mut c, seq, true);
+    let landed = drain(&tap);
+    assert_eq!(landed.len(), 1, "the landing's line, at the file's queue as it lands, no turn after it: {landed:?}");
+    let l = &landed[0];
+    let epoch = view.read_with(cx, |v, _| v.ctl.as_ref().expect("the desk's state").desk.epoch());
+    assert_eq!(
+        (&l["outcome"], &l["request_id"], &l["cmd"], &l["rev"], &l["window"], &l["epoch"], &l["grant"], &l["desk"]),
+        (
+            &json!("landed_after_stop"),
+            &json!(open.request_id),
+            &json!("session.open"),
+            &first["rev"],
+            &json!(w1()),
+            &json!(epoch),
+            &Value::Null,
+            &call["desk"]
+        ),
+        "the request whose attach landed, its receipt's rev, the window, STOP's epoch, no grant: {l}"
+    );
+    assert!(epoch > call["epoch"].as_u64().expect("the call's epoch"), "the epoch STOP moved to, not the call's: {l}");
+    assert!(l["desk"].is_string() && l["at"].is_u64(), "as the file takes it: {l}");
+    assert_eq!(ring_call(cx), before, "the call's own line, as it was");
+    // The same landing told again, late: nothing more.
+    view.update(cx, |v, _| v.control_landed(seq, |_| Landing::Landed));
+    assert_eq!(drain(&tap), Vec::<Value>::new(), "a duplicate landing adds no line");
+    let ring = view.read_with(cx, |v, _| v.ctl.as_ref().expect("the desk's state").desk.audit().log(w1(), 50, None));
+    let once = ring["entries"].as_array().expect("entries").iter().filter(|l| l["outcome"] == "landed_after_stop").count();
+    assert_eq!(once, 1, "one landing line in the ring: {ring}");
+    // The window's control state goes (`Ctl`'s drop: its teardown). The
+    // line was queued before it; nothing comes after.
+    view.update(cx, |v, _| drop(v.ctl.take()));
+    assert_eq!(tap.try_recv(), Err(mpsc::TryRecvError::Disconnected), "the queue's sender gone, nothing left behind");
+}
+
+/// The same landing at the audit file itself (the real queue and its
+/// thread, off the window's): the line STOP's landing handed on is
+/// appended, with nothing else asked of the desk and no clock moved.
+#[gpui_kit::test]
+fn a_landing_after_stop_reaches_the_audit_file(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "4a-landed-after-stop-file");
     let p = pane_name(cx, &view, P1);
     let open = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
     let first = ask(&mut relay, cx, w, &view, 1, &open).expect("committed");
@@ -413,17 +500,45 @@ fn a_landing_after_stop_is_audited_landed_after_stop(cx: &mut TestAppContext) {
     let seq = wanted(cx, &view, P1).expect("P1 waits on C");
     view.update(cx, |v, cx| v.control_stop(cx));
     answer_c(cx, w, &view, &events, &mut c, seq, true);
-    let log = view.read_with(cx, |v, _| v.ctl.as_ref().expect("the desk's state").desk.audit().log(w1(), 50, None));
-    let entries = log["entries"].as_array().expect("entries");
-    let landed: Vec<&Value> = entries.iter().filter(|l| l["outcome"] == "landed_after_stop").collect();
-    assert_eq!(landed.len(), 1, "one landing line: {log}");
+    let path = crate::theme::settings_path().expect("the tests' settings").with_file_name(crate::control_lane::AUDIT_FILE);
+    let by = Instant::now() + Duration::from_secs(10);
+    let line = loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let found = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|l| l["outcome"] == "landed_after_stop");
+        match found {
+            Some(l) => break l,
+            None if Instant::now() < by => std::thread::sleep(Duration::from_millis(20)),
+            None => panic!("no landed_after_stop line reached {}", path.display()),
+        }
+    };
     assert_eq!(
-        (&landed[0]["request_id"], &landed[0]["cmd"], &landed[0]["rev"]),
+        (&line["request_id"], &line["cmd"], &line["rev"]),
         (&json!(open.request_id), &json!("session.open"), &first["rev"]),
-        "the request whose attach landed, and its receipt's rev: {log}"
+        "the request whose attach landed, and its receipt's rev: {line}"
     );
-    let call = entries.iter().filter(|l| l["request_id"] == json!(open.request_id) && l["outcome"] == "ok").count();
-    assert_eq!(call, 1, "the call's own line, as it was: {log}");
+}
+
+/// A landing superseded after STOP lands nothing, and nothing is audited
+/// (§5.5): the user picks B in P1 before C's answer, and the late answer
+/// fills nothing of the agent's.
+#[gpui_kit::test]
+fn a_landing_superseded_after_stop_is_not_audited(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, _events), attaches, mut relay, g) = up(cx, "4a-superseded-after-stop");
+    let tap = view.update(cx, |v, _| v.control_audit_tap());
+    cx.executor().advance_clock(crate::tabs::AttachGate::GAP);
+    let p = pane_name(cx, &view, P1);
+    let open = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
+    ask(&mut relay, cx, w, &view, 1, &open).expect("committed");
+    let _c = attach_of(&attaches, "C's attach", C);
+    let seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    view.update(cx, |v, cx| v.control_stop(cx));
+    users_switch_to_b(cx, &view, false);
+    cx.run_until_parked();
+    frame(cx, w);
+    later(cx, &view, seq, Some(C));
+    frame(cx, w);
+    assert_eq!(view.read_with(cx, |v, _| v.lane.landing_of(seq)), Some(Landing::Superseded));
+    assert_eq!(landings(&tap), Vec::<Value>::new(), "superseded: nothing landed, nothing audited");
 }
 
 // ── The matrix: the first frame ──────────────────────────────────────────

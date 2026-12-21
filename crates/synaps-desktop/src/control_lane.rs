@@ -831,6 +831,30 @@ impl AppView {
         c.inject = Some(tx.clone());
         tx
     }
+
+    /// Tests: the audit file's queue, its far end the test's (Shady #273
+    /// B1): the lines handed to the file from now on, as its thread would
+    /// take them, bounded as its is.
+    #[cfg(test)]
+    pub(crate) fn control_audit_tap(&mut self) -> std::sync::mpsc::Receiver<String> {
+        let c = self.ctl.as_mut().expect("Any is on");
+        let (tx, rx) = sync_channel(AUDIT_QUEUE);
+        c.file = Some(tx);
+        rx
+    }
+
+    /// Tests: the lane is gone (STOP, the last grant's Off): no lane, no
+    /// pump, nothing to wake one, no call or reply waiting.
+    #[cfg(test)]
+    pub(crate) fn control_lane_gone(&self) -> bool {
+        self.ctl.as_ref().is_some_and(|c| {
+            #[cfg(unix)]
+            if c.lane.is_some() {
+                return false;
+            }
+            c._pump.is_none() && c.wake.is_none() && c.rx.is_none() && !c.desk.waiting()
+        })
+    }
 }
 
 /// Tests: the daemon a window's synthetic client stands for (`None`: not
