@@ -54,128 +54,102 @@ jobs:
       - name: Runs
         shell: bash
         run: |
+          set +e
           bin=$(cat bin.txt)
           mkdir -p diag
           cd crates/synaps-desktop
           n=$(nproc 2>/dev/null || echo 4)
-          echo "$n CPUs"
           export SYNAPS_DIAG=1 RUST_MIN_STACK=268435456
-          for round in plain load load2; do
-            pids=()
-            if [ $round != plain ]; then
-              for i in $(seq 1 $((2*n))); do yes > /dev/null & pids+=($!); done
-            fi
-            run() { # name test reps
-              SYNAPS_DIAG_REPS=$3 "$bin" --exact "test_kit::settings_editor_tests::$2" --nocapture --test-threads 1 > "$GITHUB_WORKSPACE/diag/$round-$1.log" 2>&1
-              echo "$round-$1: exit $?" >> "$GITHUB_WORKSPACE/diag/exits.txt"
-            }
-            run kit-1 kit_history_is_what_the_plan_assumes 0 &
-            k1=$!
-            run kit-2 kit_history_is_what_the_plan_assumes 0 &
-            k2=$!
-            run kit-3 kit_history_is_what_the_plan_assumes 0 &
-            r1=$!
-            run kit-4 kit_history_is_what_the_plan_assumes 0 &
-            r2=$!
-            wait $k1 $k2 $r1 $r2
-            for p in "${pids[@]}"; do kill $p 2>/dev/null; done
-            wait 2>/dev/null || true
-          done
+          t=test_kit::settings_editor_tests::kit_history_is_what_the_plan_assumes
+          run() { # name, extra env
+            env $2 "$bin" --exact "$t" --nocapture --test-threads 1 > "$GITHUB_WORKSPACE/diag/$1.log" 2>&1
+            echo "$1: exit $?" >> "$GITHUB_WORKSPACE/diag/exits.txt"
+          }
+          run slow-1 SYNAPS_DIAG_SITES=1 & run slow-close-1 "SYNAPS_DIAG_SITES=1 SYNAPS_DIAG_CLOSE=1" & wait
+          for i in 1 2 3 4; do run fast-$i "" & run fast-close-$i SYNAPS_DIAG_CLOSE=1 & done; wait
+          pids=(); for i in $(seq 1 $((2*n))); do yes > /dev/null & pids+=($!); done
+          rs=(); for i in 1 2 3 4; do run load-$i "" & rs+=($!); run load-close-$i SYNAPS_DIAG_CLOSE=1 & rs+=($!); done; wait "${rs[@]}"
+          for p in "${pids[@]}"; do kill $p 2>/dev/null; done
           cd "$GITHUB_WORKSPACE"
           cat diag/exits.txt
-          grep -h 'KIT-FIXED\|KIT-STACKS' diag/*.log | cut -c1-300
+          grep -H 'KIT-FIXED\|KIT-STACKS' diag/*.log | cut -c1-300
       - name: Analysis
         if: always()
         shell: python3 {0}
         run: |
           import re, glob, os, collections, subprocess
           exe = open('bin.txt').read().strip()
-          runs = {}
+          out = []; need = set(); runs = {}
           for f in sorted(glob.glob('diag/*.log')):
               name = os.path.basename(f)[:-4]
-              maps = []; stacks = {}; hist = {}; tabs = collections.defaultdict(lambda: {'OLD': {}, 'NEW': {}}); drew = collections.defaultdict(list); tot = collections.defaultdict(dict)
+              maps = []; stacks = {}; hist = {}; drew = collections.defaultdict(list); wins = []; fixed = []
+              tabs = collections.defaultdict(lambda: {'OLD': {}, 'NEW': {}})
               for l in open(f, errors='replace'):
-                  if l.startswith('MAP '):
-                      p = l.split()
-                      a, b = (int(x, 16) for x in p[1].split('-'))
-                      maps.append((a, b, int(p[3], 16)))
-                  elif l.startswith('STACK s'):
-                      p = l.split()
-                      stacks[p[1]] = [int(x, 16) for x in p[2:]]
-                  else:
-                      m = re.match(r'SITES #(\d+) (\w+) window .*history (-?\d+) B; (\d+) ms', l)
-                      if m: hist[int(m.group(1))] = (int(m.group(3)), int(m.group(4)), m.group(2)); continue
-                      m = re.match(r'SITES #(\d+) DREW (.*)', l)
-                      if m: drew[int(m.group(1))].append(m.group(2)[:300]); continue
-                      m = re.match(r'SITES #(\d+) (OLD|NEW) total (.*)', l)
-                      if m: tot[int(m.group(1))][m.group(2)] = m.group(3); continue
-                      m = re.match(r'SITES #(\d+) (OLD|NEW) (-?\d+) (-?\d+) (s\d+)', l)
-                      if m: tabs[int(m.group(1))][m.group(2)][m.group(5)] = (int(m.group(3)), int(m.group(4)))
-              base = min(a - o for a, b, o in maps) if maps else 0
-              def key(sid):
-                  out = []
-                  for ip in stacks.get(sid, []):
-                      if any(a <= ip < b for a, b, o in maps): out.append(ip - 1 - base)
-                      else: out.append(-1)
-                  return tuple(out)
-              t2 = {}
+                  if 'MAP ' in l and not l.startswith('SITES'):
+                      p = l[l.index('MAP '):].split(); a, b = (int(x, 16) for x in p[1].split('-')); maps.append((a, b, int(p[3], 16))); continue
+                  if 'KIT-FIXED' in l or 'KIT-STACKS' in l or 'panicked' in l: fixed.append(l.strip()[:260])
+                  if l.startswith('STACK s'):
+                      p = l.split(); stacks[p[1]] = [int(x, 16) for x in p[2:]]; continue
+                  if l.startswith('SITES WINDOW'): wins.append(l.strip()); continue
+                  m = re.match(r'SITES #(\d+) (\w+) window (\S+): .*history (-?\d+) B; (\d+) ms', l)
+                  if m: hist[int(m.group(1))] = (m.group(2), m.group(3), int(m.group(4)), int(m.group(5))); continue
+                  m = re.match(r'SITES #(\d+) DREW window (\S+)', l)
+                  if m: drew[int(m.group(1))].append(m.group(2)); continue
+                  m = re.match(r'SITES #(\d+) (OLD|NEW) (-?\d+) (-?\d+) (s\d+)', l)
+                  if m: tabs[int(m.group(1))][m.group(2)][m.group(5)] = (int(m.group(3)), int(m.group(4)))
+              out.append(f"RUN {name}: " + ', '.join(f"#{k} {h[0]} {h[2]} B {h[3]} ms drew {drew.get(k, [])}" for k, h in sorted(hist.items())))
+              out += ['  ' + x for x in wins + fixed]
+              if not stacks: continue
+              lo = [(a, b, o) for a, b, o in maps]
+              base = min(a - o for a, b, o in lo)
+              def offs(sid, stacks=stacks, lo=lo, base=base):
+                  return tuple(ip - 1 - base if any(a <= ip < b for a, b, o in lo) else -1 for ip in stacks.get(sid, []))
+              keyed = {}
               for n, t in tabs.items():
-                  t2[n] = {}
+                  keyed[n] = {}
                   for kind in ('OLD', 'NEW'):
-                      d = t2[n].setdefault(kind, {})
+                      d = keyed[n].setdefault(kind, {})
                       for sid, (c, b) in t[kind].items():
-                          e = d.setdefault(key(sid), [0, 0])
-                          e[0] += c; e[1] += b
-              runs[name] = (hist, t2, drew, tot)
-          out = []
-          for name, (hist, _, drew, tot) in runs.items():
-              out.append(f"RUN {name}: " + ', '.join(f"#{n} {h[2]} {h[0]} B {h[1]} ms" for n, h in sorted(hist.items())))
-          ns = sorted({n for r in runs.values() for n in r[0]})
-          offs = set(); diffs = []
-          for n in ns:
-              vals = collections.Counter(r[0][n][0] for r in runs.values() if n in r[0])
-              mode = vals.most_common(1)[0][0]
-              out.append(f"MEASURE #{n}: {dict(vals)}")
-              ref = next(name for name, r in runs.items() if n in r[0] and r[0][n][0] == mode)
-              for name, r in runs.items():
-                  if n not in r[0] or r[0][n][0] == mode: continue
-                  out.append(f"DEVIANT #{n} {name}: {r[0][n][0]} B vs {mode} ({ref}); drew {r[2].get(n)} vs {runs[ref][2].get(n)}; totals {r[3].get(n)} vs {runs[ref][3].get(n)}")
+                          e = d.setdefault(offs(sid), [0, 0]); e[0] += c; e[1] += b
+              runs[name] = keyed
+          def show(title, rows):
+              out.append(title)
+              for c, b, k in rows[:40]:
+                  need.update(x for x in k if x >= 0)
+                  out.append(f"    {c} blocks {b} B")
+                  out.append('      STACK ' + ' '.join(format(x, 'x') if x >= 0 else '?' for x in k))
+          if 'slow-1' in runs and 'slow-close-1' in runs:
+              for n in (1, 2, 3, 4):
                   for kind in ('OLD', 'NEW'):
-                      a = r[1].get(n, {}).get(kind, {}); b = runs[ref][1].get(n, {}).get(kind, {})
+                      a = runs['slow-1'].get(n, {}).get(kind, {}); b = runs['slow-close-1'].get(n, {}).get(kind, {})
                       rows = []
                       for k in set(a) | set(b):
-                          ea = a.get(k, [0, 0]); eb = b.get(k, [0, 0])
-                          dc = ea[0] - eb[0]; db = ea[1] - eb[1]
-                          if db: rows.append((db, dc, k))
-                      rows.sort(key=lambda x: -abs(x[0]))
-                      out.append(f"  {kind}: net diff {sum(x[0] for x in rows)} B, {sum(x[1] for x in rows)} blocks, {len(rows)} stacks")
-                      for db, dc, k in rows[:60]:
-                          offs.update(x for x in k if x >= 0)
-                          diffs.append(k)
-                          out.append(f"  {kind} {dc} blocks {db} B KEY{hash(k) & 0xffffffff:x}")
-                          out.append(f"    STACK {' '.join(format(x, 'x') if x >= 0 else '?' for x in k)}")
+                          ea, eb = a.get(k, [0, 0]), b.get(k, [0, 0])
+                          if ea[1] != eb[1] or ea[0] != eb[0]: rows.append((ea[0] - eb[0], ea[1] - eb[1], k))
+                      rows.sort(key=lambda r: -abs(r[1]))
+                      show(f"#{n} {kind}, slow-1 minus slow-close-1: {sum(r[1] for r in rows)} B, {sum(r[0] for r in rows)} blocks, {len(rows)} stacks", rows)
           names = {}
-          if offs:
-              r = subprocess.run(['addr2line', '-e', exe, '-f', '-C', '-i', '-a'], input='\n'.join(format(x, '#x') for x in sorted(offs)), capture_output=True, text=True)
+          if need:
+              r = subprocess.run(['addr2line', '-e', exe, '-f', '-C', '-i', '-a'], input='\n'.join(format(x, '#x') for x in sorted(need)), capture_output=True, text=True)
               cur = None; ls = r.stdout.split('\n'); i = 0
               while i < len(ls):
                   if ls[i].startswith('0x'): cur = int(ls[i], 16); names[cur] = []; i += 1; continue
                   if cur is not None and i + 1 < len(ls): names[cur].append(ls[i]); i += 2; continue
                   i += 1
-          skip = ('synaps_desktop::heap', '_Unwind', 'alloc::', '<alloc::', 'core::', '<core::', 'std::', '<std::', '__rust', 'hashbrown', '<hashbrown', 'smallvec', '<smallvec')
+          skip = ('synaps_desktop::heap', '_Unwind', 'alloc::', '<alloc::', 'core::', '<core::', 'std::', '<std::', '__rust', 'hashbrown', '<hashbrown', 'smallvec', '<smallvec', '??')
           final = []
           for l in out:
-              if l.startswith('    STACK '):
+              if l.startswith('      STACK '):
                   fr = []
                   for x in l.split()[1:]:
-                      if x == '?': fr.append('?'); continue
+                      if x == '?': continue
                       fr += [y for y in names.get(int(x, 16), [x]) if not y.startswith(skip)]
-                  final.append('    ' + ' < '.join(fr[:16]))
+                  final.append('      ' + ' < '.join(fr[:22]))
               else:
                   final.append(l)
           txt = '\n'.join(final)
           open('diag/analysis.txt', 'w').write(txt)
-          print(txt[:250000])
+          print(txt[:200000])
       - uses: actions/upload-artifact@v4
         if: always()
         with:

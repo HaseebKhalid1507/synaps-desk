@@ -216,6 +216,34 @@ fn steady(cx: &mut TestAppContext, pg: &Page) {
 /// holds once a fresh input, built from its own text, is in its place
 /// ([`AppView::replace_field`]): all the old one held past a fresh one's.
 fn history(cx: &mut TestAppContext, pg: &Page, f: Field) -> isize {
+    if std::env::var_os("SYNAPS_DIAG_CLOSE").is_some() {
+        for w in cx.update(|cx| cx.windows()) {
+            if w != pg.w {
+                let _ = cx.update_window(w, |_, window, _| window.remove_window());
+            }
+        }
+        cx.run_until_parked();
+    }
+    if std::env::var_os("SYNAPS_DIAG").is_some() && DIAG_SEQ.with(|c| c.get()) == 0 {
+        for w in cx.update(|cx| cx.windows()) {
+            let who = cx
+                .update_window(w, |root, _, cx| {
+                    let root = root.downcast::<gpui_kit::base::Root>().ok()?;
+                    let shell = root.read(cx).view().clone().downcast::<crate::beat::Shell>().ok()?;
+                    let app = shell.read(cx).app();
+                    let v = app.read(cx);
+                    Some(format!(
+                        "settings list {}, editing {:?}, composer {} B",
+                        v.settings.view.borrow().is_some(),
+                        v.settings.editing,
+                        v.panes.cur.composer.read(cx).value().len()
+                    ))
+                })
+                .ok()
+                .flatten();
+            eprintln!("SITES WINDOW {:?}: {who:?}", w.window_id());
+        }
+    }
     let before = held(cx, pg);
     let diag = std::env::var_os("SYNAPS_DIAG").is_some();
     let (logs0, t0) = (if diag { diag_logs(cx) } else { Vec::new() }, std::time::Instant::now());
@@ -602,7 +630,7 @@ fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
             eprintln!("MAP {l}");
         }
         crate::heap::sites::WATCH.store(me, std::sync::atomic::Ordering::Relaxed);
-        crate::heap::sites::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::heap::sites::ON.store(std::env::var_os("SYNAPS_DIAG_SITES").is_some(), std::sync::atomic::Ordering::Relaxed);
     }
     // The depth: 1,100 steps, 1,100 undos, 100 left. On the value field,
     // its guard's budget lifted (so it never rebuilds), and on the
