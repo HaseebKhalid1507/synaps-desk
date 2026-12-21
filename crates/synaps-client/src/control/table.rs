@@ -46,6 +46,13 @@ pub struct Key {
 }
 
 impl Key {
+    /// The id this key was made of: [`Key::of`] keeps every part of it
+    /// (the grammar's boot, ms and random hex, its length too).
+    pub fn id(&self) -> Option<RequestId> {
+        let rand = u128::from_be_bytes(self.rand);
+        RequestId::parse(&format!("r1-{:08x}-{}-{rand:0len$x}", self.boot, self.ms, len = usize::from(self.len))).ok()
+    }
+
     pub fn of(id: &RequestId) -> Key {
         // `r1-<8 hex>-<ms>-<16 to 32 hex>`, as the grammar holds it.
         let mut parts = id.as_str().rsplitn(2, '-');
@@ -220,6 +227,11 @@ pub struct Entry {
     pub deadline_ms: u64,
     /// Reservation + H + 2 minutes, desk ms.
     pub expires_ms: u64,
+    /// The STOPs before its reservation ([`Table::end`] for every grant).
+    /// None comes between its reservation and its commit (STOP kills a
+    /// Waiting entry): a landing of its attach after a later one is
+    /// audited `landed_after_stop` (§4.5).
+    pub stops: u64,
 }
 
 /// What a call found.
@@ -240,11 +252,13 @@ pub enum Arrival {
 pub struct Table {
     entries: BTreeMap<Key, Entry>,
     bucket: Bucket,
+    /// The STOPs so far.
+    stops: u64,
 }
 
 impl Default for Table {
     fn default() -> Self {
-        Table { entries: BTreeMap::new(), bucket: Bucket::new(RESERVE_BURST, RESERVE_PER_S) }
+        Table { entries: BTreeMap::new(), bucket: Bucket::new(RESERVE_BURST, RESERVE_PER_S), stops: 0 }
     }
 }
 
@@ -340,7 +354,16 @@ impl Table {
                 return Arrival::Refuse(f);
             }
             let is = if live { Is::Waiting } else { Is::Dead(Why::GrantEnded, None) };
-            let entry = Entry { op, grant, window, is, waiters: u8::from(live), deadline_ms, expires_ms: now_ms.saturating_add(ENTRY_MS) };
+            let entry = Entry {
+                op,
+                grant,
+                window,
+                is,
+                stops: self.stops,
+                waiters: u8::from(live),
+                deadline_ms,
+                expires_ms: now_ms.saturating_add(ENTRY_MS),
+            };
             self.entries.insert(key, entry);
             return if live { Arrival::Run } else { Arrival::Refuse(dead(Why::GrantEnded, None)) };
         };
@@ -420,6 +443,9 @@ impl Table {
     /// its Waiting and Refused entries die. Committed ones stay committed;
     /// Cancelled ones die at their next lookup. `None`: every grant (STOP).
     pub fn end(&mut self, grant: Option<GrantId>, why: Why) {
+        if grant.is_none() {
+            self.stops += 1;
+        }
         for e in self.entries.values_mut().filter(|e| grant.is_none_or(|g| e.grant == g)) {
             if matches!(e.is, Is::Waiting | Is::Refused(_)) {
                 e.is = Is::Dead(why, e.is.outcome());
@@ -445,6 +471,18 @@ impl Table {
     /// Attach seq `seq` landed as `attach`: every committed receipt still
     /// waiting on it says so from now on, first answer or replay. How many
     /// did.
+    /// The committed entries waiting on attach seq `seq` that a STOP came
+    /// after: each one's id, window and rev (§4.5's `landed_after_stop`).
+    pub fn after_stop(&self, seq: u64) -> Vec<(RequestId, WindowId, u64)> {
+        self.entries
+            .iter()
+            .filter_map(|(k, e)| match e.is {
+                Is::Committed(r) if r.attach == Attach::Pending(seq) && e.stops < self.stops => Some((k.id()?, e.window, r.rev)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn landed(&mut self, seq: u64, attach: Attach) -> usize {
         let mut n = 0;
         for e in self.entries.values_mut() {
