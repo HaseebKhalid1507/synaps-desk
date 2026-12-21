@@ -21,7 +21,7 @@ use gpui_kit::{
 use super::oracle_tests::d;
 use super::ui_tests::{P0, P1, agent, poll, world};
 use super::*;
-use crate::split_motion_tests::{A, B, Conn, frame, on_a_listing, pointer_seen};
+use crate::split_motion_tests::{A, B, Conn, frame, on_a_listing, pointer_seen, rest};
 
 /// A window `size` on A, both sides open and drawn, and the daemon's
 /// ends kept.
@@ -181,16 +181,19 @@ fn away(cx: &mut TestAppContext, w: AnyWindowHandle) {
     VisualTestContext::from_window(w, cx).simulate_mouse_move(point(px(-8.), px(-8.)), None, Modifiers::none());
 }
 
-/// The user's click on the latest text row drawn in pane `p`'s list: at
-/// the middle of its text's drawn part, clear of the list's top and foot
-/// and of what the list draws over its rows there (the blocks-above pill,
-/// whose click walks; the find bar; the walk's status). Its text view has
-/// the keys (the kit's `track_focus` and selection; the pane's own press
-/// leaves them to the click's target). The row's item and the view's
-/// handle.
+/// The user's click on the latest text row drawn in pane `p`'s list, once
+/// nothing moves ([`rest`]: a pane's or a panel's flight, a lifted layer,
+/// a scroll; a click one frame after a split or the panels' opening never
+/// reached a row's view): at the middle of its text's drawn part, clear of
+/// the list's top and foot and of what the list draws over its rows there
+/// (the blocks-above pill, whose click walks; the find bar). Its text view
+/// has the keys (the kit's `track_focus` and selection; the pane's own
+/// press leaves them to the click's target). The row's item and the
+/// view's handle.
 fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, p: PaneId) -> (u64, FocusHandle) {
     /// How far from the list's top and foot the click stays.
     const CLEAR: f32 = 48.;
+    rest(cx, w, view);
     let mut vcx = VisualTestContext::from_window(w, cx);
     let list = vcx.debug_bounds(String::leak(format!("pane-list {}", p.index()))).expect("the pane's list, drawn");
     let over: Vec<_> = [format!("blocks-above {}", p.index()), format!("find-bar {}", p.index())]
