@@ -1279,10 +1279,10 @@ impl AppView {
             // The rows of the pane with the keys hold them if what has them
             // is drawn in its list: that pane's own list owner, by its id,
             // whichever pane the frame drew last (I4: a resize could drop
-            // the row). Not known: held.
+            // the row). No pane with the keys, or not known where they are:
+            // no rows to read (G1 holds an unknown holder's call itself).
             in_rows: match (keys, owners, holder.as_ref()) {
                 (Holder::Pane(id), Some(o), Some(h)) => o.lists.get(id.index()).is_some_and(|l| l.contains(h, window)),
-                (Holder::Unknown, ..) => true,
                 _ => false,
             },
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
