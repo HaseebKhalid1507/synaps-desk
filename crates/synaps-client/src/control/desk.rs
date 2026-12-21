@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cards_spec::control::frame::{
-    Called, DaemonLife, DeskCall, DeskCancel, DeskSeen, Failure, Life, Reached, Seen, Subject, Summary, WINDOWS_MAX, WindowSummary,
+    Called, Cmd, DaemonLife, DeskCall, DeskCancel, DeskSeen, Failure, Life, Reached, Seen, Subject, Summary, WINDOWS_MAX, WindowSummary,
 };
 use cards_spec::control::target::Chat;
 use cards_spec::control::{Code, DeskId, Fault, GrantId, LOG_LAST_MAX, RelayBoot, RequestId, WAIT_MAX_MS, Why, WindowId};
@@ -37,6 +37,10 @@ use serde_json::{Map, Value};
 use super::audit::{self, Audit, Line};
 use super::fence::{Fences, GrantKey, Seal};
 use super::table::{Arrival, Attach, Entry, Ids, Is, Receipt, Table, dead};
+
+/// The one command whose receipt has an attach ([`Receipt::attach`]): what
+/// a landing's audit line names.
+const OPEN: &str = "session.open";
 
 /// What the control thread hands the UI, one a turn.
 #[derive(Clone, Debug, PartialEq)]
@@ -234,10 +238,33 @@ impl Desk {
         &mut self.table
     }
 
-    /// Attach seq `seq` landed as `attach`: the receipts waiting on it say
-    /// so (§3.5), and a replay answers it as it is now. A reply held for it
-    /// is due: the next [`Desk::wake`] answers it.
-    pub fn landed(&mut self, seq: u64, attach: Attach) -> usize {
+    /// Attach seq `seq` landed as `attach`, at `now`: the receipts waiting
+    /// on it say so (§3.5), and a replay answers it as it is now. A reply
+    /// held for it is due: the next [`Desk::wake`] answers it. Its landing,
+    /// committed before a STOP, is audited `landed_after_stop` (§4.5): one
+    /// line each, the request it lands, `session.open` (the one command
+    /// whose receipt has an attach), its rev. Nothing else a landing does
+    /// is audited: a failure lands nothing, and Off is not STOP.
+    pub fn landed(&mut self, now: Instant, seq: u64, attach: Attach) -> usize {
+        if attach == Attach::Landed {
+            let ms = self.ms(now);
+            for (request_id, window, rev) in self.table.after_stop(seq) {
+                self.audit.push(Line {
+                    at_ms: ms,
+                    window,
+                    grant: self.grant(window),
+                    epoch: self.fences.epoch(),
+                    request_id,
+                    pid: None,
+                    cmd: Cmd::parse(OPEN).expect("a command"),
+                    args: Value::Object(Map::new()),
+                    outcome: None,
+                    replayed: false,
+                    rev: Some(rev),
+                    landed_after_stop: true,
+                });
+            }
+        }
         self.table.landed(seq, attach)
     }
 
@@ -408,6 +435,7 @@ impl Desk {
             outcome,
             replayed,
             rev,
+            landed_after_stop: false,
         });
     }
 

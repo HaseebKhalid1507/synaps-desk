@@ -246,6 +246,7 @@ fn the_cap_refuses_a_new_id_with_no_entry() {
         waiters: 0,
         deadline_ms: 0,
         expires_ms: u64::MAX,
+        stops: 0,
     };
     t.fill(ENTRIES_MAX - 1, e);
     assert_eq!(reserve(&mut t, 0, 1, op(1), Some(g(1))), Arrival::Run, "one under the cap");
@@ -635,6 +636,7 @@ fn a_desks_own_table_is_the_one_filled() {
         waiters: 0,
         deadline_ms: 0,
         expires_ms: u64::MAX,
+        stops: 0,
     };
     d.table_mut().fill(ENTRIES_MAX, e);
     assert_eq!(d.table().len(), ENTRIES_MAX);
@@ -853,6 +855,7 @@ fn the_ring_keeps_the_last_512_lines() {
             outcome: None,
             replayed: false,
             rev: None,
+            landed_after_stop: false,
         });
     }
     assert_eq!(a.len(), audit::RING);
@@ -1055,16 +1058,146 @@ fn a_replay_answers_the_attach_as_it_is_now() {
     assert_eq!(send(&mut d, &mut o, 2), attach("pending"), "seq 42");
     assert_eq!(send(&mut d, &mut o, 3), Err(Fault::with(Code::Busy, Why::Gesture)));
     assert_eq!(send(&mut d, &mut o, 1), again("pending"), "not landed yet");
-    assert_eq!(d.d.landed(41, Attach::Landed), 1, "the one receipt waiting on 41");
+    let now = d.now();
+    assert_eq!(d.d.landed(now, 41, Attach::Landed), 1, "the one receipt waiting on 41");
     assert_eq!(send(&mut d, &mut o, 1), again("landed"));
     assert_eq!(send(&mut d, &mut o, 2), again("pending"), "42 still on its way");
-    assert_eq!(d.d.landed(41, Attach::Failed(Failed::Detached)), 0, "decided once");
+    let now = d.now();
+    assert_eq!(d.d.landed(now, 41, Attach::Failed(Failed::Detached)), 0, "decided once");
     assert_eq!(send(&mut d, &mut o, 1), again("landed"));
-    assert_eq!(d.d.landed(43, Attach::Landed), 0, "a seq no receipt waits on");
-    assert_eq!(d.d.landed(42, Attach::Failed(Failed::Moved)), 1);
+    let now = d.now();
+    assert_eq!(d.d.landed(now, 43, Attach::Landed), 0, "a seq no receipt waits on");
+    let now = d.now();
+    assert_eq!(d.d.landed(now, 42, Attach::Failed(Failed::Moved)), 1);
     assert_eq!(send(&mut d, &mut o, 2), again("failed: moved"));
     assert_eq!(d.d.table().get(&rid(3)).unwrap().is, Is::Refused(Fault::with(Code::Busy, Why::Gesture)), "untold");
     assert_eq!(o.ran, 3, "a replay never runs");
+}
+
+/// §4.5: "After STOP, only four things may happen", one of them "the
+/// landing of an attach committed before it ... audited
+/// `landed_after_stop`". One line for that landing: the request whose
+/// attach it was, `session.open`, its receipt's rev, the epoch STOP moved
+/// to, no grant and no caller. Nothing else is audited as a landing: one
+/// with the grant live, one after Off (a grant ending, not STOP), a
+/// failure after STOP (nothing landed), or a landing of a commit made
+/// after the STOP.
+#[test]
+fn a_landing_after_stop_alone_is_audited() {
+    struct Opens {
+        fake: Fake,
+        seq: u64,
+    }
+    impl Reads for Opens {
+        fn known(&self, cmd: &str) -> Known {
+            match cmd {
+                "session.open" => Known::Agent,
+                _ => self.fake.known(cmd),
+            }
+        }
+        fn rev(&mut self, _: WindowId) -> u64 {
+            9
+        }
+        fn state(&self, w: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+            self.fake.state(w, args)
+        }
+        fn commands(&self, w: WindowId, all: bool) -> Value {
+            self.fake.commands(w, all)
+        }
+        fn verbatim(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn run(&mut self, _: WindowId, _: GrantId, _: &DeskCall) -> Ran {
+            self.seq += 1;
+            Ran::Committed(Receipt { rev: 9, attach: Attach::Pending(self.seq), ..Receipt::default() })
+        }
+    }
+    let base = Instant::now();
+    let mut d = Desk::new(me(), life(), Arc::new(Fences::new()), base);
+    let mut o = Opens { fake: fake(), seq: 40 };
+    let mut open = |d: &mut Desk, n: u16, grant: GrantId| {
+        let call = DeskCall {
+            request_id: rid(n),
+            target: None,
+            cmd: Cmd::parse("session.open").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 5_000,
+            window: w(1),
+            grant,
+            peer_pid: Some(4242),
+        };
+        let now = at(base, u64::from(n));
+        let r = d.turn(now, ToDesk::Call { conn: 3, id: u64::from(n), call: Box::new(call), relay_boot: relay(), at: now }, &mut o);
+        assert!(r.is_some_and(|r| r.outcome.is_ok()), "{n} committed");
+    };
+    let landings = |d: &Desk| -> Vec<Value> {
+        let log = d.audit().log(w(1), 64, None);
+        log["entries"].as_array().unwrap().iter().filter(|l| l["outcome"] == "landed_after_stop").cloned().collect()
+    };
+    let g1 = d.enable(w(1), [1; 8]).unwrap();
+    for n in 1..=4 {
+        open(&mut d, n, g1);
+    }
+    assert_eq!(d.landed(at(base, 10), 41, Attach::Landed), 1);
+    assert_eq!(landings(&d), Vec::<Value>::new(), "the grant live: not audited");
+    d.disable(w(1));
+    assert_eq!(d.landed(at(base, 11), 42, Attach::Landed), 1);
+    assert_eq!(landings(&d), Vec::<Value>::new(), "after Off: not audited");
+    let g2 = d.enable(w(1), [2; 8]).unwrap();
+    open(&mut d, 5, g2);
+    let epoch = d.epoch();
+    d.stop();
+    assert_eq!(d.landed(at(base, 12), 43, Attach::Failed(Failed::Detached)), 1);
+    assert_eq!(landings(&d), Vec::<Value>::new(), "a failure after STOP: nothing landed");
+    assert_eq!(d.landed(at(base, 13), 44, Attach::Landed), 1);
+    let one = landings(&d);
+    assert_eq!(one.len(), 1, "{one:?}");
+    let l = &one[0];
+    assert_eq!(
+        (&l["request_id"], &l["cmd"], &l["rev"], &l["grant"], &l["epoch"], &l["caller"], &l["args"]),
+        (
+            &json!(rid(4)),
+            &json!("session.open"),
+            &json!(9),
+            &Value::Null,
+            &json!(epoch + 1),
+            &json!("caller not authenticated"),
+            &json!({})
+        ),
+        "{l}"
+    );
+    assert_eq!(d.audit().log(w(1), 64, Some(&rid(4)))["entries"].as_array().unwrap().len(), 2, "the call's line and its landing's");
+    // A commit after the STOP (Any on again) lands: not after STOP.
+    let g3 = d.enable(w(1), [3; 8]).unwrap();
+    open(&mut d, 6, g3);
+    assert_eq!(d.landed(at(base, 14), 46, Attach::Landed), 1);
+    assert_eq!(landings(&d).len(), 1, "committed after the STOP: not audited");
+    // Another STOP: 45, committed before both, is audited once.
+    d.stop();
+    assert_eq!(d.landed(at(base, 15), 45, Attach::Landed), 1);
+    let two = landings(&d);
+    assert_eq!((two.len(), &two[1]["request_id"], &two[1]["epoch"]), (2, &json!(rid(5)), &json!(epoch + 2)), "{two:?}");
+}
+
+/// A key keeps every part of its id (`Key::of`), so `Key::id` gives the
+/// id back as it was: what a landing's audit line names. The random part
+/// at its shortest, longest and an odd length, with leading zeros; ms 0;
+/// a boot with leading zeros.
+#[test]
+fn a_key_gives_its_id_back() {
+    let ids = [
+        rid(1),
+        rid(0x0400),
+        RequestId::mint(Clock { boot: BootTag::parse("00000001").unwrap(), ms: 0 }, [0; 16]),
+        RequestId::parse("r1-9c41d2e0-5-0000000000000000").unwrap(),
+        RequestId::parse("r1-00000000-1767225600000-ffffffffffffffffffffffffffffffff").unwrap(),
+        RequestId::parse("r1-9c41d2e0-10-00ab00000000000000001").unwrap(),
+    ];
+    for id in ids {
+        assert_eq!(Key::of(&id).id().as_ref().map(RequestId::as_str), Some(id.as_str()));
+    }
 }
 
 /// What a committed answer says, apart from `replayed` and `life`: those
@@ -1624,7 +1757,7 @@ fn a_commits_reply_waits_for_its_attach() {
     assert!(matches!(d.table().get(&rid(1)).unwrap().is, Is::Committed(_)), "committed in its turn");
     assert!(!d.due(at(base, 100)));
     assert!(d.wake(at(base, 50), &mut v).is_empty(), "nothing landed: still held");
-    assert_eq!(d.landed(41, Attach::Landed), 1);
+    assert_eq!(d.landed(at(base, 60), 41, Attach::Landed), 1);
     assert!(d.due(at(base, 100)), "landed: due");
     let rs = d.wake(at(base, 100), &mut v);
     assert_eq!((said(&rs), attach(&rs[0])), (vec![(3, 11, "ok".into())], json!("landed")));

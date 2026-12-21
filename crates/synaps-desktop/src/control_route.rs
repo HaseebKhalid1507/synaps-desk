@@ -424,12 +424,12 @@ impl AppView {
             Landing::Failed(why) if why == MOVED => Attach::Failed(Failed::Moved),
             Landing::Failed(_) => Attach::Failed(Failed::Detached),
         };
+        // The window's clock, the desk's turns' (a landing's audit time).
+        let now = self.gate_now();
         match (self.ctl.as_mut(), self.ctl_landed.as_mut()) {
-            // A reply held for it is due: the pump answers it.
-            (Some(c), _) => {
-                c.desk.landed(seq, attach);
-                c.nudge();
-            }
+            // A reply held for it is due: the pump answers it. Its audit
+            // line, if it makes one, goes to the file now (`Ctl::landed`).
+            (Some(c), _) => c.landed(now, seq, attach),
             // A lane turn holds the state: it hands this on.
             (None, Some(held)) => held.push((seq, attach)),
             (None, None) => {}
