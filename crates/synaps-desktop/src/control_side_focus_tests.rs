@@ -135,7 +135,7 @@ fn the_sides_owners_come_with_the_watch_and_no_close_slips_in_before_a_frame_dra
         })
         .expect("the window");
     assert_eq!(drawn, Some([false; 2]), "made with the watch, and no frame has drawn them");
-    assert_eq!(r, Err(Refusal::new(Code::Busy, policy::GESTURE)), "held by the watch's blind start");
+    assert_eq!(r, Err(policy::UNKNOWN_INPUT), "held by the watch's blind start (6b-3: no button known yet)");
     frame(cx, w);
     assert_eq!(keys(cx, w), Some(find.clone()), "the keys in the find");
     let drawn = cx
