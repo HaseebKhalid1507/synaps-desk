@@ -98,11 +98,18 @@ pub(super) fn stop_key(cx: &mut TestAppContext, w: AnyWindowHandle) {
 }
 
 /// §1.7: never switched on, nothing exists: no control state, no chip,
-/// whatever the window does (the palette's rows built, a minute gone,
-/// STOP's key pressed).
+/// no watch and none of G1's owners, whatever the window does (the
+/// palette's rows built, a minute gone, STOP's key pressed, the rail's
+/// find given the keys, a split).
 #[gpui_kit::test]
 fn a_window_never_switched_on_holds_nothing(cx: &mut TestAppContext) {
     let (w, view) = window(cx);
+    // The user's click on the rail's find: the keys in a side.
+    let at = VisualTestContext::from_window(w, cx).debug_bounds("rail-find").expect("the rail's find, drawn").center();
+    VisualTestContext::from_window(w, cx).simulate_click(at, gpui_kit::Modifiers::none());
+    settle(cx, w, 8);
+    let find = view.read_with(cx, |v, cx| v.find_input.read(cx).focus_handle(cx));
+    assert_eq!(cx.update_window(w, |_, window, cx| window.focused(cx)).unwrap(), Some(find), "the find has the keys");
     cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.open_palette(Mode::Commands, window, cx))).unwrap();
     settle(cx, w, 8);
     let rows: Vec<(String, Option<String>)> = view.read_with(cx, |v, _| {
@@ -135,6 +142,7 @@ fn a_window_never_switched_on_holds_nothing(cx: &mut TestAppContext) {
         assert!(v.ctl.is_none(), "no control state");
         assert!(!v.control_on());
         assert_eq!(v.ctl_names.named(), (0, 0), "nothing named");
+        assert!(!v.lane.watching && v.lane.owners.is_none(), "no watch, no owner made (G1's: made with the watch)");
     });
     assert!(!drawn(cx, w, "control-chip"), "no chip");
 }

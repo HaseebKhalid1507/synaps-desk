@@ -966,7 +966,8 @@ pub(crate) fn apart(child: impl IntoElement) -> Apart {
 /// the keys are anywhere in it, in the frame last drawn, whatever took
 /// them: a field, a button, a text view's selection (app-control G1's
 /// side rule, [`crate::app::AppView::world`]). The handle itself is never
-/// focused.
+/// focused. The lane's owners only, once it watches
+/// ([`crate::app::AppView::lane_owned`]).
 pub(crate) fn owned(handle: &FocusHandle, child: impl IntoElement) -> AnyElement {
     Owned { handle: handle.clone(), child: child.into_any_element() }.into_any_element()
 }

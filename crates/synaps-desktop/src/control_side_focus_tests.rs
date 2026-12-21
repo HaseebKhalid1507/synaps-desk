@@ -4,9 +4,13 @@
 //! ([`crate::views::owned`]), whatever took them. An agent's plan that
 //! closes that side, asked or yielding to a split, is refused
 //! `not_allowed: focused_pane`, and the user's keys, D, read book and fold
-//! are where they were, after the call and after the next frame.
+//! are where they were, after the call and after the next frame. The
+//! owners come with the lane's watch, never before (§1.7; Shady #261 R1),
+//! and no close is admitted before a frame has drawn them.
 
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, FocusHandle, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, FocusHandle, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point,
+};
 
 use super::oracle_tests::d;
 use super::ui_tests::agent;
@@ -54,7 +58,8 @@ fn refused_keeping(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<Ap
 /// the rail's close was admitted and the keys fell to the window's root.
 /// The agent's close of the rail is refused, the keys in the find; the
 /// right panel holds none, so its close is admitted, the keys still in
-/// the find.
+/// the find. (The agent's first turn starts the watch, and the owners
+/// with it: `agent`, `pointer_seen`.)
 #[gpui_kit::test]
 fn an_agents_close_of_the_rail_whose_find_has_the_keys_is_refused(cx: &mut TestAppContext) {
     let (w, view, _client, _a, _attaches) = both_open(cx, "g1-rail-find", (1400., 900.));
@@ -74,12 +79,13 @@ fn an_agents_close_of_the_rail_whose_find_has_the_keys_is_refused(cx: &mut TestA
 /// The right side, explicit and by yielding. Nothing drawn in the right
 /// panel takes the keys today (no field, text view or focus tracker in
 /// `render_right`, nor in its strip); its owner, the one handle drawn at
-/// its root, stands in for one. The rail holds none: its close is
-/// admitted, the keys where they were.
+/// its root once the lane watches, stands in for one. The rail holds
+/// none: its close is admitted, the keys where they were.
 #[gpui_kit::test]
 fn an_agents_close_of_the_right_panel_holding_the_keys_is_refused_and_so_is_its_yield(cx: &mut TestAppContext) {
     let (w, view, _client, _a, _attaches) = both_open(cx, "g1-right", (1400., 900.));
-    let held = view.read_with(cx, |v, _| v.side_focus[1].clone());
+    crate::split_motion_tests::pointer_seen(cx, w, &view);
+    let held = view.read_with(cx, |v, _| v.lane.owners.as_ref().expect("made with the watch").sides[1].clone());
     cx.update_window(w, |_, window, cx| window.focus(&held, cx)).expect("the window");
     frame(cx, w);
     assert_eq!(keys(cx, w), Some(held.clone()), "the keys in the right panel, drawn");
@@ -98,4 +104,66 @@ fn an_agents_close_of_the_right_panel_holding_the_keys_is_refused_and_so_is_its_
     assert!(r.is_ok(), "the rail holds no keys: its close admitted ({r:?})");
     frame(cx, w);
     assert_eq!(keys(cx, w), Some(held), "the keys in the right panel");
+}
+
+/// G1's owners come with the watch (Any's first switch on), never before
+/// (§1.7), and no close slips in before a frame has drawn them (Shady
+/// #261 R1). The rail's find has the keys with Any off: no owner made.
+/// Any, and in its turn the agent's close of the rail: the owners made,
+/// no frame has drawn them, and the close held by the watch's blind start
+/// (G4), never judged on an owner no frame has drawn. Once a frame has
+/// drawn them, G1's, blind or not. STOP, and Any again: the same owners
+/// and the watch kept, G1's at once. The keys in the find throughout.
+#[gpui_kit::test]
+fn the_sides_owners_come_with_the_watch_and_no_close_slips_in_before_a_frame_draws_them(cx: &mut TestAppContext) {
+    let (w, view, _client, _a, _attaches) = both_open(cx, "g1-owners", (1400., 900.));
+    let at = VisualTestContext::from_window(w, cx).debug_bounds("rail-find").expect("the rail's find, drawn").center();
+    VisualTestContext::from_window(w, cx).simulate_click(at, Modifiers::none());
+    frame(cx, w);
+    let find = view.read_with(cx, |v, cx| v.find_input.read(cx).focus_handle(cx));
+    assert_eq!(keys(cx, w), Some(find.clone()), "the user's click: the rail's find has the keys");
+    assert!(view.read_with(cx, |v, _| !v.lane.watching && v.lane.owners.is_none()), "Any off: no watch, no owner made");
+    let close = Verb::PanelSet { rail: Some(false), right: None };
+    // Any, and the close in the same turn: before any frame.
+    let (drawn, r) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.control_any(window, cx).expect("Any");
+                let drawn = v.lane.owners.as_ref().map(|o| o.sides.each_ref().map(|h| h.is_rendered(window)));
+                (drawn, v.agent(close.clone(), window, cx))
+            })
+        })
+        .expect("the window");
+    assert_eq!(drawn, Some([false; 2]), "made with the watch, and no frame has drawn them");
+    assert_eq!(r, Err(Refusal::new(Code::Busy, policy::GESTURE)), "held by the watch's blind start");
+    frame(cx, w);
+    assert_eq!(keys(cx, w), Some(find.clone()), "the keys in the find");
+    let drawn = cx
+        .update_window(w, |_, window, cx| view.read(cx).lane.owners.as_ref().map(|o| o.sides[0].is_rendered(window)))
+        .expect("the window");
+    assert_eq!(drawn, Some(true), "a frame drew the rail's owner");
+    assert!(view.read_with(cx, |v, _| v.lane.blind), "the pointer not seen yet");
+    refused_keeping(cx, w, &view, &close, &find);
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(point(px(-8.), px(-8.)), None, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| !v.lane.blind), "the pointer seen");
+    refused_keeping(cx, w, &view, &close, &find);
+    // STOP, and Any again.
+    let owners = view.read_with(cx, |v, _| v.lane.owners.as_ref().map(|o| o.sides.clone()));
+    view.update(cx, |v, cx| v.control_stop(cx));
+    frame(cx, w);
+    assert!(view.read_with(cx, |v, _| !v.control_on() && v.lane.watching), "stopped, the watch kept");
+    assert_eq!(keys(cx, w), Some(find.clone()), "STOP: the keys where they were");
+    let (same, r) = cx
+        .update_window(w, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.control_any(window, cx).expect("Any again");
+                (v.lane.owners.as_ref().map(|o| o.sides.clone()) == owners, v.agent(close.clone(), window, cx))
+            })
+        })
+        .expect("the window");
+    assert!(same, "the same owners: made once a run, as the watch is");
+    assert_eq!(r, Err(FOCUSED_PANE), "Any again: G1's at once, its owners drawn all along");
+    frame(cx, w);
+    assert_eq!(keys(cx, w), Some(find), "the keys in the find");
+    assert!(view.read_with(cx, |v, _| !v.panels.rail_collapsed), "the rail open");
 }

@@ -1353,9 +1353,9 @@ impl AppView {
     /// Its strip comes and goes with it ([`strip_strength`]): whole on the
     /// last frame that moves, unchanged once it has landed (#35).
     pub(crate) fn render_side(&self, rail: bool, side: Side, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        // Its owner's, open or a strip, landed or in flight: G1 reads
-        // whether the keys are in it (`AppView::world`).
-        crate::views::owned(&self.side_focus[usize::from(!rail)], self.side_drawn(rail, side, p, cx))
+        // Its owner's once the lane watches, open or a strip, landed or in
+        // flight: G1 reads whether the keys are in it (`AppView::world`).
+        self.lane_owned(|o| &o.sides[usize::from(!rail)], self.side_drawn(rail, side, p, cx))
     }
 
     /// [`Self::render_side`]'s content.
