@@ -6,7 +6,8 @@
 //! held rather than pressed: each hold is run with no step, then again with
 //! the agent's step at a gap inside it. What every event of the hold
 //! reached (what has the keys; the text of the user's composer, find bar
-//! and secret field; the marked text; the card's prompt and its Allow all
+//! and secret field; the marked text and the selection (its caret) where
+//! the keys are; the card's prompt and its Allow all
 //! box; the focused pane; the palette), and the frames sent, are those of
 //! the run with no step (G2, no exemption).
 //!
@@ -131,64 +132,95 @@ impl Shape {
 /// The draft in the user's composer.
 const DRAFT: &str = "a draft";
 
-/// What an event reached: what has the keys; the text of the user's
+/// What an event reached: what has the keys, by its pane and field (`P1
+/// composer`), the rail's find, the root or elsewhere; the text of the user's
 /// pane's composer, find bar (while open) and secret field; the marked
-/// text where the keys are; the user's pane's card (its prompt and its
+/// text and the selection (its caret: UTF-16, its head at its start or
+/// not) where the keys are; the user's pane's card (its prompt and its
 /// Allow all box); the focused pane; the palette.
 #[derive(Clone, Debug, PartialEq)]
 struct Here {
-    keys: &'static str,
+    keys: String,
     composer: String,
     find: Option<String>,
     secret: String,
     marked: Option<Range<usize>>,
+    selected: Option<(Range<usize>, bool)>,
     card: Option<(u64, bool)>,
     focused: PaneId,
     palette: bool,
 }
 
-/// `e`'s marked text if it has the keys (`Some(None)`: none marked).
-fn keys_in<T: EntityInputHandler + Focusable>(e: &Entity<T>, window: &mut Window, cx: &mut App) -> Option<Option<Range<usize>>> {
-    e.read(cx).focus_handle(cx).is_focused(window).then(|| e.update(cx, |s, cx| s.marked_text_range(window, cx)))
+/// The text where the keys are: what is marked, and the selection.
+type AtKeys = (Option<Range<usize>>, Option<(Range<usize>, bool)>);
+
+/// `e`'s marked text (`None`: none marked) and selection, if it has the
+/// keys.
+fn keys_in<T: EntityInputHandler + Focusable>(e: &Entity<T>, window: &mut Window, cx: &mut App) -> Option<AtKeys> {
+    e.read(cx).focus_handle(cx).is_focused(window).then(|| {
+        e.update(cx, |s, cx| {
+            let sel = s.selected_text_range(false, window, cx).map(|x| (x.range, x.reversed));
+            (s.marked_text_range(window, cx), sel)
+        })
+    })
 }
 
 fn here(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> Here {
     cx.update_window(w, |_, window, cx| {
-        let (composer, find, secret, allow_all, root, card, focused, palette) = {
+        let (fields, composer, find, secret, root, rail, card, focused, palette) = {
             let v = view.read(cx);
             let p = &v.panes.cur;
+            let fields: Vec<_> = v
+                .panes
+                .iter()
+                .map(|p| {
+                    (
+                        p.id.index(),
+                        p.composer.clone(),
+                        p.search.input.clone().filter(|_| p.search.open),
+                        p.secret_input.clone(),
+                        p.allow_all_focus.clone(),
+                    )
+                })
+                .collect();
             (
+                fields,
                 p.composer.clone(),
                 p.search.input.clone().filter(|_| p.search.open),
                 p.secret_input.clone(),
-                p.allow_all_focus.clone(),
                 v.focus.clone(),
+                v.find_input.clone(),
                 p.card.as_ref().map(|c| (c.key.1, c.allow_all)),
                 v.panes.focused,
                 v.palette.is_some(),
             )
         };
-        let (keys, marked) = if let Some(m) = keys_in(&composer, window, cx) {
-            ("composer", m)
-        } else if let Some(m) = find.as_ref().and_then(|f| keys_in(f, window, cx)) {
-            ("find", m)
-        } else if let Some(m) = keys_in(&secret, window, cx) {
-            ("secret", m)
-        } else if allow_all.is_focused(window) {
-            ("allow_all", None)
-        } else if root.is_focused(window) {
-            ("root", None)
-        } else if window.focused(cx).is_some() {
-            ("elsewhere", None)
-        } else {
-            ("none", None)
-        };
+        let mut at = None;
+        for (i, c, f, s, allow_all) in fields {
+            at = at
+                .or_else(|| keys_in(&c, window, cx).map(|m| (format!("P{i} composer"), m)))
+                .or_else(|| f.and_then(|f| keys_in(&f, window, cx)).map(|m| (format!("P{i} find"), m)))
+                .or_else(|| keys_in(&s, window, cx).map(|m| (format!("P{i} secret"), m)))
+                .or_else(|| allow_all.is_focused(window).then(|| (format!("P{i} allow_all"), (None, None))));
+        }
+        let (keys, (marked, selected)) =
+            at.or_else(|| keys_in(&rail, window, cx).map(|m| ("rail find".to_string(), m))).unwrap_or_else(|| {
+                let k = if root.is_focused(window) {
+                    "root"
+                } else if window.focused(cx).is_some() {
+                    "elsewhere"
+                } else {
+                    "none"
+                };
+                (k.to_string(), (None, None))
+            });
         Here {
             keys,
             composer: composer.read(cx).value().to_string(),
             find: find.map(|f| f.read(cx).value().to_string()),
             secret: secret.read(cx).value().to_string(),
             marked,
+            selected,
             card,
             focused,
             palette,
@@ -275,6 +307,31 @@ fn step(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, ver
     agent(cx, w, view, verb).map(|_| ())
 }
 
+/// `verb`'s change made outside the agent, as the desk's own code makes
+/// it: no turn, no gate, no cut. Only a split: its new pane by
+/// `AppView::split_into`, what `pane.split` commits (no focus moves, no
+/// tab opens).
+fn outside(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: &Verb) -> Result<(), Refusal> {
+    let (pane, side) = match verb {
+        Verb::PaneSplit { pane, side } => (*pane, *side),
+        _ => panic!("only a split is made outside the agent: {verb:?}"),
+    };
+    let made = cx
+        .update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_into(pane, side, None, window, cx).is_ok()))
+        .expect("the window");
+    assert!(made, "the split was made");
+    cx.run_until_parked();
+    Ok(())
+}
+
+/// Who makes the change at a gap: the agent's step, or the desk's own
+/// code ([`outside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    Agent,
+    Outside,
+}
+
 /// A hold, as it went.
 struct Held {
     /// What each event reached, in order.
@@ -286,8 +343,8 @@ struct Held {
 }
 
 /// The hold of `k` ([`Shape::events`]) on the segment's clock, with `at`'s
-/// verb just before event `gap`: just after the one before it, before the
-/// time to it passes.
+/// verb just before event `gap`, made `by` the agent or outside it: just
+/// after the event before it, before the time to it passes.
 fn hold(
     cx: &mut TestAppContext,
     tl: &Timeline,
@@ -295,15 +352,18 @@ fn hold(
     view: &Entity<AppView>,
     k: &Keystroke,
     shape: Shape,
-    at: Option<(Verb, usize)>,
+    at: Option<(Verb, usize, By)>,
 ) -> Held {
     let mut out = Held { trace: Vec::new(), did: None, after: None };
     let mut last = Duration::ZERO;
     for (i, (t, ev)) in shape.events().into_iter().enumerate() {
-        if let Some((verb, gap)) = &at
+        if let Some((verb, gap, by)) = &at
             && *gap == i
         {
-            out.did = Some(step(cx, w, view, verb));
+            out.did = Some(match *by {
+                By::Agent => step(cx, w, view, verb),
+                By::Outside => outside(cx, w, view, verb),
+            });
             out.after = Some(beside(cx, view));
         }
         pass(cx, tl, w, view, t - last);
@@ -317,7 +377,7 @@ fn hold(
 
 /// A run's record: what each event reached, the frames the user's chat
 /// sent, and any answer or frame for B on another connection.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Run {
     trace: Vec<Here>,
     sent: Vec<Value>,
@@ -366,16 +426,17 @@ fn at_composer(cx: &mut TestAppContext, name: &str) -> AtComposer {
     tl.elapse(cx, w, &view, Duration::ZERO);
     let _ = sent(&mut a);
     let start = here(cx, w, &view);
-    assert_eq!((start.keys, start.composer.as_str(), start.focused), ("composer", DRAFT, P0), "{name}: the user's selection");
+    assert_eq!((start.keys.as_str(), start.composer.as_str(), start.focused), ("P0 composer", DRAFT, P0), "{name}: the user's selection");
     AtComposer { tl, w, view, a, _keep: (client, b, events, attaches) }
 }
 
-/// `k` held in the user's composer, the agent's step on P1 at `at`.
-fn composer_hold(cx: &mut TestAppContext, k: &str, shape: Shape, at: Option<(Step, usize)>) -> (Run, Option<Result<(), Refusal>>) {
-    let name = format!("h-{k}-{shape:?}-{}", at.map_or("none".to_string(), |(s, g)| format!("{s:?}{g}")));
+/// `k` held in the user's composer, the step on P1 at `at`, made `by` the
+/// agent or outside it.
+fn composer_hold(cx: &mut TestAppContext, k: &str, shape: Shape, at: Option<(Step, usize)>, by: By) -> (Run, Option<Result<(), Refusal>>) {
+    let name = format!("h-{k}-{shape:?}-{}-{by:?}", at.map_or("none".to_string(), |(s, g)| format!("{s:?}{g}")));
     let AtComposer { tl, w, view, mut a, _keep } = at_composer(cx, &name);
     let ks = keystroke(cx, k);
-    let held = hold(cx, &tl, w, &view, &ks, shape, at.map(|(s, g)| (s.verb(P1), g)));
+    let held = hold(cx, &tl, w, &view, &ks, shape, at.map(|(s, g)| (s.verb(P1), g, by)));
     let run = Run { trace: held.trace, sent: sent(&mut a), stray: Vec::new() };
     drop(tl);
     (run, held.did)
@@ -387,11 +448,11 @@ fn composer_hold(cx: &mut TestAppContext, k: &str, shape: Shape, at: Option<(Ste
 fn composer_same_with_and_without(cx: &mut TestAppContext, k: &str, alone_is: impl Fn(Shape, &Run)) {
     let mut out = Vec::new();
     for shape in shapes(&keystroke(cx, k)) {
-        let (alone, _) = composer_hold(cx, k, shape, None);
+        let (alone, _) = composer_hold(cx, k, shape, None, By::Agent);
         alone_is(shape, &alone);
         for gap in shape.gaps() {
             for s in [Step::Split, Step::Scroll, Step::Open] {
-                let (with, did) = composer_hold(cx, k, shape, Some((s, gap)));
+                let (with, did) = composer_hold(cx, k, shape, Some((s, gap)), By::Agent);
                 out.extend(differs(format!("{shape:?}, {s:?} before event {gap}"), did, &with, &alone));
             }
         }
@@ -433,9 +494,34 @@ fn a_held_ctrl_enter_with_an_agent_step_inside_reaches_what_it_would_have(cx: &m
     composer_same_with_and_without(cx, if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" }, |_, _| {});
 }
 
+/// A held Tab walks the window's tab stops, one each key-down: from P0's
+/// composer to P1's, the rail's find, P0's again (this window isn't
+/// active, as for every composer key here: no focus event moves the
+/// focused pane after the keys). A step inside the hold moves none of it
+/// (I4), and each Tab after the step reaches what the desk with no agent
+/// reaches from the same stop in the same layout. A scroll or an open adds
+/// no stop: the hold with no step. A split adds its new pane's composer to
+/// the walk (on P1, the next Tab goes there and not to the find; desk
+/// #268's first run), so its run without the agent has the same split at
+/// the same gap, made by the desk's own code ([`outside`]).
 #[gpui_kit::test]
 fn a_held_tab_with_an_agent_step_inside_reaches_what_it_would_have(cx: &mut TestAppContext) {
-    composer_same_with_and_without(cx, "tab", |_, _| {});
+    let mut out = Vec::new();
+    for shape in shapes(&keystroke(cx, "tab")) {
+        let (alone, _) = composer_hold(cx, "tab", shape, None, By::Agent);
+        assert_eq!(alone.trace[0].keys, "P1 composer", "{shape:?}: the press walked from P0's composer to P1's");
+        for gap in shape.gaps() {
+            for s in [Step::Split, Step::Scroll, Step::Open] {
+                let (with, did) = composer_hold(cx, "tab", shape, Some((s, gap)), By::Agent);
+                let without = match s {
+                    Step::Split => composer_hold(cx, "tab", shape, Some((s, gap)), By::Outside).0,
+                    Step::Scroll | Step::Open => alone.clone(),
+                };
+                out.extend(differs(format!("{shape:?}, {s:?} before event {gap}"), did, &with, &without));
+            }
+        }
+    }
+    assert!(out.is_empty(), "\"tab\" held: a step inside the hold changed what it reached:\n{}", out.join("\n"));
 }
 
 // ---- the card's keys ----
@@ -455,7 +541,7 @@ fn card_hold(cx: &mut TestAppContext, card: Card, shape: Shape, at: Option<(Step
     let name = format!("h-{card:?}-{shape:?}-{}", at.map_or("none".to_string(), |(s, g)| format!("{s:?}{g}")));
     let CardStart { tl, w, view, mut b, mut others, attaches, start: _, was, _keep } = card_start(cx, card, &name);
     let ks = keystroke(cx, card_key(card));
-    let held = hold(cx, &tl, w, &view, &ks, shape, at.map(|(s, g)| (s.verb(P0), g)));
+    let held = hold(cx, &tl, w, &view, &ks, shape, at.map(|(s, g)| (s.verb(P0), g, By::Agent)));
     if let (Some((s, _)), Some(now)) = (at, held.after) {
         let did = match s {
             Step::Split => now.0 == 3,
@@ -548,7 +634,7 @@ fn ime_run(cx: &mut TestAppContext, field: Field, s: Option<Step>) -> (Run, Vec<
     if matches!(field, Field::Find) {
         VisualTestContext::from_window(w, cx).simulate_keystrokes(crate::find_view::find_key(cfg!(target_os = "macos")));
         tl.elapse(cx, w, &view, Duration::ZERO);
-        assert_eq!(here(cx, w, &view).keys, "find", "{name}: the find bar has the keys");
+        assert_eq!(here(cx, w, &view).keys, "P0 find", "{name}: the find bar has the keys");
     }
     let mut trace = Vec::new();
     let mut tried = Vec::new();
