@@ -10934,7 +10934,8 @@ impl AppView {
                 // on one session draw the same card, and its buttons by one
                 // id shared GPUI's state: a click on the later pane's Allow
                 // was dropped by the other's).
-                self.probe(h_flex(), "pane")
+                let leaf = self
+                    .probe(h_flex(), "pane")
                     .id(("pane", id.index()))
                     .flex_none()
                     .w(px(r.w))
@@ -10946,7 +10947,9 @@ impl AppView {
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| this.focus_pane(id, crate::pane::KeysTo::Follow, cx)),
                     )
                     .children(el)
-                    .into_any_element()
+                    .into_any_element();
+                // G1's owner of the open pane, all of it (`Owners::panes`).
+                self.lane_owned(|o| o.panes.get(id.index()), leaf)
             }
             Node::Split { axis, kids, .. } => {
                 // Its box: its panes' (finish gate #36 M2: a row with no
@@ -11879,7 +11882,9 @@ impl Render for AppView {
             // path of what it draws (GPUI's per-element state: a scroll
             // offset, hover, a press held).
             let id = self.panes.cur.id.index();
-            self.pane_main(g, window, cx).id(("pane", id)).debug_selector(|| "pane-centre".into()).into_any_element()
+            let one = self.pane_main(g, window, cx).id(("pane", id)).debug_selector(|| "pane-centre".into()).into_any_element();
+            // G1's owner of the one pane, all of it (`Owners::panes`).
+            self.lane_owned(|o| o.panes.get(id), one)
         };
         self.schedule_tabs_save(cx);
         self.schedule_favs_save(cx);
