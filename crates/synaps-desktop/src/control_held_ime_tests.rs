@@ -508,12 +508,7 @@ fn card_same_with_and_without(cx: &mut TestAppContext, card: Card) {
     assert!(out.is_empty(), "{card:?}'s key held: a step inside the hold changed what it reached:\n{}", out.join("\n"));
 }
 
-/// Ignored for a bug on main, not an agent's: with no step, the box the
-/// press checks is unchecked by the key-up after the repeats (red run
-/// 50771846131: `[true, true, true, true, false]`). Run it with
-/// `--ignored`.
 #[gpui_kit::test]
-#[ignore = "main bug: held Space on Allow all toggles again on key-up; see d2-remaining §3"]
 fn a_held_space_on_allow_all_with_an_agent_step_inside_reaches_what_it_would_have(cx: &mut TestAppContext) {
     card_same_with_and_without(cx, Card::AllowAll);
 }

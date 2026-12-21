@@ -3241,6 +3241,99 @@ fn box_focused(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppVie
     cx.update_window(w, |_, window, cx| view.read(cx).allow_all_focus.is_focused(window)).expect("the window")
 }
 
+/// Past the toggle's re-arm, a frame drawn: the box has its click listener
+/// again, and its keys act.
+fn rearmed(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+    std::thread::sleep(crate::app::ARM + std::time::Duration::from_millis(60));
+    view.update(cx, |_, cx| cx.notify());
+    settle(cx, w, 4);
+}
+
+/// The card's Allow all box checked.
+fn allow_all_checked(cx: &mut TestAppContext, view: &Entity<AppView>) -> bool {
+    view.read_with(cx, |v, _| v.current_card().is_some_and(|c| c.allow_all))
+}
+
+/// Allow all offered, its box focused from the card's keys (Tab); the
+/// window, its view, and what `open` keeps.
+fn allow_all_focused(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>, async_channel::Receiver<synaps_client::Event>) {
+    let (w, view, events) = open(cx);
+    allow_all_up(cx, w, &view);
+    tap(cx, w, "tab");
+    settle(cx, w, 4);
+    assert!(box_focused(cx, w, &view), "Tab focuses the box");
+    (w, view, events)
+}
+
+/// A Space held on the focused Allow all box toggles it once, at the press,
+/// however long it's held: past the toggle's re-arm, with repeats or none,
+/// its key-up toggles nothing. GPUI clicks a focused element that has a
+/// click listener at the key-up of a Space or Enter pressed on it
+/// (`ClickEvent::Keyboard`); the box's keys are the root's, a new press
+/// once armed (Shady L3), so the box's click is the pointer's alone.
+#[gpui_kit::test]
+fn a_held_space_on_allow_all_toggles_it_once(cx: &mut TestAppContext) {
+    let (w, view, _events) = allow_all_focused(cx);
+    for repeats in [0, 3] {
+        let was = allow_all_checked(cx, &view);
+        rearmed(cx, w, &view);
+        down(cx, w, "space", false);
+        assert_eq!(allow_all_checked(cx, &view), !was, "{repeats} repeats: the press toggles it");
+        rearmed(cx, w, &view);
+        for _ in 0..repeats {
+            down(cx, w, "space", true);
+        }
+        assert_eq!(allow_all_checked(cx, &view), !was, "{repeats} repeats: they toggle nothing");
+        up(cx, w, "space");
+        crate::app::next_press();
+        settle(cx, w, 4);
+        assert_eq!(allow_all_checked(cx, &view), !was, "{repeats} repeats: let go past the re-arm, nothing more");
+        assert!(box_focused(cx, w, &view), "{repeats} repeats: the box keeps the focus");
+    }
+}
+
+/// A plain Space on the focused box, once armed, toggles it: each press,
+/// once, down and up.
+#[gpui_kit::test]
+fn a_plain_space_on_allow_all_toggles_it_each_press(cx: &mut TestAppContext) {
+    let (w, view, _events) = allow_all_focused(cx);
+    for i in 0..4 {
+        rearmed(cx, w, &view);
+        tap(cx, w, "space");
+        settle(cx, w, 4);
+        assert_eq!(allow_all_checked(cx, &view), i % 2 == 0, "press {i}");
+    }
+}
+
+/// The pointer's click on the box toggles it, focused by the keys or not,
+/// each click once (the keyboard's click is the root's keys', not this).
+#[gpui_kit::test]
+fn a_click_on_allow_all_toggles_it(cx: &mut TestAppContext) {
+    let (w, view, _events) = open(cx);
+    allow_all_up(cx, w, &view);
+    let at = |cx: &mut TestAppContext| VisualTestContext::from_window(w, cx).debug_bounds("card-allow-all").expect("the box").center();
+    for i in 0..3 {
+        rearmed(cx, w, &view);
+        let p = at(cx);
+        click_at(cx, w, p);
+        settle(cx, w, 4);
+        assert_eq!(allow_all_checked(cx, &view), i % 2 == 0, "click {i}");
+        assert!(box_focused(cx, w, &view), "click {i}: the box has the focus");
+    }
+}
+
+/// Enter on the focused box is no toggle: only Space is its key (Q2). An
+/// unmodified Enter's key-up is GPUI's keyboard click, not the pointer's.
+#[gpui_kit::test]
+fn enter_on_the_focused_allow_all_box_toggles_nothing(cx: &mut TestAppContext) {
+    let (w, view, _events) = allow_all_focused(cx);
+    rearmed(cx, w, &view);
+    tap(cx, w, "enter");
+    settle(cx, w, 4);
+    assert!(!allow_all_checked(cx, &view), "Enter: unchecked");
+    assert!(view.read_with(cx, |v, _| v.sent.is_none()), "Enter answers nothing");
+}
+
 /// Shady M1 of round 4: the Allow all box is no tab stop. Tab and Shift+Tab
 /// from the composer never reach it, so a space typed there never checks it.
 #[gpui_kit::test]
