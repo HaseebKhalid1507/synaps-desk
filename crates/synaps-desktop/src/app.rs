@@ -4983,7 +4983,7 @@ impl AppView {
     /// clock; in a test it is the test's, which moves only when the test
     /// moves it, so whether a switch waits, and when its attach goes, never
     /// rests on how long the machine took between two switches.
-    fn gate_now(&self) -> Instant {
+    pub(crate) fn gate_now(&self) -> Instant {
         self.executor.now()
     }
 

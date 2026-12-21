@@ -786,7 +786,7 @@ impl AppView {
         let mut state = state.zip(call);
         // What landed meanwhile, in the table before any replay reads it.
         for (seq, attach) in self.ctl_landed.take().unwrap_or_default() {
-            c.desk.landed(seq, attach);
+            c.desk.landed(now, seq, attach);
         }
         match read {
             Some(true) => c.read = Some(now),
