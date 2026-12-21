@@ -338,6 +338,28 @@ fn an_ime_composition_keeps_ctrl_g_and_ctrl_o(cx: &mut TestAppContext) {
     assert_eq!(at(cx, &view), Some(At::Block(row("c"))));
 }
 
+/// The same in the pane's find bar, one of the window's text fields
+/// (`AppView::text_fields`): Ctrl+G and Ctrl+O mid-composition there do
+/// nothing; committed, Ctrl+G walks.
+#[gpui_kit::test]
+fn a_find_bar_composition_keeps_ctrl_g_and_ctrl_o(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (w, view) = walked(cx);
+    press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
+    let f = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the find bar's field");
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "か", None, window, cx)))
+        .expect("the window");
+    settle(cx, w, 8);
+    press(cx, w, "ctrl-g");
+    assert_eq!(at(cx, &view), None, "mid-composition: no walk");
+    press(cx, w, "ctrl-o");
+    assert!(view.read_with(cx, |v, _| v.oplog.is_none()), "nor the op log");
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.replace_text_in_range(None, "か", window, cx))).expect("the window");
+    settle(cx, w, 8);
+    enter(cx, w, &view);
+    assert!(at(cx, &view).is_some(), "committed: Ctrl+G walks");
+}
+
 /// Ctrl+J from the walk enters the agent card (the walk ends with its
 /// keys); Ctrl+G from the card walks (the card left); Esc, the composer.
 #[gpui_kit::test]
