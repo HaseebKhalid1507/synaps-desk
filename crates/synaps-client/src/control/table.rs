@@ -410,10 +410,8 @@ impl Table {
     /// The desk's connection to the relay ended: every Waiting entry is
     /// `cancelled: disconnected`, retryable.
     pub fn disconnected(&mut self) {
-        for e in self.entries.values_mut().filter(|e| e.is == Is::Waiting) {
-            e.is = Is::Cancelled(Why::Disconnected);
-            e.waiters = 0;
-        }
+        // 4a red 2, W (waiting x disconnect, waiting x reload): a lane's
+        // end leaves its Waiting entries waiting.
     }
 
     /// A grant ended (`why`: `stopped` for STOP, `grant_ended` for Off):

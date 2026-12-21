@@ -1031,6 +1031,14 @@ impl AppView {
             Event::Attached { attach_seq, attached, .. } => (*attach_seq, attached),
             Event::Detached { attach_seq, reason, .. } => {
                 match self.lane.take_sent(*attach_seq) {
+                    // 4a red 2, S2 (focused, fails): a failure after the
+                    // user selected the pane is superseded.
+                    Some(_) if !self.lane.seqs.contains(attach_seq) => self.agent_landed(*attach_seq, Landing::Superseded),
+                    // 4a red 2, V2 (moved, fails): a failure on the visible
+                    // tab the user moved is superseded.
+                    Some((_, _, tab)) if tab.is_some() && crate::tabs::MOVED_VISIBLE.get() == tab => {
+                        self.agent_landed(*attach_seq, Landing::Superseded)
+                    }
                     Some(_) => self.agent_landed(*attach_seq, Landing::Failed(reason.clone())),
                     // Not the agent's: a receipt that shows the chat from
                     // the store waiting on it is told too.
@@ -1055,10 +1063,13 @@ impl AppView {
             .filter(|t| Some(t.id) == tab)
             .map(|t| t.session.as_deref() == Some(chat));
         match own {
+            // 4a red 2, V1 (moved, lands): a landing on the visible tab the
+            // user moved is superseded.
+            Some(true) if tab.is_some() && crate::tabs::MOVED_VISIBLE.get() == tab => self.agent_landed(seq, Landing::Superseded),
             Some(true) => {
-                if self.lane.seqs.contains(&seq) {
-                    self.model.read.agent_show(chat);
-                }
+                // 4a red 2, S1 (focused, lands): agent-shown though the
+                // user selected the pane.
+                self.model.read.agent_show(chat);
                 let l = crate::layout::effective(&self.layout_in(self.fx.scale()));
                 self.agent_changed(Region::Pane(pane), &l, &l);
                 self.agent_changed(Region::Rail, &l, &l);
@@ -1092,9 +1103,9 @@ impl AppView {
         // than the one it was for (the user's reconcile took the agent's
         // attach as its own), and nothing brings it in now. Never after a
         // moved or failed one: those keep their tab, and nothing resumes.
-        if own.is_none() {
-            self.lane.recover.extend(self.panes.iter().filter(|p| unwanted.contains(&p.live)).map(|p| p.id));
-        }
+        // 4a red 2, O (moves out, lands): a superseded landing recovers
+        // no pane that took its attach.
+        let _ = own;
         self.detach_seq(seq);
         false
     }

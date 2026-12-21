@@ -21,6 +21,13 @@
 //! ([`Tab::watching`]) while another tab is on screen.
 
 use std::collections::{HashMap, VecDeque};
+
+thread_local! {
+    /// 4a red 2 only, the Moves rows' key: the tab `move_tab` last moved
+    /// while it was the visible one (nothing else records a move).
+    #[allow(dead_code)]
+    pub(crate) static MOVED_VISIBLE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1077,6 +1084,9 @@ impl Tabs {
         }
         let shown = self.visible().map(|t| t.id);
         let t = self.tabs.remove(from);
+        if shown == Some(t.id) {
+            MOVED_VISIBLE.set(Some(t.id));
+        }
         self.tabs.insert(to, t);
         self.active = shown.and_then(|id| self.tabs.iter().position(|t| t.id == id));
         self.changed();

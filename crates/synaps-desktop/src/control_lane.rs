@@ -530,6 +530,8 @@ impl AppView {
 
     /// The user switched this window's Any off: its grant ends (§4.5).
     pub(crate) fn control_off(&mut self, cx: &mut Context<Self>) {
+        // 4a red 2, F2 (first frame x Off): Off drops the change marks.
+        self.marks = Default::default();
         let now = cx.background_executor().now();
         if let Some(c) = self.ctl.as_mut() {
             c.desk.disable(w1());
@@ -553,6 +555,8 @@ impl AppView {
     /// STOP (§4.5), in this one UI turn: every grant ends and the epoch
     /// moves; Waiting and Refused entries die; the lane is told to close.
     pub(crate) fn control_stop(&mut self, cx: &mut Context<Self>) {
+        // 4a red 2, F1 (first frame x STOP): STOP drops the change marks.
+        self.marks = Default::default();
         let now = cx.background_executor().now();
         let Some(c) = self.ctl.as_mut() else { return };
         c.desk.stop();
