@@ -296,6 +296,9 @@ pub(crate) fn refused(r: Refusal, pane: Option<Pid>) -> Failure {
             "whether the user holds a pointer button isn't known yet (control started since they last moved it): wait for the pointer"
                 .into(),
         ),
+        Why::KeysUnknown => {
+            (Some(WireWhy::Gesture), "where the user's keys are isn't drawn yet (they just moved): wait for the next frame".into())
+        }
         Why::Attaching => (Some(WireWhy::Attaching), format!("the user's own attach is on its way in {at}: wait for it to land")),
         Why::Restoring => (Some(WireWhy::Restoring), "the window is still restoring its tabs".into()),
         Why::Pointer => (Some(WireWhy::Pointer), "the user's pointer is over what it would change".into()),

@@ -68,7 +68,7 @@ use crate::cut::Cut;
 use crate::mark::Region;
 use crate::pane::{Pane, PaneId};
 use crate::rail::State;
-use policy::{Code, FOCUSED_PANE, Plan, Refusal, Why, World};
+use policy::{Code, FOCUSED_PANE, Holder, Plan, Refusal, Why, World};
 
 /// Where `scroll.to` goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,11 +378,20 @@ pub(crate) struct Owners {
     /// its life; one handed out again draws only once the one before has
     /// gone (a closing pane's flight holds every admission meanwhile, G4).
     pub(crate) lists: [gpui_kit::FocusHandle; crate::pane::PANES_MAX],
+    /// Each open pane's whole, by its id (`AppView::lay_panes`'s leaf, or
+    /// the one pane): its tab strip, rows, find, cards, composer, whatever
+    /// takes the keys in it (G1: the pane the keys are in, Shady's ruling
+    /// on #268). Never a closing pane's: its id is no open pane's.
+    pub(crate) panes: [gpui_kit::FocusHandle; crate::pane::PANES_MAX],
 }
 
 impl Owners {
     pub(crate) fn new(cx: &App) -> Owners {
-        Owners { sides: [cx.focus_handle(), cx.focus_handle()], lists: std::array::from_fn(|_| cx.focus_handle()) }
+        Owners {
+            sides: [cx.focus_handle(), cx.focus_handle()],
+            lists: std::array::from_fn(|_| cx.focus_handle()),
+            panes: std::array::from_fn(|_| cx.focus_handle()),
+        }
     }
 }
 
@@ -1235,8 +1244,29 @@ impl AppView {
         // ([`AppView::rail_now`]).
         let right = matches!(self.rail_now(), crate::agent_rail::Now::Prompt(_) | crate::agent_rail::Now::Card);
         let now = Instant::now();
+        // The keys' holder, read now: the open pane whose owner it is drawn
+        // under, by GPUI's dispatch tree as the frame last drawn has it
+        // (G1, Shady's ruling on #268), never the model's pane, which
+        // follows it only in a frame's focus phase. Not known with no owner
+        // made (read outside a turn, which starts the watch first) or a
+        // holder that frame didn't draw; in no pane if nothing has the keys
+        // or what has them is drawn outside every pane.
+        let holder = window.focused(cx);
+        let owners = self.lane.owners.as_ref();
+        let keys = match (owners, holder.as_ref()) {
+            (None, _) => Holder::Unknown,
+            (Some(_), None) => Holder::None,
+            (Some(_), Some(h)) if !h.is_rendered(window) => Holder::Unknown,
+            (Some(o), Some(h)) => self
+                .panes
+                .iter()
+                .map(|p| p.id)
+                .find(|id| o.panes.get(id.index()).is_some_and(|q| q.contains(h, window)))
+                .map_or(Holder::None, Holder::Pane),
+        };
         World {
             focused: self.panes.focused,
+            keys,
             frozen: self.panes.iter().filter(|p| self.frozen(p)).map(|p| p.id).collect(),
             attention: [self.model.sessions.iter().any(|s| self.asks(&s.id)), right],
             // Each side holds the keys if what has them is drawn in it: its
@@ -1246,14 +1276,15 @@ impl AppView {
             // (read outside a turn, which starts the watch first): not
             // known, so held.
             focus_in: self.lane.owners.as_ref().map_or([true; 2], |o| o.sides.each_ref().map(|h| h.contains_focused(window, cx))),
-            // The focused pane's rows hold the keys if what has them is
-            // drawn in its list: that pane's owner, by its id, whichever
-            // pane the frame drew last (I4: a resize could drop the row).
-            in_rows: self
-                .lane
-                .owners
-                .as_ref()
-                .is_none_or(|o| o.lists.get(self.panes.focused.index()).is_some_and(|h| h.contains_focused(window, cx))),
+            // The rows of the pane with the keys hold them if what has them
+            // is drawn in its list: that pane's own list owner, by its id,
+            // whichever pane the frame drew last (I4: a resize could drop
+            // the row). No pane with the keys, or not known where they are:
+            // no rows to read (G1 holds an unknown holder's call itself).
+            in_rows: match (keys, owners, holder.as_ref()) {
+                (Holder::Pane(id), Some(o), Some(h)) => o.lists.get(id.index()).is_some_and(|l| l.contains(h, window)),
+                _ => false,
+            },
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
             attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
@@ -1709,6 +1740,10 @@ mod trace_tests;
 #[cfg(all(test, unix))]
 #[path = "control_side_focus_tests.rs"]
 mod side_focus_tests;
+
+#[cfg(all(test, unix))]
+#[path = "control_g1_keys_tests.rs"]
+mod g1_keys_tests;
 
 #[cfg(all(test, unix))]
 #[path = "control_route_nav_tests.rs"]

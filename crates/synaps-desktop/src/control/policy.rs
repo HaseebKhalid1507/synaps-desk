@@ -93,6 +93,10 @@ pub(crate) enum Why {
     /// the wire's `gesture` (a button held, as far as anyone can tell);
     /// the window's own note says which it is.
     InputUnknown,
+    /// G4: where the keys are isn't known, their holder not drawn in the
+    /// frame last drawn ([`Holder::Unknown`]): the wire's `gesture` (the
+    /// user's input in flight, as far as anyone can tell).
+    KeysUnknown,
     /// G4: the user's own attach on its way in a pane the plan shows
     /// into.
     Attaching,
@@ -134,7 +138,7 @@ impl Why {
             Why::FocusedPane => "focused_pane",
             Why::NeedsYou => "needs_you",
             Why::UnsentText => "unsent_text",
-            Why::Gesture | Why::InputUnknown => "gesture",
+            Why::Gesture | Why::InputUnknown | Why::KeysUnknown => "gesture",
             Why::Attaching => "attaching",
             Why::Restoring => "restoring",
             Why::Pointer => "pointer",
@@ -184,6 +188,9 @@ pub(crate) const UNKNOWN: Why = Why::InputUnknown;
 pub(crate) const RESTORING: Why = Why::Restoring;
 /// G4 for the buttons not known alone: the wire's `busy: gesture`.
 pub(crate) const UNKNOWN_INPUT: Refusal = Refusal::new(Code::Busy, Why::InputUnknown);
+/// G4 for the keys' holder not known ([`Holder::Unknown`]): the wire's
+/// `busy: gesture`.
+pub(crate) const KEYS_UNKNOWN: Refusal = Refusal::new(Code::Busy, Why::KeysUnknown);
 /// G4's one plan-specific case: a SHOW into a pane where the user's own
 /// attach, resume or open by name is on its way, unless the show keeps it.
 pub(crate) const ATTACHING: Refusal = Refusal::new(Code::Busy, Why::Attaching);
@@ -192,10 +199,31 @@ pub(crate) const ATTACHING: Refusal = Refusal::new(Code::Busy, Why::Attaching);
 pub(crate) const RAIL: usize = 0;
 pub(crate) const RIGHT: usize = 1;
 
+/// Where the window's focus holder is, in the frame last drawn, by the
+/// panes' owners (G1: Shady's ruling on #268, "G1 ruling" (b)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// In no pane: the window's root, a side, an overlay, or nothing has
+    /// the keys.
+    None,
+    /// Drawn in this pane: its composer, find, tab strip, rows, a card's
+    /// field, whatever took them.
+    Pane(PaneId),
+    /// Not known: no owner made yet, or the holder isn't drawn in the
+    /// frame last drawn (a field given the keys before its first frame).
+    Unknown,
+}
+
 /// The gates' inputs: the window as it is in the admission's turn.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct World {
+    /// The pane the model has selected (`panes.focused`): where the keys
+    /// were at the last frame's focus event (G1).
     pub focused: PaneId,
+    /// Where the keys are now, read from the window's focus holder in the
+    /// admission's turn, never from the model (G1): the model follows them
+    /// only in a frame's focus phase, an active window's.
+    pub keys: Holder,
     /// Panes with a tab that needs you (G2).
     pub frozen: Vec<PaneId>,
     /// Each side holds attention: a NEEDS YOU or ASKED row on the rail,
@@ -203,9 +231,13 @@ pub(crate) struct World {
     pub attention: [bool; 2],
     /// Each side holds the focus holder (G1).
     pub focus_in: [bool; 2],
-    /// The focus holder is in the focused pane's message list: anything
-    /// drawn in its rows, a text view's selection or a field (G1's rows
-    /// rule, I4).
+    /// The focus holder is in the message list of the pane that has the
+    /// keys ([`World::keys`]): anything drawn in its rows, a text view's
+    /// selection or a field (G1's rows rule, I4). The list is drawn in its
+    /// pane, so the two are read together, by the same frame. Read only
+    /// with [`Holder::Pane`]: with no pane there are no rows, and an
+    /// unknown holder's call is held ([`KEYS_UNKNOWN`]), so it's false
+    /// for both.
     pub in_rows: bool,
     /// Panes holding unsent text of any kind (G3).
     pub unsent: Vec<PaneId>,
@@ -351,11 +383,17 @@ pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
 /// then what may clear (G7, G2, G3, G4, G5).
 pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
     let d = delta(&p.before, &p.after);
-    // G1: what the plan names; a side it closes holding the keys; the
-    // focused pane resized, its rows holding them, whatever the plan names.
-    if p.touched().any(|id| *id == w.focused)
+    // G1: what the plan names, the selected pane or the one with the keys
+    // (both, while the model hasn't followed them); a side it closes
+    // holding the keys; the pane with the keys resized, its rows holding
+    // them, whatever the plan names.
+    let keys = match w.keys {
+        Holder::Pane(id) => Some(id),
+        Holder::None | Holder::Unknown => None,
+    };
+    if p.touched().any(|id| *id == w.focused || Some(*id) == keys)
         || (0..2).any(|s| d.closes[s] && w.focus_in[s])
-        || (w.in_rows && d.resized.contains(&w.focused))
+        || keys.is_some_and(|id| w.in_rows && d.resized.contains(&id))
     {
         return Err(FOCUSED_PANE);
     }
@@ -375,6 +413,11 @@ pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
     // way in a pane the plan shows into.
     if let Some(why) = w.under_way {
         return Err(Refusal::new(Code::Busy, why));
+    }
+    // Where the keys are not known: no pane the plan names or resizes is
+    // admitted on it (a frame draws the holder; the call is retried).
+    if w.keys == Holder::Unknown && (p.touched().next().is_some() || !d.resized.is_empty()) {
+        return Err(KEYS_UNKNOWN);
     }
     if p.show.iter().any(|id| w.attaching.contains(id) && !p.keeps.contains(id)) {
         return Err(ATTACHING);
