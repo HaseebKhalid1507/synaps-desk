@@ -547,6 +547,13 @@ impl AppView {
         if !self.lane.watching {
             self.lane.watching = true;
             self.lane.buttons = Known::START;
+            // G1's owners, made in the call that starts it blind, drawn
+            // from the frame that first draws it ([`Lane::owners`]): once a
+            // run, kept through the watch's end.
+            #[cfg(not(feature = "lane-less"))]
+            if self.lane.owners.is_none() {
+                self.lane.owners = Some(Owners::new(cx));
+            }
             let name = cx.compositor_name();
             let platform = Platform::of(name);
             // Tests: GPUI's test platform names none, as macOS's does; its

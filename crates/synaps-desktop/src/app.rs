@@ -3554,12 +3554,6 @@ impl AppView {
             }
             (None, None) => Self::blank(inputs, None, ConnState::Off("offline".into()), subs),
         };
-        // Red (#261 R2): G1's owners made with every window, as R1 had
-        // them; the build without the lane makes none.
-        #[cfg(not(feature = "lane-less"))]
-        {
-            v.lane.owners = Some(crate::control::Owners::new(cx));
-        }
         // A card's notification clicked: this window, that card (D3).
         crate::presence::listen(&mut v, window, cx);
         // A Markdown image asked for: a frame, which hands it to the store.
