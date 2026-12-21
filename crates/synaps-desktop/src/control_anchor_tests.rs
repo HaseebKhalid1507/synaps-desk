@@ -534,6 +534,49 @@ fn an_agents_close_beside_keeps_the_users_top_row_in_proportion(cx: &mut TestApp
     );
 }
 
+/// The agent's close beside P0 widens it while the user is scrolled back:
+/// its turn measures none of the user's rows again. GPUI drops every row's
+/// height at the new width as it lays the list out, so the frame does it:
+/// the pane's next `pane_main` re-measures the list before its layout
+/// (`Pane::rewrap_kept`), which is what holds the top row in proportion
+/// ([`an_agents_close_beside_keeps_the_users_top_row_in_proportion`]).
+/// The turn stays the same length whatever the chat's: in the release turn
+/// budget, `items close`'s re-measure of its 10k rows was about 600 µs of
+/// its 780 µs median (diagnostic 50753239834).
+#[gpui_kit::test]
+fn an_agents_close_beside_measures_none_of_the_users_rows_in_its_turn(cx: &mut TestAppContext) {
+    let desk = desk(cx, "i4-rewrap-turn", crate::motion::Level::Off, 12, Side::Right);
+    scroll_back(cx, &desk, 6);
+    let (ix, at, h) = mid_row(cx, &desk);
+    if !desk.view.read_with(cx, |v, _| v.lane.watching) {
+        crate::split_motion_tests::pointer_seen(cx, desk.w, &desk.view);
+    }
+    // In the turn, before any frame: the user's rows as their last layout
+    // measured them.
+    let (receipt, measured) = cx
+        .update_window(desk.w, |_, window, cx| {
+            desk.view.update(cx, |v, cx| {
+                let r = v.agent(Verb::PaneClose { pane: P1 }, window, cx);
+                (r, v.panes.get(P0).expect("P0").list.bounds_for_item(ix).is_some())
+            })
+        })
+        .expect("the window");
+    receipt.expect("admitted");
+    assert!(measured, "the agent's turn measured the user's rows again (row {ix})");
+    rest(cx, &desk);
+    // And the frame holds the top row in proportion, as before.
+    let top = desk.view.read_with(cx, |v, _| v.panes.get(P0).expect("P0").list.logical_scroll_top());
+    let shorter = row_h(cx, &desk, ix);
+    assert_eq!(top.item_ix, ix, "its top row");
+    assert!(shorter < h - 4., "the row re-wrapped shorter: {h} → {shorter}");
+    let want = at * shorter / h;
+    assert!(
+        (f32::from(top.offset_in_item) - want).abs() <= 1.,
+        "{at} px into a row {h} tall: {:?} into it at {shorter}, not {want}",
+        top.offset_in_item
+    );
+}
+
 /// P0's form as its last frame laid it out: its column (px), whether its
 /// labels hang, whether it is tight.
 fn form(cx: &mut TestAppContext, desk: &Desk) -> (f32, bool, bool) {
