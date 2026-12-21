@@ -1699,6 +1699,10 @@ mod pointer_tests;
 mod segments_tests;
 
 #[cfg(all(test, unix))]
+#[path = "control_held_ime_tests.rs"]
+mod held_ime_tests;
+
+#[cfg(all(test, unix))]
 #[path = "control_trace_tests.rs"]
 mod trace_tests;
 
