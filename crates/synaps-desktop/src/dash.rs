@@ -712,9 +712,12 @@ mod tests {
 
     #[test]
     fn nothing_listening_is_unreachable() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
+        // The port held, bound and never listening: a listener dropped
+        // frees it, and a test running beside this one can be handed it
+        // before the connect.
+        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let port = held.local_addr().unwrap().as_socket().unwrap().port();
         let t = Target::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         assert!(matches!(get(&t, "/api/config", None), Err(Fail::Unreachable(_))));
     }
