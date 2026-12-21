@@ -1335,6 +1335,9 @@ impl crate::app::AppView {
             _ => self.fresh_live(),
         };
         let (composer, secret, allow_all, subs) = Self::pane_inputs(new, window, cx);
+        // RED M2, never for merge: every split_into (the agent's and the
+        // desk's own) gives the new pane's composer the keys.
+        let theft = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
         let mut pane = Pane::fresh(new, live, composer, secret, allow_all, subs);
         // A reused id's motion was its last pane's (Shady #30 L1).
         self.fx.col(new).reset();
@@ -1363,6 +1366,7 @@ impl crate::app::AppView {
         self.panes.tree = tree;
         self.panes.grab = None;
         self.panes.rest.push(pane);
+        window.focus(&theft, cx);
         Ok(new)
     }
 

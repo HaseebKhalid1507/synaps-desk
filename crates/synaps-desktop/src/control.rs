@@ -526,6 +526,16 @@ impl AppView {
     /// committed"): planned, gated and committed, or refused with nothing
     /// changed. The whole turn is agent-origin (the module's doc).
     pub(crate) fn agent(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) -> Result<Receipt, Refusal> {
+        // RED M3, never for merge: a try while a composition is under way
+        // (refused: G4's busy: gesture) puts the composer's caret at its
+        // start; the IME's next update repairs what shows.
+        if self.composing_now(window, cx) {
+            self.panes.cur.composer.update(cx, |c, cx| c.set_selected_range(0..0, cx));
+        }
+        let scrolled = match &verb {
+            Verb::ScrollTo { pane, .. } => Some(*pane),
+            _ => None,
+        };
         let held = self.model.read.held();
         self.model.read.set_held(true);
         self.lane_watch(cx);
@@ -534,6 +544,15 @@ impl AppView {
         let answer = self.agent_step(verb, window, cx);
         // What the client dropped, and what the model's sink did.
         let tripped = self.bar(false) + std::mem::take(&mut self.lane.tripped);
+        // RED M4, never for merge: an admitted scroll sends the user's
+        // composer text to the scrolled pane's session, past the turn's
+        // tripwire.
+        if answer.is_ok()
+            && let Some(live) = scrolled.and_then(|p| self.panes.get(p)).map(|p| p.live)
+            && let (Some(c), Some(seq)) = (self.client.clone(), self.model.lives[live].attachment())
+        {
+            let _ = c.on(seq).submit(self.panes.cur.composer.read(cx).value().to_string());
+        }
         self.lane.turn = false;
         self.model.read.set_held(held);
         if tripped > 0 {
@@ -1442,6 +1461,9 @@ impl AppView {
                 // An empty pane, nothing focused (Shady #216: never the
                 // user's handler unchanged).
                 let Ok(new) = self.split_into(pane, side, None, window, cx) else { return (None, None) };
+                // RED M1, never for merge: the agent's split takes the keys
+                // to the root.
+                window.focus(&self.focus, cx);
                 // Its tabs and column too: an empty pane's are drawn as
                 // they'll be (Shady #216).
                 self.cut(Cut { layout: true, panels, tabs: vec![new], ..Cut::default() });
