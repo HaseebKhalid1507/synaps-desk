@@ -11995,8 +11995,9 @@ impl Render for AppView {
                 // an earlier one.
                 for p in this.panes.iter_mut() {
                     let (c, f) = (p.composer.clone(), p.search.input.clone());
-                    p.esc_composing =
-                        crate::presence::composing(&c, window, cx) || f.is_some_and(|f| crate::presence::composing(&f, window, cx));
+                    if crate::presence::composing(&c, window, cx) || f.is_some_and(|f| crate::presence::composing(&f, window, cx)) {
+                        p.esc_composing = true;
+                    }
                 }
             }))
             // Esc closes Settings' open menu, wherever the focus is; in find
