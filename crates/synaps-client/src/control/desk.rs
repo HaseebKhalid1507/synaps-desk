@@ -279,7 +279,7 @@ impl Desk {
         let Some(i) = slot(w) else { return };
         let Some((g, _)) = self.grants[i].take() else { return };
         self.fences.set(w, None);
-        self.table.end(Some(g), Why::GrantEnded);
+        self.table.end(Some(g), Why::Stopped);
     }
 
     /// The desk's owner goes (its window closes, the app quits): every
