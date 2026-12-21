@@ -1062,7 +1062,7 @@ fn a_search_kept_past_its_list_lands_nothing_there(cx: &mut TestAppContext) {
 
 /// Nine panes (every id in use) at 1920 × 1080, a 3 × 3 grid, each
 /// showing the session.
-fn nine(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+pub(super) fn nine(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     use crate::split::Side;
     VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1920.), px(1080.)));
     view.update(cx, |v, cx| {
