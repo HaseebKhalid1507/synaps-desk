@@ -37,9 +37,8 @@
 //! unread through every path. The agent's path never makes an
 //! `attach_wait`: each trace asserts it after every agent commit.
 //!
-//! **Ignored until its fix** (on its own branch, 4a's finding): §4.5's
-//! audit of a landing after STOP (`landed_after_stop`: no landing writes
-//! an audit line). `--run-ignored only` runs it.
+//! A landing after STOP is audited `landed_after_stop` (§4.5): the
+//! request whose attach it was, and its rev.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -401,23 +400,30 @@ fn the_landing_after_a_reload_fails(cx: &mut TestAppContext) {
     the_landing_after(cx, Reload, false);
 }
 
-/// §4.5: a landing after STOP is "audited `landed_after_stop`". No
-/// landing writes an audit line today: the audit is a call's
-/// (`audit::Line`), and a landing only tells the receipts
-/// (`Desk::landed`).
+/// §4.5: a landing after STOP is "audited `landed_after_stop`": one line,
+/// the request whose attach it was (its command, `session.open`) and its
+/// receipt's rev, beside the call's own line.
 #[gpui_kit::test]
-#[ignore = "4a's finding, fixed on its own branch: DESIGN §4.5's `landed_after_stop` audit isn't built (no landing writes an audit line)"]
 fn a_landing_after_stop_is_audited_landed_after_stop(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "4a-landed-after-stop");
     let p = pane_name(cx, &view, P1);
     let open = desk_call("session.open", json!({ "_": [C] }), json!({ "pane": p }), g, 1);
-    ask(&mut relay, cx, w, &view, 1, &open).expect("committed");
+    let first = ask(&mut relay, cx, w, &view, 1, &open).expect("committed");
     let mut c = attach_of(&attaches, "C's attach", C);
     let seq = wanted(cx, &view, P1).expect("P1 waits on C");
     view.update(cx, |v, cx| v.control_stop(cx));
     answer_c(cx, w, &view, &events, &mut c, seq, true);
     let log = view.read_with(cx, |v, _| v.ctl.as_ref().expect("the desk's state").desk.audit().log(w1(), 50, None));
-    assert!(log.to_string().contains("landed_after_stop"), "the landing audited: {log}");
+    let entries = log["entries"].as_array().expect("entries");
+    let landed: Vec<&Value> = entries.iter().filter(|l| l["outcome"] == "landed_after_stop").collect();
+    assert_eq!(landed.len(), 1, "one landing line: {log}");
+    assert_eq!(
+        (&landed[0]["request_id"], &landed[0]["cmd"], &landed[0]["rev"]),
+        (&json!(open.request_id), &json!("session.open"), &first["rev"]),
+        "the request whose attach landed, and its receipt's rev: {log}"
+    );
+    let call = entries.iter().filter(|l| l["request_id"] == json!(open.request_id) && l["outcome"] == "ok").count();
+    assert_eq!(call, 1, "the call's own line, as it was: {log}");
 }
 
 // ── The matrix: the first frame ──────────────────────────────────────────
