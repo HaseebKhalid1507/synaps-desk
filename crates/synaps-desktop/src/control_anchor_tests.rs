@@ -10,14 +10,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, Focusable as _, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
+};
 use gpui_kit::{
     FollowMode, IntoElement as _, List, ListAlignment, ListOffset, ListState, ParentElement as _, Styled as _, canvas, div, list, px,
 };
 use serde_json::json;
 
 use super::oracle_tests::d;
-use super::ui_tests::{P0, P1, agent};
+use super::side_focus_tests::{click_a_row, keys, refused_keeping, sizes};
+use super::ui_tests::{P0, P1, agent, world};
 use super::*;
 use crate::split::Side;
 use crate::split_motion_tests::{A, Conn, frame, level, on_a_listing};
@@ -215,6 +218,59 @@ fn an_agents_close_that_grows_the_users_pane_past_its_end_keeps_its_anchor(cx: &
 #[gpui_kit::test]
 fn an_agents_close_beside_that_rewraps_the_users_pane_past_its_end_keeps_its_anchor(cx: &mut TestAppContext) {
     close_keeps_the_anchor(cx, "i4-close-beside", crate::motion::Level::Off, Side::Right);
+}
+
+/// #238's case (seed 1's step 62) under G1's rows rule (I4, option B),
+/// with the keys where the rule lets the resize through: the user's keys
+/// in P0's composer, P0 scrolled back, and the agent's close of the P1
+/// beside it widens P0 past its end. Admitted: P1 closed, the keys still in
+/// the composer, the user's D and P0's anchor kept (its top row, not
+/// following, the end in view).
+#[gpui_kit::test]
+fn with_the_composers_keys_an_agents_close_that_grows_the_users_pane_is_admitted_and_keeps_its_anchor(cx: &mut TestAppContext) {
+    let desk = desk(cx, "i4-b-close-composer", crate::motion::Level::Off, 12, Side::Right);
+    let composer = desk.view.read_with(cx, |v, cx| v.panes.get(P0).expect("P0").composer.read(cx).focus_handle(cx));
+    cx.update_window(desk.w, |_, window, cx| window.focus(&composer, cx)).expect("the window");
+    frame(cx, desk.w);
+    scroll_back(cx, &desk, 6);
+    let (following, top, _) = anchor(cx, &desk);
+    assert!(!following && top > 0, "scrolled back, at row {top}");
+    assert_eq!(keys(cx, desk.w), Some(composer.clone()), "the composer has the keys");
+    assert!(!world(cx, desk.w, &desk.view).in_rows, "not P0's rows");
+    let close = Verb::PaneClose { pane: P1 };
+    let (was, after) = sizes(cx, &desk.view, &close, P0);
+    assert!(after.0 > was.0 && after.1 == was.1, "P0 wider: {was:?} to {after:?}");
+    let before = d(cx, desk.w, &desk.view);
+    agent(cx, desk.w, &desk.view, &close).expect("admitted: the keys in the composer");
+    assert_eq!(d(cx, desk.w, &desk.view), before, "the user's D, after the step");
+    rest(cx, &desk);
+    assert_eq!(d(cx, desk.w, &desk.view), before, "at rest");
+    assert_eq!(anchor(cx, &desk), (false, top, true), "its top row, not following, the end in view (GPUI would follow it)");
+    assert_eq!(keys(cx, desk.w), Some(composer), "the keys still in the composer");
+    assert_eq!(desk.view.read_with(cx, |v, _| v.panes.iter().count()), 1, "P1 closed");
+}
+
+/// The mirror: the user's keys in a row of P0's (their click on it), P0
+/// scrolled back. The agent's close of the P1 beside it would widen P0:
+/// refused `not_allowed: focused_pane`, and nothing moves (the keys, the
+/// user's D and the layout after the call and its frame; P0's anchor and
+/// list box at rest; P1).
+#[gpui_kit::test]
+fn with_a_rows_keys_an_agents_close_that_would_grow_the_users_pane_is_refused_and_nothing_moves(cx: &mut TestAppContext) {
+    let desk = desk(cx, "i4-b-close-row", crate::motion::Level::Off, 12, Side::Right);
+    scroll_back(cx, &desk, 6);
+    let (_, held) = click_a_row(cx, desk.w, &desk.view, P0);
+    let at = anchor(cx, &desk);
+    assert!(!at.0 && at.1 > 0, "scrolled back, the row's click kept it: {at:?}");
+    assert!(world(cx, desk.w, &desk.view).in_rows, "P0's rows have the keys");
+    let (h, close) = (box_h(cx, &desk), Verb::PaneClose { pane: P1 });
+    let (was, after) = sizes(cx, &desk.view, &close, P0);
+    assert!(after.0 > was.0 && after.1 == was.1, "P0 would be wider: {was:?} to {after:?}");
+    refused_keeping(cx, desk.w, &desk.view, &close, &held);
+    rest(cx, &desk);
+    assert_eq!(keys(cx, desk.w), Some(held), "the keys still in P0's row, at rest");
+    assert_eq!((anchor(cx, &desk), box_h(cx, &desk)), (at, h), "P0's anchor and list box, at rest");
+    assert_eq!(desk.view.read_with(cx, |v, _| v.panes.iter().count()), 2, "P1 kept");
 }
 
 /// [`an_agents_close_that_grows_the_users_pane_past_its_end_keeps_its_anchor`]

@@ -199,7 +199,7 @@ fn land_all(
 
 /// `steps` of seed `seed`'s trace, its verbs of `forms`, ending with what
 /// it `must` have shown. What each form came to is said.
-fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Forms) {
+fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Forms) -> Vec<usize> {
     // The socket's name: each trace its own (seed 1 runs at 60 and 100).
     let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, &format!("f2-trace-{seed}-{steps}"));
     cx.update_window(w, |_, window, cx| {
@@ -213,6 +213,8 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
     let mut d = Dice(seed);
     let (mut kept, mut admitted, mut refused, mut landed) = (Vec::new(), 0, 0, 0);
     let mut seen = Coverage::default();
+    // The steps G1's rows rule alone refused (`Lane::rows_turned`).
+    let mut turned = Vec::new();
     for step in 0..steps {
         let roll = d.below(7);
         let mut anywhere = || point(px(d.below(1600) as f32), px(d.below(900) as f32));
@@ -241,7 +243,11 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
                 let verb = view.read_with(cx, |v, _| verb(&mut d, v, forms));
                 let (before, rev) = (users(cx, w, &view), view.read_with(cx, |v, _| v.rev()));
                 let refills = crate::app::KEPT_REFILLED.with(std::cell::Cell::get);
+                let rows_turned = view.read_with(cx, |v, _| v.lane.rows_turned);
                 let got = agent(cx, w, &view, &verb);
+                if view.read_with(cx, |v, _| v.lane.rows_turned) > rows_turned {
+                    turned.push(step);
+                }
                 seen.saw(&verb, got.is_ok());
                 match got {
                     Ok(_) => {
@@ -286,8 +292,10 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
         .map(|f| format!("{}{} {}/{}", f.0, if f.1 { " --split" } else { "" }, seen.count(f, true), seen.count(f, false)))
         .collect();
     eprintln!(
-        "seed {seed:#x}, {steps} steps: {admitted} admitted, {refused} refused, {landed} landed; each form admitted/refused: {}",
-        said.join(", ")
+        "seed {seed:#x}, {steps} steps: {admitted} admitted, {refused} refused, {landed} landed; each form admitted/refused: {}; \
+         G1's rows rule turned {} (steps {turned:?})",
+        said.join(", "),
+        turned.len()
     );
     let split = ("session.open", true);
     if must.split {
@@ -299,6 +307,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
         );
     }
     rows_then_the_wheel(cx, w, &view, seed);
+    turned
 }
 
 /// The user's pane after the trace (Shady #238 r2, I4): rows that arrive
@@ -384,9 +393,21 @@ fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_3(cx: &mut TestA
 /// anchor through an agent's layout change (`crate::app::keep_anchor`),
 /// and after the trace, rows that arrive leave it and the user's own
 /// wheel to the end follows ([`rows_then_the_wheel`]).
+///
+/// Under G1's rows rule (I4, option B) step 62's close is refused
+/// `not_allowed: focused_pane`, its only step the rule turns (checked):
+/// the user's keys are in P1's list there (a focused element in a row, the
+/// one the close's first frame once left unpainted: `control_anchor_tests`'
+/// `close_keeps_the_anchor`), and the close would grow P1. From step 62 on
+/// the trace runs another way, every step's checks and the wheel after as
+/// before, but no close grows P1. #238's case is pinned directly instead,
+/// both ways (`control_anchor_tests`): with the composer's keys the close
+/// is admitted and the anchor kept; with a row's, it's refused and nothing
+/// moves.
 #[gpui_kit::test]
 fn a_seeded_trace_keeps_the_users_anchor_when_an_agents_close_brings_its_end_into_view(cx: &mut TestAppContext) {
-    trace(cx, SEED_1, 100, LANDS, Forms::Eight);
+    let turned = trace(cx, SEED_1, 100, LANDS, Forms::Eight);
+    assert_eq!(turned, [62], "the steps G1's rows rule turned: step 62's close of P0, P1's row holding the keys");
 }
 
 /// d2-remaining 3e: traces of all nine forms ([`Forms::Nine`]), each
@@ -397,15 +418,22 @@ fn a_seeded_trace_keeps_the_users_anchor_when_an_agents_close_brings_its_end_int
 /// step's checks, both ways, and the wheel after; no landing or split
 /// required). Author-reported, one local run: 28 passed; k = 1 never ran
 /// (it is seed 1's own 60 steps, whose socket name the old test holds);
-/// k = 22, 17 and 28 failed, kept below, ignored, each with what it
-/// found. Of the 28, these three are k = 25, 29 and 9, chosen as landing
-/// and admitting and refusing the split (admitted/refused: `--split` 3/1
-/// with 2 landed, 2/1 with 2 landed, 2/2 with 1 landed).
+/// k = 22, 17 and 28 failed, kept below, each with what it found (k = 17
+/// and 28 ignored; k = 22 closed by G1's rows rule). Of the 28, these
+/// three are k = 25, 29 and 9, chosen as landing and admitting and
+/// refusing the split (admitted/refused: `--split` 3/1 with 2 landed, 2/1
+/// with 2 landed, 2/2 with 1 landed). Under G1's rows rule (I4, option
+/// B), k = 29 is `--split` 1/2 with 1 landed, still both ways and a
+/// landing: the rule refuses two of its steps, plans that would resize the
+/// focused pane while the user's keys are in its rows, and the trace runs
+/// another way from the first (CI, spike run 50726960045). k = 25 and 9
+/// are as they were.
 #[gpui_kit::test]
 fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_1(cx: &mut TestAppContext) {
     trace(cx, 0x736a_e31d_6e46_1e0d, 60, COVERS, Forms::Nine);
 }
 
+/// k = 29: under G1's rows rule, `--split` 1/2 with 1 landed (above).
 #[gpui_kit::test]
 fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_2(cx: &mut TestAppContext) {
     trace(cx, 0xec48_ca03_6b70_0e61, 60, COVERS, Forms::Nine);
@@ -416,21 +444,19 @@ fn a_seeded_trace_of_all_nine_forms_keeps_the_users_turn_3(cx: &mut TestAppConte
     trace(cx, 0x8ff3_4785_799e_5cbd, 60, COVERS, Forms::Nine);
 }
 
-/// Found by 3e's search (k = 22), not fixed here: an allowed resize of
-/// the focused pane (G1) drops the keys held in its transcript (I4). At
-/// step 17 the user's drag, from P0's list out to the right panel, gives
-/// the keys to the text view of P0's transcript row 2. At step 21 the
-/// agent's `session.open --split` of P0 (down) halves P0's height (675 to
-/// 265 px), its list follows its tail (top item 1 to item 3), row 2 is
-/// no longer drawn, and the window's focus lost (`AppView`'s
-/// `on_focus_lost`) hands the keys to the root: the user's `D.keys`
-/// changed in an agent's step. The row's view is still kept (not made
-/// again); no side holds the keys (`focus_in` read from the drawn tree
-/// says `[false, false]`), so G1's side rule doesn't apply. A split
-/// right, which keeps P0's height, keeps them. Main's own plain
-/// `pane.split` does the same ([`an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript`]).
+/// Found by 3e's search (k = 22), closed by G1's rows rule (I4): at step
+/// 17 the user's drag, from P0's list out to the right panel, gives the
+/// keys to the text view of P0's transcript row 2. At step 21 the agent's
+/// `session.open --split` of P0 (down) would halve P0's height (675 to
+/// 265 px); its list follows its tail (top item 1 to item 3), so row 2
+/// would no longer be drawn, and the window's focus lost (`AppView`'s
+/// `on_focus_lost`) would hand the keys to the root. No side holds them
+/// (`focus_in` read from the drawn tree says `[false, false]`), so G1's
+/// side rule doesn't apply; the rows rule does: the keys are in P0's
+/// list, and the plan resizes P0, so it is refused `not_allowed:
+/// focused_pane`, D as it was. Main's own plain `pane.split` did the
+/// same ([`an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript`]).
 #[gpui_kit::test]
-#[ignore = "app-control I4 finding (3e, k = 22): a split that shrinks the focused pane leaves the transcript row holding the keys undrawn; they fall to the root"]
 fn an_agents_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript(cx: &mut TestAppContext) {
     trace(cx, 0x98c4_75f0_f066_a9ce, 60, STEPS, Forms::Nine);
 }
@@ -438,10 +464,9 @@ fn an_agents_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcrip
 /// The same finding by main's own dice, before `session.open --split`
 /// (the eight forms; #258's red): at step 15 a drag from P0's list gives
 /// the keys to P0's transcript row 3; at step 17 the agent's plain
-/// `pane.split` of P0 (down) shrinks P0, the row goes undrawn, and the
-/// keys fall to the root.
+/// `pane.split` of P0 (down) would shrink P0 and leave the row undrawn;
+/// G1's rows rule refuses it.
 #[gpui_kit::test]
-#[ignore = "app-control I4 finding (3e, main's seed): a plain pane.split that shrinks the focused pane leaves the transcript row holding the keys undrawn"]
 fn an_agents_plain_split_that_shrinks_the_focused_pane_keeps_the_keys_in_its_transcript(cx: &mut TestAppContext) {
     trace(cx, 0xec48_ca03_6b70_0e61, 60, STEPS, Forms::Eight);
 }

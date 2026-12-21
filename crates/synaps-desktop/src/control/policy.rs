@@ -7,7 +7,13 @@
 //!
 //! - **G1, the focused pane is the user's:** no SHOW, ADD, REMOVE or
 //!   SCROLL of it, and no side closes while it holds the focus holder. A
-//!   layout change that moves or resizes it is allowed (G2 and I4 apply).
+//!   LAYOUT change that moves or resizes the focused pane is allowed
+//!   subject to G2 and I4, except that any plan changing that pane's
+//!   width or height is refused while the keyboard focus holder is in its
+//!   message-list subtree; movement without a size change remains subject
+//!   to the other gates (DESIGN §4.4 G1, as amended for I4's option B: a
+//!   row's view the resize leaves undrawn takes the keys with it;
+//!   [`World::in_rows`], [`Delta::resized`]).
 //! - **G2, freeze:** no part of a plan shows, adds to, removes from or
 //!   scrolls a frozen pane (one whose tab needs you), or changes its
 //!   rectangle; no side that holds attention closes.
@@ -27,7 +33,8 @@
 //!
 //! LAYOUT(Δ) is derived, never declared ([`delta`]): a side that closes
 //! (asked, or yielding to the split), every pane whose rectangle in the
-//! window changes, and the fold, each judged on its own.
+//! window changes and, of those, each whose size changes, and the fold,
+//! each judged on its own.
 
 use crate::app::Side;
 use crate::commands::Effects;
@@ -196,6 +203,10 @@ pub(crate) struct World {
     pub attention: [bool; 2],
     /// Each side holds the focus holder (G1).
     pub focus_in: [bool; 2],
+    /// The focus holder is in the focused pane's message list: anything
+    /// drawn in its rows, a text view's selection or a field (G1's rows
+    /// rule, I4).
+    pub in_rows: bool,
     /// Panes holding unsent text of any kind (G3).
     pub unsent: Vec<PaneId>,
     /// What's under way, if anything (G4).
@@ -258,6 +269,10 @@ pub(crate) struct Delta {
     pub changes: [bool; 2],
     /// Panes in both layouts whose rectangle in the window changes.
     pub moved: Vec<PaneId>,
+    /// Of those, the panes whose width or height changes (one only moved
+    /// keeps both): G1's rows rule. `moved` still has them (G2, the
+    /// regions).
+    pub resized: Vec<PaneId>,
     /// The fold, or a pane's drawn flag, changes.
     pub fold: bool,
 }
@@ -282,6 +297,9 @@ pub(crate) fn delta(before: &Layout, after: &Layout) -> Delta {
         if let Some(q) = after.panes.iter().find(|q| q.id == p.id) {
             if q.rect != p.rect {
                 d.moved.push(p.id);
+            }
+            if (q.rect.w, q.rect.h) != (p.rect.w, p.rect.h) {
+                d.resized.push(p.id);
             }
             d.fold |= q.drawn != p.drawn;
         }
@@ -333,8 +351,12 @@ pub(crate) fn regions(w: &World, p: &Plan, d: &Delta) -> Vec<Rect> {
 /// then what may clear (G7, G2, G3, G4, G5).
 pub(crate) fn admit(w: &World, p: &Plan) -> Result<(), Refusal> {
     let d = delta(&p.before, &p.after);
-    // G1.
-    if p.touched().any(|id| *id == w.focused) || (0..2).any(|s| d.closes[s] && w.focus_in[s]) {
+    // G1: what the plan names; a side it closes holding the keys; the
+    // focused pane resized, its rows holding them, whatever the plan names.
+    if p.touched().any(|id| *id == w.focused)
+        || (0..2).any(|s| d.closes[s] && w.focus_in[s])
+        || (w.in_rows && d.resized.contains(&w.focused))
+    {
         return Err(FOCUSED_PANE);
     }
     // G7.
