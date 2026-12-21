@@ -1414,6 +1414,7 @@ impl AppView {
     /// opened.
     fn commit(&mut self, verb: Verb, plan: &Plan, window: &mut Window, cx: &mut Context<Self>) -> (Option<PaneId>, Option<u64>) {
         let d = policy::delta(&plan.before, &plan.after);
+        crate::control_budget::mark("commit.delta");
         self.keep_anchors(&plan.before, &plan.after);
         let panels = d.changes;
         let pane = match verb {
@@ -1529,10 +1530,13 @@ impl AppView {
                 // Another width re-wraps its rows: the top row is held at
                 // the same part of it (GPUI keeps the px into it, which a
                 // row half as tall no longer has).
-                if p.rect.w != was.rect.w {
+                crate::control_budget::mark("anchor.pre");
+                if p.rect.w != was.rect.w && std::env::var_os("SYNAPS_DIAG_NO_REMEASURE").is_none() {
                     pane.list.remeasure();
                 }
+                crate::control_budget::mark("anchor.remeasure");
                 let top = pane.list.logical_scroll_top();
+                crate::control_budget::mark("anchor.top");
                 pane.kept.set(Some(crate::app::Kept { list: pane.list_gen, top, room: p.rect.h.ceil(), theirs: false }));
             }
         }

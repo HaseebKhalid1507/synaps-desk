@@ -40,10 +40,13 @@ jobs:
         run: |
           set +e
           mkdir -p diag
-          for i in 1 2 3; do
+          for i in 1 2; do
             target/release/synaps-desktop --control-budget --json diag/run-$i.json > diag/run-$i.log 2>&1
             echo "run $i: exit $?" | tee -a diag/exits.txt
             grep -v '^{\|^SPANS' diag/run-$i.log
+            SYNAPS_DIAG_NO_REMEASURE=1 target/release/synaps-desktop --control-budget --json diag/run-nr-$i.json > diag/run-nr-$i.log 2>&1
+            echo "run nr-$i: exit $?" | tee -a diag/exits.txt
+            grep -v '^{\|^SPANS' diag/run-nr-$i.log
           done
       - name: Analysis
         if: always()
