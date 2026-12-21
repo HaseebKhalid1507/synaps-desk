@@ -30,8 +30,11 @@ anyhow = "1"
 # §7.2 names R2a.1b as its first reader's pin. App control's desk side
 # (`synaps_client::control`, D2a) reads `cards_spec::control` from e764803
 # (cards #25, #26 and #27, C1): the relay it dials is that commit's
-# `cards-ext`, and #27's `unsupported: split_off` is the wire's.
-cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "e7648038a13cf356183a85d94d1d2ea5ba53af60" }
+# `cards-ext`, and #27's `unsupported: split_off` is the wire's. From
+# f732b7f (cards #28, C1d) on, the CLI at the pin asks the desk for
+# `help <cmd>` and keeps its listing, without `off`, in a cache it shows
+# when no desk is there (D2 item 13); `cards_spec` is unchanged.
+cards-spec = { git = "https://github.com/HaseebKhalid1507/synaps-cards", rev = "f732b7fc27d93b0c468bc703bac6ae75d26915cd" }
 
 # The Markdown parser the kit renders with (`markdown` 1.0.0, the newest
 # release; upstream has had no commit since), vendored with its panic fixes

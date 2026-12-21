@@ -29,11 +29,16 @@ CLI, both from synaps-cards at the desk's `cards-spec` pin.
     down` (down: the window's width has two panes' minimum, not
     necessarily three): its receipt, and `state`: three panes, at its
     `rev`;
+  * `help pane.split` (cards C1d, D2 item 13): the desk's own Spec, read
+    live from its `commands --all`, with `off` as this window has it; the
+    CLI's cache (`~/.cache/synaps-desk/commands.json` in the smoke's HOME)
+    holds that listing from this desk, with no `off` in it;
   * STOP, as the user presses it: Ctrl+Alt+Q through the X server (XTEST,
     `xdotool`), to the focused window; then `state`, and the next verb,
     each answered exactly `no_desk` (exit 3) by the relay, which is still
     running. Any other answer fails the smoke: a refusal STOP didn't make
-    is no evidence that STOP worked.
+    is no evidence that STOP worked. Then `commands` and `help pane split`
+    still exit 3 (`no_desk`), the cached listing beside, marked `cached`.
 
 Every wait is bounded (Shady #235 B2): each step has its own deadline, so
 does the smoke as a whole ([`SMOKE_S`]), and so does each operation inside
@@ -417,6 +422,21 @@ def main():
         assert sorted(panes) == ["p1", "p2", "p3"], st
         assert st["result"]["window"]["rev"] == rev, st
 
+        # help <cmd>: the desk's Spec, live, and the listing cached
+        # without off (cards C1d).
+        code, out = cli("help", "pane.split")
+        assert (code, said(out)) == (0, "ok"), out
+        spec = out["result"]
+        assert spec["id"] == "pane.split" and "off" in spec and spec["agent"] is not None, out
+        instance = out["target"]["desk"]
+        cache = home.dir / ".cache/synaps-desk/commands.json"
+        kept = json.loads(cache.read_text())
+        ids = [x["id"] for x in kept["specs"]]
+        assert (kept["version"], kept["desk"], kept["all"]) == (1, instance, True), kept
+        assert "pane.split" in ids and "commands" in ids, kept
+        assert all("off" not in x for x in kept["specs"]), "off is the window's now: never cached"
+        print(f"control-smoke: help pane.split is the desk's; {len(ids)} Specs cached without off")
+
         if a.self_test == "relay-gone":
             print("control-smoke: self-test: the relay killed before STOP")
             ext.p.kill()
@@ -443,6 +463,18 @@ def main():
         print("control-smoke: after STOP, a verb is no_desk (exit 3)")
         if not ext.alive():
             fail("after STOP: the relay is gone, so its refusals prove nothing")
+        # No desk: the cached listing beside the refusal, never success.
+        code, out = cli("commands")
+        cached = out.get("cached") or {}
+        if code_of(code, out) != STOPPED or cached.get("at") != kept["at"] or cached.get("desk") != instance:
+            fail(f"after STOP: commands isn't no_desk (exit 3) with the cache beside it: {json.dumps(out)[:400]}")
+        if not cached.get("result") or any("off" in x for x in cached["result"]):
+            fail(f"after STOP: commands' cached listing: {json.dumps(cached)[:400]}")
+        code, out = cli("help", "pane", "split")
+        cached = (out.get("cached") or {}).get("result") or {}
+        if code_of(code, out) != STOPPED or cached.get("id") != "pane.split" or "off" in cached:
+            fail(f"after STOP: help pane split isn't no_desk (exit 3) with the cached Spec: {json.dumps(out)[:400]}")
+        print("control-smoke: after STOP, commands and help are no_desk (exit 3), the cache beside, without off")
         if desk.poll() is not None:
             fail(f"after STOP: the desk exited ({desk.returncode})")
         ok = True
