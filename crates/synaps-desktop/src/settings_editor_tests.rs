@@ -448,6 +448,29 @@ fn churn(cx: &mut TestAppContext, pg: &Page, f: Field, ops: &[Op], len: usize, b
     out
 }
 
+// ── the wall clock ────────────────────────────────────────────────────
+
+/// What these cases measure never moves with the wall clock: a minute
+/// passing (`WALL_AHEAD`, the real clock's stand-in), then frames drawn,
+/// rebuilds no window's rail. Its ages are written by the minute, and a
+/// minute turning mid-measurement rebuilt a window's rail at its next
+/// frame: what the account held moved by some 51 KB, the Windows flake of
+/// [`kit_history_is_what_the_plan_assumes`] (#256's job 156395042036: the
+/// find box's base 59,160 B and the slots cleared in place 199,132 B, each
+/// 51,100 B over every other run's; the same on Linux in diagnostic
+/// 50695556277, and in 50698463469 each such measurement had a window's
+/// rail rebuilt for a new minute).
+#[gpui_kit::test]
+fn a_minute_passing_rebuilds_no_rail(cx: &mut TestAppContext) {
+    let pg = page(cx, "minute", NARROW);
+    let minute = pg.view.read_with(cx, |v, _| v.rail.minute());
+    crate::chrome::WALL_AHEAD.with(|a| a.set(a.get() + 60));
+    held(cx, &pg);
+    let after = pg.view.read_with(cx, |v, _| v.rail.minute());
+    crate::chrome::WALL_AHEAD.with(|a| a.set(a.get() - 60));
+    assert_eq!(after, minute, "the rail's minute, a minute on");
+}
+
 // ── the field limit ───────────────────────────────────────────────────
 
 /// A 4,097 B paste into the dash URL field is refused whole: the field as
