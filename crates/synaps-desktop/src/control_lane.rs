@@ -775,10 +775,15 @@ impl AppView {
         let grant = c.desk.grant(w1());
         self.ctl_landed = Some(Vec::new());
         let mut here = Here { v: &mut *self, grant, window: &mut *window, cx: &mut *cx, state: std::cell::Cell::new(None) };
+        // RED (never for merge): a disconnect ends the grant, as Off does.
+        let closed = matches!(msg, Some(ToDesk::Closed { .. }));
         let replies: Vec<Reply> = match msg {
             Some(msg) => c.desk.turn(now, msg, &mut here).into_iter().collect(),
             None => c.desk.wake(now, &mut here),
         };
+        if closed {
+            c.desk.disable(w1());
+        }
         // `state`'s read, for its call's answer: a read never waits, so
         // only a call's turn reads it.
         let state = here.state.take();

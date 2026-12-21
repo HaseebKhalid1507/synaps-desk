@@ -630,7 +630,8 @@ impl Desk {
         for p in std::mem::take(&mut self.parked) {
             match self.table.get(p.rid()).copied() {
                 Some(Entry { is: Is::Waiting, .. }) => self.parked.push(p),
-                e => out.extend(p.waiters.iter().map(|w| self.answer(ms, w, told(e)))),
+                // RED (never for merge): STOP and Off leave a held call's waiters unanswered.
+                _ => {}
             }
         }
         for w in std::mem::take(&mut self.held) {
