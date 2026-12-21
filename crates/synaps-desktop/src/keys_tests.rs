@@ -896,6 +896,37 @@ fn ctrl_j_mid_composition_is_the_imes(cx: &mut TestAppContext) {
     assert_eq!(texts(cx, &view), vec![message("c9kjime", &input, json!({"choice": "main"}))]);
 }
 
+/// The same in the pane's find bar, one of the window's text fields
+/// (`AppView::text_fields`): Ctrl+J mid-composition there enters no card,
+/// and the bar keeps the keys and the composition. Committed, Ctrl+J
+/// enters.
+#[gpui_kit::test]
+fn ctrl_j_mid_a_find_bar_composition_is_the_imes(cx: &mut TestAppContext) {
+    let input = json!({"question": "Which branch?", "wait": true, "options": ["main", "release"], "default": "main"});
+    let (w, view, id, _events) = asked(cx, "toolu_kf", "c9kfime", &input);
+    press(cx, w, crate::find_view::find_key(cfg!(target_os = "macos")));
+    let f = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the find bar's field");
+    let in_bar =
+        |cx: &mut TestAppContext| cx.update_window(w, |_, window, cx| f.read(cx).focus_handle(cx).is_focused(window)).expect("the window");
+    assert!(in_bar(cx), "the find bar has the keys");
+    cx.update_window(w, |_, window, cx| {
+        f.update(cx, |s, cx| EntityInputHandler::replace_and_mark_text_in_range(s, None, "か", None, window, cx))
+    })
+    .expect("the window");
+    settle(cx, w, 8);
+    press(cx, w, "ctrl-j");
+    assert!(!entered(cx, w, id), "mid-composition: no card");
+    assert!(in_bar(cx), "the bar keeps the keys");
+    let marked = cx
+        .update_window(w, |_, window, cx| f.update(cx, |s, cx| EntityInputHandler::marked_text_range(s, window, cx)))
+        .expect("the window");
+    assert!(marked.is_some(), "the composition stays");
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| EntityInputHandler::unmark_text(s, window, cx))).expect("the window");
+    settle(cx, w, 8);
+    press(cx, w, "ctrl-j");
+    assert!(entered(cx, w, id), "committed: Ctrl+J enters");
+}
+
 /// Where the keys are on the card of call `tool`: `body` (the pane's card
 /// focus), `note`, a text field's id (a line or a long one); else
 /// `elsewhere`.

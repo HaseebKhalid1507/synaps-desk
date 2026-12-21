@@ -607,12 +607,7 @@ fn an_agent_step_inside_a_composition_in_the_composer_waits_for_its_commit(cx: &
     ime_same_with_and_without(cx, Field::Composer);
 }
 
-/// Ignored, pending a ruling (a product gap, not this test's): a pane's
-/// find bar is not among `AppView::text_fields` (`presence.rs`), so
-/// `composing_now` and G4 don't see its composition, and the step is
-/// admitted inside it.
 #[gpui_kit::test]
-#[ignore = "G4 gap: a composition in a pane's find bar isn't under way (text_fields lacks search.input); awaiting a ruling"]
 fn an_agent_step_inside_a_composition_in_the_find_bar_waits_for_its_commit(cx: &mut TestAppContext) {
     ime_same_with_and_without(cx, Field::Find);
 }
