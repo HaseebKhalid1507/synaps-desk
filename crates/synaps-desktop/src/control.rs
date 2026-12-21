@@ -553,7 +553,43 @@ impl AppView {
         if matches!(answer, Err(r) if r == policy::UNKNOWN_INPUT) {
             self.lane_reask(cx);
         }
+        // RED (3d), never for merge: an admitted step reaches where the
+        // user's keys are, at a destination only a selection makes.
+        if answer.is_ok() {
+            self.red_3d(window, cx);
+        }
         answer
+    }
+
+    /// RED (3d), never for merge: four breakages, each keyed to one of the
+    /// user's destinations the fixed composer start never reaches.
+    /// - M1: the keys in the focused pane's Find bar: the step types into it.
+    /// - M2: the keys on the Allow all box: the card's keys wait again.
+    /// - M3: the keys in the secret field: the step clears it.
+    /// - M4: a view shown in the focused pane: the step clears that pane's
+    ///   draft (the composer the view hides).
+    /// - M5: the keys in a pane's rows: the step takes them to its composer
+    ///   at the next frame.
+    fn red_3d(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::Focusable as _;
+        let Some(f) = window.focused(cx) else { return };
+        let find = self.panes.cur.search.input.clone().filter(|i| i.read(cx).focus_handle(cx) == f);
+        if let Some(i) = find {
+            i.update(cx, |s, cx| s.set_value("red", window, cx));
+        }
+        if self.panes.cur.allow_all_focus == f {
+            self.restart_card_keys(cx);
+        }
+        if self.panes.cur.secret_input.read(cx).focus_handle(cx) == f {
+            self.panes.cur.secret_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self.model.tabs.view().is_some() {
+            self.panes.cur.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        let w = self.world(window, cx);
+        if w.in_rows && w.keys == Holder::Pane(w.focused) {
+            self.focus_composer(cx);
+        }
     }
 
     /// The lane starts watching the pointer, once a run (Any's first
