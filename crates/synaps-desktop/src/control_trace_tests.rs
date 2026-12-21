@@ -307,7 +307,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
 /// the end follows the tail. A pane showing no chat has neither.
 fn rows_then_the_wheel(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<AppView>, seed: u64) {
     let at = view.read_with(cx, |v, _| {
-        let chat = v.model.tabs.current().is_some_and(|t| t.kind == crate::tabs::Kind::Session);
+        let chat = v.model.tabs.visible().is_some_and(|t| t.kind == crate::tabs::Kind::Session);
         v.model.lives[v.panes.cur.live].active.as_ref().filter(|_| chat).map(|a| (a.attach_seq, a.session_id.clone()))
     });
     let Some((seq, chat)) = at else {
@@ -446,15 +446,18 @@ fn a_users_resume_superseded_by_the_next_lands_the_next(cx: &mut TestAppContext)
     trace(cx, 0x81af_1551_73f2_3d65, 60, STEPS, Forms::Nine);
 }
 
-/// Found by 3e's search (k = 28), not yet understood: every step holds,
-/// and after the trace the user's wheel at the centre of P0's list (no
-/// menu, palette or naming open; 92 px left to scroll, of 500) moves it
-/// not at all, 200 times over: [`rows_then_the_wheel`] never reaches the
-/// tail. No `session.open --split` was admitted in this trace (which
-/// clears nothing else of its steps). Run as [`STEPS`], it reaches the
-/// wheel and fails there.
+/// Found by 3e's search (k = 28): every step holds, and after the trace
+/// the harness's wheel over P0's list never moved it. A harness bug, not
+/// the desk's (diagnosed on CI, `spike/diag-k28`): at step 45 the agent's
+/// `view.open Settings` in P0 is admitted (the user's P3 focused), step
+/// 53's `tab.show` of P0 names the tab already shown, and at step 59 the
+/// user's drag focuses P0, still showing Settings. [`rows_then_the_wheel`]
+/// asked whether the pane shows a chat by `Tabs::current`, which is the
+/// session tab shown last even while a view is on screen, so it wheeled
+/// over the Settings view where the list's last viewport had been: no
+/// list was drawn there to move. It asks by the visible tab now, and P0
+/// shows no chat at the end (no rows, no wheel).
 #[gpui_kit::test]
-#[ignore = "3e finding, not yet diagnosed: after this trace the user's wheel never moves P0's list"]
 fn after_a_seeded_trace_of_all_nine_forms_the_users_wheel_reaches_the_tail(cx: &mut TestAppContext) {
     trace(cx, 0x4e11_5049_ec25_924c, 60, STEPS, Forms::Nine);
 }
