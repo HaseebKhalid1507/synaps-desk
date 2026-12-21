@@ -182,13 +182,15 @@ fn away(cx: &mut TestAppContext, w: AnyWindowHandle) {
 }
 
 /// The user's click on the latest text row drawn in pane `p`'s list, once
-/// nothing moves ([`rest`]: a pane's or a panel's flight, a lifted layer,
-/// a scroll; a click one frame after a split or the panels' opening never
-/// reached a row's view): at the middle of its text's drawn part, clear of
-/// the list's top and foot and of what the list draws over its rows there
-/// (the blocks-above pill, whose click walks; the find bar). Its text view
-/// has the keys (the kit's `track_focus` and selection; the pane's own
-/// press leaves them to the click's target). The row's item and the
+/// nothing moves ([`rest`]), at the middle of its text's drawn part, clear
+/// of the list's top and foot and of what the list draws over its rows
+/// there (the blocks-above pill, whose click walks; the find bar). A pane
+/// an agent's change touched takes no press until it is re-aimed (I7,
+/// `control_reaim_tests`): the pointer moves there first, after a still
+/// frame, and the press comes `JUST_MOVED` after that frame (a press
+/// without, in every pane an agent had split, reached nothing). Its text
+/// view has the keys (the kit's `track_focus` and selection; the pane's
+/// own press leaves them to the click's target). The row's item and the
 /// view's handle.
 pub(super) fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, p: PaneId) -> (u64, FocusHandle) {
     /// How far from the list's top and foot the click stays.
@@ -217,6 +219,12 @@ pub(super) fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &En
             })
         })
         .expect("a text row drawn clear in the pane's list");
+    VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+    let aim = view.read_with(cx, |v, _| v.aims.aim(crate::mark::Region::Pane(p)).map(|a| a.aimed));
+    if let Some(aimed) = aim {
+        let aimed = aimed.expect("the pane re-aimed by the move, after a still frame");
+        cx.executor().advance_clock((aimed + crate::lease::JUST_MOVED).saturating_duration_since(cx.executor().now()));
+    }
     VisualTestContext::from_window(w, cx).simulate_click(at, Modifiers::none());
     frame(cx, w);
     let (held, composer, root) = view.read_with(cx, |v, cx| {
