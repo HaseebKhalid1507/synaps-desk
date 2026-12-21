@@ -215,17 +215,30 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
     let mut seen = Coverage::default();
     for step in 0..steps {
         let roll = d.below(7);
+        let what: String;
         let mut anywhere = || point(px(d.below(1600) as f32), px(d.below(900) as f32));
         match roll {
             // The pointer moves somewhere in the window.
-            0 => VisualTestContext::from_window(w, cx).simulate_mouse_move(anywhere(), None, Modifiers::none()),
+            0 => {
+                let at = anywhere();
+                what = format!("move {at:?}");
+                VisualTestContext::from_window(w, cx).simulate_mouse_move(at, None, Modifiers::none());
+            }
             // The user types where the keys are.
-            1 => VisualTestContext::from_window(w, cx).simulate_input("x"),
+            1 => {
+                what = "type x".into();
+                VisualTestContext::from_window(w, cx).simulate_input("x");
+            }
             // A click anywhere: a selection of the user's, a button, a row.
-            2 => VisualTestContext::from_window(w, cx).simulate_click(anywhere(), Modifiers::none()),
+            2 => {
+                let at = anywhere();
+                what = format!("click {at:?}");
+                VisualTestContext::from_window(w, cx).simulate_click(at, Modifiers::none());
+            }
             // A drag: down, a move held, up somewhere else.
             3 => {
                 let (from, to) = (anywhere(), anywhere());
+                what = format!("drag {from:?} -> {to:?}");
                 let mut vcx = VisualTestContext::from_window(w, cx);
                 vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
                 vcx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
@@ -234,6 +247,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
             // The wheel, three lines up or down, wherever the pointer is.
             4 => {
                 let (at, by) = (anywhere(), if d.below(2) == 0 { 3. } else { -3. });
+                what = format!("wheel {by} at {at:?}");
                 let ev = ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., by)), ..Default::default() };
                 VisualTestContext::from_window(w, cx).simulate_event(ev);
             }
@@ -242,6 +256,7 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
                 let (before, rev) = (users(cx, w, &view), view.read_with(cx, |v, _| v.rev()));
                 let refills = crate::app::KEPT_REFILLED.with(std::cell::Cell::get);
                 let got = agent(cx, w, &view, &verb);
+                what = format!("agent {verb:?} -> {:?}", got.as_ref().map(|_| ()));
                 seen.saw(&verb, got.is_ok());
                 match got {
                     Ok(_) => {
@@ -275,6 +290,9 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
         }
         cx.executor().advance_clock(Duration::from_millis(d.below(1200)));
         frame(cx, w);
+        if seed == DIAG {
+            eprintln!("DIAG k28 step {step} roll {roll}: {what} | {}", diag_state(cx, w, &view));
+        }
     }
     assert!(
         admitted > 0 && refused > 0 && (landed > 0 || !must.land),
@@ -340,20 +358,73 @@ fn rows_then_the_wheel(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, vi
     rest(cx);
     assert!(view.read_with(cx, |v, _| v.panes.cur.list.item_count()) > n0, "seed {seed}: the rows arrived");
     assert_eq!(anchor(cx), before, "seed {seed}: the rows that came after the trace left the user's anchor");
-    for _ in 0..200 {
+    if seed == DIAG {
+        eprintln!("DIAG k28 wheel start | {}", diag_state(cx, w, view));
+    }
+    for i in 0..200 {
         if view.read_with(cx, |v, _| v.panes.cur.list.is_following_tail()) {
             return;
         }
         let at = view.read_with(cx, |v, _| v.panes.cur.list.viewport_bounds().center());
+        let off = |cx: &mut TestAppContext| view.read_with(cx, |v, _| f32::from(v.panes.cur.list.scroll_px_offset_for_scrollbar().y));
+        let was = off(cx);
         let mut vcx = VisualTestContext::from_window(w, cx);
         vcx.simulate_mouse_move(at, None, Modifiers::none());
         vcx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., -3.)), ..Default::default() });
+        let evd = off(cx);
+        let active = view.read_with(cx, |v, _| v.panes.cur.scroller.active());
+        frame(cx, w);
+        let one = off(cx);
         rest(cx);
+        if seed == DIAG && (i < 6 || i % 50 == 0) {
+            eprintln!(
+                "DIAG k28 wheel {i} at {at:?}: offset {was} -> {evd} (event) -> {one} (a frame) -> {} (rest); scroller active after the event: {active} | {}",
+                off(cx),
+                diag_state(cx, w, view)
+            );
+        }
     }
     panic!("seed {seed}: the user's wheel to the end never followed the tail: {:?}", anchor(cx));
 }
 
 const SEED_1: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// DIAG (throwaway, spike/diag-k28): k = 28's seed, traced step by step.
+const DIAG: u64 = 0x4e11_5049_ec25_924c;
+
+/// DIAG: what the user's wheel over the last-drawn pane's list depends on.
+fn diag_state(cx: &mut TestAppContext, w: gpui_kit::AnyWindowHandle, view: &gpui_kit::Entity<AppView>) -> String {
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    let lists: Vec<String> = (0..crate::pane::PANES_MAX)
+        .filter_map(|i| vcx.debug_bounds(String::leak(format!("pane-list {i}"))).map(|b| format!("list{i}={b:?}")))
+        .collect();
+    let s = view.read_with(cx, |v, _| {
+        let l = &v.panes.cur.list;
+        format!(
+            "focused={:?} cur={:?} panes={:?} drawn={:?} tab={:?} items={} following={} top={:?} off={} max={} vp={:?} kept={:?} gen={} scroller={} fluid={} drag={} grab={} panel_moving={} flight={}",
+            v.panes.focused,
+            v.panes.cur.id,
+            v.panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+            v.panes.drawn,
+            v.model.tabs.current().map(|t| t.kind),
+            l.item_count(),
+            l.is_following_tail(),
+            l.logical_scroll_top(),
+            f32::from(l.scroll_px_offset_for_scrollbar().y),
+            f32::from(l.max_offset_for_scrollbar().y),
+            l.viewport_bounds(),
+            v.panes.cur.kept.get(),
+            v.panes.cur.list_gen,
+            v.panes.cur.scroller.active(),
+            v.fx.fluid(),
+            v.drag.is_some(),
+            v.panes.grab.is_some(),
+            v.panel_fx.moving(),
+            v.panes.flight.is_some(),
+        )
+    });
+    format!("{s} {}", lists.join(" "))
+}
 
 #[gpui_kit::test]
 fn a_seeded_trace_keeps_the_users_turn_through_every_agent_step_1(cx: &mut TestAppContext) {
@@ -454,7 +525,6 @@ fn a_users_resume_superseded_by_the_next_lands_the_next(cx: &mut TestAppContext)
 /// clears nothing else of its steps). Run as [`STEPS`], it reaches the
 /// wheel and fails there.
 #[gpui_kit::test]
-#[ignore = "3e finding, not yet diagnosed: after this trace the user's wheel never moves P0's list"]
 fn after_a_seeded_trace_of_all_nine_forms_the_users_wheel_reaches_the_tail(cx: &mut TestAppContext) {
     trace(cx, 0x4e11_5049_ec25_924c, 60, STEPS, Forms::Nine);
 }
