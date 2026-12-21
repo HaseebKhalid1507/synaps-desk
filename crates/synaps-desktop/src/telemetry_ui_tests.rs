@@ -643,11 +643,15 @@ fn a_reconnect_to_the_same_daemon_keeps_its_sockets_history(cx: &mut TestAppCont
 // ── the rail's poll with no newer poll (Shady #135 R2, R9) ───────────────
 
 /// A loopback URL nothing answers (its port closed): an HTTP dash gone.
-fn dead_dash() -> crate::dash::Target {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let port = l.local_addr().expect("its port").port();
-    drop(l);
-    crate::dash::Target::parse(&format!("http://127.0.0.1:{port}/?token=ab")).expect("a URL")
+/// The port stays closed while the socket returned lives: bound to it and
+/// never listening, so no other socket can be handed it. A listener bound
+/// and dropped frees its port, and a test running beside this one can be
+/// handed it for a listener of its own, which then answers.
+fn dead_dash() -> (crate::dash::Target, socket2::Socket) {
+    let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).expect("a socket");
+    held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).expect("a loopback port");
+    let port = held.local_addr().expect("its port").as_socket().expect("an IP address").port();
+    (crate::dash::Target::parse(&format!("http://127.0.0.1:{port}/?token=ab")).expect("a URL"), held)
 }
 
 /// The rail's poll out as a find moves the channel and asks no poll of its
@@ -658,6 +662,9 @@ fn dead_dash() -> crate::dash::Target {
 /// the new source's. Red (R9): only the token guards it.
 #[gpui_kit::test]
 fn a_late_rail_poll_with_no_newer_poll_never_lands_on_another_source(cx: &mut TestAppContext) {
+    // The dead dash's port held closed to the test's end: its poll, and
+    // any the first window asks of it later, is refused.
+    let (dead, _held) = dead_dash();
     for fails in [false, true] {
         // Usage on screen; the HTTP dash's poll out, the socket taken.
         let name = format!("r9-usage-{fails}");
@@ -667,7 +674,7 @@ fn a_late_rail_poll_with_no_newer_poll_never_lands_on_another_source(cx: &mut Te
         settle(cx, pg.w, 8);
         assert!(pg.view.read_with(cx, |v, _| v.usage.board.is_some()), "{name}: the HTTP dash's board");
         if fails {
-            changed(cx, &pg, |v| v.dash.found = Some(Ok((dead_dash(), Source::UrlFile(URL_FILE.into())))));
+            changed(cx, &pg, |v| v.dash.found = Some(Ok((dead.clone(), Source::UrlFile(URL_FILE.into())))));
         }
         gate_up(cx, &pg);
         pg.view.update(cx, |v, cx| v.ask_today(cx));
