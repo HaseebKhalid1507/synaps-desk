@@ -188,6 +188,12 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         at[i] = heap::made();
         aside[i] = heap::aside();
     };
+    let diag = std::env::var_os("SYNAPS_DIAG_STACKS");
+    let wall0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    if diag.is_some() {
+        REC.with(|r| r.borrow_mut().reserve(400_000));
+        heap::DIAG.set(Some(diag_rec));
+    }
     mark(0);
     // Startup.
     let (w, view) = open(cx);
@@ -195,6 +201,11 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         frame(cx, w);
     }
     mark(1);
+    heap::DIAG.set(None);
+    let wall1 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    if let Some(p) = &diag {
+        diag_dump(p, wall0, wall1);
+    }
     // Idle.
     for _ in 0..30 {
         frame(cx, w);
@@ -322,6 +333,85 @@ fn never_enabled_allocates_what_the_laneless_build_does(cx: &mut TestAppContext)
         assert!(v.model.sessions_listed, "the demo's list applied");
         assert!(listed(crate::demo::SID) && listed(crate::demo::IDLE_CPU), "both sessions of the run listed");
     });
+}
+
+// ── DIAGNOSTIC (never for merge) ─────────────────────────────────────
+const DEPTH: usize = 28;
+thread_local! {
+    static REC: std::cell::RefCell<Vec<(usize, [usize; DEPTH], u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[repr(C)]
+struct UnwindContext {
+    _p: [u8; 0],
+}
+unsafe extern "C" {
+    fn _Unwind_Backtrace(trace: extern "C" fn(*mut UnwindContext, *mut std::ffi::c_void) -> i32, arg: *mut std::ffi::c_void) -> i32;
+    fn _Unwind_GetIP(ctx: *mut UnwindContext) -> usize;
+}
+extern "C" fn diag_frame(ctx: *mut UnwindContext, arg: *mut std::ffi::c_void) -> i32 {
+    let st = unsafe { &mut *(arg as *mut ([usize; DEPTH], usize)) };
+    st.0[st.1] = unsafe { _Unwind_GetIP(ctx) };
+    st.1 += 1;
+    if st.1 < DEPTH { 0 } else { 5 }
+}
+fn diag_rec(size: usize) {
+    let mut st = ([0usize; DEPTH], 0usize);
+    unsafe { _Unwind_Backtrace(diag_frame, &mut st as *mut _ as *mut std::ffi::c_void) };
+    let (ips, n) = st;
+    REC.with(|r| {
+        if let Ok(mut r) = r.try_borrow_mut() {
+            r.push((size, ips, n as u8));
+        }
+    });
+}
+fn diag_dump(p: &std::ffi::OsStr, wall0: u128, wall1: u128) {
+    // Mappings: start, end, file offset, path.
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mut m: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut base: std::collections::HashMap<String, usize> = Default::default();
+    for l in maps.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 6 {
+            continue;
+        }
+        let (a, b) = f[0].split_once('-').unwrap();
+        let (a, b) = (usize::from_str_radix(a, 16).unwrap(), usize::from_str_radix(b, 16).unwrap());
+        let off = usize::from_str_radix(f[2], 16).unwrap();
+        let path = f[5].to_string();
+        base.entry(path.clone()).or_insert(a.wrapping_sub(off));
+        m.push((a, b, off, path));
+    }
+    let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    let key = |ip: usize, first: bool| -> String {
+        let ip = if first { ip } else { ip.wrapping_sub(1) };
+        match m.iter().find(|(a, b, ..)| *a <= ip && ip < *b) {
+            Some((_, _, _, path)) => {
+                let b = base[path];
+                let name = if *path == exe { "exe".to_string() } else { path.rsplit('/').next().unwrap_or(path).to_string() };
+                format!("{name}:{:x}", ip.wrapping_sub(b))
+            }
+            None => format!("?:{ip:x}"),
+        }
+    };
+    let rec = REC.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let mut agg: std::collections::HashMap<(usize, Vec<usize>), u64> = Default::default();
+    for (size, ips, n) in &rec {
+        *agg.entry((*size, ips[..*n as usize].to_vec())).or_default() += 1;
+    }
+    let mut names: std::collections::HashMap<(usize, bool), String> = Default::default();
+    let mut lines: Vec<String> = Vec::with_capacity(agg.len());
+    for ((size, ips), c) in agg {
+        let k: Vec<String> =
+            ips.iter().enumerate().map(|(i, ip)| names.entry((*ip, i == 0)).or_insert_with(|| key(*ip, i == 0)).clone()).collect();
+        lines.push(format!("{c} {size} {}", k.join(" ")));
+    }
+    lines.sort();
+    let mut out = format!("WALL {wall0} {wall1}\nEXE {exe}\nBLOCKS {}\n", rec.len());
+    for l in lines {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    std::fs::write(p, out).unwrap();
 }
 
 /// `heap::set_aside` takes a reallocation its predicate names, from

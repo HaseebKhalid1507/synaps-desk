@@ -64,7 +64,17 @@ fn made_one(size: usize) {
     if ACCOUNT.get() != 0 {
         let (n, b) = MADE.get();
         MADE.set((n + 1, b + size as u64));
+        if let Some(h) = DIAG.get() {
+            let account = ACCOUNT.replace(0);
+            h(size);
+            ACCOUNT.set(account);
+        }
     }
+}
+
+thread_local! {
+    /// DIAGNOSTIC: called with each block made, the account off.
+    pub static DIAG: Cell<Option<fn(usize)>> = const { Cell::new(None) };
 }
 
 /// One more block of `size` reallocated on this thread, if it measures:
