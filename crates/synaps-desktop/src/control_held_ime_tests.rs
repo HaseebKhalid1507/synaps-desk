@@ -750,9 +750,15 @@ fn a_held_ctrl_enter_with_an_agent_step_inside_reaches_what_it_would_have(cx: &m
 /// nothing at its boundary, so a focus moved by `split_into` itself (both
 /// runs') is caught there, not agreed on.
 ///
-/// The steps on P1 are admitted with the keys in P1's composer: G1 reads
-/// the focused pane, P0 here, and this window's focus events never move
-/// it (desk #268's G1 gap, a blocker before activation, fixed apart).
+/// A scroll or an open of P1 while the keys are in P1's composer (the
+/// event before it put them there) is G1's: the pane with the keys, read
+/// from the window's focus holder, though the model still has P0 (this
+/// window's focus events never move it; Shady's G1 ruling on desk #268).
+/// Refused, it changes nothing: the hold as it goes with no step, no
+/// attachment. A split of P1 names only its new pane, and the composer's
+/// keys don't make P1's resize G1's (I4's rows rule reads rows): admitted
+/// at every gap, as every other gap's step is (`g1_keys_tests` keeps the
+/// mismatch's own cases).
 #[gpui_kit::test]
 fn a_held_tab_with_an_agent_step_inside_reaches_what_it_would_have(cx: &mut TestAppContext) {
     let mut out = Vec::new();
@@ -764,6 +770,10 @@ fn a_held_tab_with_an_agent_step_inside_reaches_what_it_would_have(cx: &mut Test
             for s in [Step::Split, Step::Scroll, Step::Open] {
                 let what = format!("{shape:?}, {s:?} before event {gap}");
                 let with = composer_hold(cx, "tab", shape, Some((s, gap)), By::Agent);
+                if !matches!(s, Step::Split) && gap > 0 && alone.run.trace[gap - 1].keys == "P1 composer" {
+                    out.extend(differs(&format!("{what}, the keys in P1"), &with, &[Err(FOCUSED_PANE)], &[], &alone.run));
+                    continue;
+                }
                 let without = match s {
                     Step::Split => {
                         let made = composer_hold(cx, "tab", shape, Some((s, gap)), By::Outside);
