@@ -247,6 +247,10 @@ pub(crate) struct Win {
     /// Refuse every verb not named in `refuse` for now (`busy: gesture`,
     /// G4): the desk holds it to wait ([`Ran::Wait`]).
     pub(crate) wait: bool,
+    /// What `wait` refuses with, if not `busy: gesture`: the gate's
+    /// reason (G2 `needs_you`, G4 `attaching`, G5 `pointer`), and when it
+    /// clears at the latest if the app knows (G5: the lease's end).
+    pub(crate) wait_on: Option<(Why, Option<Duration>)>,
 }
 
 impl Reads for Win {
@@ -285,7 +289,8 @@ impl Reads for Win {
             return Ran::Refused(Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way"));
         }
         if self.wait {
-            return Ran::Wait { failure: Failure::new(Fault::with(Code::Busy, Why::Gesture), "a drag is under way"), again: None };
+            let (why, again) = self.wait_on.unwrap_or((Why::Gesture, None));
+            return Ran::Wait { failure: Failure::new(Fault::with(Code::Busy, why), "held, as the case says"), again };
         }
         self.rev += 1;
         self.committed.push(id);
@@ -364,6 +369,17 @@ impl Ui {
     /// `control_stop`).
     pub(crate) fn stop(&mut self) {
         self.desk.stop();
+        for r in self.desk.cut_now(Instant::now()) {
+            self.reply(r);
+        }
+        self.publish();
+    }
+
+    /// The user switches Any off: the grant ends, and its waiting calls
+    /// are answered in the same turn, never run, before the lane goes (the
+    /// app's `control_off`).
+    pub(crate) fn off(&mut self) {
+        self.desk.disable(w1());
         for r in self.desk.cut_now(Instant::now()) {
             self.reply(r);
         }
