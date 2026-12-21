@@ -10454,7 +10454,7 @@ impl AppView {
         // Its rows, owned by this pane's own owner once the lane watches:
         // G1 reads whether the keys are in the focused pane's (I4: a
         // resize could leave the row that has them undrawn).
-        let list = self.lane_owned(|o| o.lists.get(id.index()), list.into_any_element());
+        let list = list.into_any_element();
         self.panes.cur.texts.borrow_mut().frame(lay.column, &m);
         self.hint_rows(&m);
         self.hold_unfold();
