@@ -93,7 +93,10 @@ fn welcome(boot: u8, d: &DaemonLife) -> Value {
     json!({ "relay_boot": RelayBoot::mint([boot; 16]), "features": [], "daemon": { "pid": d.pid, "generation": d.generation, "boot_id": d.boot_id, "profile": null } })
 }
 
-/// The next connection, within `within`.
+/// The next connection, within `within`. Its reads wait 5 s at most:
+/// none waits at all on a connection the desk closed before it was
+/// accepted (a server refused), which macOS gives no read timeout (XNU's
+/// `sosetopt` refuses any option on a socket shut both ways: EINVAL).
 fn accept(l: &UnixListener, within: Duration) -> Option<Peer> {
     l.set_nonblocking(true).unwrap();
     let end = Instant::now() + within;
@@ -101,7 +104,10 @@ fn accept(l: &UnixListener, within: Duration) -> Option<Peer> {
         match l.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false).unwrap();
-                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                match s.set_read_timeout(Some(Duration::from_secs(5))) {
+                    Err(e) if cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput => {}
+                    r => r.unwrap(),
+                }
                 return Some(Peer { r: BufReader::new(s.try_clone().unwrap()), w: s });
             }
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
@@ -1178,7 +1184,11 @@ fn a_relay_not_reading_gets_its_replies_then_overloaded() {
 /// and 50482231031): a pass refuses the last of its replies, its write
 /// moves lines into the socket, and a reply arriving after that finds the
 /// room and is whole. Each reply is judged by the room at its time; ids
-/// stay in order.
+/// stay in order. The socket holds what the next reply needs: what the
+/// first pass left held ([`Lane::peak`], before its first write), less
+/// the bound, plus that reply's line: under 4 KiB (checked), where a
+/// macOS Unix socket takes 8 KiB (`net.local.stream.sendspace`), never a
+/// whole 64 KiB line.
 #[test]
 fn a_reply_finding_room_the_socket_freed_is_whole() {
     let t = start();
@@ -1187,7 +1197,11 @@ fn a_reply_finding_room_the_socket_freed_is_whole() {
     let n = PENDING_DESK_MAX / pad.len() + 16;
     let first = PENDING_DESK_MAX / pad.len() + 4;
     burst(&t, 0..first as u64, &pad);
-    until("the first pass taken and the socket holding a line", || t.lane.taken() == first as u64 && readable(&p) > pad.len() + 4096);
+    until("the first pass taken and written", || t.lane.taken() == first as u64 && readable(&p) > 0);
+    let line = frame::reply(first as u64, Ok::<&Value, &Failure>(&json!({ "pad": pad }))).len();
+    let need = (t.lane.peak() + line).saturating_sub(PENDING_DESK_MAX);
+    assert!(need > 0 && need < 4096, "the next reply needs {need} B of the socket");
+    until("the socket holding what the next reply needs", || readable(&p) >= need);
     burst(&t, first as u64..n as u64, &pad);
     until("the rest taken", || t.lane.taken() == n as u64);
     let fit = fitting(&pad, 0);
