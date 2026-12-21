@@ -1749,6 +1749,10 @@ mod g1_keys_tests;
 #[path = "control_route_nav_tests.rs"]
 mod route_nav_tests;
 
+#[cfg(all(test, unix))]
+#[path = "control_trace3_nav_ui_tests.rs"]
+mod trace3_nav_tests;
+
 #[cfg(test)]
 #[path = "control_attaching_tests.rs"]
 mod attaching_tests;
