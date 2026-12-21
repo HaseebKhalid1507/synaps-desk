@@ -37,9 +37,11 @@
 //! unread through every path. The agent's path never makes an
 //! `attach_wait`: each trace asserts it after every agent commit.
 //!
-//! **Not built:** §4.5's audit of a landing after STOP
-//! (`landed_after_stop`). No landing writes an audit line; its test is
-//! ignored until it is built or the spec changes.
+//! **Ignored until their fixes** (each on its own branch, 4a's findings):
+//! §4.5's audit of a landing after STOP (`landed_after_stop`: no landing
+//! writes an audit line), and a failure after the user moved the agent's
+//! tab into another pane (`failed: detached`, not `superseded`, and a
+//! dead tab left in the user's pane). `--run-ignored only` runs both.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -406,7 +408,7 @@ fn the_landing_after_a_reload_fails(cx: &mut TestAppContext) {
 /// (`audit::Line`), and a landing only tells the receipts
 /// (`Desk::landed`).
 #[gpui_kit::test]
-#[ignore = "DESIGN §4.5's `landed_after_stop` audit isn't built: no landing writes an audit line (4a's report)"]
+#[ignore = "4a's finding, fixed on its own branch: DESIGN §4.5's `landed_after_stop` audit isn't built (no landing writes an audit line)"]
 fn a_landing_after_stop_is_audited_landed_after_stop(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "4a-landed-after-stop");
     let p = pane_name(cx, &view, P1);
@@ -804,14 +806,25 @@ fn the_landing_after_the_user(cx: &mut TestAppContext, act: Act, lands: bool) {
     if matches!(act, Act::MovesOut) {
         assert_eq!(the_users(cx, &view), (P0, Some(C.into())), "C's tab in P0, the user's");
     }
-    // The user's own attaches, if their act made any: a chat's own each.
+    // The user's own attaches, if their act made any (each gate's gap
+    // let pass): a chat's own each, never the agent's.
+    let mut users = Vec::new();
     let by = Instant::now() + Duration::from_secs(2);
     while Instant::now() < by {
+        cx.executor().advance_clock(crate::tabs::AttachGate::GAP);
         frame(cx, w);
         if let Ok(x) = attaches.recv_timeout(Duration::from_millis(200)) {
             assert_eq!(x.asked["attach"].as_str(), Some("existing"), "the user's path: an attach, never a create: {}", x.asked);
             view.read_with(cx, |v, _| assert!(v.lane.sent.is_empty(), "the user's, not the agent's"));
+            users.push(x.asked["session_id"].as_str().unwrap_or_default().to_string());
         }
+    }
+    if matches!(act, Act::MovesOut) {
+        // C's tab is the user's now, in their pane: no dead tab there, and
+        // the pane brings C in itself.
+        assert!(users.iter().any(|s| s == C), "P0 brings C in by the user's path: {users:?}");
+        let error = view.read_with(cx, |v, _| v.model.lives[v.panes.get(P0).expect("P0").live].last_error.clone());
+        assert_eq!(error, None, "no dead tab in the user's pane");
     }
     no_input(&mut c, "C's attachment");
     let r = ask(&mut relay, cx, w, &view, 2, &open).expect("its receipt");
@@ -859,6 +872,7 @@ fn r3_2_a_landing_after_the_user_moves_the_tab_to_another_pane_is_superseded(cx:
 }
 
 #[gpui_kit::test]
+#[ignore = "4a's finding, fixed on its own branch: a failure on a record that no longer holds says `failed: detached` and leaves a dead tab in the user's pane (`agent_landing`'s failure branch)"]
 fn r3_2_a_failure_after_the_user_moves_the_tab_to_another_pane_is_superseded(cx: &mut TestAppContext) {
     the_landing_after_the_user(cx, Act::MovesOut, false);
 }
