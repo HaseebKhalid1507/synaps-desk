@@ -540,6 +540,7 @@ impl AppView {
         self.lane_watch(cx);
         self.lane.turn = true;
         self.bar(true);
+        let red = verb.id();
         let answer = self.agent_step(verb, window, cx);
         // What the client dropped, and what the model's sink did.
         let tripped = self.bar(false) + std::mem::take(&mut self.lane.tripped);
@@ -553,7 +554,84 @@ impl AppView {
         if matches!(answer, Err(r) if r == policy::UNKNOWN_INPUT) {
             self.lane_reask(cx);
         }
+        // RED (3d round 2), never for merge: an admitted step reaches where
+        // the user's keys are, at a destination only a selection makes.
+        if let Ok(r) = &answer {
+            self.red_3d(red, r.effects, window, cx);
+        }
         answer
+    }
+
+    /// RED (3d round 2), never for merge: eight breakages, each keyed to
+    /// one of the user's destinations (and M5 to M8 to a trace's own
+    /// state, so each fails its own tests).
+    /// - M1: the keys in the focused pane's Find bar: the step types into it.
+    /// - M2: the keys on the Allow all box: the card's keys wait again.
+    /// - M3: the keys in the secret field: the step clears it.
+    /// - M4: a view shown in the focused pane: the step clears that pane's
+    ///   draft (the composer the view hides).
+    /// - M5 (B1): the keys in the focused pane's rows, nothing waiting
+    ///   anywhere (no pane frozen), a `scroll.to`: the keys to its composer
+    ///   at the next frame. The rows tour alone.
+    /// - M6 (B2, an anchor-only change): the keys at the window's root, a
+    ///   chat shown, Settings in the strip (the Allow all tour's A's tab):
+    ///   the focused pane's list scrolled (the tail to its top, or a top
+    ///   to the end).
+    /// - M7 (B2, the same old label): the keys in the focused pane's rows, a
+    ///   prompt waiting (a pane frozen: the secret tour): the keys to
+    ///   another row's text view of that pane.
+    /// - M8 (B3): a step that changes no layout, the keys in a composer
+    ///   whose draft ends in "x" (the seeded trace's typing): a "!" added.
+    fn red_3d(&mut self, verb: &'static str, effects: Effects, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::Focusable as _;
+        let Some(f) = window.focused(cx) else { return };
+        let find = self.panes.cur.search.input.clone().filter(|i| i.read(cx).focus_handle(cx) == f);
+        if let Some(i) = find {
+            i.update(cx, |s, cx| s.set_value("red", window, cx));
+        }
+        if self.panes.cur.allow_all_focus == f {
+            self.restart_card_keys(cx);
+        }
+        if self.panes.cur.secret_input.read(cx).focus_handle(cx) == f {
+            self.panes.cur.secret_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self.model.tabs.view().is_some() {
+            self.panes.cur.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        let w = self.world(window, cx);
+        let rows = w.in_rows && w.keys == Holder::Pane(w.focused);
+        if rows && w.frozen.is_empty() && verb == "scroll.to" {
+            self.focus_composer(cx);
+        }
+        let settings = self.model.tabs.iter().any(|t| t.kind == crate::tabs::Kind::Settings);
+        if f == self.focus && self.model.tabs.view().is_none() && settings {
+            let l = &self.panes.cur.list;
+            if l.is_following_tail() {
+                l.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+            } else {
+                l.scroll_to_end();
+            }
+        }
+        if rows && !w.frozen.is_empty() {
+            let other = {
+                let texts = self.panes.cur.texts.borrow();
+                self.panes
+                    .cur
+                    .disp
+                    .iter()
+                    .filter_map(|d| texts.view_of(d.id))
+                    .map(|t| t.read(cx).focus_handle().clone())
+                    .find(|h| *h != f && h.is_rendered(window))
+            };
+            if let Some(h) = other {
+                window.focus(&h, cx);
+            }
+        }
+        let c = self.panes.cur.composer.clone();
+        if !effects.has(Effects::LAYOUT) && c.read(cx).focus_handle(cx) == f && c.read(cx).value().ends_with('x') {
+            let v = format!("{}!", c.read(cx).value());
+            c.update(cx, |s, cx| s.set_value(v, window, cx));
+        }
     }
 
     /// The lane starts watching the pointer, once a run (Any's first
