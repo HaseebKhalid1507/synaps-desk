@@ -171,6 +171,33 @@ fn the_find_key_opens_the_bar_over_the_transcript_and_esc_gives_the_keys_back(cx
     assert_eq!(query_text(cx, &view), "cpu");
 }
 
+/// The Esc that ends an IME composition in the bar is the composition's,
+/// as the composer's is (`ui_tests::an_esc_ending_a_composition_is_not_halts`):
+/// the kit's `Escape` commits what was marked, and the bar stays open
+/// with the keys. The next Esc closes it, the keys back in the composer.
+#[gpui_kit::test]
+fn an_esc_ending_a_composition_in_the_bar_leaves_it_open(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (w, view) = idle(cx);
+    press(cx, w, find_key());
+    assert!(bar(cx, w) && field_keys(cx, w, &view), "the bar, its field with the keys");
+    let f = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
+    let marked = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.marked_text_range(window, cx))).expect("the window")
+    };
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "か", None, window, cx)))
+        .expect("the window");
+    settle(cx, w, 8);
+    assert!(marked(cx).is_some(), "a composition under way");
+    press(cx, w, "escape");
+    assert!(marked(cx).is_none(), "the kit's Escape ended it");
+    assert_eq!(query_text(cx, &view), "か", "what was marked, committed");
+    assert!(bar(cx, w) && field_keys(cx, w, &view), "the composition's Esc: the bar stays open, with the keys");
+    press(cx, w, "escape");
+    assert!(!bar(cx, w), "the next Esc closes it");
+    assert_eq!(keys_at(cx, w, &view), (true, false), "the composer has the keys again");
+}
+
 /// Enter and F3 go to the next match, Shift+Enter and Shift+F3 to the
 /// previous one, round the ends; the arrows too.
 #[gpui_kit::test]
