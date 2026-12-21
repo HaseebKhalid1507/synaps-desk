@@ -542,10 +542,11 @@ pub(crate) fn label(chord: &str, mac: bool) -> String {
     out
 }
 
-/// The registry as the lane's `commands` read and the CLI's cached listing
-/// give it (`fixtures/commands.json` is its golden copy): each Spec with
-/// its args, effects, agent version and rows, each row's chords and labels
-/// on each OS.
+/// The registry as the CLI's cached listing gives it, and the lane's
+/// `commands` read with each Spec's `off` for the target window
+/// (`crate::control_lane::commands`; `fixtures/commands.json` is its
+/// golden copy): each Spec with its args, effects, agent version and rows,
+/// each row's chords and labels on each OS.
 pub(crate) fn listing() -> Value {
     Value::Array(SPECS.iter().map(spec_json).collect())
 }
@@ -583,6 +584,23 @@ fn row_json(r: &Row) -> Value {
         "keys": keys,
         "context": r.keys.context,
     })
+}
+
+impl crate::app::AppView {
+    /// Why Spec `id` can't run in this window now, for the user and an
+    /// agent alike (§3.1, `off`; the palette's reasons): a split with split
+    /// panes off in its settings or all nine panes open, a close with one
+    /// pane. None: nothing in the window stops it. Never authorization (§4:
+    /// the gates, the focused pane) and never a call's args (a pane with no
+    /// room, a tab not there): the call says those.
+    pub(crate) fn command_off(&self, id: &str) -> Option<&'static str> {
+        match id {
+            "pane.split" if !self.split_on() => Some("split panes are off"),
+            "pane.split" => self.panes.free_id().is_none().then_some(crate::split::Refused::Most.note()),
+            "pane.close" => (self.panes.len() < 2).then_some("one pane"),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

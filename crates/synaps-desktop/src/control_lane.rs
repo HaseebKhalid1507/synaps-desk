@@ -474,7 +474,7 @@ impl Reads for Here<'_, '_> {
     }
 
     fn commands(&self, _: WindowId, all: bool) -> Value {
-        commands(all)
+        commands(all, |id| self.v.command_off(id))
     }
 
     fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
@@ -912,11 +912,18 @@ fn kind(s: &Spec) -> Known {
     }
 }
 
-/// The `commands` read: the registry as `fixtures/commands.json` gives it;
-/// without `--all`, the Specs an agent may run. D2b's plans add each one's
-/// `off` for the target.
-pub(crate) fn commands(all: bool) -> Value {
-    pick(listing(), all)
+/// The `commands` read: the registry as `fixtures/commands.json` gives it,
+/// with each Spec's `off` evaluated for the target (§3.1): why it can't run
+/// there now ([`AppView::command_off`]), else null; without `--all`, the
+/// Specs an agent may run.
+pub(crate) fn commands(all: bool, off: impl Fn(&str) -> Option<&'static str>) -> Value {
+    let Value::Array(specs) = pick(listing(), all) else { unreachable!("the listing is an array") };
+    let with_off = |mut s: Value| {
+        let why = s["id"].as_str().and_then(&off);
+        s["off"] = why.into();
+        s
+    };
+    Value::Array(specs.into_iter().map(with_off).collect())
 }
 
 /// A listing's Specs: all of them, or those with an agent version.
@@ -977,7 +984,7 @@ mod tests {
         }
 
         fn commands(&self, _: WindowId, all: bool) -> Value {
-            super::commands(all)
+            super::commands(all, |_| None)
         }
 
         fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
@@ -1003,7 +1010,7 @@ mod tests {
         }
 
         fn commands(&self, _: WindowId, all: bool) -> Value {
-            super::commands(all)
+            super::commands(all, |_| None)
         }
 
         fn verbatim(&self, cmd: &str, arg: &str, value: &str) -> bool {
@@ -1240,11 +1247,22 @@ mod tests {
     }
 
     /// The lane's `commands` read, through the desk side's turn, is the
-    /// registry's golden listing.
+    /// registry's golden listing, each Spec with its `off` (null: nothing
+    /// off here).
     #[test]
     fn the_commands_read_is_the_registry() {
-        let golden: Value = serde_json::from_str(include_str!("../fixtures/commands.json")).unwrap();
-        assert_eq!(super::commands(true), golden);
+        let listed: Value = serde_json::from_str(include_str!("../fixtures/commands.json")).unwrap();
+        let Value::Array(specs) = listed else { panic!("the listing is an array") };
+        let on = |mut s: Value| {
+            s.as_object_mut().unwrap().insert("off".into(), Value::Null);
+            s
+        };
+        let golden = Value::Array(specs.into_iter().map(on).collect());
+        assert_eq!(super::commands(true, |_| None), golden);
+        // Off where the window says so; the rest null.
+        let off = super::commands(true, |id| (id == "pane.close").then_some("one pane"));
+        let offs: Vec<(&str, &Value)> = off.as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), &s["off"])).collect();
+        assert!(offs.iter().all(|(id, why)| **why == if *id == "pane.close" { json!("one pane") } else { Value::Null }), "{offs:?}");
         let base = Instant::now();
         let life = DaemonLife { boot_id: "b-1".into(), generation: 2, pid: 41 };
         let mut desk = Desk::new(DeskId::mint([7; 16]), life, Arc::new(Fences::new()), base);
