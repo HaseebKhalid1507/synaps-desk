@@ -285,8 +285,10 @@ fn trace(cx: &mut TestAppContext, seed: u64, steps: usize, must: Must, forms: Fo
         .into_iter()
         .map(|f| format!("{}{} {}/{}", f.0, if f.1 { " --split" } else { "" }, seen.count(f, true), seen.count(f, false)))
         .collect();
+    let turned = view.read_with(cx, |v, _| v.lane.rows_turned);
     eprintln!(
-        "seed {seed:#x}, {steps} steps: {admitted} admitted, {refused} refused, {landed} landed; each form admitted/refused: {}",
+        "seed {seed:#x}, {steps} steps: {admitted} admitted, {refused} refused, {landed} landed; each form admitted/refused: {}; \
+         G1's rows rule turned {turned}",
         said.join(", ")
     );
     let split = ("session.open", true);

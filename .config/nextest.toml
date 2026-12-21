@@ -33,3 +33,10 @@ priority = 50
 [[profile.ci.overrides]]
 filter = 'test(/^opener::tests::/)'
 success-output = "final"
+
+# The seeded traces keep theirs too: each says what it admitted and
+# refused, form by form, and how many steps G1's rows rule turned (I4,
+# option B), so a green run shows each trace's path.
+[[profile.ci.overrides]]
+filter = 'test(/^control::trace_tests::/)'
+success-output = "final"
