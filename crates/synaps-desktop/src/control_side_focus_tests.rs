@@ -41,14 +41,14 @@ fn both_open(
 }
 
 /// What has the keys now.
-fn keys(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<FocusHandle> {
+pub(super) fn keys(cx: &mut TestAppContext, w: AnyWindowHandle) -> Option<FocusHandle> {
     cx.update_window(w, |_, window, cx| window.focused(cx)).expect("the window")
 }
 
 /// `verb`, the agent's, refused as G1's, and nothing of the user's moved:
 /// the keys (`held`), D, read book and fold, and the layout, after the
 /// call and after the next frame.
-fn refused_keeping(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: &Verb, held: &FocusHandle) {
+pub(super) fn refused_keeping(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, verb: &Verb, held: &FocusHandle) {
     let (before, rev) = (d(cx, w, view), view.read_with(cx, |v, _| v.rev()));
     assert_eq!(agent(cx, w, view, verb), Err(FOCUSED_PANE), "{verb:?}: G1's");
     for when in ["after the call", "after its frame"] {
@@ -190,7 +190,7 @@ fn away(cx: &mut TestAppContext, w: AnyWindowHandle) {
 /// has the keys (the kit's `track_focus` and selection; the pane's own
 /// press leaves them to the click's target). The row's item and the
 /// view's handle.
-fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, p: PaneId) -> (u64, FocusHandle) {
+pub(super) fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, p: PaneId) -> (u64, FocusHandle) {
     /// How far from the list's top and foot the click stays.
     const CLEAR: f32 = 48.;
     rest(cx, w, view);
@@ -238,7 +238,7 @@ fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppVie
 
 /// Pane `p`'s width and height before and after `verb`'s plan, as the
 /// gates read the layout.
-fn sizes(cx: &mut TestAppContext, view: &Entity<AppView>, verb: &Verb, p: PaneId) -> ((f32, f32), (f32, f32)) {
+pub(super) fn sizes(cx: &mut TestAppContext, view: &Entity<AppView>, verb: &Verb, p: PaneId) -> ((f32, f32), (f32, f32)) {
     view.read_with(cx, |v, _| {
         let plan = v.plan(verb, 1.).expect("planned");
         let of = |l: &crate::layout::Layout| l.panes.iter().find(|q| q.id == p).map(|q| (q.rect.w, q.rect.h)).expect("the pane, in both");
