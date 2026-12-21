@@ -11988,20 +11988,16 @@ impl Render for AppView {
                         })
                     });
                 }
-                // The focused pane's composer or find bar composing: this
-                // Esc is the composition's ([`Pane::esc_composing`]).
-                let find = this.panes.cur.search.input.clone();
-                this.panes.cur.esc_composing = (this.panes.cur.composer.read(cx).focus_handle(cx).is_focused(window)
-                    && this
-                        .panes
-                        .cur
-                        .composer
-                        .update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx))
-                        .is_some())
-                    || find.is_some_and(|f| {
-                        f.read(cx).focus_handle(cx).is_focused(window)
-                            && f.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)).is_some()
-                    });
+                // A pane's composer or find bar composing: this Esc is that
+                // pane's composition's ([`Pane::esc_composing`]), whichever
+                // pane is selected (the find field's keys don't select its
+                // pane). Every pane's flag is this Esc's: none is left from
+                // an earlier one.
+                for p in this.panes.iter_mut() {
+                    let (c, f) = (p.composer.clone(), p.search.input.clone());
+                    p.esc_composing =
+                        crate::presence::composing(&c, window, cx) || f.is_some_and(|f| crate::presence::composing(&f, window, cx));
+                }
             }))
             // Esc closes Settings' open menu, wherever the focus is; in find
             // it clears it and leaves it.
