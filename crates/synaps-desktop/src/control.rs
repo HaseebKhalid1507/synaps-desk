@@ -357,6 +357,11 @@ pub(crate) struct Lane {
     pub(crate) i4_expected: bool,
     #[cfg(test)]
     pub(crate) i4_seen: u64,
+    /// Tests: agent steps G1's rows rule refused that the gates without it
+    /// would have admitted (the traces say how many: where the rule turned
+    /// a trace's path).
+    #[cfg(test)]
+    pub(crate) rows_turned: u64,
 }
 
 /// app-control's focus owners: handles that each own a subtree as drawn
@@ -800,6 +805,8 @@ impl AppView {
         if let Some((pane, tab)) = self.open_already(&verb) {
             return Ok(Receipt { cmd, effects: Effects::NONE, pane, tab, already_open: true, rev: self.rev() });
         }
+        #[cfg(test)]
+        self.count_rows_turned(&verb, window, cx);
         let plan = self.gated(&verb, window, cx)?;
         #[cfg(test)]
         let was: Vec<Strip> = {
@@ -828,6 +835,18 @@ impl AppView {
         self.aims.expect(before);
         cx.notify();
         Ok(Receipt { cmd, effects: plan.effects, pane, tab, already_open: false, rev: self.rev() })
+    }
+
+    /// Tests: [`Lane::rows_turned`], if G1's rows rule alone refuses
+    /// `verb` now (the world without it admits it). Nothing changed.
+    #[cfg(test)]
+    fn count_rows_turned(&mut self, verb: &Verb, window: &mut Window, cx: &mut App) {
+        if let Ok(plan) = self.plan(verb, window.scale_factor()) {
+            let w = self.world(window, cx);
+            if policy::admit(&w, &plan) == Err(FOCUSED_PANE) && policy::admit(&World { in_rows: false, ..w }, &plan).is_ok() {
+                self.lane.rows_turned += 1;
+            }
+        }
     }
 
     /// `verb`'s plan, made now and admitted by the gates (§4.4), nothing

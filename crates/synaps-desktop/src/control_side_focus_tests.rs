@@ -181,35 +181,55 @@ fn away(cx: &mut TestAppContext, w: AnyWindowHandle) {
     VisualTestContext::from_window(w, cx).simulate_mouse_move(point(px(-8.), px(-8.)), None, Modifiers::none());
 }
 
-/// The user's click on the latest text row drawn whole in pane `p`'s
-/// list, at its text's centre: its text view has the keys (the kit's
-/// `track_focus`; the pane's own press leaves them to the click's target).
-/// The row's item and the view's handle.
+/// The user's click on the latest text row drawn in pane `p`'s list: at
+/// the middle of its text's drawn part, clear of the list's top and foot
+/// and of what the list draws over its rows there (the blocks-above pill,
+/// whose click walks; the find bar; the walk's status). Its text view has
+/// the keys (the kit's `track_focus` and selection; the pane's own press
+/// leaves them to the click's target). The row's item and the view's
+/// handle.
 fn click_a_row(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, p: PaneId) -> (u64, FocusHandle) {
-    let list = VisualTestContext::from_window(w, cx)
-        .debug_bounds(String::leak(format!("pane-list {}", p.index())))
-        .expect("the pane's list, drawn");
-    let (id, at) = view
+    /// How far from the list's top and foot the click stays.
+    const CLEAR: f32 = 48.;
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    let list = vcx.debug_bounds(String::leak(format!("pane-list {}", p.index()))).expect("the pane's list, drawn");
+    let over: Vec<_> = [format!("blocks-above {}", p.index()), format!("find-bar {}", p.index())]
+        .into_iter()
+        .filter_map(|s| vcx.debug_bounds(String::leak(s)))
+        .collect();
+    let (id, at, text) = view
         .read_with(cx, |v, cx| {
             let pane = v.panes.get(p).expect("the pane");
             let texts = pane.texts.borrow();
-            let found = pane.disp.iter().enumerate().rev().find_map(|(ix, d)| {
+            pane.disp.iter().enumerate().rev().find_map(|(ix, d)| {
                 let row = pane.list.bounds_for_item(ix)?;
                 let text = texts.view_of(d.id)?.read(cx).bounds();
-                let at = text.center();
-                let whole = row.contains(&at) && at.y > list.top() + px(4.) && at.y < list.bottom() - px(4.);
-                (whole && text.size.height > px(0.)).then_some((d.id, at))
-            });
-            found
+                // The text as the row has it now (a kept view's bounds are
+                // its last paint's), within the list, clear of its ends.
+                let top = text.top().max(row.top()).max(list.top() + px(CLEAR));
+                let bottom = text.bottom().min(row.bottom()).min(list.bottom() - px(CLEAR));
+                let at = point(text.center().x, (top + bottom) / 2.);
+                let clear = bottom - top > px(8.) && list.contains(&at) && !over.iter().any(|b| b.contains(&at));
+                clear.then_some((d.id, at, text))
+            })
         })
-        .expect("a text row drawn whole in the pane's list");
+        .expect("a text row drawn clear in the pane's list");
     VisualTestContext::from_window(w, cx).simulate_click(at, Modifiers::none());
     frame(cx, w);
-    let held = view.read_with(cx, |v, cx| {
-        let t = v.panes.get(p).and_then(|q| q.texts.borrow().view_of(id)).expect("the row's view, kept");
-        t.read(cx).focus_handle().clone()
+    let (held, composer, root) = view.read_with(cx, |v, cx| {
+        let q = v.panes.get(p).expect("the pane");
+        let t = q.texts.borrow().view_of(id).expect("the row's view, kept");
+        (t.read(cx).focus_handle().clone(), q.composer.read(cx).focus_handle(cx), v.focus.clone())
     });
-    assert_eq!(keys(cx, w), Some(held.clone()), "the user's click: row {id}'s text view has the keys");
+    let now = keys(cx, w);
+    assert_eq!(
+        now,
+        Some(held.clone()),
+        "the user's click at {at:?} (row {id}'s text {text:?}, the list {list:?}, over it {over:?}): row {id}'s text view has the \
+         keys, not the pane's composer ({}) or the root ({})",
+        now.as_ref() == Some(&composer),
+        now.as_ref() == Some(&root)
+    );
     (id, held)
 }
 
