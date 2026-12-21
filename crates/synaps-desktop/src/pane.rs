@@ -265,9 +265,11 @@ pub struct Pane {
     pub(crate) halt_tick: Option<Task<()>>,
     /// Where HALT was armed ([`AppView::halt_place`]).
     pub(crate) halt_where: Option<(Option<u64>, Option<String>, bool)>,
-    /// The Esc on its way had an IME composition to end: the composition's,
-    /// not HALT's. Read before the kit's `Escape` ends it (the root's
-    /// action capture runs first).
+    /// The Esc on its way had an IME composition to end, in this pane's
+    /// composer or find bar: the composition's, not HALT's nor the bar's
+    /// close. Read before the kit's `Escape` ends it (the root's action
+    /// capture runs first), for every pane at each Esc, so it is only ever
+    /// that Esc's.
     pub(crate) esc_composing: bool,
     /// A secret prompt's answer.
     pub(crate) secret_input: Entity<InputState>,

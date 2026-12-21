@@ -838,6 +838,16 @@ impl AppView {
         cx.notify();
     }
 
+    /// The bar's Esc (its `FindClose` binding): it closes, but for the Esc
+    /// that ended an IME composition in its field (the kit's `Escape`
+    /// committed it, then let the key on), which is the composition's, as
+    /// the composer's is ([`crate::pane::Pane::esc_composing`]).
+    fn find_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.panes.cur.esc_composing) {
+            self.find_close(window, cx);
+        }
+    }
+
     /// A toggle flipped (a key or a click): searched again.
     pub(crate) fn find_flip(&mut self, t: Toggle, cx: &mut Context<Self>) {
         self.panes.cur.search.opts.flip(t);
@@ -1899,7 +1909,7 @@ impl AppView {
                 }),
             )
             .on_action(
-                cx.listener(move |this, _: &FindClose, window, cx| this.in_pane(pane, |this| this.find_close(window, cx)).unwrap_or(())),
+                cx.listener(move |this, _: &FindClose, window, cx| this.in_pane(pane, |this| this.find_escape(window, cx)).unwrap_or(())),
             )
             .on_action(
                 cx.listener(move |this, _: &FindCase, _, cx| this.in_pane(pane, |this| this.find_flip(Toggle::Case, cx)).unwrap_or(())),

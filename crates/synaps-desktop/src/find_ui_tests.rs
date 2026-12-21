@@ -171,6 +171,296 @@ fn the_find_key_opens_the_bar_over_the_transcript_and_esc_gives_the_keys_back(cx
     assert_eq!(query_text(cx, &view), "cpu");
 }
 
+/// The Esc that ends an IME composition in the bar is the composition's,
+/// as the composer's is (`ui_tests::an_esc_ending_a_composition_is_not_halts`):
+/// the kit's `Escape` commits what was marked, and the bar stays open
+/// with the keys. The next Esc closes it, the keys back in the composer.
+#[gpui_kit::test]
+fn an_esc_ending_a_composition_in_the_bar_leaves_it_open(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (w, view) = idle(cx);
+    press(cx, w, find_key());
+    assert!(bar(cx, w) && field_keys(cx, w, &view), "the bar, its field with the keys");
+    let f = view.read_with(cx, |v, _| v.panes.cur.search.input.clone()).expect("the bar's field");
+    let marked = |cx: &mut TestAppContext| {
+        cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.marked_text_range(window, cx))).expect("the window")
+    };
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "か", None, window, cx)))
+        .expect("the window");
+    settle(cx, w, 8);
+    assert!(marked(cx).is_some(), "a composition under way");
+    press(cx, w, "escape");
+    assert!(marked(cx).is_none(), "the kit's Escape ended it");
+    assert_eq!(query_text(cx, &view), "か", "what was marked, committed");
+    assert!(bar(cx, w) && field_keys(cx, w, &view), "the composition's Esc: the bar stays open, with the keys");
+    press(cx, w, "escape");
+    assert!(!bar(cx, w), "the next Esc closes it");
+    assert_eq!(keys_at(cx, w, &view), (true, false), "the composer has the keys again");
+}
+
+/// Where the keys are: a pane's composer or find field (`P1 find`), the
+/// rail's find, else `elsewhere`.
+fn stop(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -> String {
+    use gpui_kit::Focusable as _;
+    cx.update_window(w, |_, window, cx| {
+        let v = view.read(cx);
+        for p in v.panes.iter() {
+            if p.composer.read(cx).focus_handle(cx).is_focused(window) {
+                return format!("P{} composer", p.id.index());
+            }
+            if p.search.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)) {
+                return format!("P{} find", p.id.index());
+            }
+        }
+        if v.find_input.read(cx).focus_handle(cx).is_focused(window) { "rail find".into() } else { "elsewhere".into() }
+    })
+    .expect("the window")
+}
+
+fn find_at(id: crate::pane::PaneId) -> String {
+    format!("P{} find", id.index())
+}
+
+fn composer_at(id: crate::pane::PaneId) -> String {
+    format!("P{} composer", id.index())
+}
+
+/// Pane `id`'s find field.
+fn field_of(cx: &mut TestAppContext, view: &Entity<AppView>, id: crate::pane::PaneId) -> Entity<gpui_kit::component::input::InputState> {
+    view.read_with(cx, |v, _| v.panes.get(id).and_then(|p| p.search.input.clone())).expect("the pane's find field")
+}
+
+/// Pane `id`'s find bar: open (its state), and drawn.
+fn bar_of(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, id: crate::pane::PaneId) -> (bool, bool) {
+    let open = view.read_with(cx, |v, _| v.panes.get(id).is_some_and(|p| p.search.open));
+    (open, has(cx, w, format!("find-bar {}", id.index())))
+}
+
+/// Pane `id`'s find query and marked text.
+fn field_state(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    id: crate::pane::PaneId,
+) -> (String, Option<std::ops::Range<usize>>) {
+    use gpui_kit::EntityInputHandler as _;
+    let f = field_of(cx, view, id);
+    cx.update_window(w, |_, window, cx| (f.read(cx).value().to_string(), f.update(cx, |s, cx| s.marked_text_range(window, cx))))
+        .expect("the window")
+}
+
+/// IME text `t` marked where field `f`'s caret is: a composition under
+/// way.
+fn compose<T: gpui_kit::EntityInputHandler + 'static>(cx: &mut TestAppContext, w: AnyWindowHandle, f: &Entity<T>, t: &str) {
+    cx.update_window(w, |_, window, cx| f.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, t, None, window, cx)))
+        .expect("the window");
+    settle(cx, w, 8);
+}
+
+/// Everything of pane `id` an Esc elsewhere must leave as it is: its
+/// composer's text, its bar and query, its session, its HALT; and the
+/// window's selected pane, halts and card.
+fn untouched(cx: &mut TestAppContext, view: &Entity<AppView>, id: crate::pane::PaneId) -> String {
+    view.read_with(cx, |v, cx| {
+        let p = v.panes.get(id).expect("the pane");
+        format!(
+            "composer {:?}, bar {}, query {:?}, live {:?}, armed {}; selected {:?}/{:?}, halts {}, card {}",
+            p.composer.read(cx).value().to_string(),
+            p.search.open,
+            p.search.input.as_ref().map(|i| i.read(cx).value().to_string()),
+            p.live,
+            p.halt_armed.is_some(),
+            v.panes.focused,
+            v.panes.cur.id,
+            v.halts,
+            v.card_up(),
+        )
+    })
+}
+
+/// Two panes side by side, A and its split B, each showing the session
+/// with its find bar open (A's query `cpu`, B's `ticks`). A is selected,
+/// its composer with the keys; the window active or not (`active`).
+fn two_bars(cx: &mut TestAppContext, active: bool) -> (AnyWindowHandle, Entity<AppView>, crate::pane::PaneId, crate::pane::PaneId) {
+    use crate::split::Side;
+    let (w, view) = idle(cx);
+    VisualTestContext::from_window(w, cx).simulate_resize(gpui_kit::size(px(1920.), px(1080.)));
+    view.update(cx, |v, cx| {
+        v.app_settings.split = true;
+        cx.notify();
+    });
+    settle(cx, w, 8);
+    let a = view.read_with(cx, |v, _| v.panes.focused);
+    press(cx, w, find_key());
+    query(cx, w, &view, "cpu");
+    let session = view.read_with(cx, |v, _| v.model.tabs.current().and_then(|t| Some((t.session.clone()?, t.label.clone()))));
+    let b = cx
+        .update_window(w, |_, window, cx| view.update(cx, |v, cx| v.split_at(a, Some(Side::Right), session, window, cx)))
+        .expect("the window")
+        .expect("it split");
+    wait(cx, w, &view, 1000);
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), b, "the split selected");
+    press(cx, w, find_key());
+    query(cx, w, &view, "ticks");
+    view.update(cx, |v, cx| v.focus_pane(a, crate::pane::KeysTo::Pane, cx));
+    settle(cx, w, 8);
+    cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.panes.cur.composer.update(cx, |s, cx| s.focus(window, cx))))
+        .expect("the window");
+    settle(cx, w, 8);
+    if !active {
+        VisualTestContext::from_window(w, cx).deactivate_window();
+        settle(cx, w, 8);
+    }
+    assert_eq!(view.read_with(cx, |v, _| (v.panes.focused, v.panes.cur.id)), (a, a), "A selected");
+    assert_eq!(stop(cx, w, &view), composer_at(a), "A's composer with the keys");
+    assert_eq!((bar_of(cx, w, &view, a), bar_of(cx, w, &view, b)), ((true, true), (true, true)), "both bars open");
+    (w, view, a, b)
+}
+
+/// The keys walked by Tab (Shift+Tab: `back`) to `want`, the real keyboard
+/// route. Not through `avoid` (in an active window, a composer's focus
+/// selects its pane): the stops met, if it's not reached first.
+fn tab_to(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    want: &str,
+    avoid: &str,
+    back: bool,
+) -> Result<(), Vec<String>> {
+    let mut met = vec![stop(cx, w, view)];
+    for _ in 0..8 {
+        press(cx, w, if back { "shift-tab" } else { "tab" });
+        let s = stop(cx, w, view);
+        met.push(s.clone());
+        if s == want {
+            return Ok(());
+        }
+        if s == avoid {
+            break;
+        }
+    }
+    Err(met)
+}
+
+/// The keys in B's find field from A's composer by Tab or Shift+Tab, as a
+/// user's would be (in an active window, through no B composer: that
+/// selects B). A stays selected: the find field's keys select no pane.
+fn keys_to_bs_find(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, a: crate::pane::PaneId, b: crate::pane::PaneId) {
+    let fwd = tab_to(cx, w, view, &find_at(b), &composer_at(b), false);
+    if let Err(fwd) = fwd {
+        view.update(cx, |v, cx| v.focus_pane(a, crate::pane::KeysTo::Pane, cx));
+        settle(cx, w, 8);
+        cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.panes.cur.composer.update(cx, |s, cx| s.focus(window, cx))))
+            .expect("the window");
+        settle(cx, w, 8);
+        let back = tab_to(cx, w, view, &find_at(b), &composer_at(b), true);
+        assert!(back.is_ok(), "B's find field by Tab ({fwd:?}) or Shift+Tab ({back:?})");
+    }
+}
+
+/// Shady #269 B1: two panes, A selected and B's find field composing, the
+/// keys there by Tab (the field's keys select no pane). The Esc that ends
+/// the composition is B's composition's: B's bar stays open with the keys
+/// and its query, the marked text committed, and nothing of A's moves.
+/// The next Esc closes B's bar, the keys back in B's composer (which, in
+/// an active window, selects B: an ordinary close).
+///
+/// One window per test: the test kit binds the keys as each window opens
+/// (production binds them once), and a second window in one test would
+/// have every key's action twice.
+fn a_composition_in_an_unselected_panes_bar(cx: &mut TestAppContext, active: bool) {
+    let (w, view, a, b) = two_bars(cx, active);
+    keys_to_bs_find(cx, w, &view, a, b);
+    let f = field_of(cx, &view, b);
+    compose(cx, w, &f, "か");
+    let was = untouched(cx, &view, a);
+    let (q, marked) = field_state(cx, w, &view, b);
+    assert_eq!(view.read_with(cx, |v, _| (v.panes.focused, v.panes.cur.id)), (a, a), "A selected");
+    assert_eq!(stop(cx, w, &view), find_at(b), "B's find field with the keys");
+    assert!(marked.is_some() && q.contains('か'), "B's field composing: {q:?} {marked:?}");
+    press(cx, w, "escape");
+    assert_eq!(field_state(cx, w, &view, b), (q.clone(), None), "the kit's Escape committed it");
+    assert_eq!(bar_of(cx, w, &view, b), (true, true), "the composition's Esc: B's bar stays open");
+    assert_eq!(stop(cx, w, &view), find_at(b), "with the keys");
+    assert_eq!(untouched(cx, &view, a), was, "nothing of A's moved");
+    press(cx, w, "escape");
+    assert_eq!(bar_of(cx, w, &view, b), (false, false), "the next Esc closes B's bar");
+    assert_eq!(stop(cx, w, &view), composer_at(b), "the keys back where they were as it opened");
+}
+
+/// [`a_composition_in_an_unselected_panes_bar`], this window inactive: no
+/// focus event selects a pane.
+#[gpui_kit::test]
+fn an_esc_ending_a_composition_in_an_unselected_panes_bar_leaves_it_open(cx: &mut TestAppContext) {
+    a_composition_in_an_unselected_panes_bar(cx, false);
+}
+
+/// The same, this window active: the keys reach B's find field through
+/// no B composer.
+#[gpui_kit::test]
+fn an_esc_ending_a_composition_in_an_unselected_panes_bar_leaves_it_open_in_an_active_window(cx: &mut TestAppContext) {
+    a_composition_in_an_unselected_panes_bar(cx, true);
+}
+
+/// Shady #269 B1's other half: no Esc's composition is a later Esc's
+/// (inactive window, A selected). A's bar composing, the keys there: its
+/// Esc keeps A's bar open; B's next Esc, in its field, composing nothing,
+/// closes B's bar.
+#[gpui_kit::test]
+fn a_composition_ended_in_a_panes_bar_leaves_nothing_for_anothers_esc(cx: &mut TestAppContext) {
+    let (w, view, a, b) = two_bars(cx, false);
+    tab_to(cx, w, &view, &find_at(a), "", false).unwrap_or_else(|m| panic!("A's find field by Tab: {m:?}"));
+    let fa = field_of(cx, &view, a);
+    compose(cx, w, &fa, "か");
+    press(cx, w, "escape");
+    assert_eq!(field_state(cx, w, &view, a).1, None, "A's composition ended");
+    assert_eq!(bar_of(cx, w, &view, a), (true, true), "A's bar stays open");
+    tab_to(cx, w, &view, &find_at(b), "", false).unwrap_or_else(|m| panic!("B's find field by Tab: {m:?}"));
+    let was = untouched(cx, &view, a);
+    press(cx, w, "escape");
+    assert_eq!(bar_of(cx, w, &view, b), (false, false), "A's composition left nothing: B's plain Esc closes B's bar");
+    assert_eq!(untouched(cx, &view, a), was, "nothing of A's moved");
+}
+
+/// The other way: B's bar composing (A selected), then A's plain Esc
+/// closes A's bar.
+#[gpui_kit::test]
+fn a_composition_ended_in_an_unselected_panes_bar_leaves_nothing_for_anothers_esc(cx: &mut TestAppContext) {
+    let (w, view, a, b) = two_bars(cx, false);
+    keys_to_bs_find(cx, w, &view, a, b);
+    let fb = field_of(cx, &view, b);
+    compose(cx, w, &fb, "か");
+    press(cx, w, "escape");
+    assert_eq!(field_state(cx, w, &view, b).1, None, "B's composition ended");
+    assert_eq!(bar_of(cx, w, &view, b), (true, true), "B's bar stays open");
+    tab_to(cx, w, &view, &find_at(a), "", false).unwrap_or_else(|m| panic!("A's find field by Tab: {m:?}"));
+    press(cx, w, "escape");
+    assert_eq!(bar_of(cx, w, &view, a), (false, false), "B's composition left nothing: A's plain Esc closes A's bar");
+    assert_eq!(bar_of(cx, w, &view, b), (true, true), "and B's bar is as it was");
+}
+
+/// B's composer composing, the keys there by Tab (this window's focus
+/// events don't select B): its Esc, whose flag no HALT reads (A's
+/// composer doesn't have the keys), leaves B's bar nothing: B's next Esc,
+/// in its field, closes it.
+#[gpui_kit::test]
+fn a_composition_ended_in_an_unselected_panes_composer_leaves_nothing_for_its_bars_esc(cx: &mut TestAppContext) {
+    let (w, view, a, b) = two_bars(cx, false);
+    tab_to(cx, w, &view, &composer_at(b), "", false).unwrap_or_else(|m| panic!("B's composer by Tab: {m:?}"));
+    assert_eq!(view.read_with(cx, |v, _| v.panes.focused), a, "A still selected");
+    let c = view.read_with(cx, |v, _| v.panes.get(b).map(|p| p.composer.clone())).expect("B's composer");
+    compose(cx, w, &c, "か");
+    press(cx, w, "escape");
+    let marked = cx
+        .update_window(w, |_, window, cx| c.update(cx, |s, cx| gpui_kit::EntityInputHandler::marked_text_range(s, window, cx)))
+        .expect("the window");
+    assert_eq!(marked, None, "B's composer's composition ended");
+    tab_to(cx, w, &view, &find_at(b), "", false).unwrap_or_else(|m| panic!("B's find field by Tab: {m:?}"));
+    press(cx, w, "escape");
+    assert_eq!(bar_of(cx, w, &view, b), (false, false), "B's composer's composition left nothing: B's plain Esc closes B's bar");
+}
+
 /// Enter and F3 go to the next match, Shift+Enter and Shift+F3 to the
 /// previous one, round the ends; the arrows too.
 #[gpui_kit::test]

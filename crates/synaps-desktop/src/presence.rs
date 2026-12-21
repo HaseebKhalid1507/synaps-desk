@@ -448,6 +448,12 @@ pub(crate) fn dot_colors(p: &Palette) -> (Hsla, Hsla) {
     (wait, asked)
 }
 
+/// Text field `e` has the keys and an IME composition under way (marked
+/// text).
+pub(crate) fn composing<T: EntityInputHandler + Focusable>(e: &Entity<T>, window: &mut Window, cx: &mut App) -> bool {
+    e.read(cx).focus_handle(cx).is_focused(window) && e.update(cx, |s, cx| s.marked_text_range(window, cx)).is_some()
+}
+
 impl AppView {
     /// The presence as the window holds it now, then what the OS is told:
     /// the arrivals' notifications, and those of cards no longer open
@@ -738,11 +744,11 @@ impl AppView {
         });
     }
 
-    /// Every text field of the window, one list: each pane's composer and
-    /// secret field, the overlays' (find, palette, rename, colour, the
-    /// settings' find and value) and every card's note, line and long
-    /// fields (D2a's drafts, any pane's). What a global chord asks
-    /// ([`AppView::composing_now`]).
+    /// Every text field of the window, one list: each pane's composer,
+    /// secret field and find bar (once opened), the overlays' (find,
+    /// palette, rename, colour, the settings' find and value) and every
+    /// card's note, line and long fields (D2a's drafts, any pane's). What a
+    /// global chord asks ([`AppView::composing_now`]).
     pub(crate) fn text_fields(&self) -> (Vec<&Entity<InputState>>, Vec<&Entity<TextareaState>>) {
         let mut lines =
             vec![&self.find_input, &self.palette_input, &self.name_input, &self.limit_input, &self.settings_find, &self.settings_input];
@@ -750,6 +756,7 @@ impl AppView {
         for p in self.panes.iter() {
             areas.push(&p.composer);
             lines.push(&p.secret_input);
+            lines.extend(&p.search.input);
         }
         for d in self.card_drafts.values() {
             lines.extend(d.note.iter().chain(d.lines.values()));
@@ -770,11 +777,8 @@ impl AppView {
     /// and Ctrl+J leave the keys to the IME then, and an entered agent
     /// card's keys in its fields act on nothing.
     pub(crate) fn composing_now(&self, window: &mut Window, cx: &mut App) -> bool {
-        fn marked<T: EntityInputHandler + Focusable>(e: &Entity<T>, window: &mut Window, cx: &mut App) -> bool {
-            e.read(cx).focus_handle(cx).is_focused(window) && e.update(cx, |s, cx| s.marked_text_range(window, cx)).is_some()
-        }
         let (lines, areas) = self.text_fields();
-        lines.into_iter().any(|e| marked(e, window, cx)) || areas.into_iter().any(|e| marked(e, window, cx))
+        lines.into_iter().any(|e| composing(e, window, cx)) || areas.into_iter().any(|e| composing(e, window, cx))
     }
 
     /// A session tab's dot (§6.1), still, 6 px: filled in the needs-you
