@@ -545,6 +545,11 @@ fn kit_history_is_what_the_plan_assumes(cx: &mut TestAppContext) {
     }
     assert_eq!(composer.read_with(cx, |s, _| s.value().len()), 100, "the textarea: a depth of 1,000");
     view.update(cx, |v, _| v.client = None);
+    // Done with: the window closed and its view let go, so nothing of it
+    // draws in what is measured next ([`beside`]).
+    drop((composer, view, _events));
+    cx.update_window(w, |_, window, _| window.remove_window()).expect("the window");
+    cx.run_until_parked();
     // A select-all paste: one step; its undo reports its span, inverted.
     let pg = url_field(cx, "kit-paste", "abc");
     let i = input(cx, &pg, Field::Value);
