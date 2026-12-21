@@ -195,7 +195,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - name: Linux system packages
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+        run: sh .github/apt-update.sh && sudo apt-get install -y --no-install-recommends $APT
       - name: This shard's share
         run: |
           . .github/mutants/select.sh
