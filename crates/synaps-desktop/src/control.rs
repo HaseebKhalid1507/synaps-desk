@@ -1253,7 +1253,7 @@ impl AppView {
                 .lane
                 .owners
                 .as_ref()
-                .is_none_or(|o| o.lists.get(self.panes.focused.index()).is_some_and(|h| h.contains_focused(window, cx))),
+                .is_none_or(|o| o.lists.get(self.panes.focused.index() ^ 1).is_some_and(|h| h.contains_focused(window, cx))),
             unsent: self.panes.iter().filter(|p| self.holds_unsent(p, cx)).map(|p| p.id).collect(),
             under_way: self.under_way(composing),
             attaching: self.panes.iter().filter(|p| self.attaching(p)).map(|p| p.id).collect(),
