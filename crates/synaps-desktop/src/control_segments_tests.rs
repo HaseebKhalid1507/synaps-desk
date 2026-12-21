@@ -47,7 +47,7 @@ const AFTER: [Duration; 4] = [Duration::ZERO, Duration::from_millis(1), Duration
 
 /// The agent's step in a segment.
 #[derive(Clone, Copy, Debug)]
-enum Step {
+pub(super) enum Step {
     Split,
     Scroll,
     Open,
@@ -55,7 +55,7 @@ enum Step {
 
 impl Step {
     /// The step, on `pane`.
-    fn verb(self, pane: PaneId) -> Verb {
+    pub(super) fn verb(self, pane: PaneId) -> Verb {
         match self {
             Step::Split => Verb::PaneSplit { pane, side: Some(crate::split::Side::Down) },
             Step::Scroll => Verb::ScrollTo { pane, to: To::Top },
@@ -79,7 +79,7 @@ struct Reached {
 /// as the client wrote it: a command keeps its session, its name, the
 /// prompt it answers and the answer. A line that isn't JSON, or one cut
 /// short, fails the test.
-fn sent(c: &mut Conn) -> Vec<Value> {
+pub(super) fn sent(c: &mut Conn) -> Vec<Value> {
     let _ = c.r.get_ref().set_read_timeout(Some(Duration::from_millis(150)));
     let mut out = Vec::new();
     let mut line = String::new();
@@ -191,7 +191,7 @@ fn composer_enter_after_an_agent_step_reaches_what_it_would_have(cx: &mut TestAp
 
 /// The prompt waiting in the pane the user selects, and the key it takes.
 #[derive(Clone, Copy, Debug)]
-enum Card {
+pub(super) enum Card {
     /// A tool call's confirm, Allow all offered (this client owns the
     /// input); the keys on its box; Space.
     AllowAll,
@@ -293,14 +293,14 @@ const SECRET: &str = "hunter2";
 /// there before the window is built (its card is shown at `origin`), and
 /// the motion clock only ever moves forward to it. Dropped (a failed
 /// assertion too), the arm reads the time again.
-struct Timeline {
+pub(super) struct Timeline {
     origin: Instant,
     /// The scheduler's instant at `origin` ([`Timeline::start`]).
     at: Option<Instant>,
 }
 
 impl Timeline {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let origin = Instant::now() + Duration::from_secs(60);
         crate::app::pin_arm_clock(Some(origin));
         Timeline { origin, at: None }
@@ -308,7 +308,7 @@ impl Timeline {
 
     /// The window built: its motion clock to `origin`, pinned, and the
     /// scheduler's time on the clock from here.
-    fn start(&mut self, cx: &mut TestAppContext, view: &Entity<AppView>) {
+    pub(super) fn start(&mut self, cx: &mut TestAppContext, view: &Entity<AppView>) {
         let origin = self.origin;
         view.read_with(cx, |v, _| {
             v.fx.pin_clock();
@@ -319,7 +319,7 @@ impl Timeline {
     }
 
     /// The time on the clock since `origin`.
-    fn now(&self, cx: &mut TestAppContext) -> Duration {
+    pub(super) fn now(&self, cx: &mut TestAppContext) -> Duration {
         cx.executor().now() - self.at.expect("started")
     }
 
@@ -331,7 +331,7 @@ impl Timeline {
     }
 
     /// `d` on: a frame drawn every [`FRAME`] and at the end ([`When`]).
-    fn elapse(&self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, d: Duration) {
+    pub(super) fn elapse(&self, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, d: Duration) {
         let end = self.now(cx) + d;
         loop {
             let left = end - self.now(cx);
@@ -380,7 +380,7 @@ struct Shown {
 
 /// Where a key at the card went, and what it did there.
 #[derive(Clone, Debug, PartialEq)]
-struct AtCard {
+pub(super) struct AtCard {
     keys: &'static str,
     card: Option<Shown>,
     /// The secret field's text.
@@ -434,7 +434,7 @@ fn at_card(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, 
 }
 
 /// The frames on `others` that answer a prompt or name B.
-fn strays(others: &mut [Conn]) -> Vec<Value> {
+pub(super) fn strays(others: &mut [Conn]) -> Vec<Value> {
     others.iter_mut().flat_map(sent).filter(|f| f["cmd"]["cmd"] == "answer" || f["session_id"] == B).collect()
 }
 
@@ -475,7 +475,7 @@ fn replies(
 /// P0 as a step finds it, or leaves it: its panes' count, its list's top
 /// row and whether it follows its end, and whether a tab there shows C
 /// with C attached.
-fn beside(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, usize, bool, bool, bool) {
+pub(super) fn beside(cx: &mut TestAppContext, view: &Entity<AppView>) -> (usize, usize, bool, bool, bool) {
     view.read_with(cx, |v, _| {
         let p = v.panes.get(P0).expect("P0");
         let c = v.tabs_of(p).iter().any(|t| t.session.as_deref() == Some(C));
@@ -493,20 +493,29 @@ struct Seg {
     out: AtCard,
 }
 
-/// One segment at a card: A in P0, its list longer than its view; B in
+/// A segment's start at a card ([`card_segment`]): the window, its clock,
+/// B's connection and the others (A's, then any attach a step makes), the
+/// daemon's later attaches, the user's selection and P0 as a step finds
+/// them ([`beside`]), and what the window was built with.
+pub(super) struct CardStart {
+    pub(super) tl: Timeline,
+    pub(super) w: AnyWindowHandle,
+    pub(super) view: Entity<AppView>,
+    pub(super) b: Conn,
+    pub(super) others: Vec<Conn>,
+    pub(super) attaches: std::sync::mpsc::Receiver<Conn>,
+    pub(super) start: AtCard,
+    pub(super) was: (usize, usize, bool, bool, bool),
+    pub(super) _keep: (synaps_client::Client, async_channel::Receiver<synaps_client::Event>),
+}
+
+/// A card segment's start: A in P0, its list longer than its view; B in
 /// P1 with `card`'s prompt waiting. The user selects P1 (its pane key)
 /// and puts the keys on the card: Tab to the Allow all box, or into the
-/// secret field, typing the answer, once the card's keys are armed. Then
-/// the agent's `step` (or none) on P0, beside it, and `when` after it the
-/// card's key: a new press (`simulate_keystrokes`: never held).
-fn card_segment(cx: &mut TestAppContext, card: Card, step: Option<Step>, when: When) -> Seg {
-    let at_ms = match when {
-        When::Now => "now".to_string(),
-        When::Drawn(d) => d.as_millis().to_string(),
-    };
-    let name = format!("f2-card-{card:?}-{}-{at_ms}", step.map_or("none".to_string(), |s| format!("{s:?}")));
+/// secret field, typing the answer, once the card's keys are armed.
+pub(super) fn card_start(cx: &mut TestAppContext, card: Card, name: &str) -> CardStart {
     let mut tl = Timeline::new();
-    let ((w, view, _client, a, mut b, events), attaches) = a_and_b_with(cx, &name, card.attached(), (1600., 900.));
+    let ((w, view, client, a, mut b, events), attaches) = a_and_b_with(cx, name, card.attached(), (1600., 900.));
     poll(cx, &view, &[(A, 4, 0), (B, 1, 0), (C, 2, 0)]);
     tl.start(cx, &view);
     let mut others = vec![a];
@@ -545,6 +554,19 @@ fn card_segment(cx: &mut TestAppContext, card: Card, step: Option<Step>, when: W
     let was = beside(cx, &view);
     let (panes, top, _, has_c, c_attached) = was;
     assert!((panes, has_c, c_attached) == (2, false, false) && top > 0, "{name}: P0 before the step: {was:?}");
+    CardStart { tl, w, view, b, others, attaches, start, was, _keep: (client, events) }
+}
+
+/// One segment at a card ([`card_start`]); then the agent's `step` (or
+/// none) on P0, beside it, and `when` after it the card's key: a new press
+/// (`simulate_keystrokes`: never held).
+fn card_segment(cx: &mut TestAppContext, card: Card, step: Option<Step>, when: When) -> Seg {
+    let at_ms = match when {
+        When::Now => "now".to_string(),
+        When::Drawn(d) => d.as_millis().to_string(),
+    };
+    let name = format!("f2-card-{card:?}-{}-{at_ms}", step.map_or("none".to_string(), |s| format!("{s:?}")));
+    let CardStart { tl, w, view, mut b, mut others, attaches, start, was, _keep } = card_start(cx, card, &name);
     let at = tl.now(cx);
     if let Some(s) = step {
         // The pointer is elsewhere (G5's lease would refuse the turn).
