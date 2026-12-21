@@ -37,11 +37,9 @@
 //! unread through every path. The agent's path never makes an
 //! `attach_wait`: each trace asserts it after every agent commit.
 //!
-//! **Ignored until their fixes** (each on its own branch, 4a's findings):
-//! §4.5's audit of a landing after STOP (`landed_after_stop`: no landing
-//! writes an audit line), and a failure after the user moved the agent's
-//! tab into another pane (`failed: detached`, not `superseded`, and a
-//! dead tab left in the user's pane). `--run-ignored only` runs both.
+//! **Ignored until its fix** (on its own branch, 4a's finding): §4.5's
+//! audit of a landing after STOP (`landed_after_stop`: no landing writes
+//! an audit line). `--run-ignored only` runs it.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -872,7 +870,6 @@ fn r3_2_a_landing_after_the_user_moves_the_tab_to_another_pane_is_superseded(cx:
 }
 
 #[gpui_kit::test]
-#[ignore = "4a's finding, fixed on its own branch: a failure on a record that no longer holds says `failed: detached` and leaves a dead tab in the user's pane (`agent_landing`'s failure branch)"]
 fn r3_2_a_failure_after_the_user_moves_the_tab_to_another_pane_is_superseded(cx: &mut TestAppContext) {
     the_landing_after_the_user(cx, Act::MovesOut, false);
 }
