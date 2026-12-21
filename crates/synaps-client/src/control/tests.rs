@@ -1067,6 +1067,113 @@ fn a_replay_answers_the_attach_as_it_is_now() {
     assert_eq!(o.ran, 3, "a replay never runs");
 }
 
+/// §4.5: "After STOP, only four things may happen", one of them "the
+/// landing of an attach committed before it ... audited
+/// `landed_after_stop`". One line for that landing: the request whose
+/// attach it was, `session.open`, its receipt's rev, the epoch STOP moved
+/// to, no grant and no caller. Nothing else is audited as a landing: one
+/// with the grant live, one after Off (a grant ending, not STOP), a
+/// failure after STOP (nothing landed), or a landing of a commit made
+/// after the STOP.
+#[test]
+fn a_landing_after_stop_alone_is_audited() {
+    struct Opens {
+        fake: Fake,
+        seq: u64,
+    }
+    impl Reads for Opens {
+        fn known(&self, cmd: &str) -> Known {
+            match cmd {
+                "session.open" => Known::Agent,
+                _ => self.fake.known(cmd),
+            }
+        }
+        fn rev(&mut self, _: WindowId) -> u64 {
+            9
+        }
+        fn state(&self, w: WindowId, args: &Map<String, Value>) -> Result<Value, Failure> {
+            self.fake.state(w, args)
+        }
+        fn commands(&self, w: WindowId, all: bool) -> Value {
+            self.fake.commands(w, all)
+        }
+        fn verbatim(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn run(&mut self, _: WindowId, _: GrantId, _: &DeskCall) -> Ran {
+            self.seq += 1;
+            Ran::Committed(Receipt { rev: 9, attach: Attach::Pending(self.seq), ..Receipt::default() })
+        }
+    }
+    let base = Instant::now();
+    let mut d = Desk::new(me(), life(), Arc::new(Fences::new()), base);
+    let mut o = Opens { fake: fake(), seq: 40 };
+    let mut open = |d: &mut Desk, n: u16, grant: GrantId| {
+        let call = DeskCall {
+            request_id: rid(n),
+            target: None,
+            cmd: Cmd::parse("session.open").unwrap(),
+            args: Map::new(),
+            if_rev: None,
+            wait_ms: 0,
+            deadline_ms: 5_000,
+            window: w(1),
+            grant,
+            peer_pid: Some(4242),
+        };
+        let now = at(base, u64::from(n));
+        let r = d.turn(now, ToDesk::Call { conn: 3, id: u64::from(n), call: Box::new(call), relay_boot: relay(), at: now }, &mut o);
+        assert!(r.is_some_and(|r| r.outcome.is_ok()), "{n} committed");
+    };
+    let landings = |d: &Desk| -> Vec<Value> {
+        let log = d.audit().log(w(1), 64, None);
+        log["entries"].as_array().unwrap().iter().filter(|l| l["outcome"] == "landed_after_stop").cloned().collect()
+    };
+    let g1 = d.enable(w(1), [1; 8]).unwrap();
+    for n in 1..=4 {
+        open(&mut d, n, g1);
+    }
+    assert_eq!(d.landed(41, Attach::Landed), 1);
+    assert_eq!(landings(&d), Vec::<Value>::new(), "the grant live: not audited");
+    d.disable(w(1));
+    assert_eq!(d.landed(42, Attach::Landed), 1);
+    assert_eq!(landings(&d), Vec::<Value>::new(), "after Off: not audited");
+    let g2 = d.enable(w(1), [2; 8]).unwrap();
+    open(&mut d, 5, g2);
+    let epoch = d.epoch();
+    d.stop();
+    assert_eq!(d.landed(43, Attach::Failed(Failed::Detached)), 1);
+    assert_eq!(landings(&d), Vec::<Value>::new(), "a failure after STOP: nothing landed");
+    assert_eq!(d.landed(44, Attach::Landed), 1);
+    let one = landings(&d);
+    assert_eq!(one.len(), 1, "{one:?}");
+    let l = &one[0];
+    assert_eq!(
+        (&l["request_id"], &l["cmd"], &l["rev"], &l["grant"], &l["epoch"], &l["caller"], &l["args"]),
+        (
+            &json!(rid(4)),
+            &json!("session.open"),
+            &json!(9),
+            &Value::Null,
+            &json!(epoch + 1),
+            &json!("caller not authenticated"),
+            &json!({})
+        ),
+        "{l}"
+    );
+    assert_eq!(d.audit().log(w(1), 64, Some(&rid(4)))["entries"].as_array().unwrap().len(), 2, "the call's line and its landing's");
+    // A commit after the STOP (Any on again) lands: not after STOP.
+    let g3 = d.enable(w(1), [3; 8]).unwrap();
+    open(&mut d, 6, g3);
+    assert_eq!(d.landed(46, Attach::Landed), 1);
+    assert_eq!(landings(&d).len(), 1, "committed after the STOP: not audited");
+    // Another STOP: 45, committed before both, is audited once.
+    d.stop();
+    assert_eq!(d.landed(45, Attach::Landed), 1);
+    let two = landings(&d);
+    assert_eq!((two.len(), &two[1]["request_id"], &two[1]["epoch"]), (2, &json!(rid(5)), &json!(epoch + 2)), "{two:?}");
+}
+
 /// What a committed answer says, apart from `replayed` and `life`: those
 /// two describe this attempt and the transport it came on.
 fn answered(v: &Value) -> Value {
