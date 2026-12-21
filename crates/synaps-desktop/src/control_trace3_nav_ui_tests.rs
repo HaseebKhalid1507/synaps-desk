@@ -592,8 +592,9 @@ fn closing_the_shown_tab_whose_neighbour_ended(cx: &mut TestAppContext, right: b
     let ((w, view, _client, _a, mut b, _events), attaches, mut relay, g) = up(cx, name);
     an_ended_tab_in_p1(cx, &view, right);
     let (r0, before) = (rev(cx, &view), strip(cx, &view, P1));
-    let (p, t) = (pane_name(cx, &view, P1), tab_name(cx, &view, P1, of(B)));
-    let call = desk_call("tab.close", json!({ "_": [t] }), json!({ "pane": p }), g, 1);
+    // A tab's name is its pane's too: `tab.close` takes no `--pane`.
+    let t = tab_name(cx, &view, P1, of(B));
+    let call = desk_call("tab.close", json!({ "_": [t] }), Value::Null, g, 1);
     let err = ask(&mut relay, cx, w, &view, 1, &call).expect_err("refused");
     assert_eq!(said(&err), ("unsupported", Some("reveals_not_live")), "E {}: {err}", if right { "right" } else { "left" });
     frame(cx, w);
@@ -884,20 +885,30 @@ fn r3_2_a_failure_after_the_user_focuses_the_pane_keeps_the_tab(cx: &mut TestApp
 #[gpui_kit::test]
 fn r3_2_unread_holds_through_every_agent_path(cx: &mut TestAppContext) {
     let ((w, view, _client, _a, _b, events), attaches, mut relay, g) = up(cx, "4a-unread");
-    // `up`'s poll: A 4, B 1, C 2, D 3. C and D get news off screen.
+    // `up`'s poll: A 4, B 1, C 2, D 3 (the harness's own chats as they
+    // were: `base`). C and D get news off screen.
+    let base = unread(cx, &view);
+    let with = |more: &[&str]| {
+        let mut u = base.clone();
+        u.extend(more.iter().map(|s| s.to_string()));
+        u.sort();
+        u.dedup();
+        u
+    };
     let mut counts = [(A, 4usize), (B, 1), (C, 5), (D, 6)];
     let polled = |cx: &mut TestAppContext, counts: &[(&str, usize); 4]| {
         let list: Vec<(&str, usize, u32)> = counts.iter().map(|&(s, m)| (s, m, 0)).collect();
         poll(cx, &view, &list);
     };
     polled(cx, &counts);
-    assert_eq!(unread(cx, &view), vec![C.to_string(), D.to_string()], "C and D: news off screen");
+    assert_eq!(unread(cx, &view), with(&[C, D]), "C and D: news off screen");
     let p = pane_name(cx, &view, P1);
     let mut n = 0u8;
     let mut step = |cx: &mut TestAppContext, relay: &mut Relay, what: &str, cmd: &str, arg: String, lands: &str| {
         n += 1;
         let before = unread(cx, &view);
-        let r = ask(relay, cx, w, &view, u64::from(n), &desk_call(cmd, json!({ "_": [arg] }), json!({ "pane": p }), g, n));
+        let target = if cmd == "tab.close" { Value::Null } else { json!({ "pane": p }) };
+        let r = ask(relay, cx, w, &view, u64::from(n), &desk_call(cmd, json!({ "_": [arg] }), target, g, n));
         r.unwrap_or_else(|e| panic!("{what}: refused {e}"));
         assert_eq!(unread(cx, &view), before, "{what}: its commit read nothing");
         no_attach_wait(cx, &view, what);
@@ -915,7 +926,7 @@ fn r3_2_unread_holds_through_every_agent_path(cx: &mut TestAppContext) {
     // B, taken off screen by the agent, gets news: UNREAD.
     counts[1].1 = 2;
     polled(cx, &counts);
-    assert_eq!(unread(cx, &view), vec![B.to_string(), C.to_string(), D.to_string()], "B's news off screen");
+    assert_eq!(unread(cx, &view), with(&[B, C, D]), "B's news off screen");
     let _d = step(cx, &mut relay, "session.open D", "session.open", D.into(), D);
     // D, on screen by the agent's account only, gets news: UNREAD still.
     counts[3].1 = 7;
@@ -937,7 +948,7 @@ fn r3_2_unread_holds_through_every_agent_path(cx: &mut TestAppContext) {
     let _d2 = step(cx, &mut relay, "tab.close B, D revealed", "tab.close", b_tab, D);
     counts[2].1 = 6;
     polled(cx, &counts);
-    assert_eq!(unread(cx, &view), vec![B.to_string(), C.to_string(), D.to_string()], "every chat's news unread, none read by the agent");
+    assert_eq!(unread(cx, &view), with(&[B, C, D]), "every chat's news unread, none read by the agent");
     no_attach_follows(cx, w, &view, &attaches);
     assert_eq!(the_users(cx, &view), (P0, Some(A.into())));
 }
