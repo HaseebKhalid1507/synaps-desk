@@ -284,9 +284,21 @@ fn a_broker_that_does_not_answer_times_out_by_the_deadline() {
     assert!(t0.elapsed() < Duration::from_secs(2));
 }
 
+/// A loopback port nothing listens on, held: a socket bound to it and never
+/// listening, so no other socket can be handed it while it is held. A
+/// listener bound and dropped frees its port, and a test running beside
+/// this one can be handed it for its `FakeBroker` before the connect; then
+/// that broker answers (Windows: `Malformed`).
+fn closed_port() -> (socket2::Socket, u16) {
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    s.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+    let port = s.local_addr().unwrap().as_socket().unwrap().port();
+    (s, port)
+}
+
 #[test]
 fn nothing_listening_is_unreachable() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (_held, port) = closed_port();
     let d = dir("closed");
     let b =
         Broker::new(BrokerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(), TokenSource::File(token_file(&d, TOKEN)), Found::Local);

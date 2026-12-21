@@ -47,7 +47,7 @@ jobs:
       - name: Linux system packages
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
@@ -166,7 +166,7 @@ jobs:
           save-if: false
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
@@ -204,7 +204,7 @@ jobs:
           save-if: false
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
@@ -302,7 +302,7 @@ jobs:
           save-if: false
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
@@ -386,7 +386,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
@@ -542,7 +542,7 @@ jobs:
       # smoke's X server and software Vulkan, for the first frame.
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
@@ -606,7 +606,7 @@ jobs:
           save-if: false
       - name: Linux system packages and fonts
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
@@ -643,7 +643,7 @@ jobs:
           save-if: false
       - name: Linux system packages, X and software Vulkan
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev \
@@ -720,7 +720,7 @@ jobs:
           save-if: false
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
@@ -796,7 +796,7 @@ jobs:
           save-if: false
       - name: Linux system packages
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev
@@ -914,7 +914,7 @@ jobs:
       - name: Linux system packages
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          sh .github/apt-update.sh
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libvulkan1 libzstd-dev libssl-dev libasound2-dev

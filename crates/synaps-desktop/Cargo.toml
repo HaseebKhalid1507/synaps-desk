@@ -174,3 +174,7 @@ synaps-client = { workspace = true, features = ["test-support"] }
 # The tree the kit's HTML reader builds: the counting tree's differential
 # oracle (`html_tree_tests`), already in the tree through the kit.
 markup5ever_rcdom = "=0.3.0"
+# A loopback port held closed, bound and never listening (`dash.rs`'s
+# tests, `telemetry_ui_tests`). Already in the tree through tokio, the
+# same version.
+socket2 = "0.6"
