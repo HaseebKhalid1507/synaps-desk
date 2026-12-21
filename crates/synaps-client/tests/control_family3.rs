@@ -28,10 +28,11 @@
 //! The rest of §6's points are elsewhere or later. Reservation, admission
 //! and commit are one UI turn, so nothing lands between them (§4.5: every
 //! admission lies wholly before or after STOP). The first frame and a save
-//! finishing are the window's (`control_trace3_ui_tests`). The gates'
-//! own verdicts are the app's (`control_route_ui_tests`): here the app's
-//! handler stands in, holding as each case says. The landing is family
-//! 3's navigation matrix (4a).
+//! finishing are the window's (`control_trace3_ui_tests`), and so are a
+//! navigation's waits, first frame and landing (4a,
+//! `control_trace3_nav_ui_tests`). The gates' own verdicts are the app's
+//! (`control_route_ui_tests`): here the app's handler stands in, holding
+//! as each case says.
 
 mod control_harness;
 

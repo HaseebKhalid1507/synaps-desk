@@ -28,12 +28,12 @@ use crate::split_motion_tests::{A, B, Conn, attached, frame};
 use crate::test_kit::control_route_ui_tests::{Relay, desk_call, lane_up};
 use crate::test_waits;
 
-const C: &str = "20261121-020000-cccc";
-const D: &str = "20261121-020000-dddd";
+pub(super) const C: &str = "20261121-020000-cccc";
+pub(super) const D: &str = "20261121-020000-dddd";
 
 /// [`a_and_b_with`], C and D live too, verbs live, and the lane up: the
 /// harness, the daemon's later attaches, the relay and Any's grant.
-fn up(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>, Relay, GrantId) {
+pub(super) fn up(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>, Relay, GrantId) {
     let (h, attaches) = a_and_b_with(cx, name, attached(B, None), (1600., 900.));
     poll(cx, &h.1, &[(A, 4, 0), (B, 1, 0), (C, 2, 0), (D, 3, 0)]);
     h.1.update(cx, |v, _| v.verbs_live = true);
@@ -42,7 +42,7 @@ fn up(cx: &mut TestAppContext, name: &str) -> (Harness, mpsc::Receiver<Conn>, Re
 }
 
 /// Frame `n`, `call`: its answer, or the error the desk gave (`Err`).
-fn ask(
+pub(super) fn ask(
     relay: &mut Relay,
     cx: &mut TestAppContext,
     w: AnyWindowHandle,
@@ -59,12 +59,12 @@ fn ask(
 }
 
 /// An error's code and reason, as the wire says them.
-fn said(e: &Value) -> (&str, Option<&str>) {
+pub(super) fn said(e: &Value) -> (&str, Option<&str>) {
     (e["code"].as_str().expect("a code"), e["why"].as_str())
 }
 
 /// The window's names settled now, as a turn settles them: pane `p`'s.
-fn pane_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> String {
+pub(super) fn pane_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> String {
     view.update(cx, |v, _| {
         v.control_names();
         v.panes.get(p).and_then(|p| v.ctl_names.pane(p)).expect("named").to_string()
@@ -72,7 +72,7 @@ fn pane_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> Stri
 }
 
 /// The wire's name of pane `p`'s tab `which` finds.
-fn tab_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId, which: impl Fn(&crate::tabs::Tab) -> bool) -> String {
+pub(super) fn tab_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId, which: impl Fn(&crate::tabs::Tab) -> bool) -> String {
     view.update(cx, |v, _| {
         v.control_names();
         let pane = v.panes.get(p).expect("the pane");
@@ -82,24 +82,24 @@ fn tab_name(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId, which: i
     })
 }
 
-fn of(session: &'static str) -> impl Fn(&crate::tabs::Tab) -> bool {
+pub(super) fn of(session: &'static str) -> impl Fn(&crate::tabs::Tab) -> bool {
     move |t| t.session.as_deref() == Some(session)
 }
 
 /// Pane `p`'s visible tab: its session and kind.
-fn showing(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> (Option<String>, crate::tabs::Kind) {
+pub(super) fn showing(cx: &mut TestAppContext, view: &Entity<AppView>, p: PaneId) -> (Option<String>, crate::tabs::Kind) {
     view.read_with(cx, |v, _| {
         let t = v.tabs_of(v.panes.get(p).expect("the pane")).visible().expect("a tab");
         (t.session.clone(), t.kind)
     })
 }
 
-fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
+pub(super) fn rev(cx: &mut TestAppContext, view: &Entity<AppView>) -> u64 {
     view.read_with(cx, |v, _| v.rev())
 }
 
 /// The user's pane and tab: never moved.
-fn the_users(cx: &mut TestAppContext, view: &Entity<AppView>) -> (PaneId, Option<String>) {
+pub(super) fn the_users(cx: &mut TestAppContext, view: &Entity<AppView>) -> (PaneId, Option<String>) {
     view.read_with(cx, |v, _| (v.panes.focused, v.model.tabs.current_session().map(String::from)))
 }
 
@@ -256,13 +256,13 @@ fn view_open_over_the_lane_opens_once_then_answers_open_already(cx: &mut TestApp
 }
 
 /// Pane `pane`'s store's wanted seq: the attach it waits on.
-fn wanted(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Option<u64> {
+pub(super) fn wanted(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Option<u64> {
     view.read_with(cx, |v, _| v.panes.get(pane).and_then(|p| v.model.lives[p.live].wanted))
 }
 
 /// The daemon's later word on attach `seq`, handled as the client hands
 /// it over: `chat` attached, or (`None`) the attachment ended.
-fn later(cx: &mut TestAppContext, view: &Entity<AppView>, seq: u64, chat: Option<&str>) {
+pub(super) fn later(cx: &mut TestAppContext, view: &Entity<AppView>, seq: u64, chat: Option<&str>) {
     use synaps_client::protocol::{DaemonFrame, decode_frame};
     let ev = match chat {
         Some(chat) => {
@@ -275,7 +275,7 @@ fn later(cx: &mut TestAppContext, view: &Entity<AppView>, seq: u64, chat: Option
 }
 
 /// Of C's tabs, in every pane: one, or something ran twice.
-fn tabs_of_c(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+pub(super) fn tabs_of_c(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
     view.read_with(cx, |v, _| v.panes.iter().map(|p| v.tabs_of(p).iter().filter(|t| of(C)(t)).count()).sum::<usize>())
 }
 
@@ -680,7 +680,12 @@ fn session_open_waits_for_its_attach_within_its_wait(cx: &mut TestAppContext) {
 /// G4's `attaching` (§4.4, §3.5): the user opens C in P1 as a new tab,
 /// as a rail row's Ctrl-click would: P1's store asks for C by the user's
 /// path. C's attach at the daemon, and its seq.
-fn users_attach_of_c(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, attaches: &mpsc::Receiver<Conn>) -> (u64, Conn) {
+pub(super) fn users_attach_of_c(
+    cx: &mut TestAppContext,
+    w: AnyWindowHandle,
+    view: &Entity<AppView>,
+    attaches: &mpsc::Receiver<Conn>,
+) -> (u64, Conn) {
     view.update(cx, |v, cx| {
         v.in_pane(P1, |v| {
             v.model.tabs.open(C, "c", crate::tabs::Place::New);
@@ -698,13 +703,13 @@ fn users_attach_of_c(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<
 
 /// `call` with `--wait` `wait_ms` and its deadline 10 s past it, as the
 /// CLI sends them.
-fn waiting(mut call: DeskCall, wait_ms: u64) -> DeskCall {
+pub(super) fn waiting(mut call: DeskCall, wait_ms: u64) -> DeskCall {
     (call.wait_ms, call.deadline_ms) = (wait_ms, wait_ms + 10_000);
     call
 }
 
 /// The window's turns, by hand, until it has nothing to do.
-fn turns(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
+pub(super) fn turns(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
     let mut n = 0;
     while cx.update_window(w, |_, window, cx| view.update(cx, |v, cx| v.control_turn(window, cx))).unwrap() {
         n += 1;
@@ -715,7 +720,7 @@ fn turns(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) {
 
 /// Frame `n`, `call`, sent: it reaches the window and is held there, not
 /// answered (only summaries come), not run.
-fn held(relay: &mut Relay, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n: u64, call: &DeskCall) {
+pub(super) fn held(relay: &mut Relay, cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, n: u64, call: &DeskCall) {
     use std::time::Instant;
     relay.send(json!({ "id": n, "method": "desk.call", "params": call }));
     let by = Instant::now() + Duration::from_secs(5);
@@ -729,7 +734,7 @@ fn held(relay: &mut Relay, cx: &mut TestAppContext, w: AnyWindowHandle, view: &E
 }
 
 /// Nothing for frame `n` within 300 ms: summaries only, the lane open.
-fn unanswered(relay: &mut Relay, n: u64) {
+pub(super) fn unanswered(relay: &mut Relay, n: u64) {
     loop {
         match relay.next(300) {
             Ok(v) => assert_eq!(v["method"], "desk.summary", "frame {n} held: {v}"),
@@ -742,13 +747,13 @@ fn unanswered(relay: &mut Relay, n: u64) {
 }
 
 /// Of B's tabs, in every pane.
-fn tabs_of_b(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
+pub(super) fn tabs_of_b(cx: &mut TestAppContext, view: &Entity<AppView>) -> usize {
     view.read_with(cx, |v, _| v.panes.iter().map(|p| v.tabs_of(p).iter().filter(|t| of(B)(t)).count()).sum::<usize>())
 }
 
 /// `tab.show B --pane P1`, the `n`th call: P1's store has C on its way,
 /// not B, so the show would release the user's attach of C.
-fn show_b(cx: &mut TestAppContext, view: &Entity<AppView>, g: GrantId, n: u8) -> DeskCall {
+pub(super) fn show_b(cx: &mut TestAppContext, view: &Entity<AppView>, g: GrantId, n: u8) -> DeskCall {
     let (p, b) = (pane_name(cx, view, P1), tab_name(cx, view, P1, of(B)));
     desk_call("tab.show", json!({ "_": [b] }), json!({ "pane": p }), g, n)
 }
@@ -941,7 +946,7 @@ fn coarse(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>) -
 
 /// The user goes back to B's tab in P1, as a click on it would, or
 /// (`key`) a tab key held down, which its gate holds B's attach back for.
-fn users_switch_to_b(cx: &mut TestAppContext, view: &Entity<AppView>, key: bool) {
+pub(super) fn users_switch_to_b(cx: &mut TestAppContext, view: &Entity<AppView>, key: bool) {
     let now = cx.executor().now();
     view.update(cx, |v, cx| {
         v.in_pane(P1, |v| {

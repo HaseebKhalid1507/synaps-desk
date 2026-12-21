@@ -32,7 +32,7 @@ pub(super) fn a_and_b_and_more(cx: &mut TestAppContext, name: &str) -> (Harness,
 }
 
 /// The daemon's list: `(id, lifecycle)` each.
-fn listed(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, &str)]) {
+pub(super) fn listed(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, &str)]) {
     let list: Vec<SessionMeta> = sessions
         .iter()
         .map(|(id, life)| serde_json::from_value(json!({"id": id, "lifecycle": life, "messages": 1})).expect("a session"))
@@ -41,10 +41,10 @@ fn listed(cx: &mut TestAppContext, view: &Entity<AppView>, sessions: &[(&str, &s
 }
 
 /// A pane's tabs, `(id, session, kind)` each, and its current tab.
-type Strip = (Vec<(u64, Option<String>, Kind)>, Option<u64>);
+pub(super) type Strip = (Vec<(u64, Option<String>, Kind)>, Option<u64>);
 
 /// Pane `pane`'s [`Strip`].
-fn tabs(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Strip {
+pub(super) fn tabs(cx: &mut TestAppContext, view: &Entity<AppView>, pane: PaneId) -> Strip {
     view.read_with(cx, |v, _| {
         let p = v.panes.get(pane).expect("the pane");
         let t = v.tabs_of(p);
@@ -424,7 +424,7 @@ fn an_agents_landing_fills_only_the_tab_it_was_for(cx: &mut TestAppContext) {
 
 /// No attach the user or the agent didn't ask for: none waits on the
 /// gate, and with the test's clock well past it, none reaches the daemon.
-fn no_attach_follows(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, attaches: &mpsc::Receiver<Conn>) {
+pub(super) fn no_attach_follows(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<AppView>, attaches: &mpsc::Receiver<Conn>) {
     assert!(view.read_with(cx, |v, _| v.panes.iter().all(|p| p.attach_wait.is_none())), "no attach waits on a gate");
     cx.executor().advance_clock(Duration::from_secs(10));
     frame(cx, w);
@@ -433,7 +433,7 @@ fn no_attach_follows(cx: &mut TestAppContext, w: AnyWindowHandle, view: &Entity<
 
 /// The session commands `c`'s connection got, by name, until EOF or
 /// `wait` of silence (`split_tests`' `names`).
-fn cmds_on(c: &mut Conn, wait: Duration) -> Vec<String> {
+pub(super) fn cmds_on(c: &mut Conn, wait: Duration) -> Vec<String> {
     use std::io::BufRead;
     let _ = c.r.get_ref().set_read_timeout(Some(wait));
     let (mut out, mut line) = (Vec::new(), String::new());
