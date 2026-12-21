@@ -738,11 +738,11 @@ impl AppView {
         });
     }
 
-    /// Every text field of the window, one list: each pane's composer and
-    /// secret field, the overlays' (find, palette, rename, colour, the
-    /// settings' find and value) and every card's note, line and long
-    /// fields (D2a's drafts, any pane's). What a global chord asks
-    /// ([`AppView::composing_now`]).
+    /// Every text field of the window, one list: each pane's composer,
+    /// secret field and find bar (once opened), the overlays' (find,
+    /// palette, rename, colour, the settings' find and value) and every
+    /// card's note, line and long fields (D2a's drafts, any pane's). What a
+    /// global chord asks ([`AppView::composing_now`]).
     pub(crate) fn text_fields(&self) -> (Vec<&Entity<InputState>>, Vec<&Entity<TextareaState>>) {
         let mut lines =
             vec![&self.find_input, &self.palette_input, &self.name_input, &self.limit_input, &self.settings_find, &self.settings_input];
@@ -750,6 +750,7 @@ impl AppView {
         for p in self.panes.iter() {
             areas.push(&p.composer);
             lines.push(&p.secret_input);
+            lines.extend(&p.search.input);
         }
         for d in self.card_drafts.values() {
             lines.extend(d.note.iter().chain(d.lines.values()));
