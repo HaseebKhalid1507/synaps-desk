@@ -480,6 +480,51 @@ fn an_agents_attach_answered_with_another_chat_failed_moved(cx: &mut TestAppCont
     no_attach_follows(cx, w, &view, &attaches);
 }
 
+/// §5.5, 4a's finding: the agent's attach of C on its way in P1, and the
+/// user moves C's tab into P0 (a drop on it: P0 takes the store waiting on
+/// it, `bring_tab`); then the attach fails. Its record no longer holds (C's
+/// tab is no longer P1's): it is superseded, as an answer would be, and
+/// nothing is left dead in the user's pane. No store waits on the seq or
+/// says it failed, it is no longer the agent's, and P0 brings C in itself
+/// by the user's path: an attach of its own, no agent record.
+#[gpui_kit::test]
+fn an_agents_attach_that_fails_after_its_tab_moved_into_another_pane_is_superseded(cx: &mut TestAppContext) {
+    let ((w, view, _client, _a, _b, events), attaches) = a_and_b_and_more(cx, "4a-moved-out-fails");
+    agent(cx, w, &view, &Verb::SessionOpen { session: C.into(), pane: P1 }).expect("admitted");
+    let c_seq = wanted(cx, &view, P1).expect("P1 waits on C");
+    let mut c = attaches.recv_timeout(Duration::from_secs(5)).expect("C's attach");
+    view.update(cx, |v, cx| {
+        let t = v.tabs_of(v.panes.get(P1).expect("P1")).current().cloned().expect("C's tab");
+        v.in_pane(P0, |v| v.bring_tab(P1, &t, None, false, &*cx));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(the_users(cx, &view).2.as_deref(), Some(C), "C's tab in the user's P0");
+    c.send(json!({"type": "error", "session_id": null, "message": "unknown session"}));
+    test_waits::feed(cx, w, &view, &events, "C's failure handled", |v| v.lane.landing_of(c_seq).is_some());
+    frame(cx, w);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.lane.landing_of(c_seq), Some(Landing::Superseded), "its record no longer held");
+        assert!(v.lane.sent.is_empty(), "no record left");
+        let waits = v.model.lives.ids().iter().any(|&l| v.model.lives[l].wanted == Some(c_seq) || v.model.lives[l].held == Some(c_seq));
+        assert!(!waits, "no store waits on it");
+        assert_eq!(v.model.lives[v.panes.get(P0).expect("P0").live].last_error, None, "no dead tab in the user's pane");
+        assert!(!v.lane.seqs.contains(&c_seq), "no longer the agent's");
+        assert!(v.model.named.resuming.is_none(), "nothing resumes");
+    });
+    let mut theirs = Vec::new();
+    for _ in 0..10 {
+        cx.executor().advance_clock(crate::tabs::AttachGate::GAP);
+        frame(cx, w);
+        if let Ok(x) = attaches.recv_timeout(Duration::from_millis(200)) {
+            assert_eq!(x.asked["attach"].as_str(), Some("existing"), "an attach, never a create: {}", x.asked);
+            theirs.push(x.asked["session_id"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert!(theirs.iter().any(|s| s == C), "P0 brings C in by the user's path: {theirs:?}");
+    view.read_with(cx, |v, _| assert!(v.lane.sent.is_empty(), "the user's attaches: no agent record"));
+}
+
 /// §5.5 "A failure keeps the tab": the agent's attach fails (the daemon
 /// has no such session). The tab stays and the store says why. With no
 /// fallback in the slot nothing resumes, where the user's path would
